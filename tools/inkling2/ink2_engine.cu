@@ -2959,6 +2959,18 @@ struct Engine {
     const uint8_t** fsrc = nullptr;
     uint8_t** fdst = nullptr;
     unsigned long long* fbytes = nullptr;
+    struct OracleStep {
+        int32_t tok_in, pos, next_tok, req_id;
+        uint16_t h[7][H];
+        uint8_t ids[NCALLS][TOPK];
+        uint16_t wts[NCALLS][TOPK];
+        uint16_t rl[12][NE];
+        uint64_t res[12][2];
+        uint8_t miss[12];
+        uint32_t pad;
+    };
+    OracleStep* oracle_d = nullptr;
+    OracleStep* oracle_h = nullptr;
 };
 // GGUF (--model FILE.gguf): one format for every layer, its slots in pool_nv: [gate_up rows | down rows]
 bool g_is_gguf = false;
@@ -2972,6 +2984,7 @@ size_t ex_layer_off(int l) {   // offset of layer l's first expert in the reside
                            : (size_t) MXFP8_FIRST * NE * NV_BYTES + (size_t) (l - MXFP8_FIRST) * NE * MX_BYTES;
 }
 int g_slot = 0;   // the layer application being built (host side, baked into the launches)
+int g_visit = 0;  // sequential visit index 0..47 within forward_device()
 int g_rpw = 4;    // decode GEMV rows per warp, upper bound (INK2_RPW: 1, 2, 4, 8)
 int g_sel_rpw = 2;   // expert (selected) GEMV rows per warp (INK2_SEL_RPW: 1, 2, 4, 8)
 int g_grp_r = 4;   // small-T grouped expert GEMV rows per warp (INK2_GRP_R: 1, 2, 4)
@@ -5211,6 +5224,37 @@ void launch_moe_down(const Experts& X, const int* ids) {
     }
 }
 
+__global__ void k_oracle_tap_h(const float* __restrict__ src, uint16_t* __restrict__ dst) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < H) {
+        const __half hv = __float2half_rn(src[i]);
+        dst[i] = *reinterpret_cast<const uint16_t*>(&hv);
+    }
+}
+__global__ void k_oracle_tap_moe(int visit, int oi, int ml, const int* __restrict__ ids, const float* __restrict__ wts,
+                                 const float* __restrict__ rl, const int* __restrict__ slot_of, Engine::OracleStep* d) {
+    const int t = threadIdx.x;
+    if (t < TOPK) {
+        d->ids[visit][t] = (uint8_t) ids[t];
+        const __half hv = __float2half_rn(wts[t]);
+        d->wts[visit][t] = *reinterpret_cast<const uint16_t*>(&hv);
+    }
+    if (oi < 0) return;
+    const __half rlv = __float2half_rn(rl[t]);
+    d->rl[oi][t] = *reinterpret_cast<const uint16_t*>(&rlv);
+    __shared__ unsigned wmask[4];
+    const unsigned b = __ballot_sync(0xffffffffu, slot_of && slot_of[ml * NE + t] >= 0);
+    if ((t & 31) == 0) wmask[t >> 5] = b;
+    __syncthreads();
+    if (t == 0) {
+        d->res[oi][0] = ((uint64_t) wmask[1] << 32) | (uint64_t) wmask[0];
+        d->res[oi][1] = ((uint64_t) wmask[3] << 32) | (uint64_t) wmask[2];
+    }
+}
+__global__ void k_oracle_tap_miss(int oi, const int* __restrict__ nfetch, Engine::OracleStep* d) {
+    if (threadIdx.x == 0) d->miss[oi] = (uint8_t) (*nfetch);
+}
+
 void moe(const Layer& Y, const float* x, const float* r, float* mhist, const float* mlp_conv, float* out,
          float* stack_out = nullptr) {
     k_gemv_bf16_rowblock<<<NE, 256>>>(Y.router.d, x, E.rl, H);
@@ -5220,12 +5264,17 @@ void moe(const Layer& Y, const float* x, const float* r, float* mhist, const flo
         k_router<<<1, NE>>>(E.rl, Y.router_bias, E.ids, E.wts);
     if (E.rec_mode == 1) k_rec_ids<<<1, TOPK>>>(E.ids, E.rec + (size_t) g_slot * E.ctx * TOPK, E.d_pos);
     const int ml = int(&Y - E.L);
+    const int oi = ml < LOOP_BEGIN ? ml : (ml >= LOOP_END ? ml - NLOOP : -1);
+    if (E.oracle_d) k_oracle_tap_moe<<<1, NE>>>(g_visit, oi, ml, E.ids, E.wts, E.rl, E.slot_of, E.oracle_d);
     const bool gf = E.gpu_fetch_active && E.fetch_layer[ml] && E.xsrc_d != nullptr;
     const bool run_cpu = cpu_active_for_decode() && !gf;
     if (run_cpu) expert_cpu_ring(ml, x);
     const bool use_cache = gf || (!E.cpu && E.offload);
     const int split_mode = (use_cache && g_split_fetch > 0 && !Y.ex.gg13 && E.fetch_stream != nullptr) ? g_split_fetch : 0;
-    if (use_cache) expert_cache(ml, E.ids, TOPK, split_mode);
+    if (use_cache) {
+        expert_cache(ml, E.ids, TOPK, split_mode);
+        if (E.oracle_d && oi >= 0) k_oracle_tap_miss<<<1, 32>>>(oi, E.nfetch, E.oracle_d);
+    }
     if (split_mode >= 2) {
         launch_moe_up(Y.ex, E.hit_ids, x);
         launch_moe_down(Y.ex, E.hit_ids);
@@ -5372,6 +5421,7 @@ void forward_device() {
     int nB = 0, visit = 0;
     auto run = [&](int l, int slot, const float* msgs, bool keep_next = true) {
         g_slot = slot;
+        g_visit = visit;
         if (g_fring && (visit == 5 || visit == 23 || visit == 41))
             k_feat_store<<<H / 256, 256>>>(E.h, g_fring, E.d_pos, visit == 5 ? 0 : visit == 23 ? 1 : 2);
         ++visit;
@@ -5380,6 +5430,10 @@ void forward_device() {
         layer_forward(l, E.S[slot], nB, msgs, stack_out);
         if (l % BLOCK == 0) ++nB;
         std::swap(E.h, E.out);
+        if (E.oracle_d) {
+            const int tap = g_visit == 5 ? 0 : g_visit == 17 ? 1 : g_visit == 23 ? 2 : g_visit == 29 ? 3 : g_visit == 35 ? 4 : g_visit == 41 ? 5 : -1;
+            if (tap >= 0) k_oracle_tap_h<<<(H + 255) / 256, 256>>>(E.h, E.oracle_d->h[tap]);
+        }
     };
     for (int l = 0; l < LOOP_BEGIN; ++l) run(l, l, nullptr);
     const int npre = nB;
@@ -5402,6 +5456,7 @@ void forward_device() {
     }
     for (int l = LOOP_END; l < NL; ++l) run(l, l, nullptr);
     attnres(E.Bbuf, nB + 1, E.final_query, 1, nullptr, E.norm, nullptr, nullptr, E.mn);
+    if (E.oracle_d) k_oracle_tap_h<<<(H + 255) / 256, 256>>>(E.mn, E.oracle_d->h[6]);
     if (g_fring) k_feat_store<<<H / 256, 256>>>(E.mn, g_fring, E.d_pos, 3);
     gemv(E.unembed, E.mn, E.logits, VOCAB, 0, true);
     if (E.d_argmax) {
@@ -7252,6 +7307,17 @@ int ink2_engine_main(int argc, char** argv) {
         step_greedy_launch(tok, pos, skip_tok);
         return step_greedy_wait();
     };
+    const char* oracle_dump_dir = std::getenv("INK2_ORACLE_DUMP_DIR");
+    FILE* oracle_dump_fp = nullptr;
+    int oracle_req_id = 0;
+    if (oracle_dump_dir && oracle_dump_dir[0]) {
+        std::filesystem::create_directories(oracle_dump_dir);
+        E.oracle_d = (Engine::OracleStep*) dalloc(sizeof(Engine::OracleStep));
+        CK(cudaMemset(E.oracle_d, 0, sizeof(Engine::OracleStep)));
+        CK(cudaHostAlloc((void**) &E.oracle_h, sizeof(Engine::OracleStep), cudaHostAllocDefault));
+        oracle_dump_fp = std::fopen((std::filesystem::path(oracle_dump_dir) / "oracle_traj.bin").c_str(), "wb");
+        if (!oracle_dump_fp) { std::fprintf(stderr, "cannot open oracle trajectory dump\n"); std::exit(1); }
+    }
     // warm-up at position 0 (builds the decode graph outside any timing; position 0 is rewritten by the first prompt)
     step(0, 0, false);
     CK(cudaDeviceSynchronize());
@@ -7593,6 +7659,15 @@ int ink2_engine_main(int argc, char** argv) {
             }
             const bool fast_greedy = !spec && s.temp <= 0.0f && !debug_step_logits && E.d_argmax;
             const int skip_tok = s.ignore_eos ? EOS_ID : -1;
+            auto oracle_record = [&](int tok_in, int tok_pos, int tok_out) {
+                if (!oracle_dump_fp || !E.oracle_d) return;
+                CK(cudaMemcpy(E.oracle_h, E.oracle_d, sizeof(Engine::OracleStep), cudaMemcpyDeviceToHost));
+                E.oracle_h->tok_in = tok_in;
+                E.oracle_h->pos = tok_pos;
+                E.oracle_h->next_tok = tok_out;
+                E.oracle_h->req_id = oracle_req_id;
+                std::fwrite(E.oracle_h, sizeof(Engine::OracleStep), 1, oracle_dump_fp);
+            };
             int next_tok = (!spec && max_new > 0 && !stop.load()) ? sample(logits, s) : 0;
             for (int k = 0; k < (spec ? 0 : max_new); ++k) {
                 if (stop.load()) { finish = "cancel"; break; }
@@ -7610,22 +7685,30 @@ int ink2_engine_main(int argc, char** argv) {
                         break;
                     }
                     if (fast_greedy) {
+                        const int step_pos = pos++;
                         if (k > 0) {
-                            step_greedy_launch(next, pos++, skip_tok);
+                            step_greedy_launch(next, step_pos, skip_tok);
                             emit_tok(next);
                             next_tok = step_greedy_wait();
                         } else {
                             emit_tok(next);
-                            next_tok = step_greedy(next, pos++, skip_tok);
+                            next_tok = step_greedy(next, step_pos, skip_tok);
                         }
+                        oracle_record(next, step_pos, next_tok);
                     } else {
+                        const int step_pos = pos++;
                         emit_tok(next);
-                        step(next, pos++, true, skip_tok);
+                        step(next, step_pos, true, skip_tok);
                         next_tok = sample(logits, s);
+                        oracle_record(next, step_pos, next_tok);
                     }
                 } else {
                     emit_tok(next);
                 }
+            }
+            if (oracle_dump_fp) {
+                std::fflush(oracle_dump_fp);
+                ++oracle_req_id;
             }
             if (fast_greedy && cache_prompt && gen.size() >= 2) {
                 CK(cudaMemcpy(logits.data(), E.logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToHost));
