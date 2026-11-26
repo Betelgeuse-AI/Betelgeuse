@@ -631,3 +631,32 @@ continuations, streaming, GPU-fetch defaults and environment overrides, the pref
 lifetime, KV growth from 4096 to 8192 cells and decode-graph recapture. See `docs/betelgeuse.md` and
 `validation/` in the binary archive.
 
+---
+
+## Phase II.2: Learned expert routing oracle feasibility (2026-11-27)
+
+Evaluated on branch `feat/learned-routing-oracle` (from `betelgeuse-v6.1` `0f4a94934`) across 5,110
+train tokens (10 prompts) and 3,321 strictly held-out eval tokens (7 prompts across programming,
+reasoning, prose, and 8.6K long context) collected via `bel-server`.
+
+- **Architectural insight**: In `forward_device()`, `E.h` resets to `E.pre_h` (`L5` end, `tap0`)
+  at Pass 1 and Pass 2 entry, making `tap0` (~10.5 ms lead across all 3 zero-PCIe loop passes)
+  more predictive of Coda (`L18..23`) than mid-loop taps (`52.49%` vs `42.43-51.02%` Top-8 linear).
+  Pairing `tap0 -> Coda` with `tap6` (pre-unembed `E.mn`, ~2.53 ms lead) -> next-token `Prelude`
+  (`L0..5`, 84% of NVFP4 misses) covers both idle PCIe windows.
+- **Accuracy vs baselines (`eval`)**: Historical/Markov baselines reach only `1.5-8.3%` MissRec@1
+  and `1.9-10.7%` byte-weighted precision. `ResMLP-256+Hist` reaches `22.5%` MissRec@1 (`45.9%`
+  BPrec at `tau=0.40`) on Coda (`tap0`) and `20.7%` MissRec@1 (`57.4%` BPrec at `tau=0.40`) on
+  next Prelude (`tap6`).
+- **Overhead**: CUDA FP16 `cublasGemmEx` execution takes `14.34 us/tok` (`MLP-128+Hist`, `0.94 MiB`)
+  to `14.97 us/tok` (`MLP-256+Hist`, `1.88 MiB` + `4.50 MiB` `W_res`), i.e., `~29-34 us/tok` (`0.15%`)
+  for both heads.
+- **Closed-loop equal-VRAM simulation**: Baseline `dLFU(328 NV + 165 MX)` simulates `105.9 MB/tok`
+  (vs `106.6 MB/tok` live) and `3.626 ms/tok` exposed PCIe (Belady OPT: `51.9 MB/tok`). Oracle
+  eviction guidance alone saves `3.9 MB/tok` (`-0.135 ms/tok`). Combined `tap0 + tap6` prefetch +
+  eviction guidance (`t=(0.35, 0.40, 0.40)`) with `-1` to `-3` NV slots deducted reduces demand
+  misses to `10.71 NV / 3.40 MX` (`51.5%` prefetch BPrec), projecting **`-0.81` to `-0.98 ms/tok`**
+  net reduction (`~45.3 -> ~47.0-47.4 tok/s`) after subtracting predictor latency and a 7% DRAM
+  contention allowance. See [tools/inkling2/benchmarks/learned-routing-oracle/README.md](tools/inkling2/benchmarks/learned-routing-oracle/README.md).
+
+
