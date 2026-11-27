@@ -1435,11 +1435,14 @@ private:
         SRV_ERR("%s", "direct Inkling checkpoint support requires -DLLAMA_BUILD_INKLING2_ENGINE=ON\n");
         return false;
 #else
-        const std::vector<enum common_speculative_type> no_spec = { COMMON_SPECULATIVE_TYPE_NONE };
+        const auto & spec_types = params_base.speculative.types;
+        const bool native_dspark = std::find(spec_types.begin(), spec_types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != spec_types.end();
+        const bool unsupported_spec = std::any_of(spec_types.begin(), spec_types.end(), [](auto type) {
+            return type != COMMON_SPECULATIVE_TYPE_NONE && type != COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+        });
         if (!params_base.mmproj.path.empty() || params_base.embedding ||
-            params_base.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED || params_base.sleep_idle_seconds > 0 ||
-            (!params_base.speculative.types.empty() && params_base.speculative.types != no_spec)) {
-            SRV_ERR("%s", "direct checkpoint mode currently supports text generation without sleep or draft models\n");
+            params_base.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED || params_base.sleep_idle_seconds > 0 || unsupported_spec) {
+            SRV_ERR("%s", "direct checkpoint mode supports text generation with optional native DSpark\n");
             return false;
         }
         if (params_base.n_parallel != 1) {
@@ -1450,6 +1453,45 @@ private:
         try {
             const json config = json::parse(read_checkpoint_file(dir / "config.json", 1024 * 1024));
             const json text_config = config.value("text_config", json::object());
+            std::filesystem::path draft_path;
+            if (native_dspark) {
+                const auto & draft = params_base.speculative.draft;
+                if (draft.n_max < 1 || draft.n_max > 7 || draft.n_min != 0 || draft.p_min != 0 || draft.probabilistic) {
+                    throw std::runtime_error("native DSpark requires 1 to 7 greedy proposals, with confidence filtering disabled");
+                }
+                const json expected = {
+                    {"hidden_size", 2304}, {"num_hidden_layers", 3}, {"num_attention_heads", 24},
+                    {"num_key_value_heads", 8}, {"head_dim", 128}, {"intermediate_size", 9216},
+                    {"torch_dtype", "bfloat16"}, {"q_bias", false}, {"o_bias", false},
+                    {"rms_norm_eps", 1e-6}, {"rope_theta", 1000000.0}, {"local_layer_ids", json::array({0, 2})},
+                    {"sliding_window_size", 1024}, {"block_size", 8}, {"markov_rank", 256},
+                    {"markov_head_type", "rnn_hidden"}, {"target_layer_ids", json::array({5, 23, 41, 48})},
+                };
+                const auto validate_draft_config = [&](const json & mtp) {
+                    for (auto it = expected.begin(); it != expected.end(); ++it) {
+                        if (!mtp.contains(it.key()) || mtp.at(it.key()) != it.value()) {
+                            throw std::runtime_error("unsupported native DSpark config field: " + it.key());
+                        }
+                    }
+                };
+                validate_draft_config(config.at("mtp_config"));
+                draft_path = draft.mparams.path.empty() ? dir / "mtp.safetensors" : std::filesystem::path(draft.mparams.path);
+                if (std::filesystem::is_directory(draft_path)) {
+                    draft_path /= "mtp.safetensors";
+                }
+                if (!std::filesystem::is_regular_file(draft_path)) {
+                    throw std::runtime_error("native DSpark checkpoint is missing: " + draft_path.string());
+                }
+                const auto sidecar_config = draft_path.parent_path() / "config.json";
+                if (std::filesystem::exists(sidecar_config) && !std::filesystem::equivalent(sidecar_config, dir / "config.json")) {
+                    const json sidecar = json::parse(read_checkpoint_file(sidecar_config, 1024 * 1024));
+                    validate_draft_config(sidecar.contains("mtp_config") ? sidecar.at("mtp_config") : sidecar);
+                }
+            }
+            const int direct_cache_mib = native_dspark && params_base.cache_ram_explicit ? params_base.cache_ram_mib : 0;
+            if (direct_cache_mib < 0) {
+                throw std::runtime_error("native DSpark requires a finite --cache-ram budget");
+            }
             direct_ctx_train = text_config.value("max_position_embeddings", 262144);
             direct_n_embd = text_config.value("hidden_size", 0);
             if (direct_ctx_train <= 0) {
@@ -1536,7 +1578,9 @@ private:
             unsetenv("INK2_NUMA_POOL");
             unsetenv("INK2_SPEC_DRAFT_N_MAX");
             unsetenv("INK2_SPEC_FORCE");
-            unsetenv("INK2_SPEC_DIAG");
+            if (!native_dspark) {
+                unsetenv("INK2_SPEC_DIAG");
+            }
 
             std::filesystem::path route_profile;
             if (allow_tuning_override) {
@@ -1586,8 +1630,15 @@ private:
                 "bel-inkling2", "--model", dir.string(), "--serve", "--max-context", std::to_string(n_ctx),
                 "--chunk", std::to_string(chunk), "--graph", "1", "--tc", "1", "--kv", direct_kv,
                 "--vram-reserve-mib", "0", "--cpu-threads", std::to_string(cpu_threads),
-                "--kv-grow", "1", "--kv-grow-step", "4096", "--spec", "0"
+                "--kv-grow", "1", "--kv-grow-step", "4096", "--spec", native_dspark ? "1" : "0"
             };
+            if (native_dspark) {
+                const auto & draft = params_base.speculative.draft;
+                args.insert(args.end(), {"--draft-checkpoint", draft_path.string(), "--spec-draft-n-max", std::to_string(draft.n_max)});
+                if (direct_cache_mib > 0) {
+                    args.insert(args.end(), {"--conversation-cache-mib", std::to_string(direct_cache_mib)});
+                }
+            }
             if (!route_profile.empty()) {
                 args.push_back("--expert-frequencies");
                 args.push_back(route_profile.string());

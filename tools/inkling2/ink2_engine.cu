@@ -3802,6 +3802,7 @@ void gpu_fetch_release();                // (phase-aware registered-source fetch
 void gpu_fetch_rebuild();                // (refresh host mirrors after a pool shrink)
 cudaGraphExec_t g_vexec[9][2] = {};      // verify graphs indexed by rows and argmax/sampling output
 int g_spec_draft_n_max = 0;
+bool g_spec_sequential = false;
 extern bool g_pf_route_active;
 bool g_slide_compact = false;
 int g_slide_last_pos = -1;
@@ -5811,12 +5812,14 @@ void upload_embed(int tok) {
 
 // one token: embedding in E.emb_in, position in E.d_pos; writes E.logits.  Device work only (captured in a graph):
 // the host-side pointer swaps are the same on every call (an even number), so a replay sees the same buffers.
-// --spec: the one-token path also keeps the drafter's features of its position, ring row pos % FRING
+// Sequential verification projects each token before the next step. The standalone verifier uses a small ring.
 constexpr int FRING = 16;
-float* g_fring = nullptr;   // [FRING][4][H]
-__global__ void k_feat_store(const float* __restrict__ x, float* __restrict__ ring, const int* __restrict__ d_pos, int tap) {
+__nv_bfloat16* g_fring = nullptr;   // [FRING][4][H]
+__global__ void k_feat_store(const float* __restrict__ x, __nv_bfloat16* __restrict__ feat,
+                             const int* __restrict__ d_pos, int tap, bool single = false) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < H) ring[((size_t) (*d_pos % FRING) * 4 + tap) * H + i] = x[i];
+    const int row = single ? 0 : d_pos ? *d_pos % FRING : blockIdx.y;
+    if (i < H) feat[((size_t) row * 4 + tap) * H + i] = __float2bfloat16(x[(d_pos ? 0 : (size_t) row * H) + i]);
 }
 bool cpu_active_for_decode() {
     if (!E.cpu) return false;
@@ -5840,7 +5843,7 @@ void forward_device() {
         g_slot = slot;
         g_visit = visit;
         if (g_fring && (visit == 5 || visit == 23 || visit == 41))
-            k_feat_store<<<H / 256, 256>>>(E.h, g_fring, E.d_pos, visit == 5 ? 0 : visit == 23 ? 1 : 2);
+            k_feat_store<<<H / 256, 256>>>(E.h, g_fring, E.d_pos, visit == 5 ? 0 : visit == 23 ? 1 : 2, g_spec_sequential);
         ++visit;
         const int next_nB = nB + (l % BLOCK == 0 ? 1 : 0);
         float* stack_out = keep_next ? (E.Bbuf + (size_t) next_nB * H) : nullptr;
@@ -5884,7 +5887,7 @@ void forward_device() {
     for (int l = LOOP_END; l < NL; ++l) run(l, l, nullptr);
     attnres(E.Bbuf, nB + 1, E.final_query, 1, nullptr, E.norm, nullptr, nullptr, E.mn);
     if (E.oracle_d) k_oracle_tap_h<<<(H + 255) / 256, 256>>>(E.mn, E.oracle_d->h[6]);
-    if (g_fring) k_feat_store<<<H / 256, 256>>>(E.mn, g_fring, E.d_pos, 3);
+    if (g_fring) k_feat_store<<<H / 256, 256>>>(E.mn, g_fring, E.d_pos, 3, g_spec_sequential);
     if (orc_pre) {
         k_oracle_tap_pre<<<(H + 255) / 256, 256>>>(E.mn, E.oracle_rec_ids_d, E.slot_of, E.d_pos, E.oracle_pre_seq_d, E.oracle_io_d);
         const int pre_sl = std::clamp(E.oracle_pre_slice, 256, VOCAB - 256);
@@ -5945,7 +5948,7 @@ struct Prefill {
     unsigned* verify_cpu_rows = nullptr;
     // speculative decoding (--spec): per chunk row, the drafter's target features [T][4][H] (h entering layer visits
     // 5, 23, 41, final normed output); verify mode: per-row greedy token into am[T] instead of the last row's logits
-    float* feat = nullptr;
+    __nv_bfloat16* feat = nullptr;
     int* am = nullptr;
     bool rows_argmax = false;
     float* rows_host = nullptr;   // rows_argmax + rows_copy (sampling): the rows' softcapped logits [T][VOCAB] (pinned)
@@ -6760,48 +6763,62 @@ void layer_forward_b(int l, Slot& S, int nB, const float* msgs, int T, int pos0)
 // 7 mask rows.  Attention: the block (bidirectional) and the context K/V of the committed positions < p, computed from
 // the target's features (h entering layer visits 5, 23, 41 + the final normed output, per position) mixed per layer
 // (softmax(fuse_weight) row, rms, dflare_norm).  Drafts: rows 1..7 through the target's LM head, corrected by a
-// recurrent Markov head (folded into the LM head once), greedy.  The drafter only proposes: its rounding changes the
-// acceptance rate, never the output (the target verifies every token).  Everything here is fp32 with bf16 weights;
-// the reference rounds to bf16 after each op.
+// recurrent Markov head. Draft weights, activations at layer boundaries, and cached K/V are BF16.
+// Reductions and Markov projections accumulate in FP32.
 #ifndef INK2_SPEC_BLOCK
 #define INK2_SPEC_BLOCK 8
 #endif
 static_assert(INK2_SPEC_BLOCK >= 2 && INK2_SPEC_BLOCK <= 8);
 constexpr int DL = 3, DFF = 9216, DBLK = INK2_SPEC_BLOCK, MR = 256, DQKV = QD + 2 * KVD, DSPLIT_KEYS = 256, DSPLIT_MAX = 256;
-constexpr int DLOCAL_CAP = WINDOW + 64;   // local layers keep [p - 1024, p + 8)
+constexpr int DLOCAL_CAP = WINDOW;
+constexpr size_t DKV_ROW_BYTES = (size_t) KVD * sizeof(__nv_bfloat16);
 constexpr float DTHETA = 1e6f, MCAP = 30.0f;
 
+__device__ __forceinline__ float bf16_round(float x) {
+    return __bfloat162float(__float2bfloat16(x));
+}
+
+__global__ void kd_round(float* x, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = bf16_round(x[i]);
+}
+
+void draft_round(float* x, int n) { kd_round<<<(n + 255) / 256, 256>>>(x, n); }
+
 // out[r] = rms(sum_t alpha[t] f[r][t]) * w; f rows [4][H] (stride 4H)
-__global__ void kd_mix_rms(const float* __restrict__ f, const float* __restrict__ alpha, const float* __restrict__ w,
+__global__ void kd_mix_rms(const __nv_bfloat16* __restrict__ f, const float* __restrict__ alpha, const float* __restrict__ w,
                            float* __restrict__ out) {
-    const float* x = f + (size_t) blockIdx.x * 4 * H;
+    const __nv_bfloat16* x = f + (size_t) blockIdx.x * 4 * H;
     float* y = out + (size_t) blockIdx.x * H;
     const float a0 = alpha[0], a1 = alpha[1], a2 = alpha[2], a3 = alpha[3];
     float ss = 0.0f;
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
-        const float m = a0 * x[i] + a1 * x[H + i] + a2 * x[2 * H + i] + a3 * x[3 * H + i];
+        const float m = a0 * __bfloat162float(x[i]) + a1 * __bfloat162float(x[H + i]) +
+                        a2 * __bfloat162float(x[2 * H + i]) + a3 * __bfloat162float(x[3 * H + i]);
         ss += m * m;
     }
     ss = block_sum(ss);
     const float r = rsqrtf(ss / H + EPS);
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
-        const float m = a0 * x[i] + a1 * x[H + i] + a2 * x[2 * H + i] + a3 * x[3 * H + i];
-        y[i] = m * r * w[i];
+        const float m = a0 * __bfloat162float(x[i]) + a1 * __bfloat162float(x[H + i]) +
+                        a2 * __bfloat162float(x[2 * H + i]) + a3 * __bfloat162float(x[3 * H + i]);
+        y[i] = bf16_round(m * r * w[i]);
     }
 }
-// res (= x when first, else += x when x), xn = rms(res) * w; one block per row
+// Normalize the FP32 sum before rounding the residual to BF16.
 __global__ void kd_add_rms(const float* __restrict__ x, float* __restrict__ res, const float* __restrict__ w,
                            float* __restrict__ xn, int first) {
     const size_t o = (size_t) blockIdx.x * H;
     float ss = 0.0f;
     for (int i = threadIdx.x; i < H; i += blockDim.x) {
-        const float v = first ? x[o + i] : res[o + i] + (x ? x[o + i] : 0.0f);
-        res[o + i] = v;
+        const float v = first ? x[o + i] : res[o + i] + x[o + i];
+        xn[o + i] = v;
+        res[o + i] = bf16_round(v);
         ss += v * v;
     }
     ss = block_sum(ss);
     const float r = rsqrtf(ss / H + EPS);
-    for (int i = threadIdx.x; i < H; i += blockDim.x) xn[o + i] = res[o + i] * r * w[i];
+    for (int i = threadIdx.x; i < H; i += blockDim.x) xn[o + i] = bf16_round(xn[o + i] * r * w[i]);
 }
 // per-head rms * w then neox RoPE at pos (fp32 inv_freq = theta^(-2i / HD), as the reference's cos/sin table); one
 // 128-thread block per head row
@@ -6813,7 +6830,7 @@ __device__ __forceinline__ float head_norm_rope(float v, const float* __restrict
     if ((d & 31) == 0) red[d >> 5] = ss;
     __syncthreads();
     ss = red[0] + red[1] + red[2] + red[3];
-    sm[d] = v * rsqrtf(ss / HD + EPS) * w[d];
+    sm[d] = bf16_round(v * rsqrtf(ss / HD + EPS) * w[d]);
     __syncthreads();
     const int i = d & 63;
     const float inv = 1.0f / powf(DTHETA, (float) (2 * i) / HD), ang = (float) pos * inv;
@@ -6822,43 +6839,38 @@ __device__ __forceinline__ float head_norm_rope(float v, const float* __restrict
     const float x1 = sm[i], x2 = sm[i + 64];
     return d < 64 ? x1 * c - x2 * s : x2 * c + x1 * s;
 }
-// block rows: q heads (q_norm) and k heads (k_norm) normed + roped in place at pos0 + row; k / v into the cache
-__global__ void kd_qk_rope_store(float* qkv, const float* __restrict__ qn, const float* __restrict__ kn, int pos0,
-                                 __half* K, __half* V, int cap) {
+struct DraftKV {
+    __nv_bfloat16 *k = nullptr, *v = nullptr;
+    int cap = 0;
+};
+
+// The block stays in workspace. Only target-committed rows enter DraftKV.
+__global__ void kd_qk_rope(float* qkv, const float* __restrict__ qn, const float* __restrict__ kn, int pos0) {
     pos0 = VPOS(pos0);
     const int h = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
-    float* x = qkv + (size_t) r * DQKV + (h < NQ ? h * HD : QD + (h - NQ) * HD);
-    const float o = head_norm_rope(x[d], h < NQ ? qn : kn, pos0 + r);
-    x[d] = o;
-    if (h >= NQ) {
-        const size_t c = (size_t) ((pos0 + r) % cap) * KVD + (h - NQ) * HD + d;
-        K[c] = __float2half(o);
-        V[c] = __float2half(qkv[(size_t) r * DQKV + QD + KVD + (h - NQ) * HD + d]);
-    }
+    float* x = qkv + (size_t) r * DQKV + h * HD;
+    x[d] = bf16_round(head_norm_rope(bf16_round(x[d]), h < NQ ? qn : kn, pos0 + r));
 }
-// context K / V of committed positions pos0 + r: kv rows [k (KVD) | v (KVD)]; k normed (k_norm_ctx) + roped
-__global__ void kd_ctx_store(const float* __restrict__ kv, const float* __restrict__ kn, int pos0, __half* K, __half* V,
-                             int cap) {
+
+__global__ void kd_ctx_store(const float* __restrict__ kv, const float* __restrict__ kn, int pos0, DraftKV cache) {
     const int g = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
     const float* x = kv + (size_t) r * 2 * KVD;
-    const float o = head_norm_rope(x[g * HD + d], kn, pos0 + r);
-    const size_t c = (size_t) ((pos0 + r) % cap) * KVD + g * HD + d;
-    K[c] = __float2half(o);
-    V[c] = __float2half(x[KVD + g * HD + d]);
+    const float o = head_norm_rope(bf16_round(x[g * HD + d]), kn, pos0 + r);
+    const size_t c = (size_t) ((pos0 + r) % cache.cap) * KVD + g * HD + d;
+    cache.k[c] = __float2bfloat16(o);
+    cache.v[c] = __float2bfloat16(x[KVD + g * HD + d]);
 }
-// attention of the DBLK block rows of q head h (blockIdx.x) over keys [k0, k1) of split blockIdx.y; 4 warps over
-// keys, a lane holds 4 dims; partial (max, sum, out) per (head, split, row)
-__device__ __forceinline__ float4 ld4h(const __half* p) {
+
+__device__ __forceinline__ float4 ld4bf(const __nv_bfloat16* p) {
     const uint2 u = *reinterpret_cast<const uint2*>(p);
-    const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&u.x)), b = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
-    return make_float4(a.x, a.y, b.x, b.y);
+    return make_float4(bf16lo(u.x), bf16hi(u.x), bf16lo(u.y), bf16hi(u.y));
 }
-// keys [lo, p + DBLK), lo = 0 or (local) p + DBLK - (WINDOW + DBLK), spread over gridDim.y splits
-__global__ void kd_attn_partial(const float* __restrict__ qkv, const __half* __restrict__ K, const __half* __restrict__ V,
-                                int cap, int p, int local, float* pm, float* pl, float* po) {
+
+__global__ void kd_attn_partial(const float* __restrict__ qkv, DraftKV cache, int p, int local, int splits,
+                                float* pm, float* pl, float* po) {
     p = VPOS(p);
-    // (local == 2: ablation, the block only, no context)
-    const int hi = p + DBLK, lo = local == 2 ? p : local ? max(0, hi - (WINDOW + DBLK)) : 0, per = (hi - lo + gridDim.y - 1) / gridDim.y;
+    const int hi = p + DBLK, lo = local == 2 ? p : local ? max(0, p - WINDOW) : 0;
+    const int per = (hi - lo + gridDim.y - 1) / gridDim.y;
     const int h = blockIdx.x, s = blockIdx.y, g = h / NREP, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int k0 = lo + s * per, k1 = min(hi, k0 + per);
     const float scale = rsqrtf((float) HD);
@@ -6873,8 +6885,17 @@ __global__ void kd_attn_partial(const float* __restrict__ qkv, const __half* __r
         l[r] = 0.0f;
     }
     for (int j = k0 + w; j < k1; j += 4) {
-        const size_t c = (size_t) (j % cap) * KVD + g * HD + 4 * lane;
-        const float4 kk = ld4h(K + c), vv = ld4h(V + c);
+        const size_t head = g * HD + 4 * lane;
+        float4 kk, vv;
+        if (j < p) {
+            const size_t c = (size_t) (j % cache.cap) * KVD + head;
+            kk = ld4bf(cache.k + c);
+            vv = ld4bf(cache.v + c);
+        } else {
+            const float* block = qkv + (size_t) (j - p) * DQKV + QD + head;
+            kk = *reinterpret_cast<const float4*>(block);
+            vv = *reinterpret_cast<const float4*>(block + KVD);
+        }
 #pragma unroll
         for (int r = 0; r < DBLK; ++r) {
             const float sc = warp_sum(q[r].x * kk.x + q[r].y * kk.y + q[r].z * kk.z + q[r].w * kk.w);
@@ -6904,31 +6925,31 @@ __global__ void kd_attn_partial(const float* __restrict__ qkv, const __half* __r
             L += sm_l[u][r] * cf;
             O = make_float4(O.x + t.x * cf, O.y + t.y * cf, O.z + t.z * cf, O.w + t.w * cf);
         }
-        const size_t idx = ((size_t) h * DSPLIT_MAX + s) * DBLK + r;
+        const size_t idx = ((size_t) h * splits + s) * DBLK + r;
         if (!lane) { pm[idx] = M; pl[idx] = L; }
         reinterpret_cast<float4*>(po + idx * HD)[lane] = O;
     }
 }
 __global__ void kd_attn_merge(const float* __restrict__ pm, const float* __restrict__ pl, const float* __restrict__ po,
-                              int ns, float* __restrict__ att) {
+                              int ns, int splits, float* __restrict__ att) {
     const int h = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
     float M = -INFINITY;
-    for (int s = 0; s < ns; ++s) M = fmaxf(M, pm[((size_t) h * DSPLIT_MAX + s) * DBLK + r]);
+    for (int s = 0; s < ns; ++s) M = fmaxf(M, pm[((size_t) h * splits + s) * DBLK + r]);
     float L = 0.0f, O = 0.0f;
     for (int s = 0; s < ns; ++s) {
-        const size_t idx = ((size_t) h * DSPLIT_MAX + s) * DBLK + r;
+        const size_t idx = ((size_t) h * splits + s) * DBLK + r;
         if (pm[idx] == -INFINITY) continue;
         const float cf = __expf(pm[idx] - M);
         L += pl[idx] * cf;
         O += po[idx * HD + d] * cf;
     }
-    att[(size_t) r * QD + h * HD + d] = O / L;
+    att[(size_t) r * QD + h * HD + d] = bf16_round(O / L);
 }
 __global__ void kd_silu_mul(const float* __restrict__ gu, float* __restrict__ act) {
     const int r = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= DFF) return;
-    const float g = gu[(size_t) r * 2 * DFF + j], u = gu[(size_t) r * 2 * DFF + DFF + j];
-    act[(size_t) r * DFF + j] = g / (1.0f + expf(-g)) * u;
+    const float g = bf16_round(gu[(size_t) r * 2 * DFF + j]), u = bf16_round(gu[(size_t) r * 2 * DFF + DFF + j]);
+    act[(size_t) r * DFF + j] = bf16_round(g / (1.0f + expf(-g)) * u);
 }
 // Markov step input [state | w1[prev]]
 __global__ void kd_markov_in(const float* __restrict__ state, const uint16_t* __restrict__ w1,
@@ -6946,11 +6967,14 @@ __global__ void kd_markov_in(const float* __restrict__ state, const uint16_t* __
 __global__ void kd_markov_gate(const float* __restrict__ raw, const float* __restrict__ ctx_i, const float* __restrict__ cf,
                                float* __restrict__ state, float* __restrict__ latent) {
     const int j = threadIdx.x;
-    const float g = raw[j] + ctx_i[j] + cf[j], c = raw[MR + j] + ctx_i[MR + j] + cf[MR + j];
-    const float o = raw[2 * MR + j] + ctx_i[2 * MR + j] + cf[2 * MR + j];
-    const float gate = 1.0f / (1.0f + expf(-g));
-    state[j] = gate * state[j] + (1.0f - gate) * tanhf(c);
-    latent[j] = tanhf(o);
+    const float g = bf16_round(raw[j] + ctx_i[j] + cf[j]);
+    const float c = bf16_round(raw[MR + j] + ctx_i[MR + j] + cf[MR + j]);
+    const float o = bf16_round(raw[2 * MR + j] + ctx_i[2 * MR + j] + cf[2 * MR + j]);
+    const float gate = bf16_round(__fdiv_rn(1.0f, 1.0f + expf(-g)));
+    const float keep = bf16_round(gate * state[j]);
+    const float update = bf16_round(bf16_round(1.0f - gate) * bf16_round(tanhf(c)));
+    state[j] = bf16_round(keep + update);
+    latent[j] = bf16_round(tanhf(o));
 }
 // argmax over n of cap * tanh((a + b + c) / cap) (b, c optional): blocks -> (value, index) partials, then one block
 // (ties: the lowest index)
@@ -6972,12 +6996,13 @@ __device__ __forceinline__ void am_block(float& v, int& i) {
     }
 }
 __global__ void kd_argmax_partial(const float* __restrict__ a, const float* __restrict__ b, const float* __restrict__ c,
-                                  int n, float* pv, int* pi) {
+                                  int n, int skip, float* pv, int* pi) {
     float v = -INFINITY;
     int idx = 0x7fffffff;
     for (int k = blockIdx.x * blockDim.x + threadIdx.x; k < n; k += gridDim.x * blockDim.x) {
-        float x = a[k] + (b ? b[k] : 0.0f) + (c ? c[k] : 0.0f);
-        x = MCAP * tanhf(x / MCAP);
+        if (k == skip) continue;
+        float x = bf16_round(a[k]) + (b ? bf16_round(b[k] + c[k]) : 0.0f);
+        x = bf16_round(MCAP * tanhf(bf16_round(x) / MCAP));
         if (x != x) x = -INFINITY;
         am_better(v, idx, x, k);
     }
@@ -7033,17 +7058,19 @@ struct DLayer {
     DMat qkv, kvc, o, gu, down;
     const float *in_ln, *post_ln, *dflare, *q_norm, *k_norm, *k_norm_ctx;
     bool local = false;
-    __half *K = nullptr, *V = nullptr;
-    int cap = 0;
+    DraftKV kv;
 };
 struct Drafter {
     bool on = false;
+    bool folded = true;
     DLayer L[DL];
-    const float *norm, *mask_embed, *alpha, *mk_dflare, *rnn_bias, *fold_b;
-    DMat rsp, rout, rf, w1, fold;   // rnn_proj columns [state | w1] / [out_i] / [f_rnn]; markov_w1; folded LM head
+    const float *norm, *mask_embed, *alpha, *mk_dflare, *rnn_bias, *fold_b, *hidden_bias;
+    DMat rsp, rout, rf, w1, fold, hidden_out;   // rnn_proj columns [state | w1] / [out_i] / [f_rnn]; markov_w1; folded LM head
     float *x, *res, *xn, *qkv, *att, *gu, *act, *out, *base, *ctxc, *ctxkv, *frnn, *cf, *mctx, *state, *in1, *raw,
-          *latent, *bias, *pm, *pl, *po, *pv, *vfeat;
+          *latent, *bias, *pm, *pl, *po, *pv;
+    __nv_bfloat16* vfeat = nullptr;
     int *drafts, *pi;
+    int splits = 0;
     // stats
     long verifies = 0, accepted = 0, hk[DBLK] = {}, plain = 0, switches = 0, gated = 0;
     long spec_committed = 0, plain_samples = 0, offered = 0;
@@ -7052,11 +7079,73 @@ struct Drafter {
 Drafter D;
 int g_draft_abl = 0;   // INK2_DRAFT_ABL (tests): 1 = no Markov bias, 2 = no context K/V
 
-void draft_load(const std::string& dir) {
+void validate_draft_checkpoint(Ckpt& mk) {
+    const std::string mapped = mk.map_file();
+    if (!mapped.empty()) throw std::runtime_error(mapped);
+
+    size_t count = 0;
+    auto check = [&](const std::string& name, const std::vector<int64_t>& shape) {
+        ++count;
+        const auto it = mk.st.tensors.find(name);
+        size_t bytes = sizeof(__nv_bfloat16);
+        for (int64_t dim : shape) bytes *= dim;
+        if (it == mk.st.tensors.end() || it->second.dtype != "BF16" || it->second.shape != shape ||
+            it->second.begin > it->second.end || it->second.end - it->second.begin != bytes ||
+            mk.st.data_start > mk.mapped_size || it->second.end > mk.mapped_size - mk.st.data_start) {
+            throw std::runtime_error("invalid native DSpark tensor: " + name);
+        }
+    };
+    for (int i = 0; i < DL; ++i) {
+        const std::string q = "layers." + std::to_string(i) + ".";
+        check(q + "self_attn.q_proj.weight", {QD, H});
+        for (const char* name : {"k_proj", "v_proj", "k_proj_ctx", "v_proj_ctx"})
+            check(q + "self_attn." + name + ".weight", {KVD, H});
+        check(q + "self_attn.o_proj.weight", {H, QD});
+        for (const char* name : {"q_norm", "k_norm", "k_norm_ctx"})
+            check(q + "self_attn." + name + ".weight", {HD});
+        for (const char* name : {"input_layernorm", "post_attention_layernorm", "dflare_norm"})
+            check(q + name + ".weight", {H});
+        check(q + "mlp.gate_proj.weight", {DFF, H});
+        check(q + "mlp.up_proj.weight", {DFF, H});
+        check(q + "mlp.down_proj.weight", {H, DFF});
+    }
+    check("norm.weight", {H});
+    check("mask_embed", {H});
+    check("fuse_weight", {DL + 1, 4});
+    check("markov_head.dflare_norm.weight", {H});
+    check("markov_head.rnn_proj.bias", {3 * MR});
+    check("markov_head.rnn_proj.weight", {3 * MR, 2 * MR + 2 * H});
+    check("markov_head.markov_w1.weight", {VOCAB_ROWS, MR});
+    check("markov_head.hidden_out.weight", {H, MR});
+    check("markov_head.hidden_out.bias", {H});
+    if (mk.st.tensors.size() != count || !E.unembed.d || E.unembed.n != VOCAB_ROWS || E.unembed.k != H ||
+        E.embed.size() != (size_t) VOCAB_ROWS * H) {
+        throw std::runtime_error("unsupported native DSpark checkpoint or target vocabulary weights");
+    }
+    size_t end = 0;
+    std::vector<std::pair<size_t, size_t>> offsets;
+    for (const auto& entry : mk.st.tensors) offsets.emplace_back(entry.second.begin, entry.second.end);
+    std::sort(offsets.begin(), offsets.end());
+    for (const auto& range : offsets) {
+        if (range.first != end) throw std::runtime_error("invalid native DSpark tensor offsets");
+        end = range.second;
+    }
+    if (end != mk.mapped_size - mk.st.data_start) throw std::runtime_error("invalid native DSpark payload size");
+}
+
+void draft_load(const std::string& path) {
     Ckpt mk;
-    mk.path = dir + "/mtp.safetensors";
+    mk.path = path;
     const std::string e = bel::safetensors::read_header(mk.path, mk.st);
-    if (!e.empty()) { std::fprintf(stderr, "--spec: %s\n", e.c_str()); std::exit(1); }
+    if (!e.empty()) throw std::runtime_error(e);
+    if (g_spec_sequential) validate_draft_checkpoint(mk);
+    D.folded = !g_spec_sequential;
+    if (const char* mode = std::getenv("INK2_DSPARK_MARKOV")) {
+        if (std::strcmp(mode, "folded") == 0) D.folded = true;
+        else if (std::strcmp(mode, "factorized") == 0) D.folded = false;
+        else throw std::runtime_error("INK2_DSPARK_MARKOV expects factorized or folded");
+    }
+    const size_t before = g_vram;
     const Ckpt* main_ck = E.ck;
     E.ck = &mk;
     for (int i = 0; i < DL; ++i) {
@@ -7074,26 +7163,6 @@ void draft_load(const std::string& dir) {
         Y.q_norm = fvec(q + "self_attn.q_norm.weight");
         Y.k_norm = fvec(q + "self_attn.k_norm.weight");
         Y.k_norm_ctx = fvec(q + "self_attn.k_norm_ctx.weight");
-        Y.cap = Y.local ? DLOCAL_CAP : E.ctx;
-        if (E.grow && !Y.local) {
-            const size_t bpc = (size_t) KVD * sizeof(__half);
-            auto alloc_kv = [&](__half** p) {
-                g_kvr.emplace_back();
-                VRange& r = g_kvr.back();
-                r.init((size_t) Y.cap * bpc);
-                g_kvr_bpc.push_back(bpc);
-                *p = (__half*) r.ptr();
-                if (!r.map_to((size_t) E.kv_cells * bpc)) {
-                    std::fprintf(stderr, "--kv-grow: no VRAM for draft K/V at %d cells\n", E.kv_cells);
-                    std::exit(1);
-                }
-            };
-            alloc_kv(&Y.K);
-            alloc_kv(&Y.V);
-        } else {
-            Y.K = (__half*) dalloc((size_t) Y.cap * KVD * sizeof(__half));
-            Y.V = (__half*) dalloc((size_t) Y.cap * KVD * sizeof(__half));
-        }
     }
     D.norm = fvec("norm.weight");
     D.mask_embed = fvec("mask_embed");
@@ -7130,102 +7199,164 @@ void draft_load(const std::string& dir) {
         D.rf = part(2 * MR + H, H);
     }
     D.w1 = dmat("markov_head.markov_w1.weight");
-    {   // fold hidden_out into the LM head
-        const float* Wh = fvec("markov_head.hidden_out.weight");   // [H][MR]
+    if (D.folded) {
+        const size_t temp_start = g_vram;
+        const float* Wh = fvec("markov_head.hidden_out.weight");
         const float* bh = fvec("markov_head.hidden_out.bias");
-        D.fold.n = VOCAB_ROWS;
+        const size_t temp_bytes = g_vram - temp_start;
+        D.fold.n = VOCAB;
         D.fold.k = MR;
-        D.fold.d = (const uint16_t*) dalloc((size_t) VOCAB_ROWS * MR * 2);
-        D.fold_b = dfloats(VOCAB_ROWS);
-        kd_fold<<<VOCAB_ROWS, MR>>>(E.unembed.d, Wh, bh, (uint16_t*) D.fold.d, (float*) D.fold_b);
+        D.fold.d = (const uint16_t*) dalloc((size_t) VOCAB * MR * 2);
+        D.fold_b = dfloats(VOCAB);
+        kd_fold<<<VOCAB, MR>>>(E.unembed.d, Wh, bh, (uint16_t*) D.fold.d, (float*) D.fold_b);
         CK(cudaDeviceSynchronize());
+        CK(cudaFree((void*) Wh));
+        CK(cudaFree((void*) bh));
+        g_vram -= temp_bytes;
+    } else {
+        D.hidden_out = dmat("markov_head.hidden_out.weight");
+        D.hidden_bias = fvec("markov_head.hidden_out.bias");
     }
     E.ck = main_ck;
-    const int TP = std::max(PF.TP, DBLK);
+    const size_t weights_bytes = g_vram - before;
+
+    for (DLayer& Y : D.L) {
+        Y.kv.cap = Y.local ? DLOCAL_CAP : E.ctx;
+        for (__nv_bfloat16** ptr : {&Y.kv.k, &Y.kv.v}) {
+            const size_t bytes = (size_t) Y.kv.cap * DKV_ROW_BYTES;
+            if (E.grow && !Y.local) {
+                g_kvr.emplace_back();
+                VRange& r = g_kvr.back();
+                r.init(bytes);
+                g_kvr_bpc.push_back(DKV_ROW_BYTES);
+                *ptr = (__nv_bfloat16*) r.ptr();
+                if (!r.map_to((size_t) E.kv_cells * DKV_ROW_BYTES))
+                    throw std::runtime_error("insufficient VRAM for initial draft K/V");
+            } else {
+                *ptr = (__nv_bfloat16*) dalloc(bytes);
+            }
+        }
+    }
+
+    const size_t before_workspace = g_vram;
+    const int width = g_spec_sequential ? g_spec_draft_n_max : DBLK - 1;
     D.x = dfloats(DBLK * H); D.res = dfloats(DBLK * H); D.xn = dfloats(DBLK * H); D.qkv = dfloats(DBLK * DQKV);
-    D.att = dfloats(DBLK * QD); D.gu = dfloats((size_t) DBLK * 2 * DFF); D.act = dfloats((size_t) DBLK * DFF);
-    D.out = dfloats(DBLK * H); D.base = dfloats((size_t) (DBLK - 1) * VOCAB);
-    D.ctxc = dfloats((size_t) DBLK * H); D.ctxkv = dfloats((size_t) DBLK * 2 * KVD);
-    D.frnn = dfloats(H); D.cf = dfloats(3 * MR); D.mctx = dfloats((DBLK - 1) * 3 * MR); D.state = dfloats(MR);
-    D.in1 = dfloats(2 * MR); D.raw = dfloats(3 * MR); D.latent = dfloats(MR); D.bias = dfloats(VOCAB_ROWS);
-    D.pm = dfloats((size_t) NQ * DSPLIT_MAX * DBLK); D.pl = dfloats((size_t) NQ * DSPLIT_MAX * DBLK);
-    D.po = dfloats((size_t) NQ * DSPLIT_MAX * DBLK * HD);
+    D.gu = dfloats((size_t) DBLK * 2 * DFF); D.act = dfloats((size_t) DBLK * DFF);
+    D.att = D.gu; D.out = D.x; D.ctxc = D.xn; D.ctxkv = D.qkv;
+    D.base = dfloats((size_t) (D.folded ? width : 1) * VOCAB);
+    D.frnn = D.xn;
+    D.cf = dfloats(3 * MR); D.mctx = dfloats(width * 3 * MR); D.state = dfloats(MR);
+    D.in1 = dfloats(2 * MR); D.raw = dfloats(3 * MR); D.latent = dfloats(MR);
+    D.bias = D.folded ? dfloats(VOCAB) : D.res;
+    D.splits = std::min(DSPLIT_MAX, (std::max(E.ctx, WINDOW) + DBLK + DSPLIT_KEYS - 1) / DSPLIT_KEYS);
+    const size_t parts = (size_t) NQ * D.splits * DBLK;
+    D.pm = dfloats(parts); D.pl = dfloats(parts);
+    D.po = dfloats(parts * HD);
     D.pv = dfloats(AM_BLOCKS); D.pi = (int*) dalloc(AM_BLOCKS * 4); D.drafts = (int*) dalloc(DBLK * 4);
-    D.vfeat = dfloats((size_t) DBLK * 4 * H);
-    (void) TP;
+    if (!g_spec_sequential) D.vfeat = (__nv_bfloat16*) dalloc((size_t) DBLK * 4 * H * sizeof(__nv_bfloat16));
+    const size_t workspace_bytes = g_vram - before_workspace;
+    std::fprintf(stderr, "INK2_DSPARK_MEMORY weights=%zu workspace=%zu local_kv=%zu global_kv_mapped=%zu global_kv_reserved=%zu markov=%s\n",
+                 weights_bytes, workspace_bytes, 4 * DLOCAL_CAP * DKV_ROW_BYTES,
+                 2 * (E.grow ? VRange::up((size_t) E.kv_cells * DKV_ROW_BYTES) : E.ctx * DKV_ROW_BYTES),
+                 2 * (E.grow ? VRange::up((size_t) E.ctx * DKV_ROW_BYTES) : E.ctx * DKV_ROW_BYTES),
+                 D.folded ? "folded" : "factorized");
     D.on = true;
 }
 
 // context K / V of the committed positions pos0 .. pos0 + n - 1 from their target features (rows of feat, [4][H] each)
-void draft_context(const float* feat, int pos0, int n) {
+void draft_context(const __nv_bfloat16* feat, int pos0, int n) {
     for (int r0 = 0; r0 < n; r0 += DBLK) {
         const int m = std::min(DBLK, n - r0);
         for (int i = 0; i < DL; ++i) {
             DLayer& Y = D.L[i];
             kd_mix_rms<<<m, 256>>>(feat + (size_t) r0 * 4 * H, D.alpha + 4 * i, Y.dflare, D.ctxc);
             gemv_multi(Y.kvc, 0, 2 * KVD, D.ctxc, H, D.ctxkv, 2 * KVD, m);
-            kd_ctx_store<<<dim3(NKV, m), HD>>>(D.ctxkv, Y.k_norm_ctx, pos0 + r0, Y.K, Y.V, Y.cap);
+            kd_ctx_store<<<dim3(NKV, m), HD>>>(D.ctxkv, Y.k_norm_ctx, pos0 + r0, Y.kv);
         }
     }
 }
 // Markov context from the last committed position's features (one row [4][H])
-void draft_frnn(const float* feat_row) {
+void draft_frnn(const __nv_bfloat16* feat_row) {
     kd_mix_rms<<<1, 256>>>(feat_row, D.alpha + 12, D.mk_dflare, D.frnn);
     gemv(D.rf, D.frnn, D.cf);
     add_b(D.cf, D.rnn_bias, D.cf, 3 * MR);
 }
 // the block for anchor `tok` at position p: drafts for p + 1 .. p + 7 into D.drafts[1..7] (D.drafts[0] = tok)
-void draft_device(int p);
+void draft_device(int p, int width, int skip);
 cudaGraphExec_t g_draft_exec = nullptr;
-void draft_run(int tok, int p) {
+void draft_run(int tok, int p, int skip = -1) {
     upload_embed(tok);
     CK(cudaMemcpyAsync(D.drafts, &tok, 4, cudaMemcpyHostToDevice));
-    if (!E.graph) { draft_device(p); return; }
+    const int width = g_spec_sequential ? g_spec_draft_n_max : DBLK - 1;
+    static int graph_skip = -1;
+    if (!E.graph) { draft_device(p, width, skip); return; }
+    if (g_draft_exec && skip != graph_skip) {
+        CK(cudaGraphExecDestroy(g_draft_exec));
+        g_draft_exec = nullptr;
+    }
     CK(cudaMemcpyToSymbolAsync(d_vpos, &p, 4, 0, cudaMemcpyHostToDevice, cudaStreamPerThread));
     if (!g_draft_exec) {
         cudaGraph_t g;
         CK(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeRelaxed));
-        draft_device(-1);
+        draft_device(-1, width, skip);
         CK(cudaStreamEndCapture(cudaStreamPerThread, &g));
         CK(cudaGraphInstantiate(&g_draft_exec, g, 0));
+        CK(cudaGraphDestroy(g));
+        graph_skip = skip;
     }
     CK(cudaGraphLaunch(g_draft_exec, cudaStreamPerThread));
 }
 // the block's device work, p < 0: read from d_vpos
-void draft_device(int p) {
+void draft_device(int p, int width, int skip) {
     rms(E.emb_in, E.embed_norm, D.x);
+    draft_round(D.x, H);
     for (int r = 1; r < DBLK; ++r) copy(D.x + (size_t) r * H, D.mask_embed, H);
     const float* mlp_out = D.x;
     for (int i = 0; i < DL; ++i) {
         DLayer& Y = D.L[i];
         kd_add_rms<<<DBLK, 512>>>(mlp_out, D.res, Y.in_ln, D.xn, i == 0);
         gemv_multi(Y.qkv, 0, DQKV, D.xn, H, D.qkv, DQKV, DBLK);
-        kd_qk_rope_store<<<dim3(NQ + NKV, DBLK), HD>>>(D.qkv, Y.q_norm, Y.k_norm, p, Y.K, Y.V, Y.cap);
+        draft_round(D.qkv, DBLK * DQKV);
+        kd_qk_rope<<<dim3(NQ + NKV, DBLK), HD>>>(D.qkv, Y.q_norm, Y.k_norm, p);
         // split count fixed by the layer's reach (graph-capturable); empty splits write max = -inf, skipped by the merge
-        const int reach = Y.local ? WINDOW + DBLK : E.ctx;
-        const int ns = std::min(DSPLIT_MAX, std::max(1, (reach + DSPLIT_KEYS - 1) / DSPLIT_KEYS));
-        kd_attn_partial<<<dim3(NQ, ns), 128>>>(D.qkv, Y.K, Y.V, Y.cap, p, g_draft_abl == 2 ? 2 : Y.local, D.pm, D.pl, D.po);
-        kd_attn_merge<<<dim3(NQ, DBLK), HD>>>(D.pm, D.pl, D.po, ns, D.att);
+        const int ns = Y.local ? (WINDOW + DBLK + DSPLIT_KEYS - 1) / DSPLIT_KEYS : D.splits;
+        kd_attn_partial<<<dim3(NQ, ns), 128>>>(D.qkv, Y.kv, p, g_draft_abl == 2 ? 2 : Y.local, D.splits, D.pm, D.pl, D.po);
+        kd_attn_merge<<<dim3(NQ, DBLK), HD>>>(D.pm, D.pl, D.po, ns, D.splits, D.att);
         gemv_multi(Y.o, 0, H, D.att, QD, D.out, H, DBLK);
+        draft_round(D.out, DBLK * H);
         kd_add_rms<<<DBLK, 512>>>(D.out, D.res, Y.post_ln, D.xn, 0);
         gemv_multi(Y.gu, 0, 2 * DFF, D.xn, H, D.gu, 2 * DFF, DBLK);
         kd_silu_mul<<<dim3(DFF / 256, DBLK), 256>>>(D.gu, D.act);
         gemv_multi(Y.down, 0, H, D.act, DFF, D.x, H, DBLK);
+        draft_round(D.x, DBLK * H);
         mlp_out = D.x;
     }
     kd_add_rms<<<DBLK, 512>>>(D.x, D.res, D.norm, D.out, 0);
     const float* rows = D.out + H;   // the 7 mask rows
-    gemv_multi(E.unembed, 0, VOCAB, rows, H, D.base, VOCAB, DBLK - 1);
-    gemv_multi(D.rout, 0, 3 * MR, rows, H, D.mctx, 3 * MR, DBLK - 1);
+    if (D.folded) gemv_multi(E.unembed, 0, VOCAB, rows, H, D.base, VOCAB, width);
+    gemv_multi(D.rout, 0, 3 * MR, rows, H, D.mctx, 3 * MR, width);
     CK(cudaMemsetAsync(D.state, 0, MR * 4));
-    for (int i = 0; i < DBLK - 1; ++i) {
+    for (int i = 0; i < width; ++i) {
         kd_markov_in<<<1, MR>>>(D.state, D.w1.d, D.w1.fp8, D.w1.fp8s, D.drafts + i, D.in1);
         gemv(D.rsp, D.in1, D.raw);
         kd_markov_gate<<<1, MR>>>(D.raw, D.mctx + (size_t) i * 3 * MR, D.cf, D.state, D.latent);
-        gemv(D.fold, D.latent, D.bias, VOCAB);
-        const bool nomk = g_draft_abl == 1;   // ablation: base logits only
-        kd_argmax_partial<<<AM_BLOCKS, 256>>>(D.base + (size_t) i * VOCAB, nomk ? nullptr : D.bias, nomk ? nullptr : D.fold_b,
-                                              VOCAB, D.pv, D.pi);
+        const bool nomk = g_draft_abl == 1;
+        const float* base = D.base;
+        if (D.folded) {
+            gemv(D.fold, D.latent, D.bias);
+            base += (size_t) i * VOCAB;
+        } else {
+            const float* row = rows + (size_t) i * H;
+            if (!nomk) {
+                gemv(D.hidden_out, D.latent, D.bias);
+                add_b(D.bias, D.hidden_bias, D.bias, H);
+                add_b(D.bias, row, D.bias, H);
+                row = D.bias;
+            }
+            gemv(E.unembed, row, D.base, VOCAB);
+        }
+        kd_argmax_partial<<<AM_BLOCKS, 256>>>(base, D.folded && !nomk ? D.bias : nullptr, D.fold_b,
+                                             VOCAB, skip, D.pv, D.pi);
         kd_argmax_final<<<1, 256>>>(D.pv, D.pi, AM_BLOCKS, D.drafts + i + 1);
     }
 }
@@ -7291,8 +7422,7 @@ void forward_prefill_device(int T, int pos0, float* all) {
         if (PF.feat) {
             const int tap = visit == 5 ? 0 : visit == 23 ? 1 : visit == 41 ? 2 : -1;
             if (tap >= 0)
-                CK(cudaMemcpy2DAsync(PF.feat + (size_t) tap * H, (size_t) 4 * H * 4, PF.h, (size_t) H * 4, (size_t) H * 4,
-                                     T, cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+                k_feat_store<<<dim3(H / 256, T), 256>>>(PF.h, PF.feat, nullptr, tap);
         }
         ++visit;
         layer_forward_b(l, E.S[slot], nB, msgs, T, pos0);
@@ -7321,8 +7451,7 @@ void forward_prefill_device(int T, int pos0, float* all) {
     copy_b(PF.B + nB * ES, PF.h, ES);
     attnres(PF.B, nB + 1, E.final_query, 1, nullptr, E.norm, nullptr, nullptr, PF.mn, T);
     if (PF.feat)
-        CK(cudaMemcpy2DAsync(PF.feat + (size_t) 3 * H, (size_t) 4 * H * 4, PF.mn, (size_t) H * 4, (size_t) H * 4, T,
-                             cudaMemcpyDeviceToDevice, cudaStreamPerThread));
+        k_feat_store<<<dim3(H / 256, T), 256>>>(PF.mn, PF.feat, nullptr, 3);
     if (PF.rows_argmax) {   // softcap is monotonic: argmax of the raw logits
         gemv_multi(E.unembed, 0, VOCAB, PF.mn, H, PF.lg, VOCAB, T);
         k_rows_argmax<<<T, 1024>>>(PF.lg, VOCAB, PF.am);
@@ -7481,6 +7610,7 @@ int ink2_engine_main(int argc, char** argv) {
         CK(cudaMemcpyToSymbol(c_q8w, &w, sizeof(int)));
     }
     std::string dir, dump_logits, rec_path, freq_path, placement_path, export_placement_path, replay_tokens_path, wait_trace_path;
+    std::string draft_checkpoint;
     std::vector<std::string> vis_paths;   // --image (one per placeholder of --tokens, in order)
     std::string vis_pixels;               // --vis-pixels: the ViT alone on a processor pixel tensor
     std::vector<int> ids, replay_ids;
@@ -7519,6 +7649,7 @@ int ink2_engine_main(int argc, char** argv) {
         else if (a == "--tc") PF.tc = std::atoi(v) != 0;
         else if (a == "--vram-reserve-mib") E.reserve_mib = std::atoi(v);
         else if (a == "--spec") spec = std::atoi(v) != 0;
+        else if (a == "--draft-checkpoint") draft_checkpoint = v;
         else if (a == "--spec-draft-n-max") g_spec_draft_n_max = std::atoi(v);
         else if (a == "--cpu-threads") E.cpu_threads = std::atoi(v);
         else if (a == "--kv-grow") E.grow = std::atoi(v) != 0;
@@ -7589,7 +7720,14 @@ int ink2_engine_main(int argc, char** argv) {
         std::fprintf(stderr, "route and placement replay options need standalone mode\n");
         return 2;
     }
-    if (g_spec_draft_n_max < 0 || g_spec_draft_n_max > 2) {
+    g_spec_sequential = spec && !draft_checkpoint.empty();
+    if (!draft_checkpoint.empty() && (!g_spec_sequential || !serve || DBLK != 8 ||
+                                      g_spec_draft_n_max < 1 || g_spec_draft_n_max >= DBLK)) {
+        std::fprintf(stderr, "--draft-checkpoint needs --serve, --spec 1, a block of 8, and 1 to 7 proposals\n");
+        return 2;
+    }
+    if (g_spec_sequential) g_draft_abl = 0;
+    if (!g_spec_sequential && (g_spec_draft_n_max < 0 || g_spec_draft_n_max > 2)) {
         std::fprintf(stderr, "--spec-draft-n-max must be 1 or 2\n");
         return 2;
     }
@@ -7682,14 +7820,19 @@ int ink2_engine_main(int argc, char** argv) {
     }
     if (spec) {
         if (PF.TP < 256) { std::fprintf(stderr, "--spec needs --chunk >= 256\n"); return 2; }
-        draft_load(dir);
-        PF.feat = dfloats((size_t) PF.TP * 4 * H);
+        draft_load(g_spec_sequential ? draft_checkpoint : dir + "/mtp.safetensors");
+        const size_t features = (size_t) PF.TP * 4 * H * sizeof(__nv_bfloat16);
+        PF.feat = (__nv_bfloat16*) pf_alloc(features);
+        const size_t decode_features = (size_t) (g_spec_sequential ? 1 : FRING) * 4 * H * sizeof(__nv_bfloat16);
+        g_fring = (__nv_bfloat16*) dalloc(decode_features);
+        std::fprintf(stderr, "INK2_DSPARK_FEATURES prompt_max=%zu decode=%zu\n", features, decode_features);
+    }
+    if (spec && !g_spec_sequential) {
         PF.spm = dfloats((size_t) SPLIT_MAX * AQ * NQ);
         PF.spl = dfloats((size_t) SPLIT_MAX * AQ * NQ);
         PF.spo = dfloats((size_t) SPLIT_MAX * AQ * QD);
         PF.am = (int*) dalloc(DBLK * 4);
         CK(cudaHostAlloc((void**) &PF.rows_host, (size_t) DBLK * VOCAB * 4, cudaHostAllocDefault));
-        g_fring = dfloats((size_t) FRING * 4 * H);
         if (spec_diag && E.cpu) {
             PF.verify_cpu_unique = (unsigned*) dalloc(NL * 4);
             PF.verify_cpu_rows = (unsigned*) dalloc(NL * 4);
@@ -7850,7 +7993,7 @@ int ink2_engine_main(int argc, char** argv) {
                     }
                     k = r + 1;
                 }
-                CK(cudaMemcpyAsync(D.vfeat, PF.feat, (size_t) used * 4 * H * 4, cudaMemcpyDeviceToDevice,
+                CK(cudaMemcpyAsync(D.vfeat, PF.feat, (size_t) used * 4 * H * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice,
                                    cudaStreamPerThread));
                 verify_ms += now_ms() - tv;
                 CK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -7885,7 +8028,7 @@ int ink2_engine_main(int argc, char** argv) {
                         }
                         k = idx + 1;
                     }
-                    CK(cudaMemcpyAsync(D.vfeat + (size_t) off * 4 * H, PF.feat, (size_t) used * 4 * H * 4,
+                    CK(cudaMemcpyAsync(D.vfeat + (size_t) off * 4 * H, PF.feat, (size_t) used * 4 * H * sizeof(__nv_bfloat16),
                                        cudaMemcpyDeviceToDevice, cudaStreamPerThread));
                     verify_ms += now_ms() - tv;
                     CK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -8018,7 +8161,7 @@ int ink2_engine_main(int argc, char** argv) {
             size_t start = reuse ? hist.size() : 0;
             if (g_sess.on && cache_prompt) start = sess_begin(pr, hist, last_logits, start);   // conversation cache (ink2_session.cuh)
             kv_trim((int) pr.size() + 1);
-            if (spec && start == pr.size()) start = pr.size() - 1;   // re-fed: the drafter needs its features
+            if (spec && !g_spec_sequential && start == pr.size()) start = pr.size() - 1;   // re-fed: the drafter needs its features
             if (E.decode_misses) CK(cudaMemset(E.decode_misses, 0, NL * sizeof(unsigned long long)));
             if (PF.verify_cpu_unique) {
                 CK(cudaMemsetAsync(PF.verify_cpu_unique, 0, NL * sizeof(unsigned), cudaStreamPerThread));
@@ -8045,7 +8188,7 @@ int ink2_engine_main(int argc, char** argv) {
                     forward_prefill(&pr[p0], T, (int) p0, nullptr);
                     if (spec) {
                         draft_context(PF.feat, (int) p0, T);
-                        if (p0 + T == pr.size()) draft_frnn(PF.feat + (size_t) (T - 1) * 4 * H);
+                        if (g_spec_sequential || p0 + T == pr.size()) draft_frnn(PF.feat + (size_t) (T - 1) * 4 * H);
                     }
                     if (cache_prompt) sess_after_chunk((int) (p0 + T));
                     const double ms = now_ms() - t0;
@@ -8062,8 +8205,8 @@ int ink2_engine_main(int argc, char** argv) {
             const double t_pf_end = now_ms();
             if (start < pr.size()) {
                 pf_unmap();
-                if (spec && max_new > 0) slide_expand((int) pr.size() - 1);
-                if (spec && max_new > 0 && g_spec_draft_n_max > 0 && g_pf_elastic) pf_map(g_spec_draft_n_max + 1);
+                if (spec && !g_spec_sequential && max_new > 0) slide_expand((int) pr.size() - 1);
+                if (spec && !g_spec_sequential && max_new > 0 && g_spec_draft_n_max > 0 && g_pf_elastic) pf_map(g_spec_draft_n_max + 1);
             }
             if (cache_prompt) sess_prompt_end(pr, logits);
             const double t1 = now_ms();
@@ -8083,7 +8226,8 @@ int ink2_engine_main(int argc, char** argv) {
             std::vector<int> gen;
             const char* finish = "length";
             int pos = (int) pr.size();
-            if (spec && max_new > 0 && !stop.load()) {
+            const bool legacy_verify = spec && !g_spec_sequential;
+            if (legacy_verify && max_new > 0 && !stop.load()) {
                 const int first = sample(logits, s);
                 gen.push_back(first);
                 emit_tok(first);
@@ -8096,7 +8240,7 @@ int ink2_engine_main(int argc, char** argv) {
                 }, &stop);
                 if (stop.load() && std::strcmp(finish, "stop") != 0) finish = "cancel";
             }
-            const bool fast_greedy = !spec && s.temp <= 0.0f && !debug_step_logits && E.d_argmax;
+            const bool fast_greedy = !legacy_verify && s.temp <= 0.0f && !debug_step_logits && E.d_argmax;
             const int skip_tok = s.ignore_eos ? EOS_ID : -1;
             auto oracle_record = [&](int tok_in, int tok_pos, int tok_out) {
                 if (!oracle_dump_fp || !E.oracle_d) return;
@@ -8107,10 +8251,13 @@ int ink2_engine_main(int argc, char** argv) {
                 E.oracle_h->req_id = oracle_req_id;
                 std::fwrite(E.oracle_h, sizeof(Engine::OracleStep), 1, oracle_dump_fp);
             };
-            const bool oracle_active_req = E.oracle_ready && E.oracle_rt && !spec;
+            const bool oracle_active_req = E.oracle_ready && E.oracle_rt && !legacy_verify;
             if (oracle_active_req) oracle_req_begin();
-            int next_tok = (!spec && max_new > 0 && !stop.load()) ? sample(logits, s) : 0;
-            for (int k = 0; k < (spec ? 0 : max_new); ++k) {
+            int next_tok = (!legacy_verify && max_new > 0 && !stop.load()) ? sample(logits, s) : 0;
+            int proposals[DBLK] = {};
+            int proposal = 0, width = 0;
+            int offered_at[DBLK] = {}, checked_at[DBLK] = {}, accepted_at[DBLK] = {};
+            for (int k = 0; k < (legacy_verify ? 0 : max_new); ++k) {
                 if (stop.load()) { finish = "cancel"; break; }
                 const int next = next_tok;
                 gen.push_back(next);
@@ -8125,6 +8272,18 @@ int ink2_engine_main(int argc, char** argv) {
                         std::fprintf(stderr, "kv-grow: the answer ends at %d tokens: the K/V cannot grow\n", pos);
                         break;
                     }
+                    if (g_spec_sequential && proposal == width && pos + DBLK <= E.ctx) {
+                        const double td = now_ms();
+                        draft_run(next, pos, skip_tok);
+                        width = std::min(g_spec_draft_n_max, max_new - k - 1);
+                        proposal = 0;
+                        CK(cudaMemcpy(proposals, D.drafts, (size_t) (width + 1) * sizeof(int), cudaMemcpyDeviceToHost));
+                        D.draft_ms += now_ms() - td;
+                        ++D.verifies;
+                        D.offered += width;
+                        for (int i = 0; i < width; ++i) ++offered_at[i];
+                    }
+                    const double tv = g_spec_sequential ? now_ms() : 0.0;
                     if (fast_greedy) {
                         const int step_pos = pos++;
                         if (k > 0) {
@@ -8143,6 +8302,21 @@ int ink2_engine_main(int argc, char** argv) {
                         next_tok = sample(logits, s);
                         oracle_record(next, step_pos, next_tok);
                     }
+                    if (g_spec_sequential) {
+                        D.verify_ms += now_ms() - tv;
+                        // Use only the token drawn by the original target sampler. No proposal writes target state.
+                        if (proposal < width) {
+                            ++checked_at[proposal];
+                            if (proposals[proposal + 1] == next_tok) {
+                                ++D.accepted;
+                                ++accepted_at[proposal++];
+                            } else {
+                                proposal = width;
+                            }
+                        }
+                        draft_context(g_fring, pos - 1, 1);
+                        draft_frnn(g_fring);
+                    }
                 } else {
                     emit_tok(next);
                 }
@@ -8152,10 +8326,22 @@ int ink2_engine_main(int argc, char** argv) {
                 std::fflush(oracle_dump_fp);
                 ++oracle_req_id;
             }
-            if (fast_greedy && cache_prompt && gen.size() >= 2) {
+            const size_t n_fed = g_spec_sequential ? (size_t) pos - pr.size() : gen.empty() ? 0 : gen.size() - 1;
+            if (fast_greedy && cache_prompt && n_fed > 0) {
                 CK(cudaMemcpy(logits.data(), E.logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToHost));
             }
-            if (spec_diag && spec) {
+            if (g_spec_sequential && spec_diag) {
+                size_t free = 0, total = 0;
+                CK(cudaMemGetInfo(&free, &total));
+                const size_t global_bytes = 2 * (E.grow ? VRange::up((size_t) E.kv_cells * DKV_ROW_BYTES) : E.ctx * DKV_ROW_BYTES);
+                std::fprintf(stderr, "INK2_DSPARK_REQUEST width=%d blocks=%ld offered=%ld accepted=%ld draft_ms=%.3f verify_ms=%.3f global_kv=%zu nv_slots=%d mx_slots=%d device_used=%zu session_pinned=%zu",
+                             g_spec_draft_n_max, D.verifies - ver0, D.offered - off0, D.accepted - acc0,
+                             D.draft_ms - draft_ms0, D.verify_ms - verify_ms0, global_bytes, E.nslot_nv, E.nslot_mx, total - free, sess_used());
+                for (int i = 0; i < g_spec_draft_n_max; ++i)
+                    std::fprintf(stderr, " p%d=%d/%d/%d", i + 1, accepted_at[i], checked_at[i], offered_at[i]);
+                std::fputc('\n', stderr);
+            }
+            if (spec_diag && legacy_verify) {
                 const long verifies = D.verifies - ver0;
                 const long accepted = D.accepted - acc0;
                 const long offered = D.offered - off0;
@@ -8182,7 +8368,7 @@ int ink2_engine_main(int argc, char** argv) {
                              core_rows / mean_verifies, outer_rows / mean_verifies);
             }
             const double t2 = now_ms();
-            if (spec && g_spec_draft_n_max > 0 && g_pf_elastic) pf_unmap();
+            if (legacy_verify && g_spec_draft_n_max > 0 && g_pf_elastic) pf_unmap();
             if (E.decode_misses) {
                 unsigned long long misses[NL] = {};
                 CK(cudaMemcpy(misses, E.decode_misses, sizeof(misses), cudaMemcpyDeviceToHost));
@@ -8193,7 +8379,7 @@ int ink2_engine_main(int argc, char** argv) {
             g_vis.pending = false;
             if (cache_prompt) {
                 hist = pr;
-                if (!gen.empty()) hist.insert(hist.end(), gen.begin(), gen.end() - 1);   // the last token was never fed
+                hist.insert(hist.end(), gen.begin(), gen.begin() + n_fed);
                 last_logits = logits;
             } else {
                 hist.clear();

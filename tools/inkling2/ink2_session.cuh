@@ -5,9 +5,8 @@
 // visit: the full-attention K / V rows [0, n) (8 visits), the sliding-window rows of positions [n - WINDOW, n) in
 // their ring (40 visits), the four causal-conv rings (khist / vhist / ahist / mhist, HR rows each, 48 visits); with
 // --spec the drafter's K / V (its global layer: rows [0, n), its two local layers: their ring's window); and the
-// logits after token n - 1.  Every --kv format is bytes per row here (codes and scales alike, kv_cell_bytes).  Not
-// per conversation, not saved: the expert pools and the CPU experts' placement, the drafter's Markov context (the
-// serve loop always reads at least the prompt's last token with --spec, which recomputes it), the sampler.
+// logits after token n - 1. Every --kv format is bytes per row here (codes and scales alike, kv_cell_bytes).
+// The sequential drafter also saves the latest projected Markov context alongside the convolution state.
 //
 // A checkpoint (Ck) is the "tail" of a state at n: everything above except the full-attention rows, ~190 MiB at f16,
 // in page-locked host memory.  The full rows [0, n) are free to keep: a later position never writes them.  So:
@@ -94,7 +93,9 @@ void sess_init(int mib, int min_tokens) {
     }
     if (D.on)
         for (int i = 0; i < DL; ++i)
-            for (__half* x : {D.L[i].K, D.L[i].V}) (D.L[i].local ? g_sess.ring : g_sess.full).push_back({(uint8_t*) x, (size_t) KVD * 2, D.L[i].cap});
+            for (__nv_bfloat16* x : {D.L[i].kv.k, D.L[i].kv.v})
+                (D.L[i].local ? g_sess.ring : g_sess.full).push_back({(uint8_t*) x, DKV_ROW_BYTES, D.L[i].kv.cap});
+    if (g_spec_sequential) g_sess.conv.push_back({D.cf, 3 * MR * sizeof(float)});
     for (auto& a : g_sess.ring) g_sess.tail_bytes += (size_t) WINDOW * a.b;
     for (auto& c : g_sess.conv) g_sess.tail_bytes += c.second;
     for (auto& a : g_sess.full) g_sess.row_bytes += a.b;
@@ -124,7 +125,8 @@ void sess_rebind() {
     }
     if (D.on)
         for (int i = 0; i < DL; ++i)
-            for (__half* x : {D.L[i].K, D.L[i].V}) (D.L[i].local ? g_sess.ring : g_sess.full).push_back({(uint8_t*) x, (size_t) KVD * 2, D.L[i].cap});
+            for (__nv_bfloat16* x : {D.L[i].kv.k, D.L[i].kv.v})
+                (D.L[i].local ? g_sess.ring : g_sess.full).push_back({(uint8_t*) x, DKV_ROW_BYTES, D.L[i].kv.cap});
     g_sess.tail_bytes = 0;
     g_sess.row_bytes = 0;
     for (auto& a : g_sess.ring) g_sess.tail_bytes += (size_t) WINDOW * a.b;
