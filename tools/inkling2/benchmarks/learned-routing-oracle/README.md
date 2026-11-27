@@ -105,3 +105,70 @@ Replayed faithfully (`sim_cache_oracle.py`) against `k_cache_plan` `dLFU(0.96, c
 2. **Both idle PCIe windows must be used.** Targeting Coda alone (`tap0` -> `10.5 ms` loop window) recovers only `~0.36 ms/tok` (contention-adjusted) because Prelude `L0..5` generates 84% of NVFP4 misses. Pairing `tap0 -> Coda` (`10.5 ms` lead) with `tap6 -> next Prelude` (`2.53 ms` unembed lead) doubles the gain to **`~0.81 - 0.98 ms/tok`** (`~45.3 -> ~47.0 - 47.4 tok/s`), at a predictor cost of `< 34 us/tok` and `1.88 - 12.75 MiB` VRAM.
 3. **Cache eviction guidance helps modestly without PCIe risk (`-0.135 ms/tok`, `-3.9 MB/tok` H2D)**, and **in-flight pinning of prefetched slots within a phase is essential** so earlier-layer demand misses do not evict prefetched later-layer experts.
 4. **Go/No-Go assessment:** Net projected speedup (`~+1.7 to +2.1 tok/s`, still short of 50 tok/s median because ~45-50% false-positive rate inflates total H2D `+23 MB/tok` and misses remain ~14/tok) is **real and measurable, though modest**. Any runtime prototype should prioritize (a) `in_flight` slot pinning in `k_cache_plan`, (b) conservative calibrated thresholds (`tau >= 0.35-0.45`) capped inside the idle loop + unembed windows, and (c) factored/lightweight heads (`<= 2-3 MiB` total) so NVFP4 cache capacity is preserved.
+
+---
+
+## 8. CPU INT8 (`AVX-VNNI`) vs GPU `Small128H` vs Asymmetric Hybrid Comparison
+
+Before runtime conveyor integration, evaluated a CPU-resident INT8 oracle running on the idle i5-12400 (6c/12t, `7.5 MiB` L2, `18 MiB` L3, `AVX2 + AVX-VNNI`, single-channel DDR4) against `GPU Small128H` and asymmetric CPU+GPU hybrids.
+
+### A. Incremental Training Expansion & Task-Weighted Objective
+- Added 14 diverse prompts (`collect_extra_train.py` -> `+7,154` steps, **total 12,264 train steps across 24 prompts**), evaluated strictly against the held-out `eval` set (`3,321` steps, 7 unseen prompts).
+- Compared `UniformBCE` vs `TaskWeighted` BCE (`2.80x` nonresident weight, `1.75x` negative cost on `8.21 MB` MXFP8, deadline layer urgency).
+- Symmetrically quantized weights per-row to INT8 with 8-bit activations (`Q8`), simulating exact `vpdpbusd` arithmetic. **INT8 quantization loss vs FP32 was `<= 0.03%` Top-8 / MissRec across every size.**
+
+| Predictor (held-out `eval`) | Combined INT8 Size | Top-8 Recall | MissRec @1/2/4 | BPrec @1/2/4 | `tau=0.35` Rec / BPrec / MB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `GPU Small128H` Coda (Uniform, FP32) | 1.88 MiB VRAM (pair) | 60.69% | 22.8 / 36.4 / 52.4% | 28.1 / 22.5 / 16.2% | 32.0% / 46.2% / 36.3 |
+| `GPU Small128H` Coda (TaskW, FP32) | 1.88 MiB VRAM (pair) | 59.96% | 24.3 / 38.1 / 54.3% | 29.7 / 23.4 / 16.8% | 27.8% / 58.4% / 24.4 |
+| `CPU-2M` Coda `K=384` (Q8) | 1.99 MiB L3/RAM | 60.11% | 24.5 / 38.6 / 55.0% | 29.8 / 23.6 / 17.0% | 28.5% / 59.0% / 24.7 |
+| `CPU-4M` Coda `K=512+r192` (Q8) | 3.98 MiB L3/RAM | 60.40% | 25.1 / 39.1 / 55.5% | 30.5 / 24.0 / 17.1% | 29.8% / 57.0% / 26.7 |
+| `CPU-8M` Coda `K=768+Wr` (Q8) | 7.88 MiB L3/RAM | 60.74% | 25.8 / 40.3 / 57.0% | 31.2 / 24.6 / 17.5% | 31.3% / 58.8% / 27.0 |
+| `CPU-12M` Coda `K=1536+Wr` (Q8) | 12.00 MiB L3/RAM | 60.65% | 25.8 / 40.2 / 56.8% | 31.2 / 24.6 / 17.5% | 31.2% / 58.7% / 27.2 |
+| `CPU-16M` Coda `K=2048+Wr` (Q8) | 15.75 MiB L3/RAM | 61.08% | 25.9 / 40.5 / 57.1% | 31.4 / 24.8 / 17.6% | 32.5% / 57.9% / 28.6 |
+| `GPU Small128H` Prelude (TaskW, FP32) | 1.88 MiB VRAM (pair) | 50.80% | 19.9 / 33.0 / 47.8% | 41.1 / 34.0 / 24.6% | 26.4% / 62.8% / 23.3 |
+| `CPU-2M` Prelude `K=160` (Q8) | 1.99 MiB L3/RAM | 52.09% | 20.5 / 33.9 / 49.1% | 42.4 / 35.0 / 25.3% | 28.7% / 61.8% / 25.7 |
+| `CPU-4M` Prelude `K=384` (Q8) | 3.98 MiB L3/RAM | 52.69% | 20.9 / 34.5 / 50.0% | 43.1 / 35.6 / 25.8% | 30.7% / 61.0% / 27.9 |
+| `CPU-8M` Prelude `K=512+r256` (Q8) | 7.88 MiB L3/RAM | 54.02% | 21.5 / 35.6 / 51.4% | 44.4 / 36.7 / 26.5% | 33.4% / 59.3% / 31.2 |
+| `CPU-12M` Prelude `K=512+Wr` (Q8) | 12.00 MiB L3/RAM | 55.00% | 22.2 / 36.8 / 52.7% | 45.8 / 37.9 / 27.2% | 34.2% / 59.9% / 31.7 |
+| `CPU-16M` Prelude `K=1024+Wr` (Q8) | 15.75 MiB L3/RAM | 55.20% | 22.4 / 36.8 / 52.9% | 46.1 / 38.0 / 27.2% | 35.2% / 59.2% / 33.0 |
+
+### B. Measured Hardware Latencies & Single-Channel DDR4 / PCIe Contention (`cpu_oracle_bench.cu`)
+- **Non-blocking D2H / Result H2D**: Direct mapped GPU->pinned host write + `__threadfence_system` seq (`4.7 KiB`): **`9.48 us`** (vs `13.44 us` `cudaMemcpyAsync` D2H); pinned 256 B H2D result delivery: **`3.56 us`**.
+- **CPU AVX-VNNI (`_mm256_dpbusd_epi32`) execution (`5 threads`, matching `-t 5`)**:
+  - `CPU-2M` (`1.99 MiB`): Warm **`31.8 us`** (`17.0` Coda + `14.8` Pre) | Cold **`110.0 us`**
+  - `CPU-4M` (`3.98 MiB`): Warm **`38.7 us`** (`21.7` + `17.0`) | Cold **`199.6 us`**
+  - `CPU-8M` (`7.88 MiB`): Warm **`50.6 us`** (`27.6` + `23.0`) | Cold **`376.8 us`** (1 thread: `140.3 us` Warm / `417.6 us` Cold)
+  - `CPU-12M` (`12.00 MiB`): Warm **`67.0 us`** (`41.8` + `25.2`) | Cold **`571.2 us`** (1 thread: `194.0 us` Warm / `612.7 us` Cold)
+  - `CPU-16M` (`15.75 MiB`): Warm **`87.4 us`** (`54.2` + `33.2`) | Cold **`736.1 us`**
+- **Concurrent PCIe `k_fetch` (`35.8 MB` H2D) vs CPU INT8 DDR4 Contention**:
+  - Idle CPU: **`23.02 GB/s`** (`1.556 ms`)
+  - Concurrent `5.1 MiB` Warm L3: **`22.94 GB/s`** (`-0.3%`, CPU `38.0 us`)
+  - Concurrent `7.9 MiB` Warm L3: **`22.98 GB/s`** (`-0.2%`, CPU `52.2 us`)
+  - Concurrent `9.8 MiB` Warm L3: **`22.29 GB/s`** (`-3.2%`, CPU `68.5 us`)
+  - **Concurrent `9.8 MiB` Cold DRAM**: **`12.52 GB/s`** (`-45.6%`, CPU `702.3 us`) -- spilling out of the `18 MiB` L3 saturates single-channel DDR4 and halves PCIe transfer bandwidth!
+
+### C. Equal-VRAM Net Critical-Path Selection (`compare_cpu_gpu_hybrid.py`)
+All configs use identical total VRAM (`328 NV` when oracle is CPU-only vs `327 NV` when `Small128H` occupies VRAM), measured hardware round-trip & compute latencies subtracted from the `10.5 ms` / `2.53 ms` windows, `7%` GPU DRAM contention during overlapped `k_fetch`, and measured DDR4/PCIe slowdown during concurrent CPU compute. Thresholds `t=(0.28, 0.28, 0.33)` unless noted:
+
+| Configuration | Dem Miss (NV / MX) | Prefetch (BPrec) | Total H2D | Net Est. Exposed | Delta vs `3.626 ms` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `Baseline dLFU (328 NV + 165 MX)` | 14.95 / 4.74 | - | 105.9 MB | 3.626 ms | baseline |
+| `GPU-Only Small128H TaskW (327 NV)` | 10.84 / 3.37 | 7.45nv+1.88mx (55.9%) | 125.1 MB | 2.641 ms | -0.985 ms |
+| `GPU-Only Small128H Uniform t=(.30,.30,.35)` | 10.74 / 3.14 | 8.63nv+2.68mx (48.4%) | 134.5 MB | 2.588 ms | -1.038 ms |
+| `Hybrid: CPU-12M Coda + GPU Small128H Pre (327 NV)` | 10.71 / 3.23 | 7.69nv+2.07mx (56.0%) | 125.9 MB | 2.573 ms | -1.053 ms |
+| `CPU-2M INT8 Warm (328 NV, 0 VRAM)` | 10.57 / 3.34 | 7.80nv+1.89mx (56.1%) | 125.3 MB | 2.569 ms | -1.057 ms |
+| `CPU-4M INT8 Warm (328 NV, 0 VRAM)` | 10.33 / 3.28 | 8.44nv+2.05mx (54.5%) | 127.9 MB | 2.523 ms | -1.103 ms |
+| **`CPU-8M INT8 Warm (328 NV, 0 VRAM)`** | **10.06 / 3.23** | **8.89nv+2.08mx (55.2%)** | **128.5 MB** | **2.469 ms** | **-1.158 ms** |
+| **`CPU-12M INT8 Warm (328 NV, 0 VRAM)`** | **9.95 / 3.23** | **9.01nv+2.07mx (55.4%)** | **128.4 MB** | **2.451 ms** | **-1.176 ms** |
+| `CPU-12M Warm @ t=(.25,.25,.30)` | 9.77 / 3.15 | 9.99nv+2.31mx (52.3%) | 133.4 MB | 2.418 ms | -1.208 ms |
+| `CPU-16M INT8 Warm (328 NV, 0 VRAM)` | 9.84 / 3.18 | 9.34nv+2.18mx (54.7%) | 130.0 MB | 2.428 ms | -1.198 ms |
+| `CPU-8M INT8 Cold DRAM (328 NV)` | 10.21 / 3.23 | 8.60nv+2.08mx (55.3%) | 127.8 MB | 2.661 ms | -0.966 ms |
+| `CPU-12M INT8 Cold DRAM (328 NV)` | 10.10 / 3.23 | 8.72nv+2.07mx (55.5%) | 127.8 MB | 2.732 ms | -0.894 ms |
+| `CPU-16M INT8 Cold DRAM (328 NV)` | 9.99 / 3.18 | 9.03nv+2.18mx (54.8%) | 129.2 MB | 2.782 ms | -0.844 ms |
+
+### D. Selection Recommendation
+**Select `CPU-8M` (`7.88 MiB` combined INT8) or `CPU-12M` (`12.00 MiB` combined INT8) CPU-resident AVX-VNNI oracle** (with `CPU-8M` as the safest default for L3 headroom and `CPU-12M` as peak warm throughput):
+1. **Beats both GPU-only (`Small128H`) and Hybrid**: Because `Prelude` accounts for 84% of NVFP4 misses, upgrading the Prelude head on CPU (`54.02-55.00%` Top-8 vs `50.80%`) while preserving all `328` NVFP4 VRAM slots outperforms `GPU Small128H` (`-1.16 to -1.21 ms` vs `-0.985 to -1.038 ms`) and `Hybrid` (`-1.053 ms`).
+2. **Stays fast even inside the `2.53 ms` unembed window**: At 5 threads warm in L3, `CPU-8M` Prelude takes `23.0 us` (+ `13.0 us` mapped tap + H2D delivery = `36 us`), leaving `> 98%` of the unembed window for PCIe prefetch.
+3. **Strict L3 budget enforcement (`<= 8-12 MiB`)**: Going to `16 MiB` risks spilling `18 MiB` L3 into single-channel DDR4, where concurrent `k_fetch` bandwidth drops `45.6%` (`23.02 -> 12.52 GB/s`), turning `CPU-16M Cold` (`-0.844 ms`) worse than `GPU Small128H`.
