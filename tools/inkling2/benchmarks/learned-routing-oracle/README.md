@@ -243,3 +243,47 @@ Both splits evaluated with identical total VRAM (`328 NV + 165 MX`), measured AV
 | `sealed_test` | `tap0+3_576 + tap6Emb_576[1.5ms]` (`11.84 MiB`) | `0.45` | 9.30 / 2.60 | 5.28nv+2.10mx (81.9%) | 103.9 MB | 2.102 ms (-1.289 ms) |
 
 **Key Deployment Takeaway**: Despite `tap0+3` having higher per-expert offline accuracy than `tap0+1`, **`tap0+1 (7.0 ms, ~161 MB window) + tap6 (2.53 ms, ~58 MB window)` (`8.94 MiB` total INT8)** eliminates **`47.2% - 47.4%`** of exposed PCIe stalls (`-1.719 ms/tok` on `eval`, `-1.600 ms/tok` on `sealed_test`, cutting `demMX` below Belady OPT via speculative coverage + eviction protection) because `7.0 ms` leaves ample PCIe bandwidth for `8.21 MB` MXFP8 prefetches that otherwise saturate in a `3.5 ms` window. Exported INT8 weights (`best_*_i8.bin`) and datasets live in `/home/zyxciss/fluxaeros-data/phase2_oracle_data/`; reproducible training/collection/simulation harnesses are in `tools/inkling2/benchmarks/learned-routing-oracle/{collect_scale_data.py,oracle_lab.cu,eval_lab_cache.py}`.
+
+---
+
+## 5. Runtime CPU AVX-VNNI Predictive Conveyor Integration (`bel-server`)
+
+The selected `8.94 MiB` INT8 predictor pair (`best_coda_tap01_i8.bin` + `best_pre_tap6_i8.bin`) is integrated into the unified Bel engine (`tools/inkling2/{ink2_oracle.hpp,ink2_oracle.cpp,ink2_engine.cu}`) behind opt-in `INK2_ORACLE=1`. Weights load dynamically from disk at runtime (`INK2_ORACLE_CODA`, `INK2_ORACLE_PRE`) with zero rebuild required (`tap0`, `tap0+1`, and `tap0+3` auto-detected), reusing the existing `E.slot_of`, `E.owner_nv/mx`, `E.stamp_nv/mx`, `E.tabA/tabB`, and `E.cnt` dLFU cache without changing any router decisions or cache capacity.
+
+### Runtime Design & Bottlenecks Resolved
+
+1. **Mapped Host I/O & Lock-Free Triggering (`cudaHostAllocMapped`)**: `k_oracle_tap_coda0/1` (visits `5` and `17`) and `k_oracle_tap_pre` (post-`L23` `attnres` before `unembed`) write FP16 RMS-normalized activations, causal router histories, and packed `6 * 128` nonresident slot bitmasks (`coda_res_bits` / `pre_res_bits`) directly into pinned mapped host memory with `__threadfence_system()`.
+2. **Physical-Core Pinning (`ink2_oracle.cpp`)**: `ink2_cpu` restricts the calling engine thread to physical core `0` (`{0, 1}`). Pinning the 5 persistent oracle workers (`1` coordinator + `4` helpers) via `pthread_setaffinity_np` onto idle physical P-cores (`2, 4, 6, 8, 10`) plus vectorized `avx2,f16c,fma` activation prep cut live per-step CPU latency from `~34 ms` (CFS contention on core `0`) down to `51-59 us` (Coda) and `40-46 us` (Prelude).
+3. **Nonresident Bitmask Filtering**: Sending live `slot_of` bitmasks to the CPU ensures `per_l[li] <= 8`, `ORACLE_PF_MAX = 32`, and byte caps (`44.8 MB` Pre / `128 MB` Coda) only budget truly nonresident weights, while `layer_bonus` still updates all experts for dLFU eviction protection.
+4. **Low-Priority 4-CTA `E.pf_stream`**: Launching `k_fetch_oracle` on the high-priority demand `E.fetch_stream` with `dim3(8, 48)` CTAs preempted Loop and `unembed` kernels by `+1.10 ms/tok` in CUPTI traces. Moving `k_fetch_oracle<<<4, 256>>>` onto a dedicated low-priority `E.pf_stream` eliminated compute starvation (`k_rms2`: `248 -> 124 us`, `k_attnres`: `225 -> 83 us`, `unembed`: `2,951 -> 2,690 us`).
+
+### Live `bel-server` End-to-End Benchmarks
+
+**A. 5 Real Workloads (`-c 16896 -t 5`, 512 tokens/prompt, greedy, `5/5` identical completions)**
+
+| Config (`INK2_ORACLE`) | `lru_ttl` | `rate_limiter` | `serializability` | `directed_cycle` | `race_condition` | Median | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline (`0`) | 44.48 | 44.01 | 45.15 | 45.73 | 47.01 | **45.15 tok/s** | 47.01 |
+| Coda-only (`tau=0.35`) | 47.11 | 46.85 | 47.91 | 47.64 | 48.74 | **47.64 tok/s** (+2.49) | 48.74 |
+| Pre-only (`tau=0.35`) | 46.74 | 46.32 | 47.08 | 47.21 | 48.39 | **47.08 tok/s** (+1.93) | 48.39 |
+| Combined (`tau=0.35`) | 49.64 | 49.43 | 50.13 | 49.40 | 50.42 | **49.64 tok/s** (+4.49) | 50.42 |
+| **Combined (`tau=0.22`)** | **50.31** | **50.13** | **50.71** | **49.79** | **50.74** | **50.31 tok/s (+5.16, -2.27 ms/tok)** | **50.74** |
+
+Across the 5 workloads at `tau=0.22`, Coda hit `506-511/511` (`99.0-100%`) deadlines and Prelude hit `499-510/511` (`97.7-99.8%`) deadlines, transferring `38.3-54.7 GB` total prefetch (`23.3-39.4 GB` useful, `71.9-72.3%` byte precision on `lru_ttl`/`rate_limiter`/`serializability`) and reducing demand fetches down to `23.2-28.3 GB` (`dem_ref` baseline at `tau=2.0`: `32.1 GB` vs `12.4 GB` on 256-tok `lru_ttl`, `-61.5%` demand bytes). Hot-swapping `best_coda_tap03_i8.bin` via `INK2_ORACLE_CODA` without rebuilding ran cleanly at `49.37 tok/s` (`253/255` Coda, `246/255` Pre deadlines on 256-tok `rate_limiter`).
+
+**B. Unseen Held-Out (`fresh6`, 6x256 tok) & `sealed_test` (`sealed16`, 16x256 tok) on `bel-server`**
+
+| Split & Config | Median (Mean) | Min / Max | Deadlines (Coda / Pre) | PF Useful / Total (BPrec) | Demand H2D | CPU Avg (C / P) | Parity |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fresh6` Baseline (`0`) | 46.66 (46.78) | 45.39 / 48.52 | - | - | - | - | ref |
+| `fresh6` Combined (`0.35`) | 50.03 (49.83) | 48.32 / 51.00 | 99.3% / 95.9% | 55.68 / 77.47 GB (71.9%) | 92.10 GB | 59.5 / 46.0 us | 6/6 exact |
+| **`fresh6` Combined (`0.22`)** | **50.33 (50.18)** | **48.66 / 51.49** | **99.6% / 97.0%** | **65.26 / 109.79 GB (59.4%)** | **82.67 GB** | **57.4 / 43.6 us** | **6/6 exact** |
+| `sealed16` Baseline (`0`) | 46.66 (46.61) | 44.20 / 49.10 | - | - | - | - | ref |
+| `sealed16` Combined (`0.35`) | 50.00 (49.92) | 48.08 / 51.37 | 99.7% / 98.5% | 161.88 / 225.29 GB (71.9%) | 238.43 GB | 52.1 / 41.7 us | 16/16 exact |
+| **`sealed16` Combined (`0.22`)** | **50.37 (50.14)** | **47.68 / 51.54** | **98.8% / 97.1%** | **183.85 / 307.06 GB (59.9%)** | **216.62 GB** | **57.7 / 45.9 us** | **16/16 exact** |
+
+### CUPTI Critical Path, CPU Cache Residency, and Parity
+
+- **CUPTI exposed PCIe & overhead (`task-rate_limiter`, last 30 decode steps)**: Exposed `k_fetch_demand` GPU time dropped `-64.9%` (`6,834.52 -> 2,397.25 us/tok`); GPU oracle kernel overhead totaled `71.46 us/tok` (`k_oracle_plan` `54.46 us` + `k_oracle_rec_outer` `10.37 us` + `k_oracle_tap` `6.63 us`), and traced step span fell from `24,178.84` to `20,731.93 us/tok`.
+- **CPU L3 & DDR4 contention**: Live per-call oracle times (`51-59 us` Coda, `40-46 us` Pre) match standalone warm-L3 latency (`56.5 / 26.3 us` at `5t`) rather than cold-DRAM latency (`240-377 us`), showing the `8.94 MiB` weights stay resident in the i5-12400's 18 MiB L3 cache without saturating DDR4 (`22.98 GB/s` warm-L3 concurrent `k_fetch` vs `23.02 GB/s` idle in `cpu_hw_bench`).
+- **Numerical parity**: `max_abs_diff = 0.00000000` (`exact_eq = True`) across all `200,058` vocabulary logits (`INK2_DEBUG_LOGIT_POS=60`) and `27/27` (`100%`) identical greedy completions across the 5 workloads, `fresh6`, and `sealed16`.
