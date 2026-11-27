@@ -658,5 +658,15 @@ reasoning, prose, and 8.6K long context) collected via `bel-server`.
   misses to `10.71 NV / 3.40 MX` (`51.5%` prefetch BPrec), projecting **`-0.81` to `-0.98 ms/tok`**
   net reduction (`~45.3 -> ~47.0-47.4 tok/s`) after subtracting predictor latency and a 7% DRAM
   contention allowance. See [tools/inkling2/benchmarks/learned-routing-oracle/README.md](tools/inkling2/benchmarks/learned-routing-oracle/README.md).
+- **CPU INT8 (`AVX-VNNI`) vs GPU `Small128H` vs Asymmetric Hybrid comparison**: Expanded training to
+  `12,264` steps (24 prompts) with nonresident/MX-byte/deadline weighted BCE and exact per-row INT8
+  quantization (`<= 0.03%` drop vs FP32). Measured on i5-12400 (`18 MiB` L3, single-channel DDR4):
+  `4.7 KiB` mapped tap D2H `9.48 us` (`13.44 us` async D2H) + `256 B` H2D `3.56 us`; `CPU-8M`
+  (`7.88 MiB`) runs in `50.6 us` warm (`376.8 us` cold) at 5 threads with `0.2%` PCIe `k_fetch`
+  contention (`22.98 vs 23.02 GB/s`), whereas cold DRAM at `9.8+ MiB` drops `k_fetch` to `12.52 GB/s`
+  (`-45.6%`). Equal-VRAM simulation selects **`CPU-8M` / `CPU-12M` INT8** (`-1.158` to `-1.208 ms/tok`
+  warm, `328 NV` intact) over `GPU Small128H` (`-0.985` to `-1.038 ms/tok`, `327 NV`) and
+  `Hybrid CPU-12M+GPU-Pre` (`-1.053 ms/tok`, `327 NV`).
+
 
 

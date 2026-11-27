@@ -653,6 +653,7 @@ static RidgeResult run_ridge_and_rrr(cublasHandle_t cublas, cusolverDnHandle_t c
 struct NeuralResult {
     Metrics eval_m;
     std::vector<float> eval_probs; // [N_ev, M]
+    std::vector<uint16_t> w1_h, b1_h, w2_h, b2_h;
 };
 
 // Trains Linear-BCE (K==0) or Residual 2-layer SiLU MLP (K>0: z = W_res x + W2 SiLU(W1 x + b1) + b2)
@@ -879,6 +880,23 @@ static NeuralResult run_bce_model(cublasHandle_t cublas,
     CK(cudaMemcpy(out.eval_probs.data(), d_Pev, (size_t) N_ev * M * sizeof(float), cudaMemcpyDeviceToHost));
     out.eval_m = eval_predictions(steps_ev, y_idx_ev, out.eval_probs.data(), oi_begin, oi_end, true);
 
+    auto copy_f16 = [](const float * d_ptr, int n) {
+        std::vector<float> tmp(n);
+        std::vector<uint16_t> h(n);
+        CK(cudaMemcpy(tmp.data(), d_ptr, (size_t) n * sizeof(float), cudaMemcpyDeviceToHost));
+        for (int i = 0; i < n; ++i) {
+            __half v = __float2half_rn(tmp[i]);
+            h[i] = *reinterpret_cast<const uint16_t *>(&v);
+        }
+        return h;
+    };
+    if (K > 0) {
+        out.w1_h = copy_f16(d_W1, K * D_in);
+        out.b1_h = copy_f16(d_b1, K);
+        out.w2_h = copy_f16(d_W2, M * K);
+        out.b2_h = copy_f16(d_b2, M);
+    }
+
     CK(cudaFree(d_W1)); CK(cudaFree(d_b1));
     if (K > 0) { CK(cudaFree(d_W2)); CK(cudaFree(d_b2)); if (d_Wres) CK(cudaFree(d_Wres)); }
     CK(cudaFree(d_Zev)); CK(cudaFree(d_Pev));
@@ -968,6 +986,7 @@ static double bench_fp16_predictor(cublasHandle_t cublas, int D_in, int K, int M
 
 int main(int argc, char ** argv) {
     const std::string data_dir = (argc > 1) ? argv[1] : "/home/zyxciss/fluxaeros-data/phase2_oracle_data";
+    const std::string export_path = (argc > 2 && std::string(argv[2]) == "--export-small128h" && argc > 3) ? argv[3] : "";
     std::printf("Loading trajectories from %s...\n", data_dir.c_str());
     auto steps_tr = load_traj(data_dir + "/train/oracle_traj.bin");
     auto steps_ev = load_traj(data_dir + "/eval/oracle_traj.bin");
@@ -1033,6 +1052,67 @@ int main(int argc, char ** argv) {
     CK(cudaMalloc(&d_Y_tr_bin, Y_tr_bin_host.size() * sizeof(float)));
     CK(cudaMemcpy(d_Y_tr_rl, Y_tr_rl_host.data(), Y_tr_rl_host.size() * sizeof(float), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(d_Y_tr_bin, Y_tr_bin_host.data(), Y_tr_bin_host.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    if (!export_path.empty()) {
+        std::printf("\n=== EXPORTING Small128H WEIGHTS -> %s ===\n", export_path.c_str());
+        std::vector<float> P_tr_c, P_ev_c;
+        build_prev_route_feats(steps_tr, prev_tr, oi_coda_b, oi_coda_e, P_tr_c);
+        build_prev_route_feats(steps_ev, prev_ev, oi_coda_b, oi_coda_e, P_ev_c);
+        int D_hist = H + M_coda;
+        float *d_Pt, *d_Pe, *d_XHt, *d_XHe;
+        CK(cudaMalloc(&d_Pt, P_tr_c.size() * sizeof(float)));
+        CK(cudaMalloc(&d_Pe, P_ev_c.size() * sizeof(float)));
+        CK(cudaMalloc(&d_XHt, (size_t) N_tr * D_hist * sizeof(float)));
+        CK(cudaMalloc(&d_XHe, (size_t) N_ev * D_hist * sizeof(float)));
+        CK(cudaMemcpy(d_Pt, P_tr_c.data(), P_tr_c.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_Pe, P_ev_c.data(), P_ev_c.size() * sizeof(float), cudaMemcpyHostToDevice));
+        extract_tap_rmsnorm(steps_tr, x_tr, 0, d_X_tr);
+        extract_tap_rmsnorm(steps_ev, x_ev, 0, d_X_ev);
+        CK(cudaMemcpy2D(d_XHt, (size_t) D_hist * sizeof(float), d_X_tr, (size_t) D_bias * sizeof(float), (size_t) H * sizeof(float), N_tr, cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy2D(d_XHt + H, (size_t) D_hist * sizeof(float), d_Pt, (size_t) M_coda * sizeof(float), (size_t) M_coda * sizeof(float), N_tr, cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy2D(d_XHe, (size_t) D_hist * sizeof(float), d_X_ev, (size_t) D_bias * sizeof(float), (size_t) H * sizeof(float), N_ev, cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy2D(d_XHe + H, (size_t) D_hist * sizeof(float), d_Pe, (size_t) M_coda * sizeof(float), (size_t) M_coda * sizeof(float), N_ev, cudaMemcpyDeviceToDevice));
+        auto hcoda = run_bce_model(cublas, d_XHt, d_Y_tr_bin, N_tr, d_XHe, N_ev,
+                                   D_hist, 128, M_coda, steps_ev, y_ev, oi_coda_b, oi_coda_e,
+                                   req_ids_tr.data(), 1.5e-3f, 3e-2f, 0.25f, 1.0f, 50, false);
+        print_row("Exported Coda Small128H tap0", hcoda.eval_m, true);
+
+        std::vector<int> px_tr, py_tr, pp_tr, px_ev, py_ev, pp_ev;
+        build_pairs(steps_tr, false, px_tr, py_tr, pp_tr);
+        build_pairs(steps_ev, false, px_ev, py_ev, pp_ev);
+        int PN_tr = (int) px_tr.size(), PN_ev = (int) px_ev.size();
+        std::vector<int> preq_ids_tr(PN_tr);
+        for (int i = 0; i < PN_tr; ++i) preq_ids_tr[i] = steps_tr[px_tr[i]].req_id;
+        std::vector<float> pY_tr_b, P_tr_p, P_ev_p;
+        build_targets(steps_tr, py_tr, 0, 6, true, pY_tr_b);
+        build_prev_route_feats(steps_tr, pp_tr, 0, 6, P_tr_p);
+        build_prev_route_feats(steps_ev, pp_ev, 0, 6, P_ev_p);
+        CK(cudaMemcpy(d_Y_tr_bin, pY_tr_b.data(), pY_tr_b.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_Pt, P_tr_p.data(), P_tr_p.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_Pe, P_ev_p.data(), P_ev_p.size() * sizeof(float), cudaMemcpyHostToDevice));
+        extract_tap_rmsnorm(steps_tr, px_tr, 6, d_X_tr);
+        extract_tap_rmsnorm(steps_ev, px_ev, 6, d_X_ev);
+        CK(cudaMemcpy2D(d_XHt, (size_t) D_hist * sizeof(float), d_X_tr, (size_t) D_bias * sizeof(float), (size_t) H * sizeof(float), PN_tr, cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy2D(d_XHt + H, (size_t) D_hist * sizeof(float), d_Pt, (size_t) M_coda * sizeof(float), (size_t) M_coda * sizeof(float), PN_tr, cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy2D(d_XHe, (size_t) D_hist * sizeof(float), d_X_ev, (size_t) D_bias * sizeof(float), (size_t) H * sizeof(float), PN_ev, cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy2D(d_XHe + H, (size_t) D_hist * sizeof(float), d_Pe, (size_t) M_coda * sizeof(float), (size_t) M_coda * sizeof(float), PN_ev, cudaMemcpyDeviceToDevice));
+        auto hpre = run_bce_model(cublas, d_XHt, d_Y_tr_bin, PN_tr, d_XHe, PN_ev,
+                                  D_hist, 128, M_coda, steps_ev, py_ev, 0, 6,
+                                  preq_ids_tr.data(), 1.5e-3f, 3e-2f, 0.25f, 1.0f, 50, false);
+        print_row("Exported Pre  Small128H tap6", hpre.eval_m, true);
+
+        std::ofstream ef(export_path, std::ios::binary);
+        struct Header { uint32_t magic, ver, d_in, k_hid, m_out; } hdr = {0x314f3249u, 1u, (uint32_t) D_hist, 128u, (uint32_t) M_coda};
+        ef.write((const char *) &hdr, sizeof(hdr));
+        for (const auto * nr : {&hcoda, &hpre}) {
+            ef.write((const char *) nr->w1_h.data(), nr->w1_h.size() * 2);
+            ef.write((const char *) nr->b1_h.data(), nr->b1_h.size() * 2);
+            ef.write((const char *) nr->w2_h.data(), nr->w2_h.size() * 2);
+            ef.write((const char *) nr->b2_h.data(), nr->b2_h.size() * 2);
+        }
+        std::printf("Wrote %zu bytes\n", (size_t) ef.tellp());
+        return 0;
+    }
 
     const char * tap_names[6] = {
         "tap0_L5_Prelude (~10.5ms)",
