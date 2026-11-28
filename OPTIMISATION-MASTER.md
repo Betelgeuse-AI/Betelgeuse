@@ -668,5 +668,41 @@ reasoning, prose, and 8.6K long context) collected via `bel-server`.
   warm, `328 NV` intact) over `GPU Small128H` (`-0.985` to `-1.038 ms/tok`, `327 NV`) and
   `Hybrid CPU-12M+GPU-Pre` (`-1.053 ms/tok`, `327 NV`).
 
+## Phase II.4D: batched predictive expert conveyor (2026-11-28)
+
+Branch `feat/dspark-predictive-conveyor` starts from `5a774bfbd`. The existing trained INT8 oracle
+(`best_coda_tap01_i8.bin` plus `best_pre_tap6emb_i8.bin`) now runs inside native batched DSpark
+verification through `bel-server`. `OracleBatchIO` carries T-row taps, shared-weight AVX-VNNI
+evaluation serves all verification rows, and `commit_batch_routes()` advances causal routing history
+only for accepted rows. Demand fetches and active verifier slots keep priority; speculative pins are
+never evicted during their generation.
+
+Correctness: a fresh width-3 128-token audit reported 222 logit rows with zero argmax, bit and route
+differences, transaction failures zero and exact rewind. The completed short width-3 and 16K width-7
+audits also passed. All 11 short prompts and three coherent 16K workloads produced one identical
+token SHA-256 across all four configurations.
+
+Shared-weight evaluation at T=8 on the 8.94 MiB pair: coda 158.2 us versus 207.3 us for repeated
+GEMV (1.31x), prelude 123.0 us versus 161.1 us (1.31x). Concurrent 64 MB H2D stayed at 22.98 GB/s
+versus 23.00 GB/s idle, so CPU/PCIe contention is negligible for the selected pair.
+
+Committed throughput, identical `w4a8 + kv_int4 + host_bf16 W1` budget:
+
+| Config | Short w=1 | Short w=3 | 16K median | source_review | doc_synthesis | code_audit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ordinary + oracle | 50.14 | - | 44.93 | 44.27 | 44.93 | 46.73 |
+| No batched oracle | 44.88 | 41.30 | 36.61 | 42.61 | 27.12 | 36.61 |
+| Prelude only | 46.15 | 42.62 | 36.86 | 43.35 | 27.44 | 36.86 |
+| Coda only | 48.40 | 45.54 | 39.18 | 46.05 | 29.87 | 39.18 |
+| Combined | **50.32** | **46.98** | **39.46** | **46.94** | **30.44** | **39.46** |
+
+CUPTI at 16K width 7: exposed PCIe fell from `30.98` to `22.87 ms/round` (-26.2%) while raw PCIe
+rose from `53.58` to `66.93 ms/round` and hidden PCIe rose from `22.61` to `44.05 ms/round`.
+Combined prefetch delivered `15,091.9` useful MiB out of `25,248.7` MiB (59.77% byte precision), met
+47/48 coda and 47/47 prelude deadlines, and kept residency at `1787 NV + 125 MX` slots. Predictor CPU
+time was 394 us coda plus 158 us prelude per round. The gain does not reach the 50 tok/s target on
+`source_review` at actual 16K context. See
+`tools/inkling2/benchmarks/dspark-predictive-conveyor/REPORT.md`.
+
 
 

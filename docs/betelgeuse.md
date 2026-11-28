@@ -83,6 +83,17 @@ The first request with GPU fetch enabled prepares a pinned host arena for evicta
 This takes about 11 seconds on the reference system and happens once per process. The prefill host
 pin pool is a separate allocation and is not released by the GPU-fetch arena release path.
 
+### DSpark predictive conveyor (experimental)
+
+The batched predictive conveyor is opt-in and only active with `INK2_ORACLE=1`,
+`INK2_DSPARK_VERIFY=batched` and a DSpark draft. Predictor files are replaceable at runtime:
+`INK2_ORACLE_CODA` and `INK2_ORACLE_PRE`. Selection controls are `INK2_ORACLE_MODE=coda|pre|both`,
+`INK2_ORACLE_PRE2`, `INK2_ORACLE_TAU_PRE2`, `INK2_ORACLE_PIN_MX_TAU`,
+`INK2_ORACLE_MAX_PRE2_MB`, `INK2_ORACLE_MAX_CODA_MX_MB`, `INK2_ORACLE_MAX_PRE_L`,
+`INK2_ORACLE_MAX_CNV_L` and `INK2_ORACLE_MAX_CMX_L`. Demand fetches retain priority and predictions
+affect expert residency only. See
+`tools/inkling2/benchmarks/dspark-predictive-conveyor/REPORT.md`.
+
 ## Release validation
 
 Verified on the release candidate:

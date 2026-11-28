@@ -218,6 +218,97 @@ static void gemv_vnni_rows(const Q8Mat & mat, const uint8_t * __restrict__ x_u8,
         y[r] = res_add ? (res_add[r] + v) : v;
     }
 }
+
+template <int TB>
+__attribute__((target("avx2,avxvnni,fma")))
+static void gemm_vnni_batch_t(const Q8Mat & mat, const uint8_t * __restrict__ X_u8,
+                              const float * __restrict__ bias, const float * __restrict__ res_add,
+                              float * __restrict__ Y, int r0, int r1, const float * __restrict__ act_scale,
+                              bool silu, int ld_res, int ld_y) {
+    const int K = mat.cols;
+    const int8_t * W = mat.w.data();
+    const float * rs = mat.scale.data();
+    const int32_t * zp = mat.zp_i32.data();
+    const uint8_t * xp[TB];
+    for (int t = 0; t < TB; ++t) xp[t] = X_u8 + (size_t) t * K;
+
+    int r = r0;
+    if constexpr (TB <= 4) {
+        for (; r + 1 < r1; r += 2) {
+            const int8_t * w0 = W + (size_t) (r + 0) * K;
+            const int8_t * w1 = W + (size_t) (r + 1) * K;
+            __m256i a0[TB], a1[TB];
+            for (int t = 0; t < TB; ++t) {
+                a0[t] = _mm256_setzero_si256();
+                a1[t] = _mm256_setzero_si256();
+            }
+            for (int k = 0; k < K; k += 32) {
+                const __m256i wv0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w0 + k));
+                const __m256i wv1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w1 + k));
+                for (int t = 0; t < TB; ++t) {
+                    const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xp[t] + k));
+                    a0[t] = _mm256_dpbusd_epi32(a0[t], xv, wv0);
+                    a1[t] = _mm256_dpbusd_epi32(a1[t], xv, wv1);
+                }
+            }
+            const float b0 = bias ? bias[r + 0] : 0.0f;
+            const float b1 = bias ? bias[r + 1] : 0.0f;
+            const float rs0 = rs[r + 0], rs1 = rs[r + 1];
+            const int32_t z0 = zp[r + 0], z1 = zp[r + 1];
+            for (int t = 0; t < TB; ++t) {
+                const float sc = act_scale[t];
+                float v0 = (float) (hsum_epi32(a0[t]) - z0) * (sc * rs0) + b0;
+                float v1 = (float) (hsum_epi32(a1[t]) - z1) * (sc * rs1) + b1;
+                if (silu) {
+                    v0 = v0 / (1.0f + std::exp(-v0));
+                    v1 = v1 / (1.0f + std::exp(-v1));
+                }
+                const float * ra = res_add ? (res_add + (size_t) t * ld_res) : nullptr;
+                float * yt = Y + (size_t) t * ld_y;
+                yt[r + 0] = ra ? (ra[r + 0] + v0) : v0;
+                yt[r + 1] = ra ? (ra[r + 1] + v1) : v1;
+            }
+        }
+    }
+    for (; r < r1; ++r) {
+        const int8_t * wr = W + (size_t) r * K;
+        __m256i acc[TB];
+        for (int t = 0; t < TB; ++t) acc[t] = _mm256_setzero_si256();
+        for (int k = 0; k < K; k += 32) {
+            const __m256i wv = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(wr + k));
+            for (int t = 0; t < TB; ++t) {
+                const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xp[t] + k));
+                acc[t] = _mm256_dpbusd_epi32(acc[t], xv, wv);
+            }
+        }
+        const float b = bias ? bias[r] : 0.0f;
+        const float rsc = rs[r];
+        const int32_t z = zp[r];
+        for (int t = 0; t < TB; ++t) {
+            float v = (float) (hsum_epi32(acc[t]) - z) * (act_scale[t] * rsc) + b;
+            if (silu) v = v / (1.0f + std::exp(-v));
+            const float * ra = res_add ? (res_add + (size_t) t * ld_res) : nullptr;
+            Y[(size_t) t * ld_y + r] = ra ? (ra[r] + v) : v;
+        }
+    }
+}
+
+__attribute__((target("avx2,avxvnni,fma")))
+static void gemm_vnni_batch_rows(const Q8Mat & mat, const uint8_t * __restrict__ X_u8,
+                                 const float * __restrict__ bias, const float * __restrict__ res_add,
+                                 float * __restrict__ Y, int r0, int r1, const float * __restrict__ act_scale,
+                                 bool silu, int T, int ld_res, int ld_y) {
+    switch (T) {
+        case 1: gemv_vnni_rows(mat, X_u8, bias, res_add, Y, r0, r1, act_scale[0], silu); break;
+        case 2: gemm_vnni_batch_t<2>(mat, X_u8, bias, res_add, Y, r0, r1, act_scale, silu, ld_res, ld_y); break;
+        case 3: gemm_vnni_batch_t<3>(mat, X_u8, bias, res_add, Y, r0, r1, act_scale, silu, ld_res, ld_y); break;
+        case 4: gemm_vnni_batch_t<4>(mat, X_u8, bias, res_add, Y, r0, r1, act_scale, silu, ld_res, ld_y); break;
+        case 5: gemm_vnni_batch_t<5>(mat, X_u8, bias, res_add, Y, r0, r1, act_scale, silu, ld_res, ld_y); break;
+        case 6: gemm_vnni_batch_t<6>(mat, X_u8, bias, res_add, Y, r0, r1, act_scale, silu, ld_res, ld_y); break;
+        case 7: gemm_vnni_batch_t<7>(mat, X_u8, bias, res_add, Y, r0, r1, act_scale, silu, ld_res, ld_y); break;
+        default: gemm_vnni_batch_t<8>(mat, X_u8, bias, res_add, Y, r0, r1, act_scale, silu, ld_res, ld_y); break;
+    }
+}
 #endif
 
 static void gemv_scalar_rows(const Q8Mat & mat, const uint8_t * __restrict__ x_u8,
@@ -231,6 +322,17 @@ static void gemv_scalar_rows(const Q8Mat & mat, const uint8_t * __restrict__ x_u
         float v = (float) (acc - mat.zp_i32[r]) * (act_scale * mat.scale[r]) + (bias ? bias[r] : 0.0f);
         if (silu) v = v / (1.0f + std::exp(-v));
         y[r] = res_add ? (res_add[r] + v) : v;
+    }
+}
+
+static void gemm_scalar_batch_rows(const Q8Mat & mat, const uint8_t * __restrict__ X_u8,
+                                   const float * __restrict__ bias, const float * __restrict__ res_add,
+                                   float * __restrict__ Y, int r0, int r1, const float * __restrict__ act_scale,
+                                   bool silu, int T, int ld_res, int ld_y) {
+    const int K = mat.cols;
+    for (int t = 0; t < T; ++t) {
+        gemv_scalar_rows(mat, X_u8 + (size_t) t * K, bias, res_add ? (res_add + (size_t) t * ld_res) : nullptr,
+                         Y + (size_t) t * ld_y, r0, r1, act_scale[t], silu);
     }
 }
 
@@ -408,6 +510,7 @@ static void pin_self_to_cpu(int cpu) {
 struct ConveyorRuntime::Impl {
     OracleConfig cfg;
     OracleHostIO * io = nullptr;
+    OracleBatchIO * bio = nullptr;
     I2O2Model coda_m;
     I2O2Model pre_m;
     bool use_vnni = false;
@@ -416,6 +519,7 @@ struct ConveyorRuntime::Impl {
 
     std::atomic<bool> stop{false};
     std::atomic<bool> req_active{false};
+    std::atomic<bool> bench_busy{false};
     std::mutex mu;
     std::condition_variable cv;
 
@@ -425,7 +529,14 @@ struct ConveyorRuntime::Impl {
     std::atomic<int> helpers_done{0};
 
     // Active parallel job descriptor for worker helpers
-    enum JobKind { JOB_MAT = 0, JOB_HEAD_H1 = 1, JOB_HEAD_OUT = 2 } job_kind = JOB_MAT;
+    enum JobKind {
+        JOB_MAT = 0,
+        JOB_HEAD_H1 = 1,
+        JOB_HEAD_OUT = 2,
+        JOB_MAT_BATCH = 3,
+        JOB_HEAD_H1_BATCH = 4,
+        JOB_HEAD_OUT_BATCH = 5
+    } job_kind = JOB_MAT;
     const Q8Mat * j_mat = nullptr;
     const uint8_t * j_x = nullptr;
     const float * j_bias = nullptr;
@@ -434,12 +545,16 @@ struct ConveyorRuntime::Impl {
     int j_rows = 0;
     float j_act = 0.0f;
     bool j_silu = false;
+    int j_T = 1;
+    int j_ld_res = 0;
+    int j_ld_y = 0;
+    const float * j_act_sc = nullptr;
 
     const I2O2Model * j_mod = nullptr;
-    const uint8_t * j_mod_u8 = nullptr; // [ORACLE_NL * T]
-    const float * j_mod_sc = nullptr;   // [ORACLE_NL]
-    const uint8_t * j_hh_u8 = nullptr;  // [ORACLE_NL * Lh]
-    const float * j_hh_sc = nullptr;    // [ORACLE_NL]
+    const uint8_t * j_mod_u8 = nullptr; // [ORACLE_NL * T_batch * t_dim]
+    const float * j_mod_sc = nullptr;   // [ORACLE_NL * T_batch]
+    const uint8_t * j_hh_u8 = nullptr;  // [ORACLE_NL * T_batch * Lh]
+    const float * j_hh_sc = nullptr;    // [ORACLE_NL * T_batch]
 
     // Causal state for Coda and Prelude history
     float coda_last[ORACLE_NL * ORACLE_NE] = {};
@@ -450,13 +565,15 @@ struct ConveyorRuntime::Impl {
     float pre_ema[ORACLE_NL * ORACLE_NE] = {};
     int32_t pre_prev_pos = -999;
 
+    int32_t commit_prev_pos = -999;
+
     uint32_t handled_coda_seq = 0;
     uint32_t handled_pre_seq = 0;
 
-    // Scratch buffers (allocated cleanly up to max model dimensions)
+    // Single-row + batched scratch buffers (sized to ORACLE_BATCH_MAX x max model dims)
     std::vector<float> x_f32, t0, rn, rm, tn, h_buf, z_buf;
     std::vector<uint8_t> x_u8, act_u8, mod_u8, hh_u8;
-    std::vector<float> mod_sc, hh_sc;
+    std::vector<float> mod_sc, hh_sc, x_sc_b, act_sc_b;
 
     // Stats guarded cleanly
     mutable std::mutex stats_mu;
@@ -465,6 +582,17 @@ struct ConveyorRuntime::Impl {
     bool have_last_coda_pred = false;
     uint8_t last_pre_pred[ORACLE_NL * ORACLE_NE] = {};
     bool have_last_pre_pred = false;
+
+    void call_mat_batch(const Q8Mat & m, const uint8_t * x, const float * b, const float * res,
+                        float * y, int r0, int r1, const float * sc, bool silu, int T, int ld_res, int ld_y) const {
+#if defined(__x86_64__) || defined(_M_X64)
+        if (use_vnni) {
+            gemm_vnni_batch_rows(m, x, b, res, y, r0, r1, sc, silu, T, ld_res, ld_y);
+            return;
+        }
+#endif
+        gemm_scalar_batch_rows(m, x, b, res, y, r0, r1, sc, silu, T, ld_res, ld_y);
+    }
 
     void run_slice(int t) const {
         const auto call_mat = [&](const Q8Mat & m, const uint8_t * x, const float * b, const float * res,
@@ -481,6 +609,10 @@ struct ConveyorRuntime::Impl {
             const int r0 = (j_rows * t) / nthreads;
             const int r1 = (j_rows * (t + 1)) / nthreads;
             call_mat(*j_mat, j_x, j_bias, j_res, j_y, r0, r1, j_act, j_silu);
+        } else if (job_kind == JOB_MAT_BATCH) {
+            const int r0 = (j_rows * t) / nthreads;
+            const int r1 = (j_rows * (t + 1)) / nthreads;
+            call_mat_batch(*j_mat, j_x, j_bias, j_res, j_y, r0, r1, j_act_sc, j_silu, j_T, j_ld_res, j_ld_y);
         } else if (job_kind == JOB_HEAD_H1) {
             const int lh = j_mod->lh;
             const int t_dim = j_mod->t_dim;
@@ -495,7 +627,22 @@ struct ConveyorRuntime::Impl {
                          j_y + (size_t) l * lh, lr0, lr1, j_mod_sc[l], true);
                 r += (lr1 - lr0);
             }
-        } else {
+        } else if (job_kind == JOB_HEAD_H1_BATCH) {
+            const int lh = j_mod->lh;
+            const int t_dim = j_mod->t_dim;
+            const int T = j_T;
+            const int tot = ORACLE_NL * lh;
+            const int r0 = (tot * t) / nthreads;
+            const int r1 = (tot * (t + 1)) / nthreads;
+            for (int r = r0; r < r1;) {
+                const int l = r / lh;
+                const int lr0 = r - l * lh;
+                const int lr1 = std::min(lh, r1 - l * lh);
+                call_mat_batch(j_mod->wh1[l], j_mod_u8 + (size_t) l * T * t_dim, j_mod->bh1[l].data(), nullptr,
+                               j_y + (size_t) l * T * lh, lr0, lr1, j_mod_sc + (size_t) l * T, true, T, lh, lh);
+                r += (lr1 - lr0);
+            }
+        } else if (job_kind == JOB_HEAD_OUT) {
             const int t_dim = j_mod->t_dim;
             const int lh = j_mod->lh;
             const int tot = ORACLE_NL * ORACLE_NE;
@@ -517,6 +664,32 @@ struct ConveyorRuntime::Impl {
                 }
                 r += (lr1 - lr0);
             }
+        } else {
+            const int t_dim = j_mod->t_dim;
+            const int lh = j_mod->lh;
+            const int T = j_T;
+            const int tot = ORACLE_NL * ORACLE_NE;
+            const int r0 = (tot * t) / nthreads;
+            const int r1 = (tot * (t + 1)) / nthreads;
+            for (int r = r0; r < r1;) {
+                const int l = r / ORACLE_NE;
+                const int lr0 = r - l * ORACLE_NE;
+                const int lr1 = std::min(ORACLE_NE, r1 - l * ORACLE_NE);
+                const int off_b = l * ORACLE_NE;
+                float * y_base = j_y + (size_t) l * T * ORACLE_NE;
+                call_mat_batch(j_mod->wskip[l], j_mod_u8 + (size_t) l * T * t_dim, j_mod->bh2_all.data() + off_b,
+                               nullptr, y_base, lr0, lr1, j_mod_sc + (size_t) l * T, false, T, ORACLE_NE, ORACLE_NE);
+                call_mat_batch(j_mod->wh2[l], j_hh_u8 + (size_t) l * T * lh, j_mod->gate_bias.data() + off_b,
+                               y_base, y_base, lr0, lr1, j_hh_sc + (size_t) l * T, false, T, ORACLE_NE, ORACLE_NE);
+                for (int row = 0; row < T; ++row) {
+                    float * yr = y_base + (size_t) row * ORACLE_NE;
+                    for (int e = lr0; e < lr1; ++e) {
+                        const float z = yr[e];
+                        yr[e] = 1.0f / (1.0f + std::exp(-z));
+                    }
+                }
+                r += (lr1 - lr0);
+            }
         }
     }
 
@@ -528,6 +701,7 @@ struct ConveyorRuntime::Impl {
         }
         helpers_done.store(0, std::memory_order_release);
         job_gen.fetch_add(1, std::memory_order_release);
+        if (!req_active.load(std::memory_order_relaxed)) cv.notify_all();
         run_slice(0);
         while (helpers_done.load(std::memory_order_acquire) < nthreads - 1) {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -588,6 +762,63 @@ struct ConveyorRuntime::Impl {
         dispatch(JOB_HEAD_OUT);
     }
 
+    void forward_i2o2_batch(const I2O2Model & m, int d_used, int T) {
+        const int td = m.t_dim;
+        const int lh = m.lh;
+        for (int t = 0; t < T; ++t) {
+            x_sc_b[t] = call_quant_u8(x_f32.data() + (size_t) t * d_used, x_u8.data() + (size_t) t * d_used, d_used);
+        }
+        j_mat = &m.w_in; j_x = x_u8.data(); j_bias = m.b_in.data(); j_res = nullptr;
+        j_y = t0.data(); j_rows = td; j_act_sc = x_sc_b.data(); j_silu = true;
+        j_T = T; j_ld_res = td; j_ld_y = td;
+        dispatch(JOB_MAT_BATCH);
+
+        for (int d = 0; d < m.depth; ++d) {
+            for (int t = 0; t < T; ++t) {
+                call_rmsnorm(t0.data() + (size_t) t * td, rn.data() + (size_t) t * td, td);
+                act_sc_b[t] = call_quant_u8(rn.data() + (size_t) t * td, act_u8.data() + (size_t) t * td, td);
+            }
+            j_mat = &m.wr1[d]; j_x = act_u8.data(); j_bias = m.br1[d].data(); j_res = nullptr;
+            j_y = rm.data(); j_rows = td; j_act_sc = act_sc_b.data(); j_silu = true;
+            dispatch(JOB_MAT_BATCH);
+
+            for (int t = 0; t < T; ++t) {
+                act_sc_b[t] = call_quant_u8(rm.data() + (size_t) t * td, act_u8.data() + (size_t) t * td, td);
+            }
+            j_mat = &m.wr2[d]; j_x = act_u8.data(); j_bias = m.br2[d].data(); j_res = t0.data();
+            j_y = t0.data(); j_rows = td; j_act_sc = act_sc_b.data(); j_silu = false;
+            dispatch(JOB_MAT_BATCH);
+        }
+
+        for (int t = 0; t < T; ++t) {
+            call_rmsnorm(t0.data() + (size_t) t * td, tn.data() + (size_t) t * td, td);
+        }
+        for (int l = 0; l < ORACLE_NL; ++l) {
+            const float * g = m.gamma.data() + (size_t) l * td;
+            const float * b = m.beta.data() + (size_t) l * td;
+            for (int t = 0; t < T; ++t) {
+                const float * tnt = tn.data() + (size_t) t * td;
+                float * rnt = rn.data();
+                for (int k = 0; k < td; ++k) rnt[k] = g[k] * tnt[k] + b[k];
+                mod_sc[(size_t) l * T + t] = call_quant_u8(rnt, mod_u8.data() + ((size_t) l * T + t) * td, td);
+            }
+        }
+
+        j_mod = &m; j_mod_u8 = mod_u8.data(); j_mod_sc = mod_sc.data(); j_y = h_buf.data();
+        j_T = T;
+        dispatch(JOB_HEAD_H1_BATCH);
+
+        for (int l = 0; l < ORACLE_NL; ++l) {
+            for (int t = 0; t < T; ++t) {
+                const size_t idx = (size_t) l * T + t;
+                hh_sc[idx] = call_quant_u8(h_buf.data() + idx * lh, hh_u8.data() + idx * lh, lh);
+            }
+        }
+
+        j_hh_u8 = hh_u8.data(); j_hh_sc = hh_sc.data(); j_y = z_buf.data();
+        dispatch(JOB_HEAD_OUT_BATCH);
+    }
+
     void copy_norm_fp16(const uint16_t * src, float * dst) const {
 #if defined(__x86_64__) || defined(_M_X64)
         if (use_avx2_f16c) { copy_norm_fp16_avx2(src, dst, ORACLE_H); return; }
@@ -617,6 +848,75 @@ struct ConveyorRuntime::Impl {
                 }
             }
         }
+    }
+
+    int build_plan_batch(bool coda_side, int T, const uint32_t res_bits[ORACLE_NL * 4], bool have_res,
+                         OraclePlan & plan, uint32_t seq, uint8_t pred_out[ORACLE_NL * ORACLE_NE],
+                         bool pre_stage2 = false) const {
+        struct Cand { float score; float p_any; int li, e; };
+        Cand cands[ORACLE_NL * ORACLE_NE];
+        int nc = 0;
+        const size_t max_bytes = pre_stage2 ? cfg.max_pre2_bytes : (coda_side ? cfg.max_coda_bytes : cfg.max_pre_bytes);
+        const float pre_th = pre_stage2 ? cfg.tau_pre2 : cfg.tau_pre;
+        for (int li = 0; li < ORACLE_NL; ++li) {
+            const float th = coda_side ? ((li < 2) ? cfg.tau_coda_nv : cfg.tau_coda_mx) : pre_th;
+            const float * l_base = z_buf.data() + (size_t) li * T * ORACLE_NE;
+            for (int e = 0; e < ORACLE_NE; ++e) {
+                float p_miss_all = 1.0f;
+                float p_sum = 0.0f;
+                for (int t = 0; t < T; ++t) {
+                    const float pt = l_base[(size_t) t * ORACLE_NE + e];
+                    p_miss_all *= (1.0f - pt);
+                    p_sum += pt;
+                }
+                const float p_any = 1.0f - p_miss_all;
+                const float bscore = std::min(2.0f, std::max(p_any, 0.5f * p_sum));
+                plan.layer_bonus[li * ORACLE_NE + e] = (p_any >= 0.10f) ? (cfg.evict_bonus_w * bscore) : 0.0f;
+                if (pre_stage2 && li == 0) continue;   // L0 runs immediately; reserve Stage 2 bandwidth for L1..L5
+                if (max_bytes == 0) continue;
+                const bool is_res = have_res && ((res_bits[li * 4 + (e >> 5)] >> (e & 31)) & 1u) != 0;
+                if (!is_res && p_any >= th) {
+                    // Weight NV slightly favorably vs MX on marginal scores in batched coda
+                    const float byte_w = (coda_side && li >= 2) ? 0.85f : 1.0f;
+                    cands[nc++] = {p_any * byte_w, p_any, li, e};
+                }
+            }
+        }
+        std::sort(cands, cands + nc, [](const Cand & a, const Cand & b) { return a.score > b.score; });
+
+        std::vector<Cand> chosen;
+        chosen.reserve(ORACLE_PF_MAX);
+        int per_l[ORACLE_NL] = {};
+        size_t bytes = 0, mx_bytes = 0;
+        const size_t max_mx = (coda_side && cfg.max_coda_mx_bytes > 0) ? cfg.max_coda_mx_bytes : max_bytes;
+        if (pred_out) std::memset(pred_out, 0, ORACLE_NL * ORACLE_NE);
+        for (int i = 0; i < nc && (int) chosen.size() < ORACLE_PF_MAX; ++i) {
+            const int li = cands[i].li;
+            const bool is_mx = coda_side && li >= 2;
+            const size_t eb = is_mx ? MX_BYTES_CONST : NV_BYTES_CONST;
+            const int lcap = coda_side ? (is_mx ? cfg.max_coda_mx_per_l : cfg.max_coda_nv_per_l) : cfg.max_pre_per_l;
+            if (per_l[li] >= lcap || bytes + eb > max_bytes) continue;
+            if (is_mx && mx_bytes + eb > max_mx) continue;
+            chosen.push_back(cands[i]);
+            if (pred_out) pred_out[li * ORACLE_NE + cands[i].e] = 1;
+            ++per_l[li];
+            bytes += eb;
+            if (is_mx) mx_bytes += eb;
+        }
+        // Emit selected candidates in earliest-deadline layer order to maximize overlapped hits
+        std::sort(chosen.begin(), chosen.end(), [](const Cand & a, const Cand & b) {
+            return a.li != b.li ? (a.li < b.li) : (a.p_any > b.p_any);
+        });
+        const int out_n = (int) chosen.size();
+        const int l_off = coda_side ? 18 : 0;
+        for (int i = 0; i < out_n; ++i) {
+            plan.cand_key[i] = (uint16_t) ((l_off + chosen[i].li) * ORACLE_NE + chosen[i].e);
+            plan.cand_prob[i] = chosen[i].p_any;
+        }
+        plan.n_cand = out_n;
+        std::atomic_thread_fence(std::memory_order_release);
+        plan.ready_seq = seq;
+        return out_n;
     }
 
     void handle_coda(uint32_t seq) {
@@ -667,41 +967,9 @@ struct ConveyorRuntime::Impl {
 
         forward_i2o2(coda_m, coda_m.d_in);
 
-        struct Cand { float p; int li, e; };
-        Cand cands[ORACLE_NL * ORACLE_NE];
-        int nc = 0;
-        const bool have_res = (io->coda_have_res != 0);
-        for (int li = 0; li < ORACLE_NL; ++li) {
-            const float th = (li < 2) ? cfg.tau_coda_nv : cfg.tau_coda_mx;
-            const float * row = z_buf.data() + li * ORACLE_NE;
-            for (int e = 0; e < ORACLE_NE; ++e) {
-                const float p = row[e];
-                io->plan_coda.layer_bonus[li * ORACLE_NE + e] = (p >= 0.10f) ? (cfg.evict_bonus_w * p) : 0.0f;
-                const bool is_res = have_res && ((io->coda_res_bits[li * 4 + (e >> 5)] >> (e & 31)) & 1u) != 0;
-                if (!is_res && p >= th) cands[nc++] = {p, li, e};
-            }
-        }
-        std::sort(cands, cands + nc, [](const Cand & a, const Cand & b) { return a.p > b.p; });
-
-        int out_n = 0;
-        int per_l[ORACLE_NL] = {};
-        size_t bytes = 0;
-        std::memset(last_coda_pred, 0, sizeof(last_coda_pred));
-        for (int i = 0; i < nc && out_n < ORACLE_PF_MAX; ++i) {
-            const int li = cands[i].li;
-            const size_t eb = (li < 2) ? NV_BYTES_CONST : MX_BYTES_CONST;
-            if (per_l[li] >= ORACLE_TOPK || bytes + eb > cfg.max_coda_bytes) continue;
-            io->plan_coda.cand_key[out_n] = (uint16_t) ((18 + li) * ORACLE_NE + cands[i].e);
-            io->plan_coda.cand_prob[out_n] = cands[i].p;
-            last_coda_pred[li * ORACLE_NE + cands[i].e] = 1;
-            ++per_l[li];
-            ++out_n;
-            bytes += eb;
-        }
-        io->plan_coda.n_cand = out_n;
+        const int out_n = build_plan_batch(true, 1, io->coda_res_bits, io->coda_have_res != 0,
+                                           io->plan_coda, seq, last_coda_pred);
         have_last_coda_pred = true;
-        std::atomic_thread_fence(std::memory_order_release);
-        io->plan_coda.ready_seq = seq;
 
         const double dt = now_us() - t_start;
         std::lock_guard<std::mutex> lk(stats_mu);
@@ -745,40 +1013,97 @@ struct ConveyorRuntime::Impl {
 
         forward_i2o2(pre_m, pre_m.d_in);
 
-        struct Cand { float p; int li, e; };
-        Cand cands[ORACLE_NL * ORACLE_NE];
-        int nc = 0;
-        const bool have_res = (io->pre_have_res != 0);
-        for (int li = 0; li < ORACLE_NL; ++li) {
-            const float * row = z_buf.data() + li * ORACLE_NE;
-            for (int e = 0; e < ORACLE_NE; ++e) {
-                const float p = row[e];
-                io->plan_pre.layer_bonus[li * ORACLE_NE + e] = (p >= 0.10f) ? (cfg.evict_bonus_w * p) : 0.0f;
-                const bool is_res = have_res && ((io->pre_res_bits[li * 4 + (e >> 5)] >> (e & 31)) & 1u) != 0;
-                if (!is_res && p >= cfg.tau_pre) cands[nc++] = {p, li, e};
+        const int out_n = build_plan_batch(false, 1, io->pre_res_bits, io->pre_have_res != 0,
+                                           io->plan_pre, seq, last_pre_pred);
+        have_last_pre_pred = true;
+
+        const double dt = now_us() - t_start;
+        std::lock_guard<std::mutex> lk(stats_mu);
+        ++stats.pre_runs;
+        stats.pre_us_sum += dt;
+        stats.pre_cand_sum += (uint64_t) out_n;
+    }
+
+    void handle_coda_batch(uint32_t seq) {
+        const double t_start = now_us();
+        const int T = std::clamp((int) bio->coda_T, 1, ORACLE_BATCH_MAX);
+        const int n_taps = (coda_m.d_in == 4608) ? 1 : 2;
+        const int off_hist = n_taps * ORACLE_H;
+        const int stride = coda_m.d_in;
+        constexpr int HL = ORACLE_NL * ORACLE_NE;
+        const bool have_hist = (bio->coda_pos == commit_prev_pos + 1);
+        for (int t = 0; t < T; ++t) {
+            float * row = x_f32.data() + (size_t) t * stride;
+            copy_norm_fp16(bio->coda_h0[t], row);
+            if (n_taps == 2) copy_norm_fp16(bio->coda_h1[t], row + ORACLE_H);
+            float * dst_last = row + off_hist;
+            float * dst_ema = dst_last + HL;
+            if (have_hist) {
+                if (t == 0) {
+                    std::memcpy(dst_last, coda_last, HL * 4);
+                    std::memcpy(dst_ema, coda_ema, HL * 4);
+                } else {
+                    std::memset(dst_last, 0, HL * 4);
+                    const float decay_t = std::pow(0.70f, (float) t);
+                    for (int i = 0; i < HL; ++i) dst_ema[i] = coda_ema[i] * decay_t;
+                }
+            } else {
+                std::memset(dst_last, 0, 2 * HL * 4);
+            }
+            float * cur_pre = dst_ema + HL;
+            std::memset(cur_pre, 0, HL * 4);
+            for (int li = 0; li < ORACLE_NL; ++li) {
+                for (int k = 0; k < ORACLE_TOPK; ++k) {
+                    const int e = (int) bio->pre_ids[t][li][k];
+                    if (e >= 0 && e < ORACLE_NE) cur_pre[li * ORACLE_NE + e] = 1.0f;
+                }
             }
         }
-        std::sort(cands, cands + nc, [](const Cand & a, const Cand & b) { return a.p > b.p; });
+        forward_i2o2_batch(coda_m, stride, T);
+        const int out_n = build_plan_batch(true, T, bio->coda_res_bits, bio->coda_have_res != 0,
+                                           bio->plan_coda, seq, nullptr);
+        const double dt = now_us() - t_start;
+        std::lock_guard<std::mutex> lk(stats_mu);
+        ++stats.coda_runs;
+        stats.coda_us_sum += dt;
+        stats.coda_cand_sum += (uint64_t) out_n;
+    }
 
-        int out_n = 0;
-        int per_l[ORACLE_NL] = {};
-        size_t bytes = 0;
-        std::memset(last_pre_pred, 0, sizeof(last_pre_pred));
-        for (int i = 0; i < nc && out_n < ORACLE_PF_MAX; ++i) {
-            const int li = cands[i].li;
-            if (per_l[li] >= ORACLE_TOPK || bytes + NV_BYTES_CONST > cfg.max_pre_bytes) continue;
-            io->plan_pre.cand_key[out_n] = (uint16_t) (li * ORACLE_NE + cands[i].e);
-            io->plan_pre.cand_prob[out_n] = cands[i].p;
-            last_pre_pred[li * ORACLE_NE + cands[i].e] = 1;
-            ++per_l[li];
-            ++out_n;
-            bytes += NV_BYTES_CONST;
+    void handle_pre_batch(uint32_t seq) {
+        const double t_start = now_us();
+        const int T = (pre_m.d_in == 6144 && bio->pre_has_emb) ? std::clamp((int) bio->pre_T, 1, ORACLE_BATCH_MAX) : 1;
+        const int stride = pre_m.d_in;
+        const int off_hist = (pre_m.d_in == 6144) ? (2 * ORACLE_H) : ORACLE_H;
+        constexpr int HL = ORACLE_NL * ORACLE_NE;
+        const bool have_hist = (bio->pre_pos == commit_prev_pos + 1);
+        // Copy normed tap6(pos-1) once, then reuse across rows t = 0..T-1
+        copy_norm_fp16(bio->pre_h, x_f32.data());
+        for (int t = 0; t < T; ++t) {
+            float * row = x_f32.data() + (size_t) t * stride;
+            if (t > 0) std::memcpy(row, x_f32.data(), ORACLE_H * 4);
+            if (pre_m.d_in == 6144) {
+                if (bio->pre_has_emb) copy_norm_fp16(bio->pre_emb[t], row + ORACLE_H);
+                else std::memset(row + ORACLE_H, 0, ORACLE_H * 4);
+            }
+            float * dst_last = row + off_hist;
+            float * dst_ema = dst_last + HL;
+            if (have_hist) {
+                if (t == 0) {
+                    std::memcpy(dst_last, pre_last, HL * 4);
+                    std::memcpy(dst_ema, pre_ema, HL * 4);
+                } else {
+                    std::memset(dst_last, 0, HL * 4);
+                    const float decay_t = std::pow(0.70f, (float) t);
+                    for (int i = 0; i < HL; ++i) dst_ema[i] = pre_ema[i] * decay_t;
+                }
+            } else {
+                std::memset(dst_last, 0, 2 * HL * 4);
+            }
         }
-        io->plan_pre.n_cand = out_n;
-        have_last_pre_pred = true;
-        std::atomic_thread_fence(std::memory_order_release);
-        io->plan_pre.ready_seq = seq;
-
+        const bool st2 = (bio->pre_stage2 != 0);
+        forward_i2o2_batch(pre_m, stride, T);
+        const int out_n = build_plan_batch(false, T, bio->pre_res_bits, bio->pre_have_res != 0,
+                                           bio->plan_pre, seq, nullptr, st2);
         const double dt = now_us() - t_start;
         std::lock_guard<std::mutex> lk(stats_mu);
         ++stats.pre_runs;
@@ -796,15 +1121,34 @@ struct ConveyorRuntime::Impl {
                 });
                 continue;
             }
-            const uint32_t cs = io->coda_seq;
-            if (coda_m.valid && cfg.enable_coda && cs != handled_coda_seq) {
-                handled_coda_seq = cs;
-                handle_coda(cs);
+            if (bench_busy.load(std::memory_order_acquire)) {
+#if defined(__x86_64__) || defined(_M_X64)
+                _mm_pause();
+#endif
+                continue;
             }
-            const uint32_t ps = io->pre_seq;
-            if (pre_m.valid && cfg.enable_pre && ps != handled_pre_seq) {
-                handled_pre_seq = ps;
-                handle_pre(ps);
+            if (bio) {
+                const uint32_t cs = bio->coda_seq;
+                if (coda_m.valid && cfg.enable_coda && cs != handled_coda_seq) {
+                    handled_coda_seq = cs;
+                    handle_coda_batch(cs);
+                }
+                const uint32_t ps = bio->pre_seq;
+                if (pre_m.valid && cfg.enable_pre && ps != handled_pre_seq) {
+                    handled_pre_seq = ps;
+                    handle_pre_batch(ps);
+                }
+            } else {
+                const uint32_t cs = io->coda_seq;
+                if (coda_m.valid && cfg.enable_coda && cs != handled_coda_seq) {
+                    handled_coda_seq = cs;
+                    handle_coda(cs);
+                }
+                const uint32_t ps = io->pre_seq;
+                if (pre_m.valid && cfg.enable_pre && ps != handled_pre_seq) {
+                    handled_pre_seq = ps;
+                    handle_pre(ps);
+                }
             }
 #if defined(__x86_64__) || defined(_M_X64)
             _mm_pause();
@@ -844,12 +1188,14 @@ struct ConveyorRuntime::Impl {
 ConveyorRuntime::ConveyorRuntime() = default;
 ConveyorRuntime::~ConveyorRuntime() { shutdown(); }
 
-bool ConveyorRuntime::init(const OracleConfig & cfg, OracleHostIO * io, const float * router_bias_12x128) {
+bool ConveyorRuntime::init(const OracleConfig & cfg, OracleHostIO * io, const float * router_bias_12x128,
+                           OracleBatchIO * batch_io) {
     shutdown();
     cfg_ = cfg;
     impl_ = new Impl();
     impl_->cfg = cfg;
     impl_->io = io;
+    impl_->bio = batch_io;
 #if defined(__x86_64__) || defined(_M_X64)
     impl_->use_vnni = __builtin_cpu_supports("avxvnni") && __builtin_cpu_supports("avx2");
     impl_->use_avx2_f16c = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c") && __builtin_cpu_supports("fma");
@@ -862,22 +1208,25 @@ bool ConveyorRuntime::init(const OracleConfig & cfg, OracleHostIO * io, const fl
         return false;
     }
 
+    const int bmax = batch_io ? ORACLE_BATCH_MAX : 1;
     const int max_d = std::max(impl_->coda_m.d_in, impl_->pre_m.d_in);
     const int max_t = std::max(impl_->coda_m.t_dim, impl_->pre_m.t_dim);
     const int max_lh = std::max(impl_->coda_m.lh, impl_->pre_m.lh);
-    impl_->x_f32.resize((size_t) std::max(1, max_d));
-    impl_->x_u8.resize((size_t) std::max(1, max_d));
-    impl_->t0.resize((size_t) std::max(1, max_t));
-    impl_->rn.resize((size_t) std::max(1, max_t));
-    impl_->rm.resize((size_t) std::max(1, max_t));
-    impl_->tn.resize((size_t) std::max(1, max_t));
-    impl_->act_u8.resize((size_t) std::max(1, max_t));
-    impl_->mod_u8.resize((size_t) ORACLE_NL * (size_t) std::max(1, max_t));
-    impl_->mod_sc.resize(ORACLE_NL);
-    impl_->h_buf.resize((size_t) ORACLE_NL * (size_t) std::max(1, max_lh));
-    impl_->hh_u8.resize((size_t) ORACLE_NL * (size_t) std::max(1, max_lh));
-    impl_->hh_sc.resize(ORACLE_NL);
-    impl_->z_buf.resize((size_t) ORACLE_NL * ORACLE_NE);
+    impl_->x_f32.resize((size_t) bmax * (size_t) std::max(1, max_d));
+    impl_->x_u8.resize((size_t) bmax * (size_t) std::max(1, max_d));
+    impl_->t0.resize((size_t) bmax * (size_t) std::max(1, max_t));
+    impl_->rn.resize((size_t) bmax * (size_t) std::max(1, max_t));
+    impl_->rm.resize((size_t) bmax * (size_t) std::max(1, max_t));
+    impl_->tn.resize((size_t) bmax * (size_t) std::max(1, max_t));
+    impl_->act_u8.resize((size_t) bmax * (size_t) std::max(1, max_t));
+    impl_->mod_u8.resize((size_t) bmax * ORACLE_NL * (size_t) std::max(1, max_t));
+    impl_->mod_sc.resize((size_t) bmax * ORACLE_NL);
+    impl_->h_buf.resize((size_t) bmax * ORACLE_NL * (size_t) std::max(1, max_lh));
+    impl_->hh_u8.resize((size_t) bmax * ORACLE_NL * (size_t) std::max(1, max_lh));
+    impl_->hh_sc.resize((size_t) bmax * ORACLE_NL);
+    impl_->z_buf.resize((size_t) bmax * ORACLE_NL * ORACLE_NE);
+    impl_->x_sc_b.resize((size_t) bmax);
+    impl_->act_sc_b.resize((size_t) bmax);
 
     const int hw = (int) std::thread::hardware_concurrency();
     impl_->nthreads = std::max(1, std::min(cfg.threads, hw > 0 ? hw : 5));
@@ -938,7 +1287,84 @@ OracleCpuStats ConveyorRuntime::get_stats() const {
     return impl_->stats;
 }
 
+void ConveyorRuntime::commit_batch_routes(int32_t pos0, int used) {
+    if (!impl_ || !impl_->bio || used <= 0) return;
+    if (pos0 != impl_->commit_prev_pos + 1) {
+        std::memset(impl_->coda_last, 0, sizeof(impl_->coda_last));
+        std::memset(impl_->coda_ema, 0, sizeof(impl_->coda_ema));
+        std::memset(impl_->pre_last, 0, sizeof(impl_->pre_last));
+        std::memset(impl_->pre_ema, 0, sizeof(impl_->pre_ema));
+    }
+    const int n = std::min(used, ORACLE_BATCH_MAX);
+    for (int r = 0; r < n; ++r) {
+        Impl::update_hist_from_ids(impl_->bio->outer_ids[r], impl_->pre_last, impl_->pre_ema);
+        Impl::update_hist_from_ids(impl_->bio->outer_ids[r] + ORACLE_NL, impl_->coda_last, impl_->coda_ema);
+    }
+    impl_->commit_prev_pos = pos0 + n - 1;
+}
+
+bool ConveyorRuntime::wait_pre_ready(int max_us) const {
+    if (!impl_ || !impl_->bio) return false;
+    const uint32_t target = impl_->bio->pre_seq;
+    if (target == 0u) return false;
+    if (impl_->bio->plan_pre.ready_seq == target) return true;
+    const double t0 = now_us();
+    while (impl_->bio->plan_pre.ready_seq != target) {
+        if ((int) (now_us() - t0) >= max_us) return false;
+#if defined(__x86_64__) || defined(_M_X64)
+        _mm_pause();
+#endif
+    }
+    return true;
+}
+
+double ConveyorRuntime::bench_forward_us(bool coda_side, int T, bool shared_batch, int iters, bool cold_flush) {
+    if (!impl_) return 0.0;
+    const I2O2Model & m = coda_side ? impl_->coda_m : impl_->pre_m;
+    if (!m.valid || T <= 0 || T > ORACLE_BATCH_MAX) return 0.0;
+    const int d = m.d_in;
+    for (int i = 0; i < T * d; ++i) impl_->x_f32[i] = 0.01f * (float) ((i % 97) - 48);
+    const bool prev_active = impl_->req_active.load(std::memory_order_acquire);
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        impl_->bench_busy.store(true, std::memory_order_release);
+        impl_->req_active.store(true, std::memory_order_release);
+    }
+    impl_->cv.notify_all();
+    // Warm up caches on all worker threads before timing
+    for (int w = 0; w < 5; ++w) impl_->forward_i2o2_batch(m, d, T);
+    std::vector<uint8_t> flush_buf;
+    if (cold_flush) flush_buf.assign(32u << 20, 1u);
+    auto t0 = std::chrono::steady_clock::now();
+    double sum_us = 0.0;
+    for (int it = 0; it < iters; ++it) {
+        if (cold_flush) {
+            for (size_t i = 0; i < flush_buf.size(); i += 64) flush_buf[i] += 1u;
+        }
+        const auto s0 = std::chrono::steady_clock::now();
+        if (shared_batch) {
+            impl_->forward_i2o2_batch(m, d, T);
+        } else {
+            for (int r = 0; r < T; ++r) {
+                std::memcpy(impl_->x_f32.data(), impl_->x_f32.data() + (size_t) r * d, (size_t) d * 4);
+                impl_->forward_i2o2(m, d);
+            }
+        }
+        const auto s1 = std::chrono::steady_clock::now();
+        sum_us += std::chrono::duration<double, std::micro>(s1 - s0).count();
+    }
+    (void) t0;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        impl_->req_active.store(prev_active, std::memory_order_release);
+        impl_->bench_busy.store(false, std::memory_order_release);
+    }
+    impl_->cv.notify_all();
+    return sum_us / std::max(1, iters);
+}
+
 bool ConveyorRuntime::coda_enabled() const { return impl_ && impl_->coda_m.valid && cfg_.enable_coda; }
 bool ConveyorRuntime::pre_enabled() const { return impl_ && impl_->pre_m.valid && cfg_.enable_pre; }
+bool ConveyorRuntime::pre_needs_emb() const { return impl_ && impl_->pre_m.valid && impl_->pre_m.d_in == 6144; }
 
 } // namespace ink2oracle
