@@ -2923,8 +2923,11 @@ struct VRange {
 struct DMat {
     const uint16_t* d = nullptr;   // BF16 [n][k]
     int n = 0, k = 0;
-    const int8_t* q = nullptr;     // or Q8_0 (GGUF): codes [n][k], fp16 scales [n][k / 32]
+    const int8_t* q = nullptr;     // or Q8_0 (GGUF / draft): codes [n][k], fp16 scales [n][k / 32]
+    const uint32_t* q4 = nullptr;  // draft G32 packed INT4: 8 nibbles (+8 offset) per word [n][k / 8], scales in qs
     const __half* qs = nullptr;
+    bool act_i8 = false;           // quantize activation to G32 INT8 for __dp4a dot product
+    bool draft = false;            // draft matrix using G32 draft kernels
     const uint8_t* fp8 = nullptr;  // row-scaled E4M3 [n][k]
     const float* fp8s = nullptr;   // one scale per row
 };
@@ -4385,8 +4388,13 @@ void alloc_state() {
 // ---------------------------------------------------------------------------------------------------------------------
 // The forward pass (device pointers; the block-state count is static per call, kept on the host)
 
+bool draft_gemv_dispatch(const DMat& W, int first, int n, const float* X, int ldx, float* Y, int ldy, int T);
 void gemv(const DMat& W, const float* x, float* y, int rows = -1, int first = 0, bool softcap = false) {   // rows [first, first + rows)
     const int n = rows < 0 ? W.n - first : rows;
+    if (draft_gemv_dispatch(W, first, n, x, W.k, y, n, 1)) {
+        if (softcap) k_softcap<<<(n + 255) / 256, 256>>>(y, n, LOGIT_CAP);
+        return;
+    }
     // small N (k / v projections: 1024 rows, wo: 2304) gave 32-72 blocks for 82 SMs at R = 4 (420-670 GB/s): fewer rows
     // per warp there, more blocks; per-row arithmetic is the same whatever R (bit-identical)
     int R = g_rpw;
@@ -6382,6 +6390,7 @@ void sgemm(const float* Wf, int n, int K, const float* X, int ldx, float* Y, int
 }
 // rows [first, first + n) of W, T <= SMALL_T vectors
 void gemv_multi(const DMat& W, int first, int n, const float* X, int ldx, float* Y, int ldy, int T) {
+    if (draft_gemv_dispatch(W, first, n, X, ldx, Y, ldy, T)) return;
     if (W.fp8) {
         int R = 4;
         while (R > 1 && (n + 8 * R - 1) / (8 * R) < g_gemv_min_blocks) R /= 2;
@@ -7061,8 +7070,8 @@ void layer_forward_b(RowWorkspace& w, int l, Slot& S, int nB, const float* msgs,
 static_assert(INK2_SPEC_BLOCK >= 2 && INK2_SPEC_BLOCK <= 8);
 constexpr int DL = 3, DFF = 9216, DBLK = INK2_SPEC_BLOCK, MR = 256, DQKV = QD + 2 * KVD, DSPLIT_KEYS = 256, DSPLIT_MAX = 256;
 constexpr int DLOCAL_CAP = WINDOW;
-constexpr size_t DKV_ROW_BYTES = (size_t) KVD * sizeof(__nv_bfloat16);
 constexpr float DTHETA = 1e6f, MCAP = 30.0f;
+#include "ink2_draft_lowbit.cuh"
 
 __device__ __forceinline__ float bf16_round(float x) {
     return __bfloat162float(__float2bfloat16(x));
@@ -7129,31 +7138,85 @@ __device__ __forceinline__ float head_norm_rope(float v, const float* __restrict
     const float x1 = sm[i], x2 = sm[i + 64];
     return d < 64 ? x1 * c - x2 * s : x2 * c + x1 * s;
 }
+inline size_t dkv_row_bytes(int mode) {
+    if (mode == DKV_INT8) return (size_t) KVD + (size_t) (KVD / 32) * sizeof(__half);
+    if (mode == DKV_INT4) return (size_t) (KVD / 2) + (size_t) (KVD / 32) * sizeof(__half);
+    return (size_t) KVD * sizeof(__nv_bfloat16);
+}
 struct DraftKV {
-    __nv_bfloat16 *k = nullptr, *v = nullptr;
+    uint8_t *k = nullptr, *v = nullptr;
     int cap = 0;
+    int mode = DKV_BF16;
+    int stride = KVD * 2;
+    bool wht = false;
 };
 
+__device__ __forceinline__ float4 dkv_ld4(const uint8_t* __restrict__ base, size_t row, int elem, int mode, int stride) {
+    const uint8_t* p = base + row * stride;
+    if (mode == DKV_INT8) {
+        const char4 c = *reinterpret_cast<const char4*>(p + elem);
+        const float f = __half2float(reinterpret_cast<const __half*>(p + KVD)[elem >> 5]);
+        return make_float4(c.x * f, c.y * f, c.z * f, c.w * f);
+    }
+    if (mode == DKV_INT4) {
+        const uint16_t u = *reinterpret_cast<const uint16_t*>(p + (elem >> 1));
+        const float f = __half2float(reinterpret_cast<const __half*>(p + KVD / 2)[elem >> 5]);
+        return make_float4((float) ((int) (u & 15u) - 8) * f, (float) ((int) ((u >> 4) & 15u) - 8) * f,
+                           (float) ((int) ((u >> 8) & 15u) - 8) * f, (float) ((int) (u >> 12) - 8) * f);
+    }
+    const uint2 u = *reinterpret_cast<const uint2*>(reinterpret_cast<const __nv_bfloat16*>(p) + elem);
+    return make_float4(bf16lo(u.x), bf16hi(u.x), bf16lo(u.y), bf16hi(u.y));
+}
+
+__device__ __forceinline__ void dkv_store1(uint8_t* __restrict__ base, size_t row, int g, int d, float val, int mode, int stride) {
+    uint8_t* p = base + row * stride;
+    if (mode == DKV_BF16) {
+        reinterpret_cast<__nv_bfloat16*>(p)[g * HD + d] = __float2bfloat16(val);
+        return;
+    }
+    const float amax = warp_max(fabsf(val));
+    const float qmax = mode == DKV_INT4 ? 7.0f : 127.0f;
+    const __half sc = __float2half_rn(amax / qmax);
+    const float sf = __half2float(sc);
+    const int q = sf > 0.0f ? max(-(int) qmax, min((int) qmax, __float2int_rn(val / sf))) : 0;
+    if (mode == DKV_INT8) {
+        reinterpret_cast<int8_t*>(p)[g * HD + d] = (int8_t) q;
+        if ((d & 31) == 0) reinterpret_cast<__half*>(p + KVD)[g * 4 + (d >> 5)] = sc;
+    } else {
+        const int u = q + 8;
+        const int un = __shfl_down_sync(0xffffffffu, u, 1);
+        if ((d & 1) == 0) p[(g * HD + d) >> 1] = (uint8_t) (u | (un << 4));
+        if ((d & 31) == 0) reinterpret_cast<__half*>(p + KVD / 2)[g * 4 + (d >> 5)] = sc;
+    }
+}
+
 // The block stays in workspace. Only target-committed rows enter DraftKV.
-__global__ void kd_qk_rope(float* qkv, const float* __restrict__ qn, const float* __restrict__ kn, int pos0) {
+__global__ void kd_qk_rope(float* qkv, const float* __restrict__ qn, const float* __restrict__ kn, int pos0, bool wht) {
     pos0 = VPOS(pos0);
     const int h = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
+    if (h >= NQ + NKV) {
+        float* vx = qkv + (size_t) r * DQKV + QD + KVD + (h - NQ - NKV) * HD;
+        vx[d] = wht128(vx[d]);
+        return;
+    }
     float* x = qkv + (size_t) r * DQKV + h * HD;
-    x[d] = bf16_round(head_norm_rope(bf16_round(x[d]), h < NQ ? qn : kn, pos0 + r));
+    float o = bf16_round(head_norm_rope(bf16_round(x[d]), h < NQ ? qn : kn, pos0 + r));
+    if (wht) o = wht128(o);
+    x[d] = o;
 }
 
 __global__ void kd_ctx_store(const float* __restrict__ kv, const float* __restrict__ kn, int pos0, DraftKV cache) {
     const int g = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
     const float* x = kv + (size_t) r * 2 * KVD;
-    const float o = head_norm_rope(bf16_round(x[g * HD + d]), kn, pos0 + r);
-    const size_t c = (size_t) ((pos0 + r) % cache.cap) * KVD + g * HD + d;
-    cache.k[c] = __float2bfloat16(o);
-    cache.v[c] = __float2bfloat16(x[KVD + g * HD + d]);
-}
-
-__device__ __forceinline__ float4 ld4bf(const __nv_bfloat16* p) {
-    const uint2 u = *reinterpret_cast<const uint2*>(p);
-    return make_float4(bf16lo(u.x), bf16hi(u.x), bf16lo(u.y), bf16hi(u.y));
+    float ko = bf16_round(head_norm_rope(bf16_round(x[g * HD + d]), kn, pos0 + r));
+    float vo = x[KVD + g * HD + d];
+    if (cache.wht) {
+        ko = wht128(ko);
+        vo = wht128(vo);
+    }
+    const size_t row = (size_t) ((pos0 + r) % cache.cap);
+    dkv_store1(cache.k, row, g, d, ko, cache.mode, cache.stride);
+    dkv_store1(cache.v, row, g, d, vo, cache.mode, cache.stride);
 }
 
 __global__ void kd_attn_partial(const float* __restrict__ qkv, DraftKV cache, int p, int local, int splits,
@@ -7178,9 +7241,9 @@ __global__ void kd_attn_partial(const float* __restrict__ qkv, DraftKV cache, in
         const size_t head = g * HD + 4 * lane;
         float4 kk, vv;
         if (j < p) {
-            const size_t c = (size_t) (j % cache.cap) * KVD + head;
-            kk = ld4bf(cache.k + c);
-            vv = ld4bf(cache.v + c);
+            const size_t row = (size_t) (j % cache.cap);
+            kk = dkv_ld4(cache.k, row, (int) head, cache.mode, cache.stride);
+            vv = dkv_ld4(cache.v, row, (int) head, cache.mode, cache.stride);
         } else {
             const float* block = qkv + (size_t) (j - p) * DQKV + QD + head;
             kk = *reinterpret_cast<const float4*>(block);
@@ -7221,7 +7284,7 @@ __global__ void kd_attn_partial(const float* __restrict__ qkv, DraftKV cache, in
     }
 }
 __global__ void kd_attn_merge(const float* __restrict__ pm, const float* __restrict__ pl, const float* __restrict__ po,
-                              int ns, int splits, float* __restrict__ att) {
+                              int ns, int splits, float* __restrict__ att, bool wht) {
     const int h = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
     float M = -INFINITY;
     for (int s = 0; s < ns; ++s) M = fmaxf(M, pm[((size_t) h * splits + s) * DBLK + r]);
@@ -7233,7 +7296,9 @@ __global__ void kd_attn_merge(const float* __restrict__ pm, const float* __restr
         L += pl[idx] * cf;
         O += po[idx * HD + d] * cf;
     }
-    att[(size_t) r * QD + h * HD + d] = bf16_round(O / L);
+    float val = O / L;
+    if (wht) val = wht128(val);
+    att[(size_t) r * QD + h * HD + d] = bf16_round(val);
 }
 __global__ void kd_silu_mul(const float* __restrict__ gu, float* __restrict__ act) {
     const int r = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
@@ -7243,13 +7308,24 @@ __global__ void kd_silu_mul(const float* __restrict__ gu, float* __restrict__ ac
 }
 // Markov step input [state | w1[prev]]
 __global__ void kd_markov_in(const float* __restrict__ state, const uint16_t* __restrict__ w1,
+                             const int8_t* __restrict__ w1_q8, const uint32_t* __restrict__ w1_q4, const __half* __restrict__ w1_s,
                              const uint8_t* __restrict__ w1fp8, const float* __restrict__ w1scale,
                              const int* __restrict__ prev, float* __restrict__ in) {
     const int j = threadIdx.x;
+    const int tok = *prev;
     in[j] = state[j];
-    if (w1fp8) in[MR + j] = e4m3_decode(w1fp8[(size_t) *prev * MR + j]) * w1scale[*prev];
-    else {
-        const uint32_t u = (uint32_t) w1[(size_t) *prev * MR + j] << 16;
+    if (w1_q4) {
+        const int g = j >> 5, lane = j & 31, word = lane >> 3, sub = lane & 7;
+        const int byte = sub & 3, sh = 8 * byte + (sub >= 4 ? 4 : 0);
+        const uint32_t u = w1_q4[(size_t) tok * (MR / 8) + g * 4 + word];
+        const int q = (int) ((u >> sh) & 15u) - 8;
+        in[MR + j] = (float) q * __half2float(w1_s[(size_t) tok * (MR / 32) + g]);
+    } else if (w1_q8) {
+        in[MR + j] = (float) w1_q8[(size_t) tok * MR + j] * __half2float(w1_s[(size_t) tok * (MR / 32) + (j >> 5)]);
+    } else if (w1fp8) {
+        in[MR + j] = e4m3_decode(w1fp8[(size_t) tok * MR + j]) * w1scale[tok];
+    } else {
+        const uint32_t u = (uint32_t) w1[(size_t) tok * MR + j] << 16;
         in[MR + j] = __uint_as_float(u);
     }
 }
@@ -7359,11 +7435,15 @@ struct Drafter {
     DMat rsp, rout, rf, w1, fold, hidden_out;   // rnn_proj columns [state | w1] / [out_i] / [f_rnn]; markov_w1; folded LM head
     float *x, *res, *xn, *qkv, *att, *gu, *act, *out, *base, *ctxc, *ctxkv, *frnn, *cf, *mctx, *state, *in1, *raw,
           *latent, *bias, *pm, *pl, *po, *pv;
+    int8_t* xq = nullptr;
+    __half* xs = nullptr;
     __nv_bfloat16* vfeat = nullptr;
     int *drafts, *pi;
     int splits = 0;
     cublasHandle_t vocab_blas = nullptr;
     int vocab_stride = VOCAB;
+    DraftQuantCfg qcfg;
+    size_t host_bytes = 0;
     // stats
     long verifies = 0, accepted = 0, hk[DBLK] = {}, plain = 0, switches = 0, gated = 0;
     long spec_committed = 0, plain_samples = 0, offered = 0;
@@ -7371,6 +7451,66 @@ struct Drafter {
 };
 Drafter D;
 int g_draft_abl = 0;   // INK2_DRAFT_ABL (tests): 1 = no Markov bias, 2 = no context K/V
+
+bool draft_gemv_dispatch(const DMat& W, int first, int n, const float* X, int ldx, float* Y, int ldy, int T) {
+    if (!W.q4 && !W.act_i8 && !(W.draft && W.q)) return false;
+    const __half* ws = W.qs + (size_t) first * (W.k / 32);
+    if (W.act_i8) {
+        kd_quant_act_g32<<<dim3((W.k + 255) / 256, T), 256>>>(X, ldx, W.k, D.xq, D.xs);
+    }
+    if (T == 1 && W.k == 256 && first == 0) {
+        if (W.q4) {
+            const unsigned g = (unsigned) ((n + 31) / 32);
+            if (W.act_i8) k_draft_fold_q4a8<<<g, 256>>>(W.q4, ws, D.xq, D.xs, Y, n);
+            else k_draft_fold_q4<<<g, 256>>>(W.q4, ws, X, Y, n);
+            return true;
+        }
+        if (W.q) {
+            const unsigned g = (unsigned) ((n + 15) / 16);
+            if (W.act_i8) k_draft_fold_q8a8<<<g, 256>>>(W.q, ws, D.xq, D.xs, Y, n);
+            else k_draft_fold_q8<<<g, 256>>>(W.q, ws, X, Y, n);
+            return true;
+        }
+    }
+    const int R = (n <= 1024) ? 1 : (T == 1 ? 4 : 2);
+    const unsigned g = (unsigned) ((n + 8 * R - 1) / (8 * R));
+    if (W.q4) {
+        const uint32_t* wq4 = W.q4 + (size_t) first * (W.k / 8);
+        if (T == 1) {
+            if (R == 1) {
+                if (W.act_i8) k_draft_gemv_q4a8_multi<1, 1><<<g, 256>>>(wq4, ws, D.xq, D.xs, Y, ldy, n, W.k, 1);
+                else k_draft_gemv_q4_multi<1, 1><<<g, 256>>>(wq4, ws, X, ldx, Y, ldy, n, W.k, 1);
+            } else {
+                if (W.act_i8) k_draft_gemv_q4a8_multi<4, 1><<<g, 256>>>(wq4, ws, D.xq, D.xs, Y, ldy, n, W.k, 1);
+                else k_draft_gemv_q4_multi<4, 1><<<g, 256>>>(wq4, ws, X, ldx, Y, ldy, n, W.k, 1);
+            }
+        } else if (R == 1) {
+            if (W.act_i8) k_draft_gemv_q4a8_multi<1, SMALL_T><<<g, 256>>>(wq4, ws, D.xq, D.xs, Y, ldy, n, W.k, T);
+            else k_draft_gemv_q4_multi<1, SMALL_T><<<g, 256>>>(wq4, ws, X, ldx, Y, ldy, n, W.k, T);
+        } else {
+            if (W.act_i8) k_draft_gemv_q4a8_multi<2, SMALL_T><<<g, 256>>>(wq4, ws, D.xq, D.xs, Y, ldy, n, W.k, T);
+            else k_draft_gemv_q4_multi<2, SMALL_T><<<g, 256>>>(wq4, ws, X, ldx, Y, ldy, n, W.k, T);
+        }
+        return true;
+    }
+    const int8_t* wq = W.q + (size_t) first * W.k;
+    if (T == 1) {
+        if (R == 1) {
+            if (W.act_i8) k_draft_gemv_q8a8_multi<1, 1><<<g, 256>>>(wq, ws, D.xq, D.xs, Y, ldy, n, W.k, 1);
+            else k_draft_gemv_q8_multi<1, 1><<<g, 256>>>(wq, ws, X, ldx, Y, ldy, n, W.k, 1);
+        } else {
+            if (W.act_i8) k_draft_gemv_q8a8_multi<4, 1><<<g, 256>>>(wq, ws, D.xq, D.xs, Y, ldy, n, W.k, 1);
+            else k_draft_gemv_q8_multi<4, 1><<<g, 256>>>(wq, ws, X, ldx, Y, ldy, n, W.k, 1);
+        }
+    } else if (R == 1) {
+        if (W.act_i8) k_draft_gemv_q8a8_multi<1, SMALL_T><<<g, 256>>>(wq, ws, D.xq, D.xs, Y, ldy, n, W.k, T);
+        else k_draft_gemv_q8_multi<1, SMALL_T><<<g, 256>>>(wq, ws, X, ldx, Y, ldy, n, W.k, T);
+    } else {
+        if (W.act_i8) k_draft_gemv_q8a8_multi<2, SMALL_T><<<g, 256>>>(wq, ws, D.xq, D.xs, Y, ldy, n, W.k, T);
+        else k_draft_gemv_q8_multi<2, SMALL_T><<<g, 256>>>(wq, ws, X, ldx, Y, ldy, n, W.k, T);
+    }
+    return true;
+}
 
 __global__ void k_draft_vocab_input(const float* input, __nv_bfloat16* output, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -7454,18 +7594,83 @@ void draft_load(const std::string& path) {
         else if (std::strcmp(mode, "factorized") == 0) D.folded = false;
         else throw std::runtime_error("INK2_DSPARK_MARKOV expects factorized or folded");
     }
+    D.qcfg = parse_draft_quant_cfg();
+    D.host_bytes = 0;
     const size_t before = g_vram;
     const Ckpt* main_ck = E.ck;
     E.ck = &mk;
+    auto upload_host_mapped = [&](const void* src, size_t bytes) -> const void* {
+        void* h = nullptr;
+        void* d = nullptr;
+        CK(cudaHostAlloc(&h, bytes, cudaHostAllocMapped));
+        std::memcpy(h, src, bytes);
+        CK(cudaHostGetDevicePointer(&d, h, 0));
+        D.host_bytes += bytes;
+        return d;
+    };
+    auto build_draft_dmat = [&](const uint16_t* bf16, int n, int k, DraftWeightDtype dt, bool host_map = false) {
+        DMat m;
+        m.n = n;
+        m.k = k;
+        m.draft = true;
+        m.act_i8 = (dt == DD_W8A8 || dt == DD_W4A8);
+        if (dt == DD_BF16) {
+            const size_t bytes = (size_t) n * k * sizeof(uint16_t);
+            m.d = (const uint16_t*) (host_map ? upload_host_mapped(bf16, bytes) : upload(bf16, bytes));
+            return m;
+        }
+        std::vector<uint16_t> sc((size_t) n * (k / 32));
+        if (dt == DD_INT8 || dt == DD_W8A8) {
+            std::vector<int8_t> q((size_t) n * k);
+            quantize_bf16_g32_q8(bf16, n, k, q.data(), sc.data());
+            m.q = (const int8_t*) (host_map ? upload_host_mapped(q.data(), q.size()) : upload(q.data(), q.size()));
+            m.qs = (const __half*) (host_map ? upload_host_mapped(sc.data(), sc.size() * 2) : upload(sc.data(), sc.size() * 2));
+        } else {
+            std::vector<uint32_t> q4((size_t) n * (k / 8));
+            quantize_bf16_g32_q4(bf16, n, k, q4.data(), sc.data());
+            m.q4 = (const uint32_t*) (host_map ? upload_host_mapped(q4.data(), q4.size() * 4) : upload(q4.data(), q4.size() * 4));
+            m.qs = (const __half*) (host_map ? upload_host_mapped(sc.data(), sc.size() * 2) : upload(sc.data(), sc.size() * 2));
+        }
+        return m;
+    };
+    auto load_draft_mat = [&](const std::string& name, DraftWeightDtype dt, bool host_map = false) {
+        if (dt == DD_BF16 && !host_map) return dmat(name);
+        const StTensor& t = mk.t(name);
+        if (t.dtype != "BF16") throw std::runtime_error("expected BF16 tensor for draft quantization: " + name);
+        const int n = (int) t.shape[0];
+        int k = 1;
+        for (size_t i = 1; i < t.shape.size(); ++i) k *= (int) t.shape[i];
+        auto b = mk.bytes(name);
+        return build_draft_dmat((const uint16_t*) b.data(), n, k, dt, host_map);
+    };
+    auto load_draft_stack = [&](const std::vector<std::string>& names, DraftWeightDtype dt) {
+        if (dt == DD_BF16) return dmat_stack(names);
+        std::vector<uint16_t> all;
+        int n = 0, k = 0;
+        for (const auto& name : names) {
+            const StTensor& t = mk.t(name);
+            if (t.dtype != "BF16") throw std::runtime_error("expected BF16 tensor for draft quantization: " + name);
+            int tk = 1;
+            for (size_t i = 1; i < t.shape.size(); ++i) tk *= (int) t.shape[i];
+            if (k && tk != k) throw std::runtime_error("stacked draft K mismatch");
+            k = tk;
+            n += (int) t.shape[0];
+            auto b = mk.bytes(name);
+            const size_t old = all.size();
+            all.resize(old + b.size() / 2);
+            std::memcpy(all.data() + old, b.data(), b.size());
+        }
+        return build_draft_dmat(all.data(), n, k, dt, false);
+    };
     for (int i = 0; i < DL; ++i) {
         DLayer& Y = D.L[i];
         const std::string q = "layers." + std::to_string(i) + ".";
         Y.local = i == 0 || i == 2;   // mtp_config.local_layer_ids
-        Y.qkv = dmat_stack({q + "self_attn.q_proj.weight", q + "self_attn.k_proj.weight", q + "self_attn.v_proj.weight"});
-        Y.kvc = dmat_stack({q + "self_attn.k_proj_ctx.weight", q + "self_attn.v_proj_ctx.weight"});
-        Y.o = dmat(q + "self_attn.o_proj.weight");
-        Y.gu = dmat_stack({q + "mlp.gate_proj.weight", q + "mlp.up_proj.weight"});
-        Y.down = dmat(q + "mlp.down_proj.weight");
+        Y.qkv = load_draft_stack({q + "self_attn.q_proj.weight", q + "self_attn.k_proj.weight", q + "self_attn.v_proj.weight"}, D.qcfg.att);
+        Y.kvc = load_draft_stack({q + "self_attn.k_proj_ctx.weight", q + "self_attn.v_proj_ctx.weight"}, D.qcfg.att);
+        Y.o = load_draft_mat(q + "self_attn.o_proj.weight", D.qcfg.att);
+        Y.gu = load_draft_stack({q + "mlp.gate_proj.weight", q + "mlp.up_proj.weight"}, D.qcfg.mlp);
+        Y.down = load_draft_mat(q + "mlp.down_proj.weight", D.qcfg.mlp);
         Y.in_ln = fvec(q + "input_layernorm.weight");
         Y.post_ln = fvec(q + "post_attention_layernorm.weight");
         Y.dflare = fvec(q + "dflare_norm.weight");
@@ -7497,17 +7702,20 @@ void draft_load(const std::string& path) {
         auto part = [&](int c0, int n) {
             std::vector<uint16_t> m((size_t) rows * n);
             for (int r = 0; r < rows; ++r) std::memcpy(&m[(size_t) r * n], w + (size_t) r * cols + c0, (size_t) n * 2);
-            DMat d;
-            d.n = rows;
-            d.k = n;
-            d.d = (const uint16_t*) upload(m.data(), m.size() * 2);
-            return d;
+            return build_draft_dmat(m.data(), rows, n, D.qcfg.rnn, false);
         };
         D.rsp = part(0, 2 * MR);
         D.rout = part(2 * MR, H);
         D.rf = part(2 * MR + H, H);
     }
-    D.w1 = dmat("markov_head.markov_w1.weight");
+    {
+        DraftWeightDtype w1_dt = DD_BF16;
+        bool w1_host = false;
+        if (D.qcfg.w1 == DW1_GPU_INT8 || D.qcfg.w1 == DW1_HOST_INT8) w1_dt = DD_INT8;
+        else if (D.qcfg.w1 == DW1_GPU_INT4 || D.qcfg.w1 == DW1_HOST_INT4) w1_dt = DD_INT4;
+        w1_host = (D.qcfg.w1 == DW1_HOST_BF16 || D.qcfg.w1 == DW1_HOST_INT8 || D.qcfg.w1 == DW1_HOST_INT4);
+        D.w1 = load_draft_mat("markov_head.markov_w1.weight", w1_dt, w1_host);
+    }
     if (D.folded) {
         const size_t temp_start = g_vram;
         const float* Wh = fvec("markov_head.hidden_out.weight");
@@ -7515,34 +7723,50 @@ void draft_load(const std::string& path) {
         const size_t temp_bytes = g_vram - temp_start;
         D.fold.n = VOCAB;
         D.fold.k = MR;
-        D.fold.d = (const uint16_t*) dalloc((size_t) VOCAB * MR * 2);
+        D.fold.draft = true;
+        D.fold.act_i8 = (D.qcfg.fold == DD_W8A8 || D.qcfg.fold == DD_W4A8);
         D.fold_b = dfloats(VOCAB);
-        kd_fold<<<VOCAB, MR>>>(E.unembed.d, Wh, bh, (uint16_t*) D.fold.d, (float*) D.fold_b);
+        if (D.qcfg.fold == DD_BF16) {
+            D.fold.d = (const uint16_t*) dalloc((size_t) VOCAB * MR * 2);
+            kd_fold<<<VOCAB, MR>>>(E.unembed.d, Wh, bh, (uint16_t*) D.fold.d, (float*) D.fold_b);
+        } else if (D.qcfg.fold == DD_INT8 || D.qcfg.fold == DD_W8A8) {
+            D.fold.q = (const int8_t*) dalloc((size_t) VOCAB * MR);
+            D.fold.qs = (const __half*) dalloc((size_t) VOCAB * (MR / 32) * sizeof(__half));
+            kd_fold_quant<<<VOCAB, MR>>>(E.unembed.d, Wh, bh, (int8_t*) D.fold.q, nullptr, (__half*) D.fold.qs, (float*) D.fold_b);
+        } else {
+            D.fold.q4 = (const uint32_t*) dalloc((size_t) VOCAB * (MR / 8) * sizeof(uint32_t));
+            D.fold.qs = (const __half*) dalloc((size_t) VOCAB * (MR / 32) * sizeof(__half));
+            kd_fold_quant<<<VOCAB, MR>>>(E.unembed.d, Wh, bh, nullptr, (uint32_t*) D.fold.q4, (__half*) D.fold.qs, (float*) D.fold_b);
+        }
         CK(cudaDeviceSynchronize());
         CK(cudaFree((void*) Wh));
         CK(cudaFree((void*) bh));
         g_vram -= temp_bytes;
     } else {
-        D.hidden_out = dmat("markov_head.hidden_out.weight");
+        D.hidden_out = load_draft_mat("markov_head.hidden_out.weight", D.qcfg.fold);
         D.hidden_bias = fvec("markov_head.hidden_out.bias");
     }
     E.ck = main_ck;
     const size_t weights_bytes = g_vram - before;
 
+    const size_t dkv_bpc = dkv_row_bytes(D.qcfg.kv);
     for (DLayer& Y : D.L) {
         Y.kv.cap = Y.local ? DLOCAL_CAP : E.ctx;
-        for (__nv_bfloat16** ptr : {&Y.kv.k, &Y.kv.v}) {
-            const size_t bytes = (size_t) Y.kv.cap * DKV_ROW_BYTES;
+        Y.kv.mode = D.qcfg.kv;
+        Y.kv.stride = (int) dkv_bpc;
+        Y.kv.wht = D.qcfg.kv_wht;
+        for (uint8_t** ptr : {&Y.kv.k, &Y.kv.v}) {
+            const size_t bytes = (size_t) Y.kv.cap * dkv_bpc;
             if (E.grow && !Y.local) {
                 g_kvr.emplace_back();
                 VRange& r = g_kvr.back();
                 r.init(bytes);
-                g_kvr_bpc.push_back(DKV_ROW_BYTES);
-                *ptr = (__nv_bfloat16*) r.ptr();
-                if (!r.map_to((size_t) E.kv_cells * DKV_ROW_BYTES))
+                g_kvr_bpc.push_back(dkv_bpc);
+                *ptr = (uint8_t*) r.ptr();
+                if (!r.map_to((size_t) E.kv_cells * dkv_bpc))
                     throw std::runtime_error("insufficient VRAM for initial draft K/V");
             } else {
-                *ptr = (__nv_bfloat16*) dalloc(bytes);
+                *ptr = (uint8_t*) dalloc(bytes);
             }
         }
     }
@@ -7571,6 +7795,13 @@ void draft_load(const std::string& path) {
     D.pm = dfloats(parts); D.pl = dfloats(parts);
     D.po = dfloats(parts * HD);
     D.pv = dfloats(AM_BLOCKS); D.pi = (int*) dalloc(AM_BLOCKS * 4); D.drafts = (int*) dalloc(DBLK * 4);
+    if (D.qcfg.att == DD_W8A8 || D.qcfg.att == DD_W4A8 ||
+        D.qcfg.mlp == DD_W8A8 || D.qcfg.mlp == DD_W4A8 ||
+        D.qcfg.rnn == DD_W8A8 || D.qcfg.rnn == DD_W4A8 ||
+        D.qcfg.fold == DD_W8A8 || D.qcfg.fold == DD_W4A8) {
+        D.xq = (int8_t*) dalloc((size_t) DBLK * DFF);
+        D.xs = (__half*) dalloc((size_t) DBLK * (DFF / 32) * sizeof(__half));
+    }
     if (!g_spec_sequential) D.vfeat = (__nv_bfloat16*) dalloc((size_t) DBLK * 4 * H * sizeof(__nv_bfloat16));
     if (use_tensor) {
         if (cublasCreate(&D.vocab_blas) != CUBLAS_STATUS_SUCCESS ||
@@ -7584,11 +7815,18 @@ void draft_load(const std::string& path) {
     }
     std::fprintf(stderr, "INK2_DSPARK_VOCAB mode=%s proposals=%d\n", use_tensor ? "tensor" : "gemv", width);
     const size_t workspace_bytes = g_vram - before_workspace;
-    std::fprintf(stderr, "INK2_DSPARK_MEMORY weights=%zu workspace=%zu local_kv=%zu global_kv_mapped=%zu global_kv_reserved=%zu markov=%s\n",
-                 weights_bytes, workspace_bytes, 4 * DLOCAL_CAP * DKV_ROW_BYTES,
-                 2 * (E.grow ? VRange::up((size_t) E.kv_cells * DKV_ROW_BYTES) : E.ctx * DKV_ROW_BYTES),
-                 2 * (E.grow ? VRange::up((size_t) E.ctx * DKV_ROW_BYTES) : E.ctx * DKV_ROW_BYTES),
-                 D.folded ? "folded" : "factorized");
+    const char* w1_src = (D.qcfg.w1 == DW1_HOST_BF16) ? "host_bf16"
+                       : (D.qcfg.w1 == DW1_HOST_INT8) ? "host_i8"
+                       : (D.qcfg.w1 == DW1_HOST_INT4) ? "host_i4"
+                       : (D.qcfg.w1 == DW1_GPU_INT8)  ? "int8"
+                       : (D.qcfg.w1 == DW1_GPU_INT4)  ? "int4" : "bf16";
+    std::fprintf(stderr, "INK2_DSPARK_MEMORY weights=%zu workspace=%zu local_kv=%zu global_kv_mapped=%zu global_kv_reserved=%zu markov=%s host_weights=%zu draft_att=%s draft_mlp=%s draft_rnn=%s draft_fold=%s draft_w1=%s draft_kv=%s draft_kv_wht=%d\n",
+                 weights_bytes, workspace_bytes, 4 * DLOCAL_CAP * dkv_bpc,
+                 2 * (E.grow ? VRange::up((size_t) E.kv_cells * dkv_bpc) : E.ctx * dkv_bpc),
+                 2 * (E.grow ? VRange::up((size_t) E.ctx * dkv_bpc) : E.ctx * dkv_bpc),
+                 D.folded ? "folded" : "factorized", D.host_bytes,
+                 draft_wt_name(D.qcfg.att), draft_wt_name(D.qcfg.mlp), draft_wt_name(D.qcfg.rnn),
+                 draft_wt_name(D.qcfg.fold), w1_src, draft_kv_name(D.qcfg.kv), (int) D.qcfg.kv_wht);
     D.on = true;
 }
 
@@ -7646,11 +7884,11 @@ void draft_device(int p, int width, int skip) {
         kd_add_rms<<<DBLK, 512>>>(mlp_out, D.res, Y.in_ln, D.xn, i == 0);
         gemv_multi(Y.qkv, 0, DQKV, D.xn, H, D.qkv, DQKV, DBLK);
         draft_round(D.qkv, DBLK * DQKV);
-        kd_qk_rope<<<dim3(NQ + NKV, DBLK), HD>>>(D.qkv, Y.q_norm, Y.k_norm, p);
+        kd_qk_rope<<<dim3(NQ + (D.qcfg.kv_wht ? 2 * NKV : NKV), DBLK), HD>>>(D.qkv, Y.q_norm, Y.k_norm, p, D.qcfg.kv_wht);
         // split count fixed by the layer's reach (graph-capturable); empty splits write max = -inf, skipped by the merge
         const int ns = Y.local ? (WINDOW + DBLK + DSPLIT_KEYS - 1) / DSPLIT_KEYS : D.splits;
         kd_attn_partial<<<dim3(NQ, ns), 128>>>(D.qkv, Y.kv, p, g_draft_abl == 2 ? 2 : Y.local, D.splits, D.pm, D.pl, D.po);
-        kd_attn_merge<<<dim3(NQ, DBLK), HD>>>(D.pm, D.pl, D.po, ns, D.splits, D.att);
+        kd_attn_merge<<<dim3(NQ, DBLK), HD>>>(D.pm, D.pl, D.po, ns, D.splits, D.att, D.qcfg.kv_wht);
         gemv_multi(Y.o, 0, H, D.att, QD, D.out, H, DBLK);
         draft_round(D.out, DBLK * H);
         kd_add_rms<<<DBLK, 512>>>(D.out, D.res, Y.post_ln, D.xn, 0);
@@ -7667,7 +7905,7 @@ void draft_device(int p, int width, int skip) {
     gemv_multi(D.rout, 0, 3 * MR, rows, H, D.mctx, 3 * MR, width);
     CK(cudaMemsetAsync(D.state, 0, MR * 4));
     for (int i = 0; i < width; ++i) {
-        kd_markov_in<<<1, MR>>>(D.state, D.w1.d, D.w1.fp8, D.w1.fp8s, D.drafts + i, D.in1);
+        kd_markov_in<<<1, MR>>>(D.state, D.w1.d, D.w1.q, D.w1.q4, D.w1.qs, D.w1.fp8, D.w1.fp8s, D.drafts + i, D.in1);
         gemv(D.rsp, D.in1, D.raw);
         kd_markov_gate<<<1, MR>>>(D.raw, D.mctx + (size_t) i * 3 * MR, D.cf, D.state, D.latent);
         const bool nomk = g_draft_abl == 1;
@@ -7850,6 +8088,8 @@ bool verify_run(const int* ids, int T, int pos, int skip, bool copy_logits, int*
     const bool graph_width = E.graph && !g_batch_graph_oom && T == g_spec_draft_n_max + 1;
     if (graph_width) {
         if (!g_batch_exec) {
+            size_t fr0 = 0, fr1 = 0, tot = 0;
+            CK(cudaMemGetInfo(&fr0, &tot));
             cudaGraph_t graph;
             CK(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeRelaxed));
             verify_device(T, copy_logits);
@@ -7862,6 +8102,11 @@ bool verify_run(const int* ids, int T, int pos, int skip, bool copy_logits, int*
                 std::fprintf(stderr, "INK2_VERIFY_GRAPH eager fallback after graph allocation failure\n");
             } else {
                 CK(result);
+                CK(cudaMemGetInfo(&fr1, &tot));
+                if (std::getenv("INK2_SPEC_DIAG")) {
+                    std::fprintf(stderr, "INK2_GRAPH_MEM name=verify rows=%d used_bytes=%zu free_after=%zu\n",
+                                 T, fr0 > fr1 ? fr0 - fr1 : 0, fr1);
+                }
             }
         }
     }
@@ -8164,7 +8409,9 @@ int ink2_engine_main(int argc, char** argv) {
         }
         if (g_spec_batch) {
             E.oracle_on = false;
-            g_off_margin_mib += VERIFY_GRAPH_MARGIN_MIB;
+            int verify_margin = VERIFY_GRAPH_MARGIN_MIB;
+            if (const char* vm = std::getenv("INK2_VERIFY_GRAPH_MARGIN_MIB")) verify_margin = std::atoi(vm);
+            g_off_margin_mib += verify_margin;
             std::fprintf(stderr, "DSpark verifier: batched GPU, single-token oracle inactive\n");
         }
     }
@@ -8993,7 +9240,8 @@ int ink2_engine_main(int argc, char** argv) {
             if (g_spec_sequential && spec_diag) {
                 size_t free = 0, total = 0;
                 CK(cudaMemGetInfo(&free, &total));
-                const size_t global_bytes = 2 * (E.grow ? VRange::up((size_t) E.kv_cells * DKV_ROW_BYTES) : E.ctx * DKV_ROW_BYTES);
+                const size_t dkv_bpc = dkv_row_bytes(D.qcfg.kv);
+                const size_t global_bytes = 2 * (E.grow ? VRange::up((size_t) E.kv_cells * dkv_bpc) : E.ctx * dkv_bpc);
                 std::fprintf(stderr, "INK2_DSPARK_REQUEST width=%d blocks=%ld offered=%ld accepted=%ld draft_ms=%.3f verify_ms=%.3f global_kv=%zu nv_slots=%d mx_slots=%d device_used=%zu session_pinned=%zu",
                              g_spec_draft_n_max, D.verifies - ver0, D.offered - off0, D.accepted - acc0,
                              D.draft_ms - draft_ms0, D.verify_ms - verify_ms0, global_bytes, E.nslot_nv, E.nslot_mx, total - free, sess_used());
