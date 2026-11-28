@@ -1,0 +1,20 @@
+NVIDIA CUDA toolkit notice
+
+The Betelgeuse binary archive does not bundle the NVIDIA CUDA Toolkit, CUDA
+runtime, driver or liburing. Those components must be installed on the target
+system and remain governed by their own licence terms, including the NVIDIA
+CUDA Toolkit End User License Agreement:
+
+    https://docs.nvidia.com/cuda/eula/index.html
+
+The binaries in this archive were compiled against CUDA 13.3 with NVIDIA
+driver 610.43.02 for compute capability SM86. They require a compatible
+NVIDIA driver at runtime. No NVIDIA source code or NVIDIA binary libraries are
+redistributed by this archive.
+
+The retained project licences are MIT (llama.cpp / ggml, see LICENSE and
+AUTHORS), MIT (Strata-derived Inkling engine, see tools/inkling2/LICENSE.Strata
+and tools/inkling2/CONTRIBUTING.md), and MIT (nlohmann/json, see
+licenses/LICENSE-jsonhpp). Model weights are not included; the original
+Inkling 2 Mini checkpoint is Apache-2.0 and the published routing oracle is a
+derived Apache-2.0 artifact with its own attribution in the model repository.

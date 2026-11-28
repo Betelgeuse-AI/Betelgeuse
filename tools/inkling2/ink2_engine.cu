@@ -25,6 +25,7 @@
 #include "ink2_iq_tables.h"
 #include "ink2_image.hpp"
 #include "ink2_native_lowbit.cuh"
+#include "ink2_oracle.hpp"
 
 #include <cuda.h>
 #include <cublas_v2.h>
@@ -2475,13 +2476,21 @@ struct CacheArgs {
     int* miss_ids = nullptr;
     int lfu = 0;
     int slot_min = 0;
+    uint32_t* pf_pin = nullptr;
+    const uint32_t* cur_gen = nullptr;
+    int local_li = 0;
+    int is_pre_layer = 0;
+    const float* oracle_bonus = nullptr;
+    unsigned long long* oracle_stats = nullptr;
 };
 constexpr int FETCH_MAX = 64, FETCH_BLOCKS = 96;
 __global__ void k_cache_plan(int l, const int* __restrict__ ids, int n, CacheArgs c) {
     __shared__ int miss[FETCH_MAX], pin[FETCH_MAX], nm, npin;
     __shared__ unsigned clk;
     __shared__ unsigned long long wmin[32];
+    __shared__ uint32_t cur_g;
     if (threadIdx.x == 0) {
+        cur_g = c.cur_gen ? *c.cur_gen : 0u;
         unsigned t = *c.clock;
         int m = 0, np = 0;
         for (int i = 0; i < n; ++i) {
@@ -2505,9 +2514,20 @@ __global__ void k_cache_plan(int l, const int* __restrict__ ids, int n, CacheArg
                 pin[np++] = sl;
                 if (c.hit_ids) c.hit_ids[i] = e;
                 if (c.fetch_stats) atomicAdd(&c.fetch_stats[1], 1);
+                if (c.pf_pin && cur_g != 0u) {
+                    const uint32_t p = c.pf_pin[sl];
+                    if (((p >> 5) & 0x07ffffffu) == cur_g && !(p & 0x80000000u)) {
+                        c.pf_pin[sl] = p | 0x80000000u;
+                        if (c.oracle_stats) {
+                            const int si = c.is_pre_layer ? 9 : (l < 20 ? 7 : 8);
+                            atomicAdd(&c.oracle_stats[si], 1ULL);
+                        }
+                    }
+                }
             } else if (!c.fetch_ok || c.fetch_ok[key]) {
                 miss[m++] = e;
                 if (c.miss_ids) c.miss_ids[i] = e;
+                if (c.oracle_stats) atomicAdd(&c.oracle_stats[l < 20 ? 10 : 11], 1ULL);
             } else if (c.fetch_stats) {
                 atomicAdd(&c.fetch_stats[3], 1);
             }
@@ -2524,12 +2544,17 @@ __global__ void k_cache_plan(int l, const int* __restrict__ ids, int n, CacheArg
         for (int i = s0 + threadIdx.x; i < c.nslot; i += blockDim.x) {
             const int o = c.owner[i];
             if (o >= LOOP_BEGIN * NE && o < LOOP_END * NE) continue;   // loop core stays resident
+            if (c.pf_pin && cur_g != 0u) {
+                const uint32_t p = c.pf_pin[i];
+                if (((p >> 5) & 0x07ffffffu) == cur_g && (int) (p & 15u) > c.local_li) continue;
+            }
             bool busy = false;
             for (int k = 0; k < npin; ++k) busy |= (i == pin[k]);
             if (busy) continue;
             unsigned long long score;
             if (use_lfu) {
-                const unsigned qcnt = o < 0 ? 0u : (unsigned) min(65535.0f, c.cnt[o] * 256.0f);
+                const float bc = o < 0 ? 0.0f : (c.cnt[o] + (c.oracle_bonus ? c.oracle_bonus[o] : 0.0f));
+                const unsigned qcnt = o < 0 ? 0u : (unsigned) min(65535.0f, bc * 256.0f);
                 score = ((unsigned long long) qcnt << 48) | ((unsigned long long) c.stamp[i] << 16) | (unsigned) i;
             } else {
                 score = ((unsigned long long) c.stamp[i] << 32) | (unsigned) i;
@@ -2946,10 +2971,27 @@ struct Engine {
     uint8_t **pdst_nv = nullptr, **pdst_mx = nullptr;
     int *pnf_nv = nullptr, *pnf_mx = nullptr;
     std::vector<float> hf13, hf2;        // [NL * NE] host copies of the NVFP4 factors (1 for MXFP8)
-    cudaStream_t side = nullptr, fetch_stream = nullptr;
+    cudaStream_t side = nullptr, fetch_stream = nullptr, pf_stream = nullptr;
     cudaEvent_t ev_fork = nullptr, ev_join = nullptr, ev_fetch_start = nullptr, ev_fetch_partA = nullptr, ev_fetch_done = nullptr;
+    cudaEvent_t ev_pf_start = nullptr, ev_pf_done = nullptr;
     VRange vpool_nv, vpool_mx;   // --kv-grow: the pools as growable ranges (owner / stamp sized for every expert)
     int *slot_of = nullptr, *owner_nv = nullptr, *owner_mx = nullptr, *nfetch = nullptr;
+    bool oracle_on = false;      // INK2_ORACLE=1: CPU AVX-VNNI INT8 predictive conveyor
+    bool oracle_ready = false;
+    int oracle_pre_slice = 8192;
+    int oracle_fetch_blocks = 4;
+    ink2oracle::OracleHostIO* oracle_io_h = nullptr;
+    ink2oracle::OracleHostIO* oracle_io_d = nullptr;
+    ink2oracle::ConveyorRuntime* oracle_rt = nullptr;
+    uint32_t *pf_pin_nv = nullptr, *pf_pin_mx = nullptr, *pf_gen_d = nullptr;
+    uint32_t *oracle_coda_seq_d = nullptr, *oracle_pre_seq_d = nullptr;
+    uint8_t* oracle_rec_ids_d = nullptr;   // [12][TOPK] selected ids of current outer layers
+    float* oracle_bonus_d = nullptr;       // [NL * NE] eviction bonus from oracle predictions
+    const uint8_t** pf_fsrc = nullptr;
+    uint8_t** pf_fdst = nullptr;
+    uint8_t* pf_is_mx = nullptr;
+    int* pf_nfetch = nullptr;
+    unsigned long long* oracle_stats_d = nullptr;
     int *hit_ids = nullptr, *miss_ids = nullptr, *d_argmax = nullptr;
     float* h_emb = nullptr;
     int *h_pos = nullptr, *h_argmax = nullptr;
@@ -2959,6 +3001,18 @@ struct Engine {
     const uint8_t** fsrc = nullptr;
     uint8_t** fdst = nullptr;
     unsigned long long* fbytes = nullptr;
+    struct OracleStep {
+        int32_t tok_in, pos, next_tok, req_id;
+        uint16_t h[7][H];
+        uint8_t ids[NCALLS][TOPK];
+        uint16_t wts[NCALLS][TOPK];
+        uint16_t rl[12][NE];
+        uint64_t res[12][2];
+        uint8_t miss[12];
+        uint32_t pad;
+    };
+    OracleStep* oracle_d = nullptr;
+    OracleStep* oracle_h = nullptr;
 };
 // GGUF (--model FILE.gguf): one format for every layer, its slots in pool_nv: [gate_up rows | down rows]
 bool g_is_gguf = false;
@@ -2972,6 +3026,7 @@ size_t ex_layer_off(int l) {   // offset of layer l's first expert in the reside
                            : (size_t) MXFP8_FIRST * NE * NV_BYTES + (size_t) (l - MXFP8_FIRST) * NE * MX_BYTES;
 }
 int g_slot = 0;   // the layer application being built (host side, baked into the launches)
+int g_visit = 0;  // sequential visit index 0..47 within forward_device()
 int g_rpw = 4;    // decode GEMV rows per warp, upper bound (INK2_RPW: 1, 2, 4, 8)
 int g_sel_rpw = 2;   // expert (selected) GEMV rows per warp (INK2_SEL_RPW: 1, 2, 4, 8)
 int g_grp_r = 4;   // small-T grouped expert GEMV rows per warp (INK2_GRP_R: 1, 2, 4)
@@ -3697,6 +3752,7 @@ void setup_offload() {
         int low_p = 0, high_p = 0;
         CK(cudaDeviceGetStreamPriorityRange(&low_p, &high_p));
         CK(cudaStreamCreateWithPriority(&E.fetch_stream, cudaStreamNonBlocking, high_p));
+        CK(cudaStreamCreateWithPriority(&E.pf_stream, cudaStreamNonBlocking, low_p));
     }
     CK(cudaEventCreateWithFlags(&E.ev_fetch_start, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&E.ev_fetch_partA, cudaEventDisableTiming));
@@ -4397,6 +4453,14 @@ void expert_cache(int l, const int* ids, int n, int split_mode = 0) {
     c.miss_ids = split_mode ? E.miss_ids : nullptr;
     c.lfu = g_place_freq ? 1 : 0;
     c.slot_min = (nv && E.nv_core_prefix && c.nslot > LOOP_NV_SLOTS) ? LOOP_NV_SLOTS : 0;
+    if (E.oracle_ready) {
+        c.pf_pin = nv ? E.pf_pin_nv : E.pf_pin_mx;
+        c.cur_gen = E.pf_gen_d;
+        c.is_pre_layer = (l < LOOP_BEGIN) ? 1 : 0;
+        c.local_li = (l < LOOP_BEGIN) ? l : (l - LOOP_END);
+        c.oracle_bonus = E.oracle_bonus_d;
+        c.oracle_stats = E.oracle_stats_d;
+    }
     k_cache_plan<<<1, 1024>>>(l, ids, n, c);
     if (split_mode && E.fetch_stream) {
         CK(cudaEventRecord(E.ev_fetch_start, cudaStreamPerThread));
@@ -5025,6 +5089,75 @@ void gpu_fetch_enable() {
     E.pinned_host_experts = (uint8_t*) arena;
     E.pinned_host_expert_bytes = bytes;
     E.gpu_fetch_active = true;
+    if (E.oracle_on && !E.oracle_ready) {
+        auto zi32 = [](size_t n) { uint32_t* p = (uint32_t*) dalloc(n * 4); CK(cudaMemset(p, 0, n * 4)); return p; };
+        CK(cudaHostAlloc((void**) &E.oracle_io_h, sizeof(ink2oracle::OracleHostIO), cudaHostAllocMapped | cudaHostAllocPortable));
+        std::memset(E.oracle_io_h, 0, sizeof(ink2oracle::OracleHostIO));
+        void* io_dv = nullptr;
+        CK(cudaHostGetDevicePointer(&io_dv, E.oracle_io_h, 0));
+        E.oracle_io_d = (ink2oracle::OracleHostIO*) io_dv;
+        E.pf_pin_nv = zi32((size_t) MXFP8_FIRST * NE);
+        E.pf_pin_mx = zi32((size_t) (NL - MXFP8_FIRST) * NE);
+        E.pf_gen_d = zi32(1);
+        E.oracle_coda_seq_d = zi32(1);
+        E.oracle_pre_seq_d = zi32(1);
+        E.oracle_rec_ids_d = (uint8_t*) dalloc(12 * TOPK);
+        CK(cudaMemset(E.oracle_rec_ids_d, 0, 12 * TOPK));
+        E.oracle_bonus_d = dfloats((size_t) NL * NE);
+        CK(cudaMemset(E.oracle_bonus_d, 0, (size_t) NL * NE * 4));
+        E.pf_fsrc = (const uint8_t**) dalloc(ink2oracle::ORACLE_PF_MAX * sizeof(void*));
+        E.pf_fdst = (uint8_t**) dalloc(ink2oracle::ORACLE_PF_MAX * sizeof(void*));
+        E.pf_is_mx = (uint8_t*) dalloc(ink2oracle::ORACLE_PF_MAX);
+        E.pf_nfetch = (int*) dalloc(4);
+        CK(cudaMemset(E.pf_nfetch, 0, 4));
+        E.oracle_stats_d = (unsigned long long*) dalloc(16 * sizeof(unsigned long long));
+        CK(cudaMemset(E.oracle_stats_d, 0, 16 * sizeof(unsigned long long)));
+        CK(cudaEventCreateWithFlags(&E.ev_pf_start, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&E.ev_pf_done, cudaEventDisableTiming));
+
+        std::vector<float> h_rb(12 * NE, 0.0f);
+        for (int oi = 0; oi < 12; ++oi) {
+            const int ml = oi < 6 ? oi : (oi - 6 + LOOP_END);
+            if (E.L[ml].router_bias) CK(cudaMemcpy(h_rb.data() + oi * NE, E.L[ml].router_bias, NE * 4, cudaMemcpyDeviceToHost));
+        }
+
+        ink2oracle::OracleConfig ocfg;
+        if (const char* p = std::getenv("INK2_ORACLE_CODA"); p && p[0]) ocfg.coda_path = p;
+        if (const char* p = std::getenv("INK2_ORACLE_PRE"); p && p[0]) ocfg.pre_path = p;
+        if (const char* p = std::getenv("INK2_ORACLE_MODE"); p && p[0]) {
+            const std::string m(p);
+            if (m == "coda") { ocfg.enable_coda = true; ocfg.enable_pre = false; }
+            else if (m == "pre") { ocfg.enable_coda = false; ocfg.enable_pre = true; }
+        }
+        if (const char* p = std::getenv("INK2_ORACLE_TAU"); p && p[0]) {
+            const float tv = std::strtof(p, nullptr);
+            ocfg.tau_pre = ocfg.tau_coda_nv = ocfg.tau_coda_mx = tv;
+        }
+        if (const char* p = std::getenv("INK2_ORACLE_TAU_PRE"); p && p[0]) ocfg.tau_pre = std::strtof(p, nullptr);
+        if (const char* p = std::getenv("INK2_ORACLE_TAU_CNV"); p && p[0]) ocfg.tau_coda_nv = std::strtof(p, nullptr);
+        if (const char* p = std::getenv("INK2_ORACLE_TAU_MX"); p && p[0]) ocfg.tau_coda_mx = std::strtof(p, nullptr);
+        if (const char* p = std::getenv("INK2_ORACLE_EVICT_W"); p && p[0]) ocfg.evict_bonus_w = std::strtof(p, nullptr);
+        if (const char* p = std::getenv("INK2_ORACLE_CODA_TAP"); p && p[0]) ocfg.coda_tap1 = std::atoi(p);
+        else if (ocfg.coda_path.find("tap03") != std::string::npos) ocfg.coda_tap1 = 3;
+        if (const char* p = std::getenv("INK2_ORACLE_THREADS"); p && p[0]) ocfg.threads = std::max(1, std::atoi(p));
+        if (const char* p = std::getenv("INK2_ORACLE_MAX_PRE_MB"); p && p[0]) ocfg.max_pre_bytes = (size_t) (std::strtod(p, nullptr) * 1e6);
+        if (const char* p = std::getenv("INK2_ORACLE_MAX_CODA_MB"); p && p[0]) ocfg.max_coda_bytes = (size_t) (std::strtod(p, nullptr) * 1e6);
+
+        E.oracle_rt = new ink2oracle::ConveyorRuntime();
+        if (E.oracle_rt->init(ocfg, E.oracle_io_h, h_rb.data())) {
+            E.oracle_ready = true;
+            const auto st = E.oracle_rt->get_stats();
+            std::fprintf(stderr, "oracle conveyor: ready (%.2f MiB INT8, vnni=%d, coda=%d tap0+%d, pre=%d, tau=%.2f/%.2f/%.2f)\n",
+                         st.weight_bytes / 1048576.0, st.vnni_active ? 1 : 0,
+                         E.oracle_rt->coda_enabled() ? 1 : 0, ocfg.coda_tap1,
+                         E.oracle_rt->pre_enabled() ? 1 : 0,
+                         ocfg.tau_pre, ocfg.tau_coda_nv, ocfg.tau_coda_mx);
+        } else {
+            delete E.oracle_rt;
+            E.oracle_rt = nullptr;
+            std::fprintf(stderr, "oracle conveyor: disabled (weight load failed)\n");
+        }
+    }
     invalidate_engine_graphs();   // recapture the decode graph with the GPU-fetch path
     std::fprintf(stderr, "gpu fetch: pinned %zu MiB of all evictable outer experts after prefill; CPU core kept\n", bytes >> 20);
 }
@@ -5211,6 +5344,330 @@ void launch_moe_down(const Experts& X, const int* ids) {
     }
 }
 
+__global__ void k_oracle_tap_h(const float* __restrict__ src, uint16_t* __restrict__ dst) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < H) {
+        const __half hv = __float2half_rn(src[i]);
+        dst[i] = *reinterpret_cast<const uint16_t*>(&hv);
+    }
+}
+__global__ void k_oracle_tap_moe(int visit, int oi, int ml, const int* __restrict__ ids, const float* __restrict__ wts,
+                                 const float* __restrict__ rl, const int* __restrict__ slot_of, Engine::OracleStep* d) {
+    const int t = threadIdx.x;
+    if (t < TOPK) {
+        d->ids[visit][t] = (uint8_t) ids[t];
+        const __half hv = __float2half_rn(wts[t]);
+        d->wts[visit][t] = *reinterpret_cast<const uint16_t*>(&hv);
+    }
+    if (oi < 0) return;
+    const __half rlv = __float2half_rn(rl[t]);
+    d->rl[oi][t] = *reinterpret_cast<const uint16_t*>(&rlv);
+    __shared__ unsigned wmask[4];
+    const unsigned b = __ballot_sync(0xffffffffu, slot_of && slot_of[ml * NE + t] >= 0);
+    if ((t & 31) == 0) wmask[t >> 5] = b;
+    __syncthreads();
+    if (t == 0) {
+        d->res[oi][0] = ((uint64_t) wmask[1] << 32) | (uint64_t) wmask[0];
+        d->res[oi][1] = ((uint64_t) wmask[3] << 32) | (uint64_t) wmask[2];
+    }
+}
+__global__ void k_oracle_tap_miss(int oi, const int* __restrict__ nfetch, Engine::OracleStep* d) {
+    if (threadIdx.x == 0) d->miss[oi] = (uint8_t) (*nfetch);
+}
+
+__global__ void k_oracle_rec_outer(int oi, const int* __restrict__ ids, uint8_t* __restrict__ dst) {
+    const int k = threadIdx.x;
+    if (k < TOPK) dst[oi * TOPK + k] = (uint8_t) ids[k];
+}
+
+__global__ void k_oracle_tap_coda0(const float* __restrict__ src, const uint8_t* __restrict__ rec_ids,
+                                     const int* __restrict__ slot_of, ink2oracle::OracleHostIO* __restrict__ io) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < H) {
+        const __half hv = __float2half_rn(src[i]);
+        io->coda_h0[i] = *reinterpret_cast<const uint16_t*>(&hv);
+    }
+    if (i < 6 * TOPK) {
+        io->pre_ids_for_coda[i / TOPK][i % TOPK] = rec_ids[i];
+        io->coda_ids_hist[i / TOPK][i % TOPK] = rec_ids[6 * TOPK + i];
+    }
+    if (i < 6 * NE) {
+        const uint32_t m = __ballot_sync(0xffffffffu, slot_of[LOOP_END * NE + i] >= 0);
+        if ((i & 31) == 0) io->coda_res_bits[i >> 5] = m;
+    }
+    if (i == 0) io->coda_have_res = 1u;
+}
+
+__global__ void k_oracle_tap_coda1(const float* __restrict__ src, const int* __restrict__ d_pos,
+                                     uint32_t* __restrict__ seq_d, ink2oracle::OracleHostIO* __restrict__ io) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < H) {
+        const __half hv = __float2half_rn(src[i]);
+        io->coda_h1[i] = *reinterpret_cast<const uint16_t*>(&hv);
+    }
+    __syncthreads();
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        io->coda_pos = *d_pos;
+        const uint32_t s = *seq_d + 1u;
+        *seq_d = s;
+        __threadfence_system();
+        io->coda_seq = s;
+    }
+}
+
+__global__ void k_oracle_tap_pre(const float* __restrict__ src, const uint8_t* __restrict__ rec_ids,
+                                   const int* __restrict__ slot_of, const int* __restrict__ d_pos,
+                                   uint32_t* __restrict__ seq_d, ink2oracle::OracleHostIO* __restrict__ io) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < H) {
+        const __half hv = __float2half_rn(src[i]);
+        io->pre_h[i] = *reinterpret_cast<const uint16_t*>(&hv);
+    }
+    if (i < 6 * TOPK) {
+        io->pre_ids_hist[i / TOPK][i % TOPK] = rec_ids[i];
+        io->coda_ids_hist[i / TOPK][i % TOPK] = rec_ids[6 * TOPK + i];
+    }
+    if (i < 6 * NE) {
+        const uint32_t m = __ballot_sync(0xffffffffu, slot_of[i] >= 0);
+        if ((i & 31) == 0) io->pre_res_bits[i >> 5] = m;
+    }
+    if (i == 0) io->pre_have_res = 1u;
+    __syncthreads();
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        io->pre_pos = *d_pos;
+        const uint32_t s = *seq_d + 1u;
+        *seq_d = s;
+        __threadfence_system();
+        io->pre_seq = s;
+    }
+}
+
+__global__ void k_fetch_oracle(const uint8_t* const* __restrict__ fsrc, uint8_t* const* __restrict__ fdst,
+                               const uint8_t* __restrict__ is_mx, const int* __restrict__ nfetch) {
+    const int nf = *nfetch;
+    const size_t st = (size_t) gridDim.x * blockDim.x;
+    const size_t tid = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    for (int f = 0; f < nf; ++f) {
+        const size_t n = (is_mx[f] ? MX_BYTES : NV_BYTES) / 16;
+        const uint4* src = reinterpret_cast<const uint4*>(fsrc[f]);
+        uint4* dst = reinterpret_cast<uint4*>(fdst[f]);
+        size_t i = tid;
+        for (; i + 3 * st < n; i += 4 * st) {
+            const uint4 a = src[i], b = src[i + st], cc = src[i + 2 * st], d = src[i + 3 * st];
+            __stwt(dst + i, a); __stwt(dst + i + st, b); __stwt(dst + i + 2 * st, cc); __stwt(dst + i + 3 * st, d);
+        }
+        for (; i < n; i += st) __stwt(dst + i, src[i]);
+    }
+}
+
+struct OraclePlanArgs {
+    const ink2oracle::OraclePlan* plan;
+    const uint32_t* seq_d;
+    int* slot_of;
+    int* owner_nv;
+    int* owner_mx;
+    unsigned* stamp_nv;
+    unsigned* stamp_mx;
+    unsigned* clock;
+    int nslot_nv;
+    int nslot_mx;
+    int nv_slot_min;
+    const uint8_t** tabA;
+    const uint8_t** tabB;
+    uint8_t* pool_nv;
+    uint8_t* pool_mx;
+    const uint8_t* const* xsrc;
+    const uint8_t* fetch_ok;
+    const float* cnt;
+    float* oracle_bonus;
+    uint32_t* pf_pin_nv;
+    uint32_t* pf_pin_mx;
+    uint32_t* pf_gen;
+    const uint8_t** pf_fsrc;
+    uint8_t** pf_fdst;
+    uint8_t* pf_is_mx;
+    int* pf_nfetch;
+    unsigned long long* fbytes;
+    unsigned long long* oracle_stats;
+    int phase; // 0 = prelude (L0..5), 1 = coda (L18..23)
+};
+
+__global__ void k_oracle_plan(OraclePlanArgs a) {
+    __shared__ uint16_t skey[ink2oracle::ORACLE_PF_MAX];
+    __shared__ uint8_t keep[6 * NE];
+    __shared__ int nc, ready_ok, skip_cand;
+    __shared__ uint32_t cur_g;
+    __shared__ unsigned clk;
+    __shared__ unsigned long long wmin[32];
+
+    const int l_off = a.phase ? LOOP_END : 0;
+    if (threadIdx.x == 0) {
+        cur_g = *a.pf_gen + 1u;
+        *a.pf_gen = cur_g;
+        const uint32_t exp_seq = *a.seq_d;
+        const uint32_t rseq = *reinterpret_cast<const volatile uint32_t*>(&a.plan->ready_seq);
+        ready_ok = (exp_seq != 0u && rseq == exp_seq) ? 1 : 0;
+        if (ready_ok) {
+            nc = min((int) ink2oracle::ORACLE_PF_MAX, (int) a.plan->n_cand);
+            if (a.oracle_stats) atomicAdd(&a.oracle_stats[a.phase ? 0 : 2], 1ULL);
+        } else {
+            nc = 0;
+            *a.pf_nfetch = 0;
+            if (exp_seq != 0u && a.oracle_stats) atomicAdd(&a.oracle_stats[a.phase ? 1 : 3], 1ULL);
+        }
+        clk = *a.clock;
+    }
+    for (int i = threadIdx.x; i < 6 * NE; i += blockDim.x) keep[i] = 0;
+    __syncthreads();
+    if (!ready_ok) return;
+
+    for (int i = threadIdx.x; i < nc; i += blockDim.x) {
+        const uint16_t k = *reinterpret_cast<const volatile uint16_t*>(&a.plan->cand_key[i]);
+        skey[i] = k;
+        const int loc = (int) k - l_off * NE;
+        if (loc >= 0 && loc < 6 * NE) keep[loc] = 1;
+    }
+    for (int i = threadIdx.x; i < 6 * NE; i += blockDim.x) {
+        const float bv = __ldcv(&a.plan->layer_bonus[i]);
+        a.oracle_bonus[l_off * NE + i] = bv;
+        if (bv >= 0.5f) keep[i] = 1;
+    }
+    __syncthreads();
+
+    int nf_local = 0;
+    for (int m = 0; m < nc; ++m) {
+        const int key = (int) skey[m];
+        const int l = key / NE;
+        const bool is_nv = (l < MXFP8_FIRST);
+        if (threadIdx.x == 0) {
+            skip_cand = (a.slot_of[key] >= 0 || (a.fetch_ok && !a.fetch_ok[key])) ? 1 : 0;
+        }
+        __syncthreads();
+        if (skip_cand) continue;
+
+        const int nslot = is_nv ? a.nslot_nv : a.nslot_mx;
+        const int s0 = is_nv ? min(a.nv_slot_min, nslot) : 0;
+        const int* own = is_nv ? a.owner_nv : a.owner_mx;
+        const unsigned* st = is_nv ? a.stamp_nv : a.stamp_mx;
+        const uint32_t* ppin = is_nv ? a.pf_pin_nv : a.pf_pin_mx;
+
+        unsigned long long best = ~0ull;
+        for (int i = s0 + threadIdx.x; i < nslot; i += blockDim.x) {
+            const int o = own[i];
+            if (o >= LOOP_BEGIN * NE && o < LOOP_END * NE) continue;
+            if (((ppin[i] >> 5) & 0x07ffffffu) == cur_g) continue;
+            if (o >= l_off * NE && o < (l_off + 6) * NE && keep[o - l_off * NE]) continue;
+            const float bc = o < 0 ? 0.0f : (a.cnt[o] + a.oracle_bonus[o]);
+            const unsigned qcnt = o < 0 ? 0u : (unsigned) min(65535.0f, bc * 256.0f);
+            const unsigned long long score = ((unsigned long long) qcnt << 48) | ((unsigned long long) st[i] << 16) | (unsigned) i;
+            best = min(best, score);
+        }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) best = min(best, __shfl_xor_sync(0xffffffffu, best, o));
+        if ((threadIdx.x & 31) == 0) wmin[threadIdx.x / 32] = best;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            for (int w = 1; w < (int) (blockDim.x / 32); ++w) best = min(best, wmin[w]);
+            if (best != ~0ull) {
+                const int v = (int) (best & 0xffffu);
+                int* own_w = is_nv ? a.owner_nv : a.owner_mx;
+                unsigned* st_w = is_nv ? a.stamp_nv : a.stamp_mx;
+                uint32_t* pin_w = is_nv ? a.pf_pin_nv : a.pf_pin_mx;
+                const int old = own_w[v];
+                if (old >= 0) { a.slot_of[old] = -1; a.tabA[old] = nullptr; a.tabB[old] = nullptr; }
+                const size_t eb = is_nv ? NV_BYTES : MX_BYTES;
+                const size_t partA = is_nv ? NV_A : MX_A;
+                uint8_t* d = (is_nv ? a.pool_nv : a.pool_mx) + (size_t) v * eb;
+                own_w[v] = key;
+                a.slot_of[key] = v;
+                st_w[v] = ++clk;
+                pin_w[v] = (cur_g << 5) | (a.phase ? 16u : 0u) | (unsigned) (l - l_off);
+                a.tabA[key] = d;
+                a.tabB[key] = d + partA;
+                a.pf_fsrc[nf_local] = a.xsrc[key];
+                a.pf_fdst[nf_local] = d;
+                a.pf_is_mx[nf_local] = is_nv ? 0 : 1;
+                ++nf_local;
+                if (a.fbytes) *a.fbytes += eb;
+                if (a.oracle_stats) {
+                    const int si = a.phase ? (is_nv ? 4 : 5) : 6;
+                    atomicAdd(&a.oracle_stats[si], 1ULL);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        *a.clock = clk;
+        *a.pf_nfetch = nf_local;
+    }
+}
+
+void oracle_launch_plan(int phase) {
+    if (!E.oracle_ready || !E.gpu_fetch_active || !E.pf_stream) return;
+    OraclePlanArgs a{};
+    a.plan = phase ? &E.oracle_io_d->plan_coda : &E.oracle_io_d->plan_pre;
+    a.seq_d = phase ? E.oracle_coda_seq_d : E.oracle_pre_seq_d;
+    a.slot_of = E.slot_of;
+    a.owner_nv = E.owner_nv;
+    a.owner_mx = E.owner_mx;
+    a.stamp_nv = E.stamp_nv;
+    a.stamp_mx = E.stamp_mx;
+    a.clock = E.clock;
+    a.nslot_nv = E.nslot_nv;
+    a.nslot_mx = E.nslot_mx;
+    a.nv_slot_min = (E.nv_core_prefix && E.nslot_nv > LOOP_NV_SLOTS) ? LOOP_NV_SLOTS : 0;
+    a.tabA = E.tabA;
+    a.tabB = E.tabB;
+    a.pool_nv = E.pool_nv;
+    a.pool_mx = E.pool_mx;
+    a.xsrc = E.xsrc_d;
+    a.fetch_ok = E.fetch_ok_d;
+    a.cnt = E.cnt;
+    a.oracle_bonus = E.oracle_bonus_d;
+    a.pf_pin_nv = E.pf_pin_nv;
+    a.pf_pin_mx = E.pf_pin_mx;
+    a.pf_gen = E.pf_gen_d;
+    a.pf_fsrc = E.pf_fsrc;
+    a.pf_fdst = E.pf_fdst;
+    a.pf_is_mx = E.pf_is_mx;
+    a.pf_nfetch = E.pf_nfetch;
+    a.fbytes = E.fbytes;
+    a.oracle_stats = E.oracle_stats_d;
+    a.phase = phase;
+    k_oracle_plan<<<1, 1024>>>(a);
+    CK(cudaEventRecord(E.ev_pf_start, cudaStreamPerThread));
+    CK(cudaStreamWaitEvent(E.pf_stream, E.ev_pf_start, 0));
+    k_fetch_oracle<<<std::clamp(E.oracle_fetch_blocks, 1, 16), 256, 0, E.pf_stream>>>(
+        E.pf_fsrc, E.pf_fdst, E.pf_is_mx, E.pf_nfetch);
+    CK(cudaEventRecord(E.ev_pf_done, E.pf_stream));
+}
+
+void oracle_req_begin() {
+    if (!E.oracle_ready || !E.oracle_rt) return;
+    CK(cudaMemset(E.oracle_stats_d, 0, 16 * sizeof(unsigned long long)));
+    E.oracle_rt->reset_stats();
+    E.oracle_rt->request_begin();
+}
+
+void oracle_req_end_and_log(size_t n_gen) {
+    if (!E.oracle_ready || !E.oracle_rt) return;
+    E.oracle_rt->request_end();
+    unsigned long long ost[16] = {};
+    CK(cudaMemcpy(ost, E.oracle_stats_d, sizeof(ost), cudaMemcpyDeviceToHost));
+    const auto cst = E.oracle_rt->get_stats();
+    const double pf_use_mb = (ost[7] * (double) NV_BYTES + ost[8] * (double) MX_BYTES + ost[9] * (double) NV_BYTES) / 1e6;
+    const double pf_tot_mb = (ost[4] * (double) NV_BYTES + ost[5] * (double) MX_BYTES + ost[6] * (double) NV_BYTES) / 1e6;
+    const double dem_mb = (ost[10] * (double) NV_BYTES + ost[11] * (double) MX_BYTES) / 1e6;
+    std::fprintf(stderr,
+                 "INK2_ORACLE_STATS gen=%zu coda_dead=%llu/%llu pre_dead=%llu/%llu pf_coda=%llu(+%llu hit)nv+%llu(+%llu hit)mx pf_pre=%llu(+%llu hit)nv dem=%llunv+%llumx pf_mb=%.1f useful_mb=%.1f wasted_mb=%.1f dem_mb=%.1f cpu_coda_us=%.1f cpu_pre_us=%.1f\n",
+                 n_gen, ost[0], ost[0] + ost[1], ost[2], ost[2] + ost[3],
+                 ost[4], ost[7], ost[5], ost[8], ost[6], ost[9], ost[10], ost[11],
+                 pf_tot_mb, pf_use_mb, std::max(0.0, pf_tot_mb - pf_use_mb), dem_mb,
+                 cst.coda_runs ? cst.coda_us_sum / cst.coda_runs : 0.0,
+                 cst.pre_runs ? cst.pre_us_sum / cst.pre_runs : 0.0);
+}
+
 void moe(const Layer& Y, const float* x, const float* r, float* mhist, const float* mlp_conv, float* out,
          float* stack_out = nullptr) {
     k_gemv_bf16_rowblock<<<NE, 256>>>(Y.router.d, x, E.rl, H);
@@ -5220,12 +5677,18 @@ void moe(const Layer& Y, const float* x, const float* r, float* mhist, const flo
         k_router<<<1, NE>>>(E.rl, Y.router_bias, E.ids, E.wts);
     if (E.rec_mode == 1) k_rec_ids<<<1, TOPK>>>(E.ids, E.rec + (size_t) g_slot * E.ctx * TOPK, E.d_pos);
     const int ml = int(&Y - E.L);
+    const int oi = ml < LOOP_BEGIN ? ml : (ml >= LOOP_END ? ml - NLOOP : -1);
+    if (E.oracle_d) k_oracle_tap_moe<<<1, NE>>>(g_visit, oi, ml, E.ids, E.wts, E.rl, E.slot_of, E.oracle_d);
+    if (E.oracle_ready && oi >= 0) k_oracle_rec_outer<<<1, TOPK>>>(oi, E.ids, E.oracle_rec_ids_d);
     const bool gf = E.gpu_fetch_active && E.fetch_layer[ml] && E.xsrc_d != nullptr;
     const bool run_cpu = cpu_active_for_decode() && !gf;
     if (run_cpu) expert_cpu_ring(ml, x);
     const bool use_cache = gf || (!E.cpu && E.offload);
     const int split_mode = (use_cache && g_split_fetch > 0 && !Y.ex.gg13 && E.fetch_stream != nullptr) ? g_split_fetch : 0;
-    if (use_cache) expert_cache(ml, E.ids, TOPK, split_mode);
+    if (use_cache) {
+        expert_cache(ml, E.ids, TOPK, split_mode);
+        if (E.oracle_d && oi >= 0) k_oracle_tap_miss<<<1, 32>>>(oi, E.nfetch, E.oracle_d);
+    }
     if (split_mode >= 2) {
         launch_moe_up(Y.ex, E.hit_ids, x);
         launch_moe_down(Y.ex, E.hit_ids);
@@ -5370,8 +5833,12 @@ void forward_device() {
     if (run_promote) promote_fork();
     rms(E.emb_in, E.embed_norm, E.h, H, E.Bbuf);
     int nB = 0, visit = 0;
+    const bool orc_coda = E.oracle_ready && E.gpu_fetch_active && E.oracle_rt && E.oracle_rt->coda_enabled();
+    const bool orc_pre  = E.oracle_ready && E.gpu_fetch_active && E.oracle_rt && E.oracle_rt->pre_enabled();
+    const int coda_tap_v = E.oracle_rt ? (E.oracle_rt->coda_tap_index() == 3 ? 29 : 17) : 17;
     auto run = [&](int l, int slot, const float* msgs, bool keep_next = true) {
         g_slot = slot;
+        g_visit = visit;
         if (g_fring && (visit == 5 || visit == 23 || visit == 41))
             k_feat_store<<<H / 256, 256>>>(E.h, g_fring, E.d_pos, visit == 5 ? 0 : visit == 23 ? 1 : 2);
         ++visit;
@@ -5380,6 +5847,19 @@ void forward_device() {
         layer_forward(l, E.S[slot], nB, msgs, stack_out);
         if (l % BLOCK == 0) ++nB;
         std::swap(E.h, E.out);
+        if (E.oracle_d) {
+            const int tap = g_visit == 5 ? 0 : g_visit == 17 ? 1 : g_visit == 23 ? 2 : g_visit == 29 ? 3 : g_visit == 35 ? 4 : g_visit == 41 ? 5 : -1;
+            if (tap >= 0) k_oracle_tap_h<<<(H + 255) / 256, 256>>>(E.h, E.oracle_d->h[tap]);
+        }
+        if (orc_coda) {
+            if (g_visit == 5) {
+                k_oracle_tap_coda0<<<(H + 255) / 256, 256>>>(E.h, E.oracle_rec_ids_d, E.slot_of, E.oracle_io_d);
+            } else if (g_visit == coda_tap_v) {
+                k_oracle_tap_coda1<<<(H + 255) / 256, 256>>>(E.h, E.d_pos, E.oracle_coda_seq_d, E.oracle_io_d);
+            } else if (g_visit == coda_tap_v + 1) {
+                oracle_launch_plan(1);
+            }
+        }
     };
     for (int l = 0; l < LOOP_BEGIN; ++l) run(l, l, nullptr);
     const int npre = nB;
@@ -5400,15 +5880,26 @@ void forward_device() {
             run(LOOP_BEGIN + i, NL + (p - 1) * NLOOP + i, E.msg_batch + (size_t) i * 4 * H, keep_next);
         }
     }
+    if (orc_coda) CK(cudaStreamWaitEvent(cudaStreamPerThread, E.ev_pf_done, 0));
     for (int l = LOOP_END; l < NL; ++l) run(l, l, nullptr);
     attnres(E.Bbuf, nB + 1, E.final_query, 1, nullptr, E.norm, nullptr, nullptr, E.mn);
+    if (E.oracle_d) k_oracle_tap_h<<<(H + 255) / 256, 256>>>(E.mn, E.oracle_d->h[6]);
     if (g_fring) k_feat_store<<<H / 256, 256>>>(E.mn, g_fring, E.d_pos, 3);
-    gemv(E.unembed, E.mn, E.logits, VOCAB, 0, true);
+    if (orc_pre) {
+        k_oracle_tap_pre<<<(H + 255) / 256, 256>>>(E.mn, E.oracle_rec_ids_d, E.slot_of, E.d_pos, E.oracle_pre_seq_d, E.oracle_io_d);
+        const int pre_sl = std::clamp(E.oracle_pre_slice, 256, VOCAB - 256);
+        gemv(E.unembed, E.mn, E.logits, pre_sl, 0, true);
+        oracle_launch_plan(0);
+        gemv(E.unembed, E.mn, E.logits + pre_sl, VOCAB - pre_sl, pre_sl, true);
+    } else {
+        gemv(E.unembed, E.mn, E.logits, VOCAB, 0, true);
+    }
     if (E.d_argmax) {
         k_logits_argmax_partial<<<160, 256>>>(E.logits, VOCAB, E.am_v, E.am_i, E.d_pos + 1);
         kd_argmax_final<<<1, 256>>>(E.am_v, E.am_i, 160, E.d_argmax);
     }
     if (E.offload && E.cnt && g_place_freq) k_decay<<<(NL * NE + 255) / 256, 256>>>(E.cnt, NL * NE, g_decay);
+    if (orc_pre) CK(cudaStreamWaitEvent(cudaStreamPerThread, E.ev_pf_done, 0));
     if (run_promote) promote_join();
 }
 void capture_decode_graph() {
@@ -6960,6 +7451,9 @@ int ink2_engine_main(int argc, char** argv) {
     if (const char* r = std::getenv("INK2_MX_POOL_FRACTION")) g_off_mx_fraction = std::clamp((float) std::atof(r), 0.05f, 0.95f);
     if (const char* r = std::getenv("INK2_MX_EVICT_FRACTION")) g_off_mx_evict_frac = std::clamp((float) std::atof(r), 0.05f, 0.95f);
     if (const char* r = std::getenv("INK2_GPU_FETCH")) E.gpu_fetch = std::atoi(r) != 0;
+    if (const char* r = std::getenv("INK2_ORACLE")) E.oracle_on = std::atoi(r) != 0;
+    if (const char* r = std::getenv("INK2_ORACLE_PRE_SLICE")) E.oracle_pre_slice = std::atoi(r);
+    if (const char* r = std::getenv("INK2_ORACLE_FETCH_BLOCKS")) E.oracle_fetch_blocks = std::atoi(r);
     if (const char* r = std::getenv("INK2_PLACE")) g_place_freq = std::string(r) != "lru";
     if (const char* r = std::getenv("INK2_DECAY")) g_decay = (float) std::atof(r);
     if (const char* r = std::getenv("INK2_GAIN")) g_gain = (float) std::atof(r);
@@ -7252,6 +7746,17 @@ int ink2_engine_main(int argc, char** argv) {
         step_greedy_launch(tok, pos, skip_tok);
         return step_greedy_wait();
     };
+    const char* oracle_dump_dir = std::getenv("INK2_ORACLE_DUMP_DIR");
+    FILE* oracle_dump_fp = nullptr;
+    int oracle_req_id = 0;
+    if (oracle_dump_dir && oracle_dump_dir[0]) {
+        std::filesystem::create_directories(oracle_dump_dir);
+        E.oracle_d = (Engine::OracleStep*) dalloc(sizeof(Engine::OracleStep));
+        CK(cudaMemset(E.oracle_d, 0, sizeof(Engine::OracleStep)));
+        CK(cudaHostAlloc((void**) &E.oracle_h, sizeof(Engine::OracleStep), cudaHostAllocDefault));
+        oracle_dump_fp = std::fopen((std::filesystem::path(oracle_dump_dir) / "oracle_traj.bin").c_str(), "wb");
+        if (!oracle_dump_fp) { std::fprintf(stderr, "cannot open oracle trajectory dump\n"); std::exit(1); }
+    }
     // warm-up at position 0 (builds the decode graph outside any timing; position 0 is rewritten by the first prompt)
     step(0, 0, false);
     CK(cudaDeviceSynchronize());
@@ -7593,6 +8098,17 @@ int ink2_engine_main(int argc, char** argv) {
             }
             const bool fast_greedy = !spec && s.temp <= 0.0f && !debug_step_logits && E.d_argmax;
             const int skip_tok = s.ignore_eos ? EOS_ID : -1;
+            auto oracle_record = [&](int tok_in, int tok_pos, int tok_out) {
+                if (!oracle_dump_fp || !E.oracle_d) return;
+                CK(cudaMemcpy(E.oracle_h, E.oracle_d, sizeof(Engine::OracleStep), cudaMemcpyDeviceToHost));
+                E.oracle_h->tok_in = tok_in;
+                E.oracle_h->pos = tok_pos;
+                E.oracle_h->next_tok = tok_out;
+                E.oracle_h->req_id = oracle_req_id;
+                std::fwrite(E.oracle_h, sizeof(Engine::OracleStep), 1, oracle_dump_fp);
+            };
+            const bool oracle_active_req = E.oracle_ready && E.oracle_rt && !spec;
+            if (oracle_active_req) oracle_req_begin();
             int next_tok = (!spec && max_new > 0 && !stop.load()) ? sample(logits, s) : 0;
             for (int k = 0; k < (spec ? 0 : max_new); ++k) {
                 if (stop.load()) { finish = "cancel"; break; }
@@ -7610,22 +8126,31 @@ int ink2_engine_main(int argc, char** argv) {
                         break;
                     }
                     if (fast_greedy) {
+                        const int step_pos = pos++;
                         if (k > 0) {
-                            step_greedy_launch(next, pos++, skip_tok);
+                            step_greedy_launch(next, step_pos, skip_tok);
                             emit_tok(next);
                             next_tok = step_greedy_wait();
                         } else {
                             emit_tok(next);
-                            next_tok = step_greedy(next, pos++, skip_tok);
+                            next_tok = step_greedy(next, step_pos, skip_tok);
                         }
+                        oracle_record(next, step_pos, next_tok);
                     } else {
+                        const int step_pos = pos++;
                         emit_tok(next);
-                        step(next, pos++, true, skip_tok);
+                        step(next, step_pos, true, skip_tok);
                         next_tok = sample(logits, s);
+                        oracle_record(next, step_pos, next_tok);
                     }
                 } else {
                     emit_tok(next);
                 }
+            }
+            if (oracle_active_req) oracle_req_end_and_log(gen.size());
+            if (oracle_dump_fp) {
+                std::fflush(oracle_dump_fp);
+                ++oracle_req_id;
             }
             if (fast_greedy && cache_prompt && gen.size() >= 2) {
                 CK(cudaMemcpy(logits.data(), E.logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToHost));
@@ -7770,6 +8295,7 @@ int ink2_engine_main(int argc, char** argv) {
     const double t_decode0 = now_ms();
     unsigned long long fb1 = 0, fb2 = 0;
     if (E.offload) CK(cudaMemcpy(&fb1, E.fbytes, 8, cudaMemcpyDeviceToHost));
+    oracle_req_begin();
     std::printf("gen:");
     int pos = (int) ids.size();
     if (!replay_tokens_path.empty()) {
@@ -7791,6 +8317,7 @@ int ink2_engine_main(int argc, char** argv) {
     }
     CK(cudaDeviceSynchronize());
     const double t2 = now_ms();
+    oracle_req_end_and_log((size_t) n_gen);
     if (E.offload) {
         CK(cudaMemcpy(&fb2, E.fbytes, 8, cudaMemcpyDeviceToHost));
         size_t fr = 0, tot = 0;
