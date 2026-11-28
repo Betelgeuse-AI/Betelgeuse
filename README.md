@@ -1,9 +1,9 @@
 <h1 align="center">Betelgeuse <sub><i>Alpha-Orionis</i></sub></h1>
 
-## 6. Betelgeuse
-
-* Run Inkling 2 Mini on a single 12GB GPU.
-* 50 tok/s generation. Over 1,200 tok/s prompt processing. Original checkpoint weights. Just 16GB of system RAM.
+> **Betelgeuse**
+>
+> - Run Inkling 2 Mini on a single 12 GB GPU.
+> - 50 tok/s generation. Over 1,200 tok/s prompt processing. Original checkpoint weights. Just 16 GB of system RAM.
 
 ![Betelgeuse: a deep-red block star with an amber core](assets/betelgeuse.svg)
 
