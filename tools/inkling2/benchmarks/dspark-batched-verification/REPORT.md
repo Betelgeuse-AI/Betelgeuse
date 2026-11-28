@@ -1,5 +1,7 @@
 # Phase II.4B native batched verification
 
+The figures here describe the initial implementation. The [Phase II.4B.2 rebuild](REBUILD-II4B2.md) records the current kernel dispatch, parity audits and performance.
+
 The branch starts at `e5e3a3fc6`. The target and sidecar weights, all 48 target
 layer visits, and the draft's eight-row attention block follow the
 [Phase II.4A implementation and tensor ledger](../dspark-native/REPORT.md).

@@ -43,7 +43,9 @@ def main():
         norms = 0
         for start, end, grid, name in sorted(graphs[graph]):
             if norms == 7:
-                vocabulary = grid >= 512 and ("gemv_bf16_multi" if folded else "gemv_bf16") in name
+                vocabulary = ("k_draft_vocab_input" in name or "cublasGemv" in name or
+                              ("gemm" in name.lower() and "gemv" not in name.lower()) or
+                              (grid >= 512 and ("gemv_bf16_multi" if folded else "gemv_bf16") in name))
                 stage = "vocabulary" if vocabulary else "markov"
             else:
                 stage = "draft_kv_attention" if "kd_attn_" in name else "transformer_without_attention"

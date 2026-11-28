@@ -18,6 +18,33 @@ def union_ns(intervals):
     return total + end - start
 
 
+def expert_reads(summary, counts):
+    """Count packed expert payloads requested by the target kernels."""
+    rounds = int(counts["rounds"])
+    reads = summary.get("verify_experts")
+    width = int(summary["dspark"][0].split()[0].split("=")[1])
+    groups = {"outer_nv": [0] * (width + 1), "core_nv": [0] * (width + 1), "outer_mx": [0] * (width + 1)}
+    logical, repeated, unique = 0, 0, 0
+    jobs = dict(item.split(":") for item in reads[0].split()) if reads else {}
+    for visit in summary["visits"][0].split():
+        index, values = visit.split(":")
+        n = int(index)
+        distinct, assignments, _, _ = map(int, values.split("/"))
+        size = 8_211_456 if n >= 44 else 4_478_976
+        repeated += assignments * size
+        unique += distinct * size
+        if jobs:
+            count, *hist = map(int, jobs[index].split("/"))
+            logical += count * size
+            group = groups["outer_mx" if n >= 44 else "core_nv" if n >= 6 and n < 42 else "outer_nv"]
+            for i in range(len(group)):
+                group[i] += hist[i]
+    result = {"per_assignment": repeated / (rounds * 1e9), "per_expert": unique / (rounds * 1e9)}
+    if jobs:
+        result["per_job"] = logical / (rounds * 1e9)
+    return result, groups if jobs else {}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
@@ -31,7 +58,7 @@ def main():
     if verify:
         expected = int(counts.get("graph_rounds", counts["rounds"]))
         eager = int(counts["rounds"]) - expected
-        marker = "k_verify_margin"
+        marker = "k_rows_argmax"
     else:
         expected = summary["rows"][0]["timing"]["predicted_n"] - 1
         eager = 0
@@ -74,9 +101,9 @@ def main():
                 stage = "vocabulary"
             elif "gemv_bf16" in kernel:
                 stage = "dense"
-            elif any(text in kernel for text in ("moe_gem", "gemv_nvfp4", "gemv_mxfp8", "kb_swiglu", "kb_combine")):
+            elif any(text in kernel for text in ("moe_gem", "gemv_nvfp4", "gemv_mxfp8", "kb_swiglu", "kb_combine", "k_verify_expert_u2")):
                 stage = "experts"
-            elif any(text in kernel for text in ("k_cache_plan", "k_router", "kb_moe_plan")):
+            elif any(text in kernel for text in ("k_cache_plan", "k_router", "kb_moe_plan", "k_verify_expert_jobs")):
                 stage = "routing_and_cache_plan"
             elif "k_feat_store" in kernel:
                 stage = "feature_capture"
@@ -89,7 +116,7 @@ def main():
     scale = 1e6 * rounds
     compute_ns = union_ns(compute)
     total_ns = union_ns(compute + transfers)
-    print(json.dumps({
+    result = {
         "graph_rounds": rounds,
         "eager_rounds": eager,
         "kernel_ms_per_round": {key: value / scale for key, value in stages.items()},
@@ -97,7 +124,13 @@ def main():
         "transfer_union_ms_per_round": union_ns(transfers) / scale,
         "exposed_transfer_ms_per_round": (total_ns - compute_ns) / scale,
         "commit_frequency_update_us_per_round": commit_routes / (1e3 * (rounds + eager)),
-    }, indent=2))
+    }
+    if verify:
+        reads, histogram = expert_reads(summary, counts)
+        result["packed_weight_gb_per_round"] = reads
+        if histogram:
+            result["expert_multiplicity_histogram"] = histogram
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

@@ -1621,6 +1621,7 @@ __global__ void __launch_bounds__(256) kb_moe_gemm(const float* __restrict__ A, 
 // lane walks words lane, lane + 32, ...), so a verified token's products match its decode products bit for bit.
 constexpr int SMALL_T = 8;
 constexpr int VERIFY_GRAPH_MARGIN_MIB = 96;
+#include "ink2_verify_experts.cuh"
 // dense: Y[t][row] (row stride ldy) = W[row] . X[t] (row stride ldx), t < T <= SMALL_T; R rows per warp.  The T input
 // rows are read straight from global memory (L1 / L2: T x K x 4 B <= 147 KB, reused by every warp of an SM): no
 // shared-memory staging, no barrier, the weight loads of consecutive words pipelined (unroll 2).
@@ -2521,17 +2522,30 @@ struct CacheArgs {
     unsigned long long* oracle_stats = nullptr;
     unsigned long long* verify_stats = nullptr;
     uint8_t* verify_hit = nullptr;
+    VerifyExpertPlan verify_plan = {};
+    int *verify_rows = nullptr, *verify_slot = nullptr;
 };
 constexpr int FETCH_MAX = 64, FETCH_BLOCKS = 96;
-template <bool VERIFY = false>
+template <bool VERIFY = false, bool COMPACT = false>
 __global__ void k_cache_plan(int l, const int* __restrict__ ids, int n, CacheArgs c) {
+    static_assert(!COMPACT || VERIFY);
     __shared__ int miss[FETCH_MAX], pin[FETCH_MAX], nm, npin;
     __shared__ unsigned clk;
     __shared__ unsigned long long wmin[32];
     __shared__ uint32_t cur_g;
     __shared__ uint32_t active[(MXFP8_FIRST * NE + 31) / 32];
+    __shared__ unsigned long long masks[COMPACT ? NE : 1];
+    __shared__ int next_row, next_job[2], histogram[COMPACT ? SMALL_T : 1];
     if constexpr (VERIFY) {
         if (threadIdx.x < sizeof(active) / sizeof(active[0])) active[threadIdx.x] = 0;
+        if constexpr (COMPACT) {
+            if (threadIdx.x < NE) masks[threadIdx.x] = 0;
+            if (threadIdx.x < SMALL_T) histogram[threadIdx.x] = 0;
+            if (threadIdx.x == 0) {
+                next_row = 0;
+                next_job[0] = next_job[1] = 0;
+            }
+        }
         __syncthreads();
     }
     if (threadIdx.x == 0) {
@@ -2543,8 +2557,13 @@ __global__ void k_cache_plan(int l, const int* __restrict__ ids, int n, CacheArg
             if (c.hit_ids) c.hit_ids[i] = -1;
             if (c.miss_ids) c.miss_ids[i] = -1;
             int dup_hit = -1;
-            for (int j = 0; j < i; ++j) {
-                if (ids[j] == e) { dup_hit = (c.hit_ids && c.hit_ids[j] >= 0) ? 1 : 0; break; }
+            if constexpr (COMPACT) {
+                if (masks[e]) dup_hit = 0;
+                masks[e] |= 1ull << i;
+            } else {
+                for (int j = 0; j < i; ++j) {
+                    if (ids[j] == e) { dup_hit = (c.hit_ids && c.hit_ids[j] >= 0) ? 1 : 0; break; }
+                }
             }
             if constexpr (VERIFY) {
                 if (c.slot_of[l * NE + e] >= 0) ++resident;
@@ -2593,6 +2612,14 @@ __global__ void k_cache_plan(int l, const int* __restrict__ ids, int n, CacheArg
         clk = t;
     }
     __syncthreads();
+    if constexpr (COMPACT) {
+        if (threadIdx.x < NE) {
+            verify_emit_jobs(threadIdx.x, masks[threadIdx.x], n, c.verify_hit, c.verify_rows, c.verify_slot,
+                             c.verify_plan, &next_row, next_job, histogram);
+        }
+        __syncthreads();
+        verify_plan_stats(c.verify_plan, n, false, next_job, histogram);
+    }
     const bool use_lfu = c.lfu && c.cnt;
     const int s0 = (c.slot_min > 0 && c.slot_min < c.nslot) ? c.slot_min : 0;
     for (int m = 0; m < nm; ++m) {
@@ -4494,9 +4521,11 @@ void attention(const Layer& Y, Slot& S, const float* xq, const float* xk, const 
 
 int g_split_fetch = 2;   // 0 off, 1 whole-expert overlap, 2 partA/partB staged overlap
 int g_fetch_blocks = 8;
+bool g_fetch_blocks_override = false;
 extern bool g_place_freq;
 // offload: make layer l's experts ids[0..n) resident (plan + fetch, device side, graph-capturable)
-void expert_cache(int l, const int* ids, int n, int split_mode = 0, unsigned long long* stats = nullptr, uint8_t* verify_hit = nullptr) {
+void expert_cache(int l, const int* ids, int n, int split_mode = 0, unsigned long long* stats = nullptr, uint8_t* verify_hit = nullptr,
+                  VerifyExpertPlan plan = {}, int* rows = nullptr, int* slot = nullptr) {
     const bool nv = ex_nv(l);
     const bool fetch = E.gpu_fetch_active && E.fetch_layer[l] && E.xsrc_d != nullptr;
     CacheArgs c{};
@@ -4527,19 +4556,26 @@ void expert_cache(int l, const int* ids, int n, int split_mode = 0, unsigned lon
         c.oracle_stats = E.oracle_stats_d;
     }
     c.verify_stats = stats;
-    if (verify_hit) k_cache_plan<true><<<1, 1024>>>(l, ids, n, c);
+    if (plan.jobs) {
+        c.verify_plan = plan;
+        c.verify_rows = rows;
+        c.verify_slot = slot;
+        k_cache_plan<true, true><<<1, 1024>>>(l, ids, n, c);
+    } else if (verify_hit) k_cache_plan<true><<<1, 1024>>>(l, ids, n, c);
     else k_cache_plan<><<<1, 1024>>>(l, ids, n, c);
     if (split_mode && E.fetch_stream) {
+        const int blocks = plan.jobs && n == 4 * TOPK && !g_fetch_blocks_override ? 2 : g_fetch_blocks;
+        const dim3 grid(blocks, std::min(n, FETCH_MAX));
         CK(cudaEventRecord(E.ev_fetch_start, cudaStreamPerThread));
         CK(cudaStreamWaitEvent(E.fetch_stream, E.ev_fetch_start, 0));
         if (split_mode >= 2 && (c.partA & 15) == 0 && ((c.eb - c.partA) & 15) == 0) {
-            k_fetch<<<dim3(g_fetch_blocks, std::min(n, FETCH_MAX)), 256, 0, E.fetch_stream>>>(
+            k_fetch<<<grid, 256, 0, E.fetch_stream>>>(
                 E.fsrc, E.fdst, E.nfetch, c.partA, 0);
             CK(cudaEventRecord(E.ev_fetch_partA, E.fetch_stream));
-            k_fetch<<<dim3(g_fetch_blocks, std::min(n, FETCH_MAX)), 256, 0, E.fetch_stream>>>(
+            k_fetch<<<grid, 256, 0, E.fetch_stream>>>(
                 E.fsrc, E.fdst, E.nfetch, c.eb - c.partA, c.partA);
         } else {
-            k_fetch<<<dim3(g_fetch_blocks, std::min(n, FETCH_MAX)), 256, 0, E.fetch_stream>>>(
+            k_fetch<<<grid, 256, 0, E.fetch_stream>>>(
                 E.fsrc, E.fdst, E.nfetch, c.eb, 0);
         }
         CK(cudaEventRecord(E.ev_fetch_done, E.fetch_stream));
@@ -6038,9 +6074,18 @@ struct VerifyWorkspace : RowWorkspace {
     int* best;
     unsigned long long* counts;
     uint8_t* hit;
+    VerifyExpertJob* jobs;
+    int* njobs;
 } V;
-enum class VerifyExpertKernel { grouped, gemv, prefill };
-VerifyExpertKernel g_verify_kernel = VerifyExpertKernel::grouped;
+enum class VerifyExpertKernel { native, grouped, gemv, prefill };
+enum class VerifyFetchOrder { serial, early, overlap };
+VerifyExpertKernel g_verify_kernel = VerifyExpertKernel::native;
+VerifyFetchOrder g_verify_fetch = VerifyFetchOrder::overlap;
+int g_verify_tile_rows = 0;
+
+bool verify_exact() {
+    return g_verify_kernel == VerifyExpertKernel::native || g_verify_kernel == VerifyExpertKernel::gemv;
+}
 
 void alloc_verify(int T) {
     const size_t before = g_vram;
@@ -6072,8 +6117,10 @@ void alloc_verify(int T) {
     V.feat = (__nv_bfloat16*) dalloc((size_t) T * 4 * H * sizeof(__nv_bfloat16));
     const size_t splits = (size_t) T * NQ * std::max(E.nchunk_slide, (E.ctx + CHUNK - 1) / CHUNK);
     V.pm = dfloats(splits); V.pl = dfloats(splits); V.po = dfloats(splits * HD);
-    V.counts = (unsigned long long*) dalloc((size_t) NCALLS * 4 * sizeof(unsigned long long));
+    V.counts = (unsigned long long*) dalloc((size_t) NCALLS * VERIFY_VISIT_COUNTS * sizeof(unsigned long long));
     V.hit = (uint8_t*) dalloc(NE);
+    V.jobs = (VerifyExpertJob*) dalloc(2 * T * TOPK * sizeof(VerifyExpertJob));
+    V.njobs = ints(2);
     CK(cudaHostAlloc((void**) &V.host_embed, th * sizeof(float), cudaHostAllocDefault));
     CK(cudaHostAlloc((void**) &V.host_logits, logits * sizeof(float), cudaHostAllocDefault));
     std::fprintf(stderr, "INK2_VERIFY_MEMORY rows=%d device=%zu pinned=%zu\n",
@@ -6375,9 +6422,13 @@ void gemm(const DMat& W, const float* X, int ldx, float* Y, int ldy, int T) {
     sgemm(wf32(W), W.n, W.k, X, ldx, Y, ldy, T);
 }
 
-void message_gate_b(RowWorkspace& w, const Gate& g, const float* x, int sx, const float* m, int sm, const float* nw, float* yn, int T) {
+void message_gate_b(RowWorkspace& w, const Gate& g, const float* x, int sx, const float* m, int sm, const float* nw, float* yn, int T, bool verify) {
     kb_rms2<<<dim3(2, T), 512>>>(x, sx, m, sm, w.cat);
-    gemm(g.down, w.cat, 2 * H, w.gdown, GATE_RANK, T);
+    if (verify) {
+        k_gemv_bf16_multi_rows<<<GATE_RANK, 256>>>(g.down.d, w.cat, 2 * H, w.gdown, GATE_RANK, 2 * H, T, true);
+    } else {
+        gemm(g.down, w.cat, 2 * H, w.gdown, GATE_RANK, T);
+    }
     gemm(g.fg, w.gdown, GATE_RANK, w.gfg, 2 * H, T);
     kb_gate_mix_rms<<<T, 512>>>(x, sx, m, sm, w.gfg, nw, yn);
 }
@@ -6633,6 +6684,38 @@ void gg_gemm(int t, bool tc, int maxt, const void* A, int lda, const int* rows, 
 #undef GGA
 }
 
+template <bool UP, int MAX_ROWS>
+void verify_expert_launch(const Experts& X, RowWorkspace& w, int nr, int side) {
+    constexpr int outputs = UP ? 2 * FF : H;
+    const auto* tab = UP ? X.tA : X.tB;
+    const float* input = UP ? w.mn : w.act;
+    float* output = UP ? w.act : w.ey;
+    const auto* jobs = V.jobs + side * nr;
+    const int* count = V.njobs + side;
+    const int per_block = X.nvfp4 ? (UP ? 16 : 48) : 8;
+    auto kernel = X.nvfp4 ? k_verify_expert_u2<true, UP, MAX_ROWS> : k_verify_expert_u2<false, UP, MAX_ROWS>;
+    kernel<<<dim3(outputs / per_block, nr), 128>>>(tab, UP ? X.f13 : X.f2, input, w.rows, jobs, count, output);
+}
+
+template <int MAX_ROWS>
+void moe_verify_native(RowWorkspace& w, const Experts& X, int T, int nr, const uint8_t* hit) {
+    verify_expert_launch<true, MAX_ROWS>(X, w, nr, 0);
+    if (hit && g_verify_fetch == VerifyFetchOrder::early) {
+        CK(cudaStreamWaitEvent(cudaStreamPerThread, E.ev_fetch_partA, 0));
+        verify_expert_launch<true, MAX_ROWS>(X, w, nr, 1);
+    }
+    verify_expert_launch<false, MAX_ROWS>(X, w, nr, 0);
+    if (hit) {
+        if (g_verify_fetch == VerifyFetchOrder::overlap) {
+            CK(cudaStreamWaitEvent(cudaStreamPerThread, E.ev_fetch_partA, 0));
+            verify_expert_launch<true, MAX_ROWS>(X, w, nr, 1);
+        }
+        CK(cudaStreamWaitEvent(cudaStreamPerThread, E.ev_fetch_done, 0));
+        verify_expert_launch<false, MAX_ROWS>(X, w, nr, 1);
+    }
+    kb_combine<<<dim3(H / 256, T), 256>>>(w.ey, w.slot, w.wts, w.moe);
+}
+
 void moe_verify(RowWorkspace& w, const Layer& Y, int T, int visit) {
     const int l = int(&Y - E.L);
     const auto& X = Y.ex;
@@ -6641,8 +6724,24 @@ void moe_verify(RowWorkspace& w, const Layer& Y, int T, int visit) {
     int* routes = w.ids + visit * nr;
     k_router<<<T, NE>>>(w.rl, Y.router_bias, routes, w.wts);
     const bool core = l >= LOOP_BEGIN && l < LOOP_END;
-    auto* counts = V.counts + 4 * visit;
+    auto* counts = V.counts + VERIFY_VISIT_COUNTS * visit;
     const uint8_t* filter = core ? nullptr : V.hit;
+    if (g_verify_kernel == VerifyExpertKernel::native) {
+        const bool split = !core && g_verify_fetch != VerifyFetchOrder::serial;
+        const auto* hit = split ? V.hit : nullptr;
+        const int tile_rows = g_verify_tile_rows ? g_verify_tile_rows : (T <= 4 ? 2 : 3);
+        const int max_rows = std::min(T, tile_rows);
+        const VerifyExpertPlan plan{V.jobs, V.njobs, max_rows, split, counts};
+        if (core) k_verify_expert_jobs<<<1, NE>>>(routes, nr, w.rows, w.slot, plan);
+        else expert_cache(l, routes, nr, split ? 2 : 0, counts, V.hit, plan, w.rows, w.slot);
+        switch (max_rows) {
+            case 1: moe_verify_native<1>(w, X, T, nr, hit); break;
+            case 2: moe_verify_native<2>(w, X, T, nr, hit); break;
+            case 3: moe_verify_native<3>(w, X, T, nr, hit); break;
+            case 4: moe_verify_native<4>(w, X, T, nr, hit); break;
+        }
+        return;
+    }
     const bool split = !core && g_verify_kernel == VerifyExpertKernel::grouped;
     if (!core) expert_cache(l, routes, nr, split ? 2 : 0, counts, V.hit);
     kb_moe_plan<<<1, 128>>>(routes, T, w.rows, w.slot, w.tile_e, w.tile_r0, w.ntiles, w.eoff, w.ecnt, nullptr, l,
@@ -6904,9 +7003,9 @@ void layer_forward_b(RowWorkspace& w, int l, Slot& S, int nB, const float* msgs,
             sq = sk = sv = 3 * H;
         } else {
             attnres(w.B, nB + 1, Y.attn_query, 3, w.a, nullptr, nullptr, nullptr, nullptr, T);
-            message_gate_b(w, Y.gates[0], w.a, 3 * H, msgs, 4 * H, Y.q_norm, w.xq, T);
-            message_gate_b(w, Y.gates[1], w.a + H, 3 * H, msgs + H, 4 * H, Y.k_norm, w.xk, T);
-            message_gate_b(w, Y.gates[2], w.a + 2 * H, 3 * H, msgs + 2 * H, 4 * H, Y.v_norm, w.xv, T);
+            message_gate_b(w, Y.gates[0], w.a, 3 * H, msgs, 4 * H, Y.q_norm, w.xq, T, verify_visit >= 0);
+            message_gate_b(w, Y.gates[1], w.a + H, 3 * H, msgs + H, 4 * H, Y.k_norm, w.xk, T, verify_visit >= 0);
+            message_gate_b(w, Y.gates[2], w.a + 2 * H, 3 * H, msgs + 2 * H, 4 * H, Y.v_norm, w.xv, T, verify_visit >= 0);
             xq = w.xq; xk = w.xk; xv = w.xv;
         }
     } else if (!msgs) {
@@ -6915,9 +7014,9 @@ void layer_forward_b(RowWorkspace& w, int l, Slot& S, int nB, const float* msgs,
         xq = xk = xv = w.xq;
     } else {
         attnres(w.B, nB + 1, Y.attn_query, 1, w.a, nullptr, nullptr, nullptr, nullptr, T);
-        message_gate_b(w, Y.gates[0], w.a, H, msgs, 4 * H, Y.attn_norm, w.xq, T);
-        message_gate_b(w, Y.gates[1], w.a, H, msgs + H, 4 * H, Y.attn_norm, w.xk, T);
-        message_gate_b(w, Y.gates[2], w.a, H, msgs + 2 * H, 4 * H, Y.attn_norm, w.xv, T);
+        message_gate_b(w, Y.gates[0], w.a, H, msgs, 4 * H, Y.attn_norm, w.xq, T, verify_visit >= 0);
+        message_gate_b(w, Y.gates[1], w.a, H, msgs + H, 4 * H, Y.attn_norm, w.xk, T, verify_visit >= 0);
+        message_gate_b(w, Y.gates[2], w.a, H, msgs + 2 * H, 4 * H, Y.attn_norm, w.xv, T, verify_visit >= 0);
         xq = w.xq; xk = w.xk; xv = w.xv;
     }
     attention_b(w, Y, S, xq, sq, xk, sk, xv, sv, T, pos0, verify_visit >= 0);
@@ -6938,7 +7037,7 @@ void layer_forward_b(RowWorkspace& w, int l, Slot& S, int nB, const float* msgs,
         attnres(w.B, ns, Y.mlp_query, 1, nullptr, Y.mlp_norm, nullptr, nullptr, w.mn, T);
     } else {
         attnres(w.B, ns, Y.mlp_query, 1, w.m, nullptr, nullptr, nullptr, nullptr, T);
-        message_gate_b(w, Y.gates[3], w.m, H, msgs + 3 * H, 4 * H, Y.mlp_norm, w.mn, T);
+        message_gate_b(w, Y.gates[3], w.m, H, msgs + 3 * H, 4 * H, Y.mlp_norm, w.mn, T, verify_visit >= 0);
     }
     if (verify_visit >= 0) moe_verify(w, Y, T, verify_visit);
     else moe_b(Y, w.mn, w.moe, T, pos0);
@@ -7263,6 +7362,8 @@ struct Drafter {
     __nv_bfloat16* vfeat = nullptr;
     int *drafts, *pi;
     int splits = 0;
+    cublasHandle_t vocab_blas = nullptr;
+    int vocab_stride = VOCAB;
     // stats
     long verifies = 0, accepted = 0, hk[DBLK] = {}, plain = 0, switches = 0, gated = 0;
     long spec_committed = 0, plain_samples = 0, offered = 0;
@@ -7270,6 +7371,22 @@ struct Drafter {
 };
 Drafter D;
 int g_draft_abl = 0;   // INK2_DRAFT_ABL (tests): 1 = no Markov bias, 2 = no context K/V
+
+__global__ void k_draft_vocab_input(const float* input, __nv_bfloat16* output, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) output[i] = __float2bfloat16_rn(input[i]);
+}
+
+void draft_vocab_tensor(const float* input, int width) {
+    auto* activations = reinterpret_cast<__nv_bfloat16*>(D.gu);
+    k_draft_vocab_input<<<(width * H + 255) / 256, 256>>>(input, activations, width * H);
+    const float one = 1.0f, zero = 0.0f;
+    if (cublasGemmEx(D.vocab_blas, CUBLAS_OP_T, CUBLAS_OP_N, D.vocab_stride, width, H, &one,
+            E.unembed.d, CUDA_R_16BF, H, activations, CUDA_R_16BF, H, &zero,
+            D.base, CUDA_R_32F, D.vocab_stride, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("cublasGemmEx failed for the draft vocabulary");
+    }
+}
 
 void validate_draft_checkpoint(Ckpt& mk) {
     const std::string mapped = mk.map_file();
@@ -7432,10 +7549,19 @@ void draft_load(const std::string& path) {
 
     const size_t before_workspace = g_vram;
     const int width = g_spec_sequential ? g_spec_draft_n_max : DBLK - 1;
+    const char* vocab = std::getenv("INK2_DSPARK_DRAFT_VOCAB");
+    const bool automatic = !vocab || std::strcmp(vocab, "auto") == 0;
+    const bool tensor = vocab && std::strcmp(vocab, "tensor") == 0;
+    if (!automatic && !tensor && std::strcmp(vocab, "gemv") != 0)
+        throw std::runtime_error("INK2_DSPARK_DRAFT_VOCAB expects auto, gemv or tensor");
+    const int aligned_vocab = (VOCAB + 7) / 8 * 8;
+    const bool use_tensor = E.unembed.d && E.unembed.n >= aligned_vocab && D.folded &&
+                            (tensor || (automatic && g_spec_batch && width >= 4));
+    D.vocab_stride = use_tensor ? aligned_vocab : VOCAB;
     D.x = dfloats(DBLK * H); D.res = dfloats(DBLK * H); D.xn = dfloats(DBLK * H); D.qkv = dfloats(DBLK * DQKV);
     D.gu = dfloats((size_t) DBLK * 2 * DFF); D.act = dfloats((size_t) DBLK * DFF);
     D.att = D.gu; D.out = D.x; D.ctxc = D.xn; D.ctxkv = D.qkv;
-    D.base = dfloats((size_t) (D.folded ? width : 1) * VOCAB);
+    D.base = dfloats((size_t) (D.folded ? width : 1) * D.vocab_stride);
     D.frnn = D.xn;
     D.cf = dfloats(3 * MR); D.mctx = dfloats(width * 3 * MR); D.state = dfloats(MR);
     D.in1 = dfloats(2 * MR); D.raw = dfloats(3 * MR); D.latent = dfloats(MR);
@@ -7446,6 +7572,17 @@ void draft_load(const std::string& path) {
     D.po = dfloats(parts * HD);
     D.pv = dfloats(AM_BLOCKS); D.pi = (int*) dalloc(AM_BLOCKS * 4); D.drafts = (int*) dalloc(DBLK * 4);
     if (!g_spec_sequential) D.vfeat = (__nv_bfloat16*) dalloc((size_t) DBLK * 4 * H * sizeof(__nv_bfloat16));
+    if (use_tensor) {
+        if (cublasCreate(&D.vocab_blas) != CUBLAS_STATUS_SUCCESS ||
+            cublasSetStream(D.vocab_blas, cudaStreamPerThread) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("could not initialize the draft vocabulary cuBLAS handle");
+        constexpr size_t workspace = 1 << 20;
+        if (cublasSetWorkspace(D.vocab_blas, dalloc(workspace), workspace) != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("could not set the draft vocabulary cuBLAS workspace");
+        draft_vocab_tensor(D.out, width);
+        CK(cudaStreamSynchronize(cudaStreamPerThread));
+    }
+    std::fprintf(stderr, "INK2_DSPARK_VOCAB mode=%s proposals=%d\n", use_tensor ? "tensor" : "gemv", width);
     const size_t workspace_bytes = g_vram - before_workspace;
     std::fprintf(stderr, "INK2_DSPARK_MEMORY weights=%zu workspace=%zu local_kv=%zu global_kv_mapped=%zu global_kv_reserved=%zu markov=%s\n",
                  weights_bytes, workspace_bytes, 4 * DLOCAL_CAP * DKV_ROW_BYTES,
@@ -7525,7 +7662,8 @@ void draft_device(int p, int width, int skip) {
     }
     kd_add_rms<<<DBLK, 512>>>(D.x, D.res, D.norm, D.out, 0);
     const float* rows = D.out + H;   // the 7 mask rows
-    if (D.folded) gemv_multi(E.unembed, 0, VOCAB, rows, H, D.base, VOCAB, width);
+    if (D.vocab_blas) draft_vocab_tensor(rows, width);
+    else if (D.folded) gemv_multi(E.unembed, 0, VOCAB, rows, H, D.base, VOCAB, width);
     gemv_multi(D.rout, 0, 3 * MR, rows, H, D.mctx, 3 * MR, width);
     CK(cudaMemsetAsync(D.state, 0, MR * 4));
     for (int i = 0; i < width; ++i) {
@@ -7536,7 +7674,7 @@ void draft_device(int p, int width, int skip) {
         const float* base = D.base;
         if (D.folded) {
             gemv(D.fold, D.latent, D.bias);
-            base += (size_t) i * VOCAB;
+            base += (size_t) i * D.vocab_stride;
         } else {
             const float* row = rows + (size_t) i * H;
             if (!nomk) {
@@ -7689,10 +7827,14 @@ __global__ void k_verify_margin(const float* logits, const int* best, const int*
 
 void verify_device(int T, bool copy_logits) {
     forward_rows(V, T, -1, true);
-    gemv_multi(E.unembed, 0, VOCAB, V.mn, H, V.lg, VOCAB, T);
-    k_rows_argmax<<<T, 1024>>>(V.lg, VOCAB, V.best, E.d_pos + 1);
+    if (T > 4 && E.unembed.d) {
+        k_gemv_bf16_multi<2><<<(VOCAB + 15) / 16, 256>>>(E.unembed.d, V.mn, H, V.lg, VOCAB, VOCAB, H, T);
+    } else {
+        gemv_multi(E.unembed, 0, VOCAB, V.mn, H, V.lg, VOCAB, T);
+    }
     k_softcap<<<(T * VOCAB + 255) / 256, 256>>>(V.lg, T * VOCAB, LOGIT_CAP);
-    k_verify_margin<<<T, 1024>>>(V.lg, V.best, E.d_pos + 1, V.margin);
+    k_rows_argmax<<<T, 1024>>>(V.lg, VOCAB, V.best, E.d_pos + 1);
+    if (!verify_exact()) k_verify_margin<<<T, 1024>>>(V.lg, V.best, E.d_pos + 1, V.margin);
     if (copy_logits) {
         CK(cudaMemcpyAsync(V.host_logits, V.lg, (size_t) T * VOCAB * sizeof(float), cudaMemcpyDeviceToHost));
     }
@@ -7727,7 +7869,7 @@ bool verify_run(const int* ids, int T, int pos, int skip, bool copy_logits, int*
     if (graph) CK(cudaGraphLaunch(g_batch_exec, cudaStreamPerThread));
     else verify_device(T, copy_logits);
     CK(cudaMemcpy(best, V.best, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(margin, V.margin, (size_t) T * sizeof(float), cudaMemcpyDeviceToHost));
+    if (!verify_exact()) CK(cudaMemcpy(margin, V.margin, (size_t) T * sizeof(float), cudaMemcpyDeviceToHost));
     return graph;
 }
 
@@ -7870,7 +8012,10 @@ int ink2_engine_main(int argc, char** argv) {
     if (const char* r = std::getenv("INK2_DECAY")) g_decay = (float) std::atof(r);
     if (const char* r = std::getenv("INK2_GAIN")) g_gain = (float) std::atof(r);
     if (const char* r = std::getenv("INK2_SPLIT_FETCH")) g_split_fetch = std::max(0, std::atoi(r));
-    if (const char* r = std::getenv("INK2_FETCH_BLOCKS")) g_fetch_blocks = std::clamp(std::atoi(r), 1, FETCH_BLOCKS);
+    if (const char* r = std::getenv("INK2_FETCH_BLOCKS")) {
+        g_fetch_blocks = std::clamp(std::atoi(r), 1, FETCH_BLOCKS);
+        g_fetch_blocks_override = true;
+    }
     if (const char* r = std::getenv("INK2_NV_H16")) g_nv_h16 = std::atoi(r) != 0;
     {
         int major = 0, minor = 0, sm_count = 0;   // default Q8 wide before Ampere only; tune GEMV min blocks / RPW per SM count
@@ -8139,7 +8284,23 @@ int ink2_engine_main(int argc, char** argv) {
         if (const char* kernel = std::getenv("INK2_VERIFY_EXPERT_KERNEL")) {
             if (std::strcmp(kernel, "gemv") == 0) g_verify_kernel = VerifyExpertKernel::gemv;
             else if (std::strcmp(kernel, "prefill") == 0) g_verify_kernel = VerifyExpertKernel::prefill;
-            else if (std::strcmp(kernel, "grouped") != 0) throw std::runtime_error("invalid INK2_VERIFY_EXPERT_KERNEL");
+            else if (std::strcmp(kernel, "grouped") == 0) g_verify_kernel = VerifyExpertKernel::grouped;
+            else if (std::strcmp(kernel, "native") == 0) g_verify_kernel = VerifyExpertKernel::native;
+            else throw std::runtime_error("invalid INK2_VERIFY_EXPERT_KERNEL");
+        }
+        if (const char* tile = std::getenv("INK2_VERIFY_TILE_ROWS")) {
+            if (std::strlen(tile) != 1 || tile[0] < '1' || tile[0] > '4')
+                throw std::runtime_error("INK2_VERIFY_TILE_ROWS expects 1 to 4");
+            g_verify_tile_rows = tile[0] - '0';
+        }
+        if (const char* fetch = std::getenv("INK2_VERIFY_FETCH_ORDER")) {
+            if (std::strcmp(fetch, "serial") == 0) g_verify_fetch = VerifyFetchOrder::serial;
+            else if (std::strcmp(fetch, "early") == 0) g_verify_fetch = VerifyFetchOrder::early;
+            else if (std::strcmp(fetch, "overlap") != 0) throw std::runtime_error("invalid INK2_VERIFY_FETCH_ORDER");
+        }
+        if (g_verify_kernel == VerifyExpertKernel::native && (!g_nv_h16 || g_sel_rpw != 2)) {
+            g_verify_kernel = VerifyExpertKernel::gemv;
+            std::fprintf(stderr, "DSpark verifier: repeated GEMV for custom decode expert settings\n");
         }
         alloc_verify(g_spec_draft_n_max + 1);
     }
@@ -8572,14 +8733,14 @@ int ink2_engine_main(int argc, char** argv) {
             int batch_rounds = 0, graph_rounds = 0, bonus = 0, corrections = 0, wasted_rows = 0, single_steps = 0;
             int accepted_prefix[DBLK] = {}, rejected_at[DBLK] = {};
             double commit_ms = 0.0, audit_sq = 0.0, audit_max = 0.0, audit_min_gap = INFINITY;
-            int audit_rows = 0, audit_different = 0;
+            int audit_rows = 0, audit_different = 0, audit_bit_diffs = 0;
             int audit_position[DBLK] = {}, audit_position_diff[DBLK] = {};
             double audit_position_sq[DBLK] = {}, audit_position_max[DBLK] = {};
             int audit_route_diffs[NCALLS] = {};
             unsigned long long verify_bytes0 = 0;
             if (batch_request) {
                 if (spec_diag) CK(cudaMemcpy(&verify_bytes0, E.fbytes, sizeof(verify_bytes0), cudaMemcpyDeviceToHost));
-                CK(cudaMemsetAsync(V.counts, 0, (size_t) NCALLS * 4 * sizeof(unsigned long long)));
+                CK(cudaMemsetAsync(V.counts, 0, (size_t) NCALLS * VERIFY_VISIT_COUNTS * sizeof(unsigned long long)));
                 bool go = max_new > 0 && !stop.load();
                 auto emit = [&](int tok) {
                     gen.push_back(tok);
@@ -8662,6 +8823,7 @@ int ink2_engine_main(int argc, char** argv) {
                                 audit_route_diffs[v] += !std::equal(row, row + TOPK, reference[v]);
                             }
                             const float* batched = V.host_logits + (size_t) r * VOCAB;
+                            audit_bit_diffs += std::memcmp(batched, logits.data(), (size_t) VOCAB * sizeof(float)) != 0;
                             int first = -1, second = -1;
                             for (int i = 0; i < VOCAB; ++i) {
                                 const double err = (double) batched[i] - logits[i];
@@ -8696,7 +8858,7 @@ int ink2_engine_main(int argc, char** argv) {
                     while (used < T && go && !stop.load()) {
                         const int r = used++;
                         int token = best[r];
-                        const bool retry = margin[r] < 0.10f;
+                        const bool retry = !verify_exact() && margin[r] < 0.10f;
                         if (retry) {
                             if (g_place_freq && !spec_audit && r)
                                 k_verify_commit_routes<<<NL, NE>>>(E.cnt, V.ids, T, r, g_decay);
@@ -8840,7 +9002,7 @@ int ink2_engine_main(int argc, char** argv) {
                 std::fputc('\n', stderr);
             }
             if (batch_request && spec_diag) {
-                unsigned long long visits[NCALLS][4];
+                unsigned long long visits[NCALLS][VERIFY_VISIT_COUNTS];
                 CK(cudaMemcpy(visits, V.counts, sizeof(visits), cudaMemcpyDeviceToHost));
                 unsigned long long verify_bytes = 0;
                 CK(cudaMemcpy(&verify_bytes, E.fbytes, sizeof(verify_bytes), cudaMemcpyDeviceToHost));
@@ -8854,14 +9016,22 @@ int ink2_engine_main(int argc, char** argv) {
                 std::fprintf(stderr, " rejected=");
                 for (int i = 0; i < g_spec_draft_n_max; ++i) std::fprintf(stderr, "%s%d", i ? "," : "", rejected_at[i]);
                 std::fputc('\n', stderr);
+                if (g_verify_kernel == VerifyExpertKernel::native) {
+                    std::fprintf(stderr, "INK2_VERIFY_EXPERTS");
+                    for (int v = 0; v < NCALLS; ++v) {
+                        std::fprintf(stderr, " %d:%llu", v, visits[v][4]);
+                        for (int m = 1; m <= SMALL_T; ++m) std::fprintf(stderr, "/%llu", visits[v][4 + m]);
+                    }
+                    std::fputc('\n', stderr);
+                }
                 std::fprintf(stderr, "INK2_VERIFY_VISITS");
                 for (int v = 0; v < NCALLS; ++v)
                     std::fprintf(stderr, " %d:%llu/%llu/%llu/%llu", v, visits[v][1], visits[v][0], visits[v][2], visits[v][3]);
                 std::fputc('\n', stderr);
             }
             if (spec_audit && audit_rows) {
-                std::fprintf(stderr, "INK2_VERIFY_AUDIT rows=%d argmax_diff=%d rmse=%.7g max_abs=%.7g min_diff_gap=%.7g\n",
-                             audit_rows, audit_different, std::sqrt(audit_sq / ((double) audit_rows * VOCAB)),
+                std::fprintf(stderr, "INK2_VERIFY_AUDIT rows=%d argmax_diff=%d bit_diff_rows=%d rmse=%.7g max_abs=%.7g min_diff_gap=%.7g\n",
+                             audit_rows, audit_different, audit_bit_diffs, std::sqrt(audit_sq / ((double) audit_rows * VOCAB)),
                              audit_max, audit_min_gap);
                 std::fprintf(stderr, "INK2_VERIFY_AUDIT_POS");
                 for (int r = 0; r < DBLK && audit_position[r]; ++r)
