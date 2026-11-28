@@ -108,12 +108,29 @@ def run(args, args_server, env, log):
             server.wait(timeout=90)
 
 
+def check_exact_audit(report):
+    expected = len(report["rows"])
+    audits = report["audit"]
+    routes = report["audit_routes"]
+    transactions = report["transaction"]
+    if not all(len(records) == expected for records in (audits, routes, transactions)):
+        raise RuntimeError("missing exact verifier audit records")
+    for row, audit, route, transaction in zip(report["rows"], audits, routes, transactions):
+        check = dict(field.split("=") for field in audit.split())
+        state = dict(field.split("=") for field in transaction.split())
+        route_diffs = dict(field.split(":") for field in route.split())
+        if (int(check["rows"]) <= 0 or int(check["bit_diff_rows"]) or int(check["argmax_diff"]) or
+                set(map(int, route_diffs)) != set(range(48)) or any(map(int, route_diffs.values())) or
+                int(state["tested_prefixes"]) <= 0 or int(state["failures"]) or state["rewind_exact"] != "1"):
+            raise RuntimeError(f'{row["name"]} failed the bit-exact verifier audit')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server", default="build/bin/bel-server")
     parser.add_argument("--model", required=True)
     parser.add_argument("--draft")
-    parser.add_argument("--width", type=int, choices=[0, 1, 2, 3, 4, 7], default=0)
+    parser.add_argument("--width", type=int, choices=range(8), default=0)
     parser.add_argument("--markov", choices=["factorized", "folded"], default="factorized")
     parser.add_argument("--port", type=int, default=18427)
     parser.add_argument("--tokens", type=int, default=128)
@@ -125,6 +142,7 @@ def main():
     parser.add_argument("--cache-ram", type=int, default=0)
     parser.add_argument("--trace", type=Path)
     parser.add_argument("--prefix-hashes", action="store_true")
+    parser.add_argument("--check-exact-audit", action="store_true")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     if args.follow_up and (not args.cache or args.workload != "one" or args.repeat != 2):
@@ -139,6 +157,10 @@ def main():
         if args.cache_ram:
             args_server += ["--cache-ram", str(args.cache_ram)]
     env = dict(os.environ, INK2_SPEC_DIAG="1", INK2_DSPARK_MARKOV=args.markov)
+    if args.check_exact_audit:
+        if args.width < 1 or args.temperature != 0:
+            parser.error("--check-exact-audit requires DSpark width and greedy sampling")
+        env.update(INK2_DSPARK_VERIFY="batched", INK2_VERIFY_AUDIT="1", INK2_VERIFY_CHECK_TRANSACTION="1")
     if args.trace:
         env.update(CUDA_INJECTION64_PATH=str(args.trace.resolve()), INK2_CUPTI_TRACE=str((args.out / "cupti.tsv").resolve()))
 
@@ -157,16 +179,20 @@ def main():
         raise RuntimeError(f"expected {len(rows)} native DSpark summaries, received {len(dspark)}")
     report = {"rows": rows, "peak_mib": max(peaks, default=None), "peak_rss_kib": peak_kib, "dspark": dspark,
               "memory": re.findall(r"INK2_DSPARK_MEMORY (.*)", diagnostics),
+              "draft_vocab": re.findall(r"INK2_DSPARK_VOCAB (.*)", diagnostics),
               "oracle": re.findall(r"INK2_ORACLE_STATS (.*)", diagnostics),
               "decode_pool": re.findall(r"(?:prefill->decode: .*experts|kv-grow: .*expert slots) (\d+ \+ \d+)", diagnostics),
               "verify": re.findall(r"INK2_VERIFY (.*)", diagnostics),
               "visits": re.findall(r"INK2_VERIFY_VISITS (.*)", diagnostics),
+              "verify_experts": re.findall(r"INK2_VERIFY_EXPERTS (.*)", diagnostics),
               "audit": re.findall(r"INK2_VERIFY_AUDIT (.*)", diagnostics),
               "audit_pos": re.findall(r"INK2_VERIFY_AUDIT_POS (.*)", diagnostics),
               "audit_routes": re.findall(r"INK2_VERIFY_AUDIT_ROUTES (.*)", diagnostics),
               "transaction": re.findall(r"INK2_VERIFY_TRANSACTION (.*)", diagnostics),
               "verify_memory": re.findall(r"INK2_VERIFY_MEMORY (.*)", diagnostics)}
     (args.out / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+    if args.check_exact_audit:
+        check_exact_audit(report)
 
 
 if __name__ == "__main__":
