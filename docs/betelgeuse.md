@@ -1,7 +1,7 @@
 # Betelgeuse build and release guide
 
-This document covers the native Inkling 2 Mini path in Betelgeuse v0.7.0 (Alpha-Orionis). It is a
-fork-specific supplement to the upstream [build instructions](build.md).
+This document covers the native Inkling 2 Mini path in Betelgeuse v0.8.0. It is a fork-specific
+supplement to the upstream [build instructions](build.md).
 
 ## Requirements
 
@@ -83,33 +83,97 @@ The first request with GPU fetch enabled prepares a pinned host arena for evicta
 This takes about 11 seconds on the reference system and happens once per process. The prefill host
 pin pool is a separate allocation and is not released by the GPU-fetch arena release path.
 
+## User CLI
+
+`bin/betelgeuse` is a standard-library Python 3 script with no pip dependencies. It wraps the
+existing `bel-cli` and `bel-server` binaries rather than adding a second runtime.
+
+| Command | Action |
+| --- | --- |
+| `betelgeuse pull inkling-2-mini` | Download and verify the checkpoint and oracle; resumes partial files |
+| `betelgeuse list` | Show installed models and oracle status |
+| `betelgeuse info inkling-2-mini` | Show source, sizes, hashes and hardware compatibility |
+| `betelgeuse doctor` | Report OS, GPU, driver, VRAM, RAM, CPU features and blockers |
+| `betelgeuse run inkling-2-mini` | Interactive terminal chat through `bel-cli` |
+| `betelgeuse serve inkling-2-mini` | OpenAI-compatible API and web UI through `bel-server` |
+| `betelgeuse update` | Re-run the installer to move to the latest release |
+
+The CLI derives context and thread counts from detected VRAM, RAM and physical CPU cores. With
+12 GB VRAM and 16 GB RAM it selects the validated 16,896-token context and five engine threads.
+Larger VRAM tiers select 32K, 64K or 128K as best-effort settings; only 16K is release-validated.
+It enables the oracle only when AVX-VNNI, the I2O2 files and matching hashes are present, and falls
+back to ordinary native decode otherwise. Use `--no-oracle`, `--context N`, `--threads N`,
+`--path DIR`, `--host`, `--port`, `--no-webui`, `--prompt`, `--one-shot` and `--set KEY=VALUE` to
+override the derived settings. Advanced `--set` keys include `INK2_PIN_HOST_MIB`,
+`INK2_GPU_FETCH`, `INK2_MX_POOL_FRACTION` and `INK2_OFF_MARGIN_MIB`; setting any of them enables
+`INK2_ALLOW_TUNING_OVERRIDE` automatically.
+
+An existing checkpoint is reused when it is given with `--path`, set with `BETELGEUSE_MODEL`, or
+found in `~/.local/share/betelgeuse/models/inkling-2-mini`, `~/Models/Inkling-2-Mini` or the current
+directory. Downloads use `.part` files with HTTP Range resume and SHA-256 verification.
+
+## CPU routing oracle
+
+The v0.8.0 release line includes the CPU AVX-VNNI routing oracle from `feat/learned-routing-oracle`.
+It is disabled by default and enabled with `INK2_ORACLE=1`. It changes expert residency only;
+routing, weights, sampling and generated tokens are unchanged. The deployed INT8 pair is published at
+`https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-Routing-Oracle`.
+
+Download and enable it without rebuilding:
+
+```sh
+hf download Betelgeuse-AI/Inkling-2-Mini-Routing-Oracle \
+  best_coda_tap01_i8.bin best_pre_tap6_i8.bin --local-dir ./inkling2-oracle
+
+INK2_ORACLE=1 \
+INK2_ORACLE_CODA="$PWD/inkling2-oracle/best_coda_tap01_i8.bin" \
+INK2_ORACLE_PRE="$PWD/inkling2-oracle/best_pre_tap6_i8.bin" \
+build/bin/bel-server -m <checkpoint-dir> -c 16896 -t 5 \
+  --host 127.0.0.1 --port 8080 --no-webui \
+  --cache-type-k q8_0 --cache-type-v q4_0 -fa on
+```
+
+`INK2_ORACLE_CODA` and `INK2_ORACLE_PRE` replace the compiled-in defaults at runtime, so oracle
+weights can be swapped without recompilation. The loader validates the I2O2 header and shape.
+`INK2_ORACLE_TAU` sets the common threshold (default `0.22`); `INK2_ORACLE_TAU_PRE`,
+`INK2_ORACLE_TAU_CNV` and `INK2_ORACLE_TAU_MX` set each threshold separately. See
+`tools/inkling2/benchmarks/learned-routing-oracle/README.md`.
+
+Native DSpark drafting, low-bit drafting and the batched predictive conveyor are validated only on
+their experimental branches and are not compiled into this release line. See
+`docs/research-handover.md` for branch names, reports and reasons for exclusion.
+
 ## Release validation
 
-Verified on the release candidate:
+Fresh release measurements with real prompts through `bel-server`, oracle enabled:
 
-- Cold request: 22 prompt tokens, 16 generated tokens, GPU-fetch arena prepared, 41.4 tok/s.
-- Repeated identical request: completes normally with a 30 ms phase transition.
-- Warm continuation with conversation history: completes normally.
-- Streaming request: SSE chunks followed by `data: [DONE]`.
-- GPU-fetch default: `INK2_GPU_FETCH=0` without override is ignored and GPU fetch still activates.
-- GPU-fetch override: `INK2_ALLOW_TUNING_OVERRIDE=1 INK2_GPU_FETCH=0` keeps the host pin pool alive;
-  a 4816-token prompt grows KV from 4096 to 8192 cells, recaptures the decode graph and completes.
-- CUDA graph recapture reported by every prefill-to-decode transition; no changed-size reallocations
-  in the short-context smoke tests.
+- Five short workloads, 512 generated tokens: median 48.42 tok/s, mean 48.59 tok/s, peak 49.99 tok/s.
+- Coherent 16K source review, 128 generated tokens: 47.05 tok/s decode.
+- Uncached 16K prefill: 949.4 tok/s cold, 1,244.8 tok/s warm. Both rows had `cache_n = 0`.
+- Server ready 36.4 s after process start; first request including arena preparation 33.2 s.
+- Peak process RSS 13,086.7 MiB; peak GPU memory 11,832 MiB.
+- Oracle enabled and disabled produced identical SHA-256 output hashes on all six matched prompts.
+
+Compatibility smoke checks from v0.7.0 were repeated on the release binaries: cold, repeated,
+streaming and warm-continuation requests complete, GPU-fetch defaults remain in force without an
+override, and KV growth with graph recapture completes. Full details, including the oracle-disabled
+control, are in `tools/inkling2/benchmarks/v0.8.0-release-validation/RESULTS.md`.
 
 ## Package layout
 
 The Linux binary archive uses the same structure as the previous release:
 
 ```
-betelgeuse-v0.7.0-alpha-orionis-linux-x86_64-sm86/
+betelgeuse-v0.8.0-linux-x86_64-sm86/
   LICENSE
   README.txt
+  AUTHORS
   run
-  bin/            # bel-server, bel-cli, bel-inkling2 and required shared libraries
-  docs/           # this guide and build notes
+  bin/            # betelgeuse CLI, bel-server, bel-cli, bel-inkling2 and shared libraries
+  install.sh      # one-command user installer
+  docs/           # this guide, install notes, Windows installer and research handover
   licenses/       # upstream, Strata and CUDA notices
-  validation/     # release smoke results
+  validation/     # fresh release benchmark results
   SHA256SUMS
 ```
 
@@ -125,9 +189,10 @@ Verify the archive with `sha256sum -c SHA256SUMS`.
 
 ## Integration provenance
 
-The release branch `betelgeuse-v6.1` was fast-forwarded to the verified native consolidation tip
-`db1f05d1b` from `feat/v61-cupti-opt`. The validated native-lowbit work (packed FP16 tensor-core
-prefill, fused/bf16 expert GEMM paths, Ampere low-bit GEMV kernels) is already present in that tip.
-The remaining lowbit-branch changes are either experimental activation quantisation or superseded
-schedules and are not included. Experimental MLA/CISA, speculative decoding and unfinished research
-features are excluded.
+The release branch `betelgeuse-v6.1` is based on `b65771836` (`feat/learned-routing-oracle`), a
+descendant of the verified native consolidation tip `db1f05d1b` from `feat/v61-cupti-opt`. The
+validated native-lowbit work (packed FP16 tensor-core prefill, fused/bf16 expert GEMM paths, Ampere
+low-bit GEMV kernels) is already present in that tip. The v0.8.0 release adds the CPU routing oracle
+only. Experimental activation and target-weight quantisation, DSpark speculative decoding, MLA/CISA,
+the heterogeneous verification probe and other unfinished research remain on their own branches and
+are excluded from the release line; see `docs/research-handover.md`.
