@@ -93,8 +93,8 @@ void sess_init(int mib, int min_tokens) {
     }
     if (D.on)
         for (int i = 0; i < DL; ++i)
-            for (__nv_bfloat16* x : {D.L[i].kv.k, D.L[i].kv.v})
-                (D.L[i].local ? g_sess.ring : g_sess.full).push_back({(uint8_t*) x, DKV_ROW_BYTES, D.L[i].kv.cap});
+            for (uint8_t* x : {D.L[i].kv.k, D.L[i].kv.v})
+                (D.L[i].local ? g_sess.ring : g_sess.full).push_back({x, (size_t) D.L[i].kv.stride, D.L[i].kv.cap});
     if (g_spec_sequential) g_sess.conv.push_back({D.cf, 3 * MR * sizeof(float)});
     for (auto& a : g_sess.ring) g_sess.tail_bytes += (size_t) WINDOW * a.b;
     for (auto& c : g_sess.conv) g_sess.tail_bytes += c.second;
@@ -125,8 +125,8 @@ void sess_rebind() {
     }
     if (D.on)
         for (int i = 0; i < DL; ++i)
-            for (__nv_bfloat16* x : {D.L[i].kv.k, D.L[i].kv.v})
-                (D.L[i].local ? g_sess.ring : g_sess.full).push_back({(uint8_t*) x, DKV_ROW_BYTES, D.L[i].kv.cap});
+            for (uint8_t* x : {D.L[i].kv.k, D.L[i].kv.v})
+                (D.L[i].local ? g_sess.ring : g_sess.full).push_back({x, (size_t) D.L[i].kv.stride, D.L[i].kv.cap});
     g_sess.tail_bytes = 0;
     g_sess.row_bytes = 0;
     for (auto& a : g_sess.ring) g_sess.tail_bytes += (size_t) WINDOW * a.b;
