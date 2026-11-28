@@ -1,0 +1,646 @@
+#!/usr/bin/env python3
+"""Betelgeuse user CLI. Standard library only."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+VERSION = "0.8.0"
+TAG = "v0.8.0"
+REPO = "Betelgeuse-AI/Betelgeuse"
+MODEL_REPO = "thinkingmachines/Inkling-2-Mini"
+ORACLE_REPO = "Betelgeuse-AI/Inkling-2-Mini-Routing-Oracle"
+HF = "https://huggingface.co"
+GH = "https://github.com"
+
+MODEL_FILES = [
+    ("config.json", 2722, "a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2"),
+    ("generation_config.json", 98, "a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7"),
+    ("hf_quant_config.json", 67924, "7c656207d3ce37879c7be209a036b0dde43bf01f78159bff06880b868ed57143"),
+    ("chat_template.jinja", 6868, "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc"),
+    ("processor_config.json", 461, "d7350adce18c8be4b607f261c8f0f7eabbf720bb7aaf648a43d4f8372bbacc2d"),
+    ("special_tokens_map.json", 529, "c16f44b3594563d82743ddb0417a2be1bfe3e2000dfad2da4b8f32554593e1a0"),
+    ("tokenizer_config.json", 13235, "bf09342d285139fd37ce10c70878af1d52cb390e9901e10248654293a80ee636"),
+    ("tokenizer.json", 26178626, "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"),
+    ("tokenizer.model", 3386494, "f170372dd655728909228220d77cf6b8104a59f38a91262a7d2c4027906ec0d8"),
+    ("model.safetensors.index.json", 109300, "c1631065b7b00787993522dddc66a68b3abee869192977fb3dcb796e63bc5838"),
+    ("model-00001-of-00001.safetensors", 19526019168, "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1"),
+    ("mtp.safetensors", 635801416, "7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2"),
+]
+ORACLE_FILES = [
+    ("best_coda_tap01_i8.bin", 5532704, "6216a46913f684fbeafe39eb8571753e624a9031915c13207c102b0010ae58c7"),
+    ("best_pre_tap6_i8.bin", 3959840, "14852cc61cb3aa434635415278f75337c87a143c25a114c15b463bf40349def9"),
+]
+CONFIG_NAME = "config.json"
+
+
+def say(text: str = "") -> None:
+    print(text, flush=True)
+
+
+def warn(text: str) -> None:
+    print(f"[!] {text}", file=sys.stderr, flush=True)
+
+
+def fail(text: str, code: int = 1) -> None:
+    print(f"betelgeuse: {text}", file=sys.stderr, flush=True)
+    raise SystemExit(code)
+
+
+def data_home() -> Path:
+    return Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))) / "betelgeuse"
+
+
+def config_home() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "betelgeuse"
+
+
+def model_home() -> Path:
+    return data_home() / "models" / "inkling-2-mini"
+
+
+def oracle_home() -> Path:
+    return data_home() / "oracle"
+
+
+def install_root() -> Path:
+    env = os.environ.get("BETELGEUSE_HOME")
+    if env:
+        return Path(env).expanduser().resolve()
+    here = Path(__file__).resolve().parent
+    for candidate in (here, here.parent, here.parent.parent / "build"):
+        if (candidate / "bin" / "bel-server").is_file():
+            return candidate
+    return here.parent
+
+
+def find_binary(name: str) -> Path:
+    env = os.environ.get("BETELGEUSE_BIN")
+    roots = []
+    if env:
+        roots.append(Path(env))
+    roots.append(install_root() / "bin")
+    roots += [Path(part) for part in os.environ.get("PATH", "").split(os.pathsep) if part]
+    for root in roots:
+        candidate = root / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    fail(f"cannot find {name}; install Betelgeuse or set BETELGEUSE_BIN to the bin directory", 5)
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while True:
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verified(path: Path, size: int, digest: str) -> bool:
+    return path.is_file() and path.stat().st_size == size and sha256(path) == digest
+
+
+def download(url: str, dest: Path, size: int, digest: str, label: str) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    for attempt in range(3):
+        start = part.stat().st_size if part.is_file() else 0
+        if start > size:
+            part.unlink()
+            start = 0
+        headers = {"User-Agent": f"betelgeuse/{VERSION}"}
+        if start:
+            headers["Range"] = f"bytes={start}-"
+        request = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                if start and response.status != 206:
+                    part.unlink()
+                    start = 0
+                mode = "ab" if start else "wb"
+                last = 0.0
+                with part.open(mode) as output:
+                    while True:
+                        chunk = response.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        output.write(chunk)
+                        now = time.monotonic()
+                        if now - last > 0.2:
+                            done = part.stat().st_size
+                            pct = 100.0 * done / max(size, 1)
+                            print(f"\r  {label}: {pct:5.1f}% ({done // (1024*1024)} / {size // (1024*1024)} MiB)", end="", flush=True)
+                            last = now
+            print(f"\r  {label}: 100.0% ({size // (1024*1024)} MiB)", flush=True)
+            if part.stat().st_size != size or sha256(part) != digest:
+                part.unlink()
+                raise ValueError("download failed checksum verification")
+            os.replace(part, dest)
+            return
+        except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+            warn(f"download attempt {attempt + 1} failed: {exc}; keeping partial file for resume")
+            if attempt == 2:
+                fail(f"could not download {label}")
+            time.sleep(1)
+
+
+def run_command(argv: list[str], check: bool = False) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(argv, text=True, capture_output=True, check=check)
+    except OSError as exc:
+        fail(f"could not run {argv[0]}: {exc}")
+
+
+def nvidia_info() -> dict:
+    result = run_command([
+        "nvidia-smi",
+        "--query-gpu=name,compute_cap,memory.total,driver_version",
+        "--format=csv,noheader,nounits",
+    ])
+    if result.returncode != 0:
+        return {}
+    line = result.stdout.splitlines()[0] if result.stdout.strip() else ""
+    parts = [item.strip() for item in line.split(",")]
+    if len(parts) < 4:
+        return {}
+    try:
+        return {
+            "name": parts[0],
+            "compute_cap": parts[1],
+            "vram_mib": int(float(parts[2])),
+            "driver": parts[3],
+        }
+    except ValueError:
+        return {}
+
+
+def cpu_info() -> dict:
+    flags = set()
+    physical = set()
+    logical = 0
+    try:
+        text = Path("/proc/cpuinfo").read_text()
+        for block in text.split("\n\n"):
+            fields = {}
+            for line in block.splitlines():
+                if ":" in line:
+                    key, _, value = line.partition(":")
+                    fields[key.strip()] = value.strip()
+            if "processor" not in fields:
+                continue
+            logical += 1
+            for flag in fields.get("flags", "").split():
+                flags.add(flag)
+            key = (fields.get("physical id", "0"), fields.get("core id", str(logical)))
+            physical.add(key)
+    except OSError:
+        logical = os.cpu_count() or 1
+        physical = {(str(index), str(index)) for index in range(logical)}
+    return {
+        "logical": logical or (os.cpu_count() or 1),
+        "physical": len(physical) or 1,
+        "avx2": "avx2" in flags,
+        "vnni": "avx_vnni" in flags or "avxvnni" in flags,
+    }
+
+
+def system_ram_gib() -> float:
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) / 1024 / 1024
+    except OSError:
+        pass
+    if platform.system() == "Darwin":
+        result = run_command(["sysctl", "-n", "hw.memsize"])
+        if result.returncode == 0 and result.stdout.strip().isdigit():
+            return int(result.stdout.strip()) / 1024 ** 3
+    return 0.0
+
+
+def hardware() -> dict:
+    return {
+        "os": platform.system(),
+        "arch": platform.machine(),
+        "gpu": nvidia_info(),
+        "ram_gib": system_ram_gib(),
+        "cpu": cpu_info(),
+        "python": platform.python_version(),
+    }
+
+
+def load_config() -> dict:
+    config = {
+        "context": 0,
+        "threads": 0,
+        "host": "127.0.0.1",
+        "port": 8080,
+        "oracle": True,
+        "verbose": False,
+        "model_dir": "",
+        "overrides": {},
+    }
+    path = config_home() / CONFIG_NAME
+    if path.is_file():
+        try:
+            config.update(json.loads(path.read_text()))
+        except (ValueError, OSError):
+            warn(f"ignoring unreadable config at {path}")
+    return config
+
+
+def save_config(config: dict) -> None:
+    path = config_home() / CONFIG_NAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(config, indent=2) + "\n")
+    say(f"Saved configuration: {path}")
+
+
+def find_model(explicit: str | None, config: dict) -> Path | None:
+    candidates = []
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    if config.get("model_dir"):
+        candidates.append(Path(config["model_dir"]).expanduser())
+    if os.environ.get("BETELGEUSE_MODEL"):
+        candidates.append(Path(os.environ["BETELGEUSE_MODEL"]).expanduser())
+    candidates += [
+        model_home(),
+        Path.home() / "Models" / "Inkling-2-Mini",
+        Path.cwd() / "inkling-2-mini",
+        Path.cwd(),
+    ]
+    for candidate in candidates:
+        if (candidate / "model-00001-of-00001.safetensors").is_file() and (candidate / "config.json").is_file():
+            return candidate.resolve()
+    return None
+
+
+def choose_context(hw: dict, requested: int) -> int:
+    if requested:
+        return requested
+    vram = hw["gpu"].get("vram_mib", 0)
+    ram = hw["ram_gib"]
+    if ram and ram < 12:
+        warn("system memory is below 12 GiB; using an 8192-token context")
+        return 8192
+    if vram >= 40000:
+        return 131072
+    if vram >= 24000:
+        return 65536
+    if vram >= 16000:
+        return 32768
+    return 16896
+
+
+def choose_threads(hw: dict, requested: int) -> int:
+    if requested:
+        return requested
+    physical = hw["cpu"]["physical"]
+    return max(1, min(physical - 1, 8)) if physical > 1 else 1
+
+
+def oracle_state(hw: dict, config: dict) -> tuple[bool, str]:
+    if not config.get("oracle", True):
+        return False, "disabled in configuration"
+    if not hw["cpu"]["vnni"]:
+        return False, "CPU lacks AVX-VNNI; using ordinary native decode"
+    files = [(oracle_home() / name, size, digest) for name, size, digest in ORACLE_FILES]
+    if not all(path.is_file() for path, _, _ in files):
+        return False, "oracle files not installed; using ordinary native decode"
+    bad = [path.name for path, size, digest in files if not verified(path, size, digest)]
+    if bad:
+        return False, f"oracle checksum mismatch ({', '.join(bad)}); using ordinary native decode"
+    return True, "enabled (I2O2 INT8 pair verified)"
+
+
+def runtime_env(hw: dict, config: dict, use_oracle: bool) -> dict:
+    env = os.environ.copy()
+    if use_oracle:
+        env["INK2_ORACLE"] = "1"
+        env["INK2_ORACLE_CODA"] = str(oracle_home() / ORACLE_FILES[0][0])
+        env["INK2_ORACLE_PRE"] = str(oracle_home() / ORACLE_FILES[1][0])
+    else:
+        env["INK2_ORACLE"] = "0"
+        env.pop("INK2_ORACLE_CODA", None)
+        env.pop("INK2_ORACLE_PRE", None)
+    overrides = config.get("overrides") or {}
+    if overrides:
+        env["INK2_ALLOW_TUNING_OVERRIDE"] = "1"
+        for key, value in overrides.items():
+            if key.startswith("INK2_") or key.startswith("STRATA_"):
+                env[key] = str(value)
+    return env
+
+
+def cmd_pull(args: argparse.Namespace) -> None:
+    hw = hardware()
+    if args.what != "inkling-2-mini":
+        fail(f"unknown model {args.what}; supported: inkling-2-mini")
+    destination = Path(args.dir).expanduser() if args.dir else model_home()
+    destination.mkdir(parents=True, exist_ok=True)
+    say(f"Pulling inkling-2-mini into {destination}")
+    for name, size, digest in MODEL_FILES:
+        target = destination / name
+        if verified(target, size, digest):
+            say(f"  {name}: already present")
+            continue
+        say(f"  {name}:")
+        url = f"{HF}/{MODEL_REPO}/resolve/main/{name}?download=true"
+        download(url, target, size, digest, name)
+    if not args.no_oracle:
+        say("Pulling routing oracle")
+        for name, size, digest in ORACLE_FILES:
+            target = oracle_home() / name
+            if verified(target, size, digest):
+                say(f"  {name}: already present")
+                continue
+            url = f"{HF}/{ORACLE_REPO}/resolve/main/{name}?download=true"
+            download(url, target, size, digest, name)
+    say("Done. Run: betelgeuse run inkling-2-mini")
+
+
+def cmd_list(args: argparse.Namespace) -> None:
+    config = load_config()
+    model = find_model(args.path, config)
+    say("Models")
+    if model:
+        say(f"  inkling-2-mini  installed  {model}")
+    else:
+        say("  inkling-2-mini  not installed  (run: betelgeuse pull inkling-2-mini)")
+    hw = hardware()
+    enabled, reason = oracle_state(hw, config)
+    say("Oracle")
+    say(f"  routing oracle  {'ready' if enabled else 'not ready'}  {reason}")
+
+
+def cmd_info(args: argparse.Namespace) -> None:
+    if args.what != "inkling-2-mini":
+        fail(f"unknown model {args.what}; supported: inkling-2-mini")
+    config = load_config()
+    hw = hardware()
+    model = find_model(args.path, config)
+    say("inkling-2-mini")
+    say(f"  Source:        {HF}/{MODEL_REPO}")
+    say(f"  Local path:    {model or 'not installed'}")
+    say(f"  Weight bytes:  {sum(size for _, size, _ in MODEL_FILES):,}")
+    say(f"  Files:         {len(MODEL_FILES)}")
+    say(f"  Native repo:   {GH}/{REPO} {TAG}")
+    say(f"  GPU:           {hw['gpu'].get('name', 'none detected')} (SM {hw['gpu'].get('compute_cap', '?')})")
+    say(f"  Context range: 8192 - 131072 (release validated at 16896)")
+    enabled, reason = oracle_state(hw, config)
+    say(f"  Oracle:        {reason}")
+
+
+def cmd_doctor(args: argparse.Namespace) -> None:
+    config = load_config()
+    hw = hardware()
+    problems = 0
+
+    def report(label: str, ok: bool, detail: str, hint: str = "") -> None:
+        nonlocal problems
+        status = "OK  " if ok else "WARN"
+        say(f"  [{status}] {label}: {detail}")
+        if not ok and hint:
+            say(f"         -> {hint}")
+        if not ok and label in ("binaries", "model", "GPU"):
+            problems += 1
+
+    say("Betelgeuse doctor")
+    report("platform", hw["os"] == "Linux" and hw["arch"] == "x86_64", f"{hw['os']} {hw['arch']}", "Prebuilt binaries are Linux x86-64 SM86 only; build from source elsewhere")
+    try:
+        find_binary("bel-server")
+        find_binary("bel-cli")
+        report("binaries", True, str(install_root() / "bin"))
+    except SystemExit:
+        report("binaries", False, "not found", "Run the installer or set BETELGEUSE_BIN")
+    model = find_model(args.path, config)
+    report("model", model is not None, str(model) if model else "not found", "Run: betelgeuse pull inkling-2-mini")
+    gpu = hw["gpu"]
+    report("GPU", bool(gpu), gpu.get("name", "no NVIDIA GPU detected"), "Native Inkling execution requires NVIDIA CUDA")
+    if gpu:
+        report("compute capability", gpu["compute_cap"] == "8.6", gpu["compute_cap"], "Prebuilt binaries are SM86; build from source for other GPUs")
+        report("driver", gpu["driver"] >= "580", gpu["driver"], "CUDA 13.3 needs driver 580 or newer")
+        report("VRAM", gpu["vram_mib"] >= 10000, f"{gpu['vram_mib']} MiB", "At least 12 GB is validated")
+    report("system RAM", hw["ram_gib"] >= 12, f"{hw['ram_gib']:.1f} GiB", "16 GB is validated")
+    report("CPU AVX2", hw["cpu"]["avx2"], str(hw["cpu"]["avx2"]), "AVX2 is required for the packed kernels")
+    enabled, reason = oracle_state(hw, config)
+    report("oracle", True, reason)
+    report("context", True, f"{choose_context(hw, config.get('context', 0))} tokens")
+    report("threads", True, str(choose_threads(hw, config.get("threads", 0))))
+    say(f"Result: {'ready' if problems == 0 else str(problems) + ' blocking issue(s)'}")
+    if problems:
+        raise SystemExit(1)
+
+
+def cmd_run(args: argparse.Namespace, config: dict, hw: dict, use_oracle: bool, model: Path) -> None:
+    ctx = choose_context(hw, args.context or config.get("context", 0))
+    threads = choose_threads(hw, args.threads or config.get("threads", 0))
+    argv = [
+        str(find_binary("bel-cli")), "-m", str(model), "-c", str(ctx), "-t", str(threads),
+        "-fa", "on", "-ctk", "q8_0", "-ctv", "q4_0",
+    ]
+    if args.prompt:
+        argv += ["-p", args.prompt]
+    if args.one_shot:
+        argv += ["-st", "-n", str(args.max_tokens)]
+    elif args.max_tokens:
+        argv += ["-n", str(args.max_tokens)]
+    if args.no_display_prompt:
+        argv += ["--no-display-prompt"]
+    if args.extra:
+        argv += args.extra
+    say(f"Model: {model.name}  Context: {ctx}  Threads: {threads}  Oracle: {'on' if use_oracle else 'off'}")
+    raise SystemExit(subprocess.run(argv, env=runtime_env(hw, config, use_oracle)).returncode)
+
+
+def filtered_server_line(line: str) -> bool:
+    lowered = line.lower()
+    return any(token in lowered for token in (
+        "prompt eval time", "eval time", "tokens per second", "tok/s",
+        "ready", "listening", "error", "failed", "model loaded",
+    ))
+
+
+def cmd_serve(args: argparse.Namespace, config: dict, hw: dict, use_oracle: bool, model: Path) -> None:
+    ctx = choose_context(hw, args.context or config.get("context", 0))
+    threads = choose_threads(hw, args.threads or config.get("threads", 0))
+    host = args.host or config.get("host", "127.0.0.1")
+    port = args.port or config.get("port", 8080)
+    argv = [
+        str(find_binary("bel-server")), "-m", str(model), "-c", str(ctx), "-t", str(threads),
+        "--host", host, "--port", str(port), "-fa", "on", "-ctk", "q8_0", "-ctv", "q4_0",
+    ]
+    if args.no_webui:
+        argv.append("--no-webui")
+    if args.extra:
+        argv += args.extra
+    say(f"Model: {model.name}  Context: {ctx}  Threads: {threads}  Oracle: {'on' if use_oracle else 'off'}")
+    say(f"Starting API on http://{host}:{port}/ ...")
+    log_path = data_home() / "logs" / "server.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    verbose = args.verbose or config.get("verbose", False)
+    with log_path.open("w") as log:
+        proc = subprocess.Popen(argv, env=runtime_env(hw, config, use_oracle), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+        def reader() -> None:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                log.write(line)
+                log.flush()
+                if verbose or filtered_server_line(line):
+                    say(line.rstrip())
+
+        thread = threading.Thread(target=reader, daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{port}/health"
+        start = time.monotonic()
+        ready = False
+        try:
+            while time.monotonic() - start < 600:
+                if proc.poll() is not None:
+                    fail(f"server exited with code {proc.returncode}; see {log_path}", 6)
+                try:
+                    with urllib.request.urlopen(url, timeout=2) as response:
+                        if response.status == 200:
+                            ready = True
+                            break
+                except Exception:
+                    time.sleep(1)
+            if not ready:
+                fail(f"server did not become ready in 600 s; see {log_path}", 6)
+            say(f"Model loaded in {time.monotonic() - start:.0f} s")
+            say(f"Web UI: http://{host}:{port}/")
+            say(f"OpenAI API: http://{host}:{port}/v1/chat/completions")
+            say("Press Ctrl-C to stop the server.")
+            while proc.poll() is None:
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            say("Stopping server...")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+    say(f"Server log: {log_path}")
+
+
+def cmd_update(args: argparse.Namespace) -> None:
+    installer = install_root() / "install.sh"
+    if installer.is_file():
+        argv = ["sh", str(installer), "--prebuilt", "--latest"]
+        if args.check:
+            argv.append("--check")
+        raise SystemExit(subprocess.run(argv).returncode)
+    say(f" Betelgeuse {VERSION} is the current local release.")
+    say(f"To update: curl -fsSL {GH}/{REPO}/releases/latest/download/install.sh -o install.sh && sh install.sh")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="betelgeuse", description="Run Inkling 2 Mini locally.")
+    parser.add_argument("--version", action="version", version=f"betelgeuse {VERSION}")
+    parser.add_argument("--verbose", action="store_true", help="show full engine output")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    pull = sub.add_parser("pull", help="download a model and the routing oracle")
+    pull.add_argument("what", nargs="?", default="inkling-2-mini")
+    pull.add_argument("--dir", help="model directory (default: XDG data home)")
+    pull.add_argument("--no-oracle", action="store_true")
+    pull.set_defaults(func=cmd_pull)
+
+    listing = sub.add_parser("list", help="show installed models")
+    listing.add_argument("--path", help="check a specific model directory")
+    listing.set_defaults(func=cmd_list)
+
+    info = sub.add_parser("info", help="show model details")
+    info.add_argument("what", nargs="?", default="inkling-2-mini")
+    info.add_argument("--path", help="check a specific model directory")
+    info.set_defaults(func=cmd_info)
+
+    doctor = sub.add_parser("doctor", help="check hardware and installation")
+    doctor.add_argument("--path", help="check a specific model directory")
+    doctor.set_defaults(func=cmd_doctor)
+
+    run = sub.add_parser("run", help="interactive terminal chat with inkling-2-mini")
+    run.add_argument("what", nargs="?", default="inkling-2-mini")
+    run.add_argument("--path", help="model directory")
+    run.add_argument("--prompt", help="start with this prompt")
+    run.add_argument("--one-shot", action="store_true", help="answer once and exit")
+    run.add_argument("--max-tokens", type=int, default=0)
+    run.add_argument("--context", type=int, default=0)
+    run.add_argument("--threads", type=int, default=0)
+    run.add_argument("--no-oracle", action="store_true")
+    run.add_argument("--no-display-prompt", action="store_true")
+    run.add_argument("--set", dest="set_values", action="append", default=[], metavar="KEY=VALUE")
+    run.set_defaults(func=cmd_run)
+
+    serve = sub.add_parser("serve", help="start the OpenAI-compatible API and web UI")
+    serve.add_argument("what", nargs="?", default="inkling-2-mini")
+    serve.add_argument("--path", help="model directory")
+    serve.add_argument("--host")
+    serve.add_argument("--port", type=int, default=0)
+    serve.add_argument("--context", type=int, default=0)
+    serve.add_argument("--threads", type=int, default=0)
+    serve.add_argument("--no-oracle", action="store_true")
+    serve.add_argument("--no-webui", action="store_true")
+    serve.add_argument("--set", dest="set_values", action="append", default=[], metavar="KEY=VALUE")
+    serve.set_defaults(func=cmd_serve)
+
+    update = sub.add_parser("update", help="update Betelgeuse to the latest release")
+    update.add_argument("--check", action="store_true", help="only check for an update")
+    update.set_defaults(func=cmd_update)
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args, unknown = parser.parse_known_args()
+    args.extra = unknown
+    if args.command not in ("pull", "list", "info", "doctor", "update"):
+        if args.what != "inkling-2-mini":
+            fail(f"unknown model {args.what}; supported: inkling-2-mini")
+    config = load_config()
+    if getattr(args, "verbose", False):
+        config["verbose"] = True
+    for assignment in getattr(args, "set_values", []):
+        if "=" not in assignment:
+            fail(f"expected KEY=VALUE, got {assignment}")
+        key, value = assignment.split("=", 1)
+        (config.setdefault("overrides", {}))[key] = value
+    if getattr(args, "set_values", []):
+        save_config(config)
+    if args.command in ("pull", "list", "info", "doctor", "update"):
+        args.func(args)
+        return
+    hw = hardware()
+    model = find_model(getattr(args, "path", None), config)
+    if model is None:
+        fail("inkling-2-mini is not installed; run: betelgeuse pull inkling-2-mini", 5)
+    use_oracle, reason = oracle_state(hw, config)
+    if getattr(args, "no_oracle", False):
+        use_oracle = False
+        reason = "disabled by --no-oracle"
+    say(f"Oracle: {reason}")
+    args.func(args, config, hw, use_oracle, model)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,5 +1,10 @@
 <h1 align="center">Betelgeuse <sub><i>Alpha-Orionis</i></sub></h1>
 
+## 6. Betelgeuse
+
+* Run Inkling 2 Mini on a single 12GB GPU.
+* 50 tok/s generation. Over 1,200 tok/s prompt processing. Original checkpoint weights. Just 16GB of system RAM.
+
 ![Betelgeuse: a deep-red block star with an amber core](assets/betelgeuse.svg)
 
 <p align="center">
@@ -8,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="#release"><img alt="Release" src="https://img.shields.io/badge/release-v0.7.0-b22222"></a>
+  <a href="#release"><img alt="Release" src="https://img.shields.io/badge/release-v0.8.0-b22222"></a>
   <a href="#model-support"><img alt="Model" src="https://img.shields.io/badge/native-Inkling%202%20Mini-b22222"></a>
   <a href="#build"><img alt="Target" src="https://img.shields.io/badge/target-sm__86%20%C2%B7%20RTX%203060-76b900"></a>
   <a href="#current-limitations"><img alt="Status" src="https://img.shields.io/badge/status-research%20preview-d4a017"></a>
@@ -17,11 +22,59 @@
 
 ---
 
+## Quick start
+
+One command installs the CLI and prebuilt runtime into your user directory. No root access and no
+compiler are needed on the validated platform.
+
+```sh
+curl -fsSL https://github.com/Betelgeuse-AI/Betelgeuse/releases/latest/download/install.sh -o install.sh && sh install.sh
+```
+
+Then download the model and oracle, and start an interactive terminal chat:
+
+```sh
+betelgeuse pull inkling-2-mini
+betelgeuse run inkling-2-mini
+```
+
+To serve the OpenAI-compatible API and web interface instead:
+
+```sh
+betelgeuse serve inkling-2-mini
+```
+
+The API is at `http://127.0.0.1:8080/v1/chat/completions` and the web interface at
+`http://127.0.0.1:8080/`:
+
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"inkling-2-mini","messages":[{"role":"user","content":"Write a Python LRU cache"}]}'
+```
+
+Supported out of the box: Linux x86-64 with an NVIDIA SM86 GPU (RTX 3060 12 GB validated), CUDA
+driver 580+, 16 GB system RAM and an AVX2/AVX-VNNI CPU. The published archive is SM86 only; other
+GPUs and operating systems use `sh install.sh --source` or the
+[source-build guide](docs/install.md). Run `betelgeuse doctor` to check a machine, and see
+[Troubleshooting](docs/install.md#betelgeuse-v080-linux-x86-64-sm86) if a command fails.
+
+Already have the original checkpoint? Point the CLI at it without downloading a second copy:
+
+```sh
+betelgeuse run inkling-2-mini --path /path/to/Inkling-2-Mini
+```
+
+Advanced flags such as `--context`, `--threads`, `--no-oracle` and `--set KEY=VALUE` are documented
+in [docs/betelgeuse.md](docs/betelgeuse.md).
+
 ## Release
 
-**v0.7.0 · Alpha-Orionis**
+**v0.8.0 · Final release**
 
-Betelgeuse now includes a native CUDA inference engine for Thinking Machines Lab's Inkling 2 Mini. It executes the original mixed NVFP4, MXFP8 and BF16 checkpoint directly, without GGUF conversion or additional weight quantisation. All originally routed experts are evaluated. The reported benchmarks use neither expert skipping nor speculative decoding.
+Betelgeuse ships a native CUDA inference engine for Thinking Machines Lab's Inkling 2 Mini. It executes the original mixed NVFP4, MXFP8 and BF16 checkpoint directly, without GGUF conversion or additional weight quantisation. All originally routed experts are evaluated. The reported benchmarks use neither expert skipping nor speculative decoding.
+
+v0.8.0 consolidates the validated ordinary decoding path with the CPU routing oracle. The oracle prefetches nonresident experts from two small INT8 predictors and is opt-in with `INK2_ORACLE=1`. It does not change routing, weights, sampling or output tokens. Predictor weights are published separately at [Betelgeuse-AI/Inkling-2-Mini-Routing-Oracle](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-Routing-Oracle) and are replaceable at runtime without recompilation.
 
 The engine is designed around limited VRAM and host memory rather than assuming the entire checkpoint can remain on the GPU. It combines architecture-aware expert residency, bounded GPU fetching and separate prefill and decode memory profiles within a single process.
 
@@ -42,12 +95,13 @@ Developed on an RTX 3060 12 GB, Intel Core i5-12400 and 16 GB of single-channel 
 - [Architecture](#architecture)
 - [Legacy models](#legacy-models)
 - [Current limitations](#current-limitations)
+- [Research handover](#research-handover)
 - [Star history](#star-history)
 - [Licensing and acknowledgements](#licensing-and-acknowledgements)
 
 ## Model support
 
-| Model | Checkpoint format | v0.7.0 status |
+| Model | Checkpoint format | v0.8.0 status |
 | --- | --- | --- |
 | Inkling 2 Mini | Original NVFP4 / MXFP8 / BF16 safetensors | Validated native engine |
 | DeepSeek-V4.1-Flash (1017) | Legacy GGUF / Engram / DSpark | Deprecated; not revalidated |
@@ -58,43 +112,46 @@ The unified executables are `bel-server` (HTTP server) and `bel-cli` (CLI). The 
 
 ## Performance
 
-All figures in this section are reported for the v0.7.0 release build using the original Inkling 2 Mini checkpoint on the following hardware:
-
-| Component | Configuration |
-| --- | --- |
-| GPU | NVIDIA RTX 3060 12 GB (SM86) |
-| CPU | Intel Core i5-12400 |
-| System memory | 16 GB single-channel DDR4 |
-| Platform | Linux x86-64 / CUDA |
-| Decode | Greedy, non-speculative |
+All figures below are freshly measured with the v0.8.0 release binaries and real prompts through
+`bel-server`. No archived figure is mixed with these runs. Hardware: RTX 3060 12 GB (SM86), i5-12400,
+16 GB single-channel DDR4, Linux x86-64. Decoding is greedy and non-speculative.
 
 ### Token generation
 
-Short workloads generate 512 tokens each through `bel-server`.
+Short workloads generate 512 tokens each. The oracle adds expert prefetch only; it does not change
+the generated text.
 
-| Workload | Generation |
-| --- | ---: |
-| LRU cache with TTL | 44.51 tok/s |
-| Directed cycle detection | 45.52 tok/s |
-| Race-condition reasoning | 47.11 tok/s |
-| Token-bucket rate limiter | 44.33 tok/s |
-| Serializability reasoning | 45.27 tok/s |
-| **Median** | **45.27 tok/s** |
-| **Mean** | **45.35 tok/s** |
-| Coherent 16K source review | 42.03 tok/s |
+| Workload | Oracle enabled | Oracle disabled |
+| --- | ---: | ---: |
+| LRU cache with TTL | 48.30 tok/s | 43.35 tok/s |
+| Directed cycle detection | 47.82 tok/s | 43.99 tok/s |
+| Race-condition reasoning | 49.99 tok/s | 46.25 tok/s |
+| Token-bucket rate limiter | 48.42 tok/s | 43.76 tok/s |
+| Serializability reasoning | 48.43 tok/s | 44.14 tok/s |
+| **Median** | **48.42 tok/s** | 43.99 tok/s |
+| Mean | 48.59 tok/s | 44.50 tok/s |
+| Peak | **49.99 tok/s** | 46.25 tok/s |
+| Coherent 16K source review, 128 generated | 47.05 tok/s | 44.70 tok/s |
 
-### Prompt processing
+### Prompt processing and startup
 
-| Measurement | Performance |
-| --- | ---: |
-| Cold uncached 16K prefill | 818.9 tok/s |
-| Warm uncached 16K prefill | **1,232.8 tok/s** |
-| Warm 16K phase transition | 203.4 ms |
-| Initial GPU-fetch preparation | Approximately 11 s |
+| Measurement | Oracle enabled | Oracle disabled |
+| --- | ---: | ---: |
+| Server ready (process start to healthy) | 36.4 s | 39.6 s |
+| Cold uncached 16K prefill | 949.4 tok/s | 833.6 tok/s |
+| Cold first request, including one-time arena preparation | 33.2 s | 32.9 s |
+| Warm uncached 16K prefill | **1,244.8 tok/s** | 1,246.9 tok/s |
+| Peak process RSS | 13,086.7 MiB | 13,137.2 MiB |
+| Peak GPU memory | 11,832 MiB | 11,832 MiB |
 
-Warm uncached prefill processes the entire prompt again. It does not reuse previously computed prompt KV states. Warm refers to the engine's prepared state, not a prompt-cache hit.
+Warm uncached prefill processes the whole prompt again; `cache_n` was zero in both rows. It is not a
+KV cache hit. All six matched prompts produced identical SHA-256 output hashes with the oracle on and
+off. Full raw results, including per-prompt hashes, are in
+[validation/RESULTS.md](tools/inkling2/benchmarks/v0.8.0-release-validation/RESULTS.md).
 
-These are workload-specific measurements, not universal throughput guarantees. Earlier 16K, 32K, 64K, 128K and 262K development results are maintained separately in [OPTIMISATION-MASTER.md](OPTIMISATION-MASTER.md). They are not measurements or context-length guarantees for v0.7.0.
+These are workload-specific measurements, not universal throughput guarantees. Historical
+development results are in [docs/OPTIMISATION-MASTER.md](docs/OPTIMISATION-MASTER.md) and are not
+release measurements.
 
 ## Build
 
@@ -103,7 +160,7 @@ Requirements: Linux x86-64, CMake 3.24+, a C++20 compiler and CUDA 12 or 13. SM8
 ```sh
 git clone https://github.com/Betelgeuse-AI/Betelgeuse.git
 cd Betelgeuse
-git checkout v0.7.0-alpha-orionis
+git checkout v0.8.0
 
 cmake -S . -B build \
   -DCMAKE_BUILD_TYPE=Release \
@@ -132,6 +189,10 @@ build/bin/
 └── bel-inkling2
 ```
 
+The published binary archive is Linux x86-64 CUDA SM86 only. To build on another platform, use the
+same source checkout with the upstream [build instructions](docs/build.md) and enable
+`LLAMA_BUILD_INKLING2_ENGINE=ON` with a CUDA backend where supported. Native Inkling execution has
+not been validated outside Linux SM86. The CPU routing oracle requires x86-64 with AVX-VNNI.
 See [docs/betelgeuse.md](docs/betelgeuse.md) for detailed requirements, environment variables, packaging and release validation commands.
 
 ## Run
@@ -140,12 +201,23 @@ Point `-m` at the original Inkling 2 Mini checkpoint directory containing the sa
 
 ### Server
 
+Ordinary oracle-enabled decoding, the documented release configuration:
+
 ```sh
+hf download Betelgeuse-AI/Inkling-2-Mini-Routing-Oracle \
+  best_coda_tap01_i8.bin best_pre_tap6_i8.bin --local-dir ./inkling2-oracle
+
+INK2_ORACLE=1 \
+INK2_ORACLE_CODA="$PWD/inkling2-oracle/best_coda_tap01_i8.bin" \
+INK2_ORACLE_PRE="$PWD/inkling2-oracle/best_pre_tap6_i8.bin" \
 build/bin/bel-server -m <checkpoint-dir> -c 16896 -t 5 \
-  --host 127.0.0.1 --port 8080 --no-webui
+  --host 127.0.0.1 --port 8080 --no-webui \
+  --cache-type-k q8_0 --cache-type-v q4_0 -fa on
 ```
 
-`bel-server` automatically selects the embedded native engine for the checkpoint directory. Streaming and repeated requests are supported.
+Omit `INK2_ORACLE=1` for ordinary decoding without the oracle. `bel-server` automatically selects
+the embedded native engine for the checkpoint directory. Streaming and repeated requests are
+supported. Oracle weights are loaded at runtime; replacing the two files needs no rebuild.
 
 ### CLI
 
@@ -160,11 +232,15 @@ The server enforces the tuned engine profile by default, with GPU fetch enabled.
 
 | Environment variable | Purpose |
 | --- | --- |
+| `INK2_ORACLE=1` | Enable the CPU routing oracle (off by default) |
+| `INK2_ORACLE_CODA` / `INK2_ORACLE_PRE` | Replace oracle weight paths without rebuilding |
+| `INK2_ORACLE_TAU` | Oracle threshold, default `0.22` |
 | `INK2_ALLOW_TUNING_OVERRIDE=1` | Permit experimental tuning overrides |
 | `INK2_GPU_FETCH=0` | Disable GPU fetch when overrides are enabled |
 | `INK2_PIN_HOST_MIB=N` | Configure pinned host memory when overrides are enabled |
 
-Leave overrides disabled for the documented release configuration.
+Leave the tuning overrides disabled for the documented release configuration. The oracle is the only
+opt-in feature included in the release line.
 
 ## Architecture
 
@@ -176,6 +252,7 @@ The native Inkling engine differs from the original disk-paged GGUF runtime. Its
 - **Dual-phase inference.** Prefill workspace is reclaimed and reused for expert residency and decode without restarting the process or discarding KV and recurrent states.
 - **Attention and state management.** Fused grouped-query attention, sliding-window attention, dynamic KV growth, memory-aware pool resizing, CUDA graph reconstruction and K8/V4 KV-cache support.
 - **Native execution.** Full recurrent execution, original expert selection and GPU-side greedy sampling.
+- **CPU routing oracle (opt-in).** Two small AVX-VNNI INT8 predictors use otherwise idle PCIe windows to prefetch nonresident experts. Router decisions and model outputs are unchanged.
 
 ```text
 Original safetensors checkpoint
@@ -221,10 +298,20 @@ The [Alpha-Orionis-XS model card](https://huggingface.co/Betelgeuse-AI/Alpha-Ori
 - Longer contexts can reduce generation throughput.
 - Validation is concentrated on Linux x86-64 and NVIDIA Ampere SM86.
 - Preserving checkpoint weights does not guarantee bit-identical outputs across different execution and KV-cache precisions.
-- Experimental MLA/CISA, activation quantisation, speculative decoding and unfinished research features are not included in the reported native release configuration.
+- Experimental MLA/CISA, activation/target-weight quantisation, speculative decoding, heterogeneous verification and unfinished research features are not included in the reported native release configuration.
+- Only Linux x86-64 CUDA SM86 binaries are published. Windows and macOS builds are not validated or distributed; build from source on a supported platform.
 - Legacy model compatibility is not guaranteed. This release does not establish general compatibility with arbitrary MoE architectures.
 
-See [OPTIMISATION-MASTER.md](OPTIMISATION-MASTER.md) and [RELEASE_NOTES.md](RELEASE_NOTES.md) for development history and release details.
+## Research handover
+
+Development is paused and the validated implementation is shipped as-is. Remaining directions are
+million-token oracle training and distillation, speculative expert-union oracles, adaptive
+speculation, MLA attention acceleration, CISA retrieval correctness, longer-context validation and
+an optional compressed dense execution profile. Experimental branches and reports are preserved.
+See [docs/research-handover.md](docs/research-handover.md) for branch names, evidence and scope.
+No further optimisation was performed for this release.
+
+See [docs/OPTIMISATION-MASTER.md](docs/OPTIMISATION-MASTER.md) and [RELEASE_NOTES.md](RELEASE_NOTES.md) for development history and release details.
 
 ## Star history
 
