@@ -40,7 +40,12 @@ def copy_runtime_libraries(stage: Path, build_bin: Path) -> None:
     lib_dir = stage / "lib"
     env = os.environ.copy()
     cuda_paths = []
-    for root in (Path("/opt/cuda/targets/x86_64-linux/lib"), Path("/usr/local/cuda/targets/x86_64-linux/lib64"), Path("/usr/local/cuda/targets/x86_64-linux/lib")):
+    for root in (
+        Path("/opt/cuda/targets/x86_64-linux/lib"),
+        Path("/usr/local/cuda/targets/x86_64-linux/lib64"),
+        Path("/usr/local/cuda/targets/x86_64-linux/lib"),
+        Path("/usr/local/cuda/targets/x86_64-linux/lib/stubs"),
+    ):
         if root.is_dir():
             cuda_paths.append(str(root))
     env["LD_LIBRARY_PATH"] = os.pathsep.join([str(lib_dir), str(build_bin), *cuda_paths])
