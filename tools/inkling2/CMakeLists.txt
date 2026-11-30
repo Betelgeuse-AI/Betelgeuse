@@ -10,6 +10,7 @@ add_library(ink2-engine STATIC
     ink2_oracle.cpp)
 target_include_directories(ink2-engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(ink2-engine PUBLIC CUDA::cublas CUDA::cudart Threads::Threads)
+target_link_libraries(ink2-engine PRIVATE ${CMAKE_DL_LIBS})
 target_compile_options(ink2-engine PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--default-stream=per-thread>
     $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-Wall>

@@ -1,6 +1,41 @@
 # Inkling-2-Mini optimisation ledger
 
-Branch: `feat/phase-aware-gpu-fetch`
+This file is a chronological research ledger. Sections below that name an older feature branch are
+historical measurements from that branch, not the current `main` configuration.
+
+## v0.8.0 local integration freeze (2026-11-30)
+
+Local `main` starts at the published v0.8.0 release tip `639afd9cc` and merges the validated
+development chain through `d1d9f22cd`. The CPU routing oracle commit `b65771836` was already an
+ancestor of the release tip. Native DSpark (`e5e3a3fc6`), exact batched verification (`9fc546160`),
+low-bit DSpark (`5a774bfbd`), the predictive conveyor (`8944c5909`), the heterogeneous closeout
+(`48b6c150a`), the hardware audit (`8aa226f46`) and MLA V2 (`d1d9f22cd`) are now integrated. The
+heterogeneous CPU expert executor remains benchmark-only. Quantised target-weight prototypes are
+excluded. The original feature branches, worktrees and stashes remain preserved.
+
+Validated functionality available in this development build:
+
+- Native target experts, all original routing decisions and all recurrent visits remain enabled.
+- The AVX-VNNI CPU oracle can use externally replaceable I2O2 predictor files.
+- Exact batched target verification, INT4 low-bit DSpark and the predictive conveyor are opt-in.
+- The previously validated DSpark profile is `w4a8` draft weights, INT4 DraftKV, host BF16 Markov
+  table, folded Markov head and batched verification. This quantises only the draft model.
+- MLA V2 preserves the native fallback. The validated mixed profile uses rank-512 FP8 and sparse
+  CISA on six of eight global visits; 262K retrieval was 5/5 at 25.6 tok/s. It is not at the
+  throughput target, and slots 23 and 47 remain native.
+- DSpark and MLA/CISA are mutually exclusive. The engine rejects speculative MLA/CISA rather than
+  combining them. All research settings stay opt-in.
+- Prompt-state capture/restore is present for compatible profiles. A state must match the latent
+  basis, rank, format, sparse-index layout and recurrent state. Do not reuse incompatible states.
+- Image inference is not integrated into direct `bel-server`: its direct path rejects multimodal
+  payloads. Existing vision kernels run on CUDA, so the requested CPU-resident projector does not
+  exist in this build.
+
+No populated 262K or 1M prefill, new training, or benchmark sweep was run for this integration.
+The user will perform long-context validation. See `docs/betelgeuse.md` for the local build profiles
+and the exact manual launch commands.
+
+Historical baseline: `feat/phase-aware-gpu-fetch`.
 
 ## Working baseline
 
@@ -667,6 +702,42 @@ reasoning, prose, and 8.6K long context) collected via `bel-server`.
   (`-45.6%`). Equal-VRAM simulation selects **`CPU-8M` / `CPU-12M` INT8** (`-1.158` to `-1.208 ms/tok`
   warm, `328 NV` intact) over `GPU Small128H` (`-0.985` to `-1.038 ms/tok`, `327 NV`) and
   `Hybrid CPU-12M+GPU-Pre` (`-1.053 ms/tok`, `327 NV`).
+
+## Phase II.4D: batched predictive expert conveyor (2026-11-28)
+
+Branch `feat/dspark-predictive-conveyor` starts from `5a774bfbd`. The existing trained INT8 oracle
+(`best_coda_tap01_i8.bin` plus `best_pre_tap6emb_i8.bin`) now runs inside native batched DSpark
+verification through `bel-server`. `OracleBatchIO` carries T-row taps, shared-weight AVX-VNNI
+evaluation serves all verification rows, and `commit_batch_routes()` advances causal routing history
+only for accepted rows. Demand fetches and active verifier slots keep priority; speculative pins are
+never evicted during their generation.
+
+Correctness: a fresh width-3 128-token audit reported 222 logit rows with zero argmax, bit and route
+differences, transaction failures zero and exact rewind. The completed short width-3 and 16K width-7
+audits also passed. All 11 short prompts and three coherent 16K workloads produced one identical
+token SHA-256 across all four configurations.
+
+Shared-weight evaluation at T=8 on the 8.94 MiB pair: coda 158.2 us versus 207.3 us for repeated
+GEMV (1.31x), prelude 123.0 us versus 161.1 us (1.31x). Concurrent 64 MB H2D stayed at 22.98 GB/s
+versus 23.00 GB/s idle, so CPU/PCIe contention is negligible for the selected pair.
+
+Committed throughput, identical `w4a8 + kv_int4 + host_bf16 W1` budget:
+
+| Config | Short w=1 | Short w=3 | 16K median | source_review | doc_synthesis | code_audit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ordinary + oracle | 50.14 | - | 44.93 | 44.27 | 44.93 | 46.73 |
+| No batched oracle | 44.88 | 41.30 | 36.61 | 42.61 | 27.12 | 36.61 |
+| Prelude only | 46.15 | 42.62 | 36.86 | 43.35 | 27.44 | 36.86 |
+| Coda only | 48.40 | 45.54 | 39.18 | 46.05 | 29.87 | 39.18 |
+| Combined | **50.32** | **46.98** | **39.46** | **46.94** | **30.44** | **39.46** |
+
+CUPTI at 16K width 7: exposed PCIe fell from `30.98` to `22.87 ms/round` (-26.2%) while raw PCIe
+rose from `53.58` to `66.93 ms/round` and hidden PCIe rose from `22.61` to `44.05 ms/round`.
+Combined prefetch delivered `15,091.9` useful MiB out of `25,248.7` MiB (59.77% byte precision), met
+47/48 coda and 47/47 prelude deadlines, and kept residency at `1787 NV + 125 MX` slots. Predictor CPU
+time was 394 us coda plus 158 us prelude per round. The gain does not reach the 50 tok/s target on
+`source_review` at actual 16K context. See
+`tools/inkling2/benchmarks/dspark-predictive-conveyor/REPORT.md`.
 
 
 

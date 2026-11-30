@@ -1008,6 +1008,15 @@ static void test_filters(testing & t) {
         "{\"a\": 1, \"b\": 2}"
     );
 
+    test_template(t, "tojson sort_keys=true nested",
+        "{{ data|tojson(sort_keys=true, separators=(',', ':')) }}",
+        {{"data", {
+            {"z", {{"b", 2}, {"a", 1}}},
+            {"a", json::array({{{"d", 4}, {"c", 3}}})}
+        }}},
+        "{\"a\":[{\"c\":3,\"d\":4}],\"z\":{\"a\":1,\"b\":2}}"
+    );
+
     test_template(t, "tojson",
         "{{ data|tojson }}",
         {{"data", {{"a", 1}, {"b", json::array({1, 2})}}}},
