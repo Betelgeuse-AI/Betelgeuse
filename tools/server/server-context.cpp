@@ -1639,6 +1639,15 @@ private:
                     args.insert(args.end(), {"--conversation-cache-mib", std::to_string(direct_cache_mib)});
                 }
             }
+            if (allow_tuning_override && !native_dspark) {
+                for (const auto & [env_name, option] : {
+                         std::pair{"INK2_SERVER_SAVE_PROMPT_STATE", "--save-prompt-state"},
+                         std::pair{"INK2_SERVER_LOAD_PROMPT_STATE", "--load-prompt-state"}}) {
+                    if (const char * path = std::getenv(env_name); path && *path) {
+                        args.insert(args.end(), {option, path});
+                    }
+                }
+            }
             if (!route_profile.empty()) {
                 args.push_back("--expert-frequencies");
                 args.push_back(route_profile.string());
