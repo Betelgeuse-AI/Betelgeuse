@@ -2927,6 +2927,13 @@ common_speculative_output_limits common_speculative_get_output_limits(
 // initialization of the speculative decoding system
 //
 common_speculative * common_speculative_init(common_params_speculative & params, uint32_t n_seq) {
+    const bool has_ngram_mod = std::find(params.types.begin(), params.types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_MOD) != params.types.end();
+    const size_t active_speculative_types = std::count_if(params.types.begin(), params.types.end(),
+                                                          [](auto type) { return type != COMMON_SPECULATIVE_TYPE_NONE; });
+    if (has_ngram_mod && active_speculative_types > 1) {
+        throw std::invalid_argument("ngram-mod cannot be combined with another speculative decoding method");
+    }
+
     // Compute the implementations to use based on the config and their order of preference
     std::vector<common_speculative_config> configs = {}; // list of speculative configs to try
     {

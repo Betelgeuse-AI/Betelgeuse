@@ -211,6 +211,23 @@ export INK2_ORACLE_PRE="$ORACLE/best_pre_tap6emb_i8.bin"
   --host 127.0.0.1 --port 8080 -ctk q8_0 -ctv q4_0
 ```
 
+Optional ngram-mod speculative decoding uses target tokens already present in the prompt and needs
+no draft checkpoint. This is startup-only; select it with `--spec-type ngram-mod`, then restart the
+server to change methods. Direct Inkling uses up to seven proposals because its verifier block is
+eight rows. Dense MLA with ngram-mod is supported; sparse CISA with ngram-mod remains disabled
+because rejected proposals can invalidate chunk summaries. The long-context combination has not
+been validated yet.
+
+```sh
+"$SERVER" -m "$MODEL" -c 16896 -t 5 --spec-type ngram-mod \
+  --host 127.0.0.1 --port 8080 -ctk q8_0 -ctv q4_0
+```
+
+The server telemetry separates end-to-end generation speed from the decode-loop comparison. The
+reported comparison uses speculative-loop timings and ordinary single-step probes from direct
+Inkling requests, and excludes request setup and prefill. The 16 MiB ngram table is reset at each
+request to prevent reuse across prompts.
+
 Mixed MLA/CISA uses the validated rank-512 FP8 projection and six sparse latent visits. It is a
 manual long-context profile; do not use it with DSpark. The previously validated 262K retrieval
 result was 5/5 at 25.6 tok/s, below the throughput target.
@@ -239,6 +256,7 @@ must not already exist.
 | Profile | Oracle | DSpark | MLA/CISA | Image input |
 | --- | --- | --- | --- | --- |
 | Native text | Optional | Off | Off | Unsupported by direct server |
+| ngram-mod | Optional | Mutually exclusive | Dense MLA supported; CISA rejected | Unsupported |
 | Low-bit DSpark | Optional; batched mode tested | On | Rejected by engine | Unsupported |
 | Mixed MLA/CISA | Optional | Rejected by engine | On | Unsupported |
 | CPU image projector | - | - | - | Not implemented |

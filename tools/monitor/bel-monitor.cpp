@@ -689,6 +689,9 @@ private:
         const double acceptance = number_at(spec, "acceptance_rate");
         kv("Acceptance rate", std::isfinite(acceptance) ? fmt(acceptance * 100.0, 1) + "%" : "Unavailable");
         kv("ngram cache", value_or_unavailable(spec, "ngram_cache_bytes") + " bytes");
+        kv("Effective generation speed", fmt(number_at(performance(), "effective_generation_tokens_per_second"), 1) + " tok/s");
+        const double improvement = number_at(spec, "performance_improvement_over_ordinary");
+        kv("Speed vs ordinary probes", std::isfinite(improvement) ? fmt(improvement * 100.0, 1) + "%" : "Collecting");
         section("MLA / verification");
         kv("MLA", boolean(mla, "available") ? (boolean(mla, "enabled") ? "Enabled" : "Disabled") : "Unavailable");
         kv("Attention visits", value_or_unavailable(mla, "visits"));

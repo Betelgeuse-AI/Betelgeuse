@@ -272,6 +272,14 @@ static void test(void) {
     argv = {"binary_name", "--draft", "123"};
     assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_EMBEDDING));
 
+    argv = {"binary_name", "-m", "model.gguf", "--spec-type", "ngram-mod,draft-mtp"};
+    assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_CLI));
+
+    argv = {"binary_name", "-m", "model.gguf", "--spec-type", "ngram-mod"};
+    assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_CLI));
+    assert(std::find(params.speculative.types.begin(), params.speculative.types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_MOD) !=
+           params.speculative.types.end());
+
     argv = {"binary_name", "-lm", "hello"};
     assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
 

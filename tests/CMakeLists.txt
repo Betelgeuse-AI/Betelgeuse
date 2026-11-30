@@ -440,6 +440,13 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
 endif()
 
+if (LLAMA_BUILD_INKLING2_ENGINE)
+    add_executable(test-ink2-ngram test-ink2-ngram.cpp)
+    target_include_directories(test-ink2-ngram PRIVATE ${PROJECT_SOURCE_DIR}/tools/inkling2)
+    target_compile_features(test-ink2-ngram PRIVATE cxx_std_20)
+    llama_test(test-ink2-ngram LABEL behavior)
+endif()
+
 llama_build(test-export-graph-ops.cpp)
 if (TARGET gguf-model-data)
     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)

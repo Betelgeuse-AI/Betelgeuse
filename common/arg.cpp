@@ -1265,6 +1265,13 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
             ctx_arg.params = params_org;
             return false;
         }
+        const bool has_ngram_mod = std::find(ctx_arg.params.speculative.types.begin(), ctx_arg.params.speculative.types.end(),
+                                             COMMON_SPECULATIVE_TYPE_NGRAM_MOD) != ctx_arg.params.speculative.types.end();
+        const size_t active_speculative_types = std::count_if(ctx_arg.params.speculative.types.begin(), ctx_arg.params.speculative.types.end(),
+                                                              [](auto type) { return type != COMMON_SPECULATIVE_TYPE_NONE; });
+        if (has_ngram_mod && active_speculative_types > 1) {
+            throw std::invalid_argument("ngram-mod cannot be combined with another speculative decoding method");
+        }
         if (ctx_arg.params.usage) {
             common_params_print_usage(ctx_arg);
             if (ctx_arg.print_usage) {
