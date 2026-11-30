@@ -34,12 +34,12 @@ if ($Backend -eq "auto") {
         $Capability = (& nvidia-smi --query-gpu=compute_cap --format=csv,noheader | Select-Object -First 1).Trim()
         if ($Capability -ne "8.6") { throw "This verified archive targets SM86; detected compute capability $Capability." }
         $DriverVersion = [version]$Driver
-        if ($DriverVersion -ge [version]"580.65.6") {
+        if ($DriverVersion -ge [version]"620.00") {
             $Backend = "cuda13"
         } elseif ($DriverVersion -ge [version]"551.61") {
             $Backend = "cuda12"
         } else {
-            throw "CUDA 12.4 requires NVIDIA driver 551.61 or newer for this installer profile; found $Driver."
+            throw "CUDA 12.4 requires NVIDIA driver 551.61 or newer, and CUDA 13.5 requires driver 620 or newer; found $Driver."
         }
     }
     else { throw "No supported NVIDIA CUDA installation was detected. This release has no CPU-only fallback." }

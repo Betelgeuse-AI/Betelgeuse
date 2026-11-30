@@ -44,7 +44,7 @@ def main() -> int:
         if os_name == "linux":
             minimum_runtime = "glibc 2.39+; NVIDIA driver 580+; CUDA 13 runtime libraries included; NVIDIA driver library required" if backend.startswith("cuda") else "OS runtime dependencies listed in package README"
         elif os_name == "windows":
-            minimum_driver = "551.61" if backend == "cuda12" else "580.65.6"
+            minimum_driver = "551.61" if backend == "cuda12" else "620"
             minimum_runtime = f"Windows 10/11 x64; NVIDIA display driver {minimum_driver}+; CUDA runtime DLLs included"
         else:
             minimum_runtime = "OS runtime dependencies listed in package README"
