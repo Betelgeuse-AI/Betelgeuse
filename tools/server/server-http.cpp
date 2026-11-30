@@ -62,6 +62,8 @@ static void log_server_request(const httplib::Request & req, const httplib::Resp
         || req.path == "/v1/models"
         || req.path == "/props"
         || req.path == "/metrics"
+        || req.path == "/betelgeuse/telemetry"
+        || req.path == "/v1/betelgeuse/telemetry"
     ) {
         return;
     }
