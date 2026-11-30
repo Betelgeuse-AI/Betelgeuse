@@ -51,6 +51,8 @@
 #include <random>
 #include <utility>
 #include <fstream>
+#include <cctype>
+#include <unistd.h>
 #include <sstream>
 #include <cstdint>
 
@@ -356,13 +358,17 @@ struct inkling2_server_worker {
     std::mutex mutex;
     json runtime_stats = {{"available", false}};
 
+    bool images = false;   // the engine encodes pictures itself (INFO images=1, ink2_vision.cuh)
+
     bool start(const std::vector<std::string> & args) {
         if (!engine.start(args)) {
             return false;
         }
         std::string line;
         while (engine.read_line(line)) {
-            if (line.rfind("READY ", 0) == 0) {
+            if (line.rfind("INFO images=", 0) == 0) {
+                images = line.compare(12, 1, "1") == 0;
+            } else if (line.rfind("READY ", 0) == 0) {
                 std::istringstream ready(line);
                 std::string tag, stop_token, item;
                 int context = 0;
@@ -393,6 +399,7 @@ struct inkling2_server_worker {
     }
 
     bool generate(const llama_tokens & prompt, int max_new, bool cache_prompt, const common_params_sampling & sampling,
+                  const std::vector<std::string> & images,
                   const std::function<bool(llama_token)> & on_token, inkling2_worker_result & result,
                   std::string & error_message) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -408,6 +415,14 @@ struct inkling2_server_worker {
                 << (sampling.ignore_eos ? 1 : 0) << " cache_prompt=" << (cache_prompt ? 1 : 0) << " seed=" << seed
                 << " repeat_last_n=" << sampling.penalty_last_n << " repeat_penalty=" << sampling.penalty_repeat
                 << " frequency_penalty=" << sampling.penalty_freq << " presence_penalty=" << sampling.penalty_present << ' ';
+        for (const auto & path : images) {   // one per image placeholder, in prompt order (percent-encoded)
+            command << "image=";
+            for (unsigned char c : path) {
+                if (std::isalnum(c) || c == '/' || c == '.' || c == '_' || c == '-') command << (char) c;
+                else command << '%' << "0123456789ABCDEF"[c >> 4] << "0123456789ABCDEF"[c & 15];
+            }
+            command << ' ';
+        }
         for (size_t i = 0; i < prompt.size(); ++i) {
             if (i != 0) {
                 command << ',';
@@ -1890,7 +1905,7 @@ private:
                 /* reasoning_format      */ params_base.reasoning_format,
                 /* chat_template_kwargs  */ params_base.default_template_kwargs,
                 /* tmpls                 */ std::move(templates),
-                /* allow_image           */ false,
+                /* allow_image           */ false,   // set from the engine's INFO images= line at start
                 /* allow_audio           */ false,
                 /* allow_video           */ false,
                 /* enable_thinking       */ params_base.enable_reasoning != 0 && supports_thinking,
@@ -2016,10 +2031,16 @@ private:
                 args.push_back("--expert-frequencies");
                 args.push_back(route_profile.string());
             }
+            // pictures above this many image tokens (40x40 px each) are scaled down before encoding (engine default 4096)
+            if (const char * env = std::getenv("INK2_IMAGE_MAX_TOKENS"); env != nullptr && std::atoi(env) > 0) {
+                args.push_back("--image-max-tokens");
+                args.push_back(std::to_string(std::atoi(env)));
+            }
             direct_worker = std::make_unique<inkling2_server_worker>();
             if (!direct_worker->start(args)) {
                 throw std::runtime_error("failed to start direct checkpoint engine");
             }
+            chat_params.allow_image = direct_worker->images;
 
             slots.clear();
             slots.emplace_back();
@@ -3348,7 +3369,8 @@ private:
 
         res->truncated             = slot.truncated;
         res->n_decoded             = slot.stats.n_gen;
-        res->n_prompt_tokens       = slot.task->n_tokens();
+        // the direct engine expands each image placeholder into the picture's tokens, so take its count
+        res->n_prompt_tokens       = direct_backend ? (int32_t) (slot.stats.n_prompt_processed + slot.stats.n_prompt_cached) : slot.task->n_tokens();
         res->n_prompt_tokens_cache = slot.stats.n_prompt_cached;
         res->n_tokens_cached       = slot.prompt.n_tokens();
         res->has_new_line          = slot.has_new_line;
@@ -4520,6 +4542,7 @@ private:
             std::string error;
             bool invalid_token = false;
             const bool ok = direct_worker->generate(prompt, max_new, slot.task->params.cache_prompt, slot.task->params.sampling,
+                slot.task->direct_images ? slot.task->direct_images->paths : std::vector<std::string>{},
                 [&](llama_token token) {
                     if (token < 0 || token >= llama_vocab_n_tokens(vocab)) {
                         invalid_token = true;
@@ -4540,6 +4563,7 @@ private:
                     return process_token(output, slot);
                 }, result, error);
 
+            slot.task->direct_images.reset();   // the engine has read the pictures; do not keep them with task_prev
             if (!ok || invalid_token) {
                 send_error(slot, invalid_token ? "direct checkpoint engine returned an out-of-range token" :
                     (error.empty() ? "direct checkpoint generation failed" : error));
@@ -6307,7 +6331,7 @@ server_context_meta server_context::get_meta() const {
             /* model_path              */ impl->params_base.model.path,
             /* model_output_modalities */ {"text"},
             /* has_mtmd                */ false,
-            /* has_inp_image           */ false,
+            /* has_inp_image           */ impl->chat_params.allow_image,   // the engine's own vision tower
             /* has_inp_audio           */ false,
             /* has_inp_video           */ false,
             /* has_cap_chat            */ true,
@@ -6475,7 +6499,58 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         // process prompt
         std::vector<server_tokens> inputs;
 
-        if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
+        std::shared_ptr<const direct_image_files> direct_images;
+        if (ctx_server.direct_backend && !files.empty() && prompt.is_string()) {
+            // Each media marker becomes an Inkling image part (<|message_X|><|content_image|><|unused_200054|><|end_message|>) as the template renders it.
+            // The engine expands each placeholder into the picture's image tokens.
+            const std::string marker = get_media_marker(), END = "<|end_message|>", TEXT = "<|content_text|>";
+            std::string text = prompt.get<std::string>(), out;
+            size_t pos = 0, at;
+            while ((at = text.find(marker, pos)) != std::string::npos) {
+                const size_t ct = text.rfind(TEXT, at), hd = ct == std::string::npos ? ct : text.rfind("<|message_", ct);
+                if (hd == std::string::npos) {
+                    throw std::runtime_error("image outside a text message part");
+                }
+                const std::string header = text.substr(hd, ct - hd);
+                out += text.substr(pos, at - pos) + END + header + "<|content_image|><|unused_200054|>" + END + header + TEXT;
+                pos = at + marker.size();
+            }
+            out += text.substr(pos);
+            for (size_t e; (e = out.find(TEXT + END)) != std::string::npos;) {   // empty text parts, with their header
+                const size_t hd = out.rfind("<|message_", e);
+                if (hd == std::string::npos) {
+                    break;
+                }
+                out.erase(hd, e + TEXT.size() + END.size() - hd);
+            }
+            inputs = tokenize_input_prompts(ctx_server.vocab, nullptr, out, true, true, ctx_server.init_opt);
+            size_t n_ph = 0;
+            for (const auto t : inputs[0].get_text_tokens()) n_ph += t == 200054;
+            if (n_ph != files.size()) {
+                throw std::runtime_error("image placeholders (" + std::to_string(n_ph) + ") do not match the images (" +
+                                         std::to_string(files.size()) + ")");
+            }
+            auto owned = std::make_shared<direct_image_files>();
+            for (const auto & f : files) {
+                std::string path = (std::filesystem::temp_directory_path() / "bel-img-XXXXXX").string();
+                const int fd = mkstemp(path.data());   // unique, 0600, never follows a planted link
+                if (fd < 0) {
+                    throw std::runtime_error("cannot create a temporary image file");
+                }
+                owned->paths.push_back(path);
+                size_t done = 0;
+                while (done < f.size()) {
+                    const ssize_t w = write(fd, f.data() + done, f.size() - done);
+                    if (w <= 0) {
+                        close(fd);
+                        throw std::runtime_error("cannot write a temporary image file");
+                    }
+                    done += (size_t) w;
+                }
+                close(fd);
+            }
+            direct_images = std::move(owned);
+        } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
         } else {
@@ -6491,6 +6566,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.id = rd.get_new_id();
 
             task.tokens = std::move(inputs[i]);
+            task.direct_images = direct_images;
             task.params = server_schema::eval_llama_cmpl_schema(
                     ctx_server.vocab,
                     params,
