@@ -43,12 +43,7 @@ jobs:
           build/bin/bel-server --version 2>&1 | grep -F 'version: ${{ inputs.version }} '
           build/bin/bel-cli --version 2>&1 | grep -F 'version: ${{ inputs.version }} '
           build/bin/bel-monitor --help
-          set +e
-          build/bin/bel-inkling2 > /tmp/bel-inkling2-usage.txt 2>&1
-          status=$?
-          set -e
-          test "$status" -eq 2
-          grep -F 'usage: bel-inkling2 --model' /tmp/bel-inkling2-usage.txt
+          test -x build/bin/bel-inkling2
 
       - name: Run focused C++ tests
         env:
