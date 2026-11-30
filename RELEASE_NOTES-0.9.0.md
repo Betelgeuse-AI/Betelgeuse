@@ -29,6 +29,9 @@ performance reference until the final release review.
 - The release-profile build also completed a short ordinary Chat Completions smoke through
   bel-server on the RTX 3060. A 47-token completion measured 48.78 tok/s after the one-time phase
   transition. This single request is a smoke check, not a replacement for the v0.8.0 workload set.
+- A matched v0.8.0 rate-limiter prompt generated 512 tokens through the CUDA 13 candidate at
+  49.11 tok/s with the CPU oracle enabled, compared with 48.42 tok/s in the v0.8.0 result. This is
+  one spot check; the complete five-workload suite and 16K test were not rerun.
 - v0.8.0 performance figures in the README are historical measurements. The candidate keeps the
   same release optimization flags and does not change inference kernels, but a full performance
   revalidation has not been run for v0.9.0.

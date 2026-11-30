@@ -88,7 +88,9 @@ included in the current source candidate. `ngram-mod` is optional, startup-confi
 against the exact target model. Build, test, package and draft-release workflows are split into
 reusable actions. Draft assets must pass the final review before the release is made public. The
 v0.8.0 performance results below remain the last complete end-to-end measurement set; no new full
-benchmark sweep was run for this candidate.
+benchmark sweep was run for this candidate. A matched 512-token rate-limiter workload on the
+CUDA 13 candidate reached 49.11 tok/s with the oracle, compared with 48.42 tok/s in the v0.8.0
+table. This one workload is a spot check, not a replacement for the full measurement set.
 
 **v0.8.0 · Final release**
 
@@ -185,8 +187,11 @@ git checkout v0.8.0
 cmake -S . -B build \
   -DCMAKE_BUILD_TYPE=Release \
   -DGGML_CUDA=ON \
+  -DGGML_CUDA_FA=ON \
+  -DGGML_CUDA_GRAPHS=ON \
   -DGGML_CUDA_ARCHITECTURES=86 \
   -DCMAKE_CUDA_ARCHITECTURES=86 \
+  -DGGML_NATIVE=ON \
   -DLLAMA_BUILD_INKLING2_ENGINE=ON \
   -DLLAMA_BUILD_SERVER=ON \
   -DLLAMA_BUILD_TESTS=OFF \
