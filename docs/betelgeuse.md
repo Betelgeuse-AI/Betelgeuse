@@ -60,20 +60,26 @@ build/bin/bel-cli -m <checkpoint-dir> -c 1536 -t 5 \
 ```
 
 The server automatically selects the embedded engine for a checkpoint directory containing the
-Inkling safetensors shards. Direct mode allows one active text request. Greedy sampling, support for
-`ignore_eos`, `cache_prompt`, streaming and K8/V4 KV (`-ctk q8_0 -ctv q4_0`) are enabled. Grammar,
-logit bias and speculative decoding are not supported in direct mode.
+Inkling safetensors shards. Direct mode allows one active request. It supports temperature, top-k,
+top-p, min-p, repetition/frequency/presence penalties, `ignore_eos`, `cache_prompt`, streaming and
+K8/V4 KV (`-ctk q8_0 -ctv q4_0`). Native DSpark is available with `--spec-type draft-dspark`.
+With DSpark enabled, set `repeat_penalty=1`, `frequency_penalty=0` and `presence_penalty=0`; exact
+target verification rejects requests that use these penalties.
+Direct mode supports text chat and streaming. Structured function/tool calls, user GBNF/JSON-schema
+constraints, logit bias and logprobs are unsupported. Tool-call requests return an explicit
+unsupported-feature error; the engine does not return usable OpenAI `tool_calls` objects.
 
 ## Engine environment
 
-The server forces a tuned profile to keep unrelated experiment settings out of ordinary requests:
+The server forces a tuned profile for ordinary requests to keep unrelated experiment settings out:
 `STRATA_NUMA_POOL=0`, `INK2_CPU_ACT=int8`, `INK2_CPU_OPT=29`, `INK2_OFF_MARGIN_MIB=64`,
 `INK2_PIN_HOST_MIB=512` and `INK2_GPU_FETCH=1`. It also clears stale DSpark variables and selects a
 route profile next to the checkpoint (`inkling2-routes-best512.freq` for a 16K prompt plus 512
 output, `inkling2-routes-256k-decode.freq` otherwise).
 
-Set `INK2_ALLOW_TUNING_OVERRIDE` (any value) to allow these variables to be overridden from the
-environment. In particular:
+Set `INK2_ALLOW_TUNING_OVERRIDE` (any value) to allow the tuned variables to be overridden from the
+environment and activate experimental MLA/CISA profiles. DSpark variables are retained only when
+the request explicitly selects native DSpark. In particular:
 
 - Without the override, `INK2_GPU_FETCH=0` and `INK2_PIN_HOST_MIB=N` are ignored.
 - With `INK2_ALLOW_TUNING_OVERRIDE=1 INK2_GPU_FETCH=0`, the engine uses the CPU expert path and the
@@ -139,9 +145,109 @@ weights can be swapped without recompilation. The loader validates the I2O2 head
 `INK2_ORACLE_TAU_CNV` and `INK2_ORACLE_TAU_MX` set each threshold separately. See
 `tools/inkling2/benchmarks/learned-routing-oracle/README.md`.
 
-Native DSpark drafting, low-bit drafting and the batched predictive conveyor are validated only on
-their experimental branches and are not compiled into this release line. See
-`docs/research-handover.md` for branch names, reports and reasons for exclusion.
+Native DSpark drafting, low-bit drafting and the batched predictive conveyor are included in the
+local development integration, but are not part of the published v0.8.0 release. See the profiles
+below and `docs/research-handover.md` for the release branch boundary.
+
+## Local v0.8 development profiles
+
+These commands use a local source build and the original checkpoint. They do not change the
+published v0.8.0 binaries. All optional features are off unless their profile is selected.
+
+Build the SM86 server and CLI:
+
+```sh
+cmake -S . -B build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_CUDA=ON \
+  -DGGML_CUDA_ARCHITECTURES=86 \
+  -DCMAKE_CUDA_ARCHITECTURES=86 \
+  -DLLAMA_BUILD_INKLING2_ENGINE=ON \
+  -DLLAMA_BUILD_SERVER=ON \
+  -DLLAMA_BUILD_TESTS=OFF \
+  -DLLAMA_BUILD_EXAMPLES=OFF \
+  -DLLAMA_BUILD_UI=OFF \
+  -DLLAMA_USE_PREBUILT_UI=OFF
+cmake --build build --target bel-server bel-cli llama-ink2 -j 6
+```
+
+Set the checkpoint and oracle locations once:
+
+```sh
+MODEL="$HOME/Models/Inkling-2-Mini"
+ORACLE="$HOME/fluxaeros-data/phase2_oracle_data"
+SERVER="$PWD/build/bin/bel-server"
+```
+
+Native decode without the oracle:
+
+```sh
+"$SERVER" -m "$MODEL" -c 16896 -t 5 --host 127.0.0.1 --port 8080 \
+  -ctk q8_0 -ctv q4_0
+```
+
+Native decode with the CPU oracle:
+
+```sh
+INK2_ORACLE=1 \
+INK2_ORACLE_MODE=both \
+INK2_ORACLE_CODA="$ORACLE/best_coda_tap01_i8.bin" \
+INK2_ORACLE_PRE="$ORACLE/best_pre_tap6emb_i8.bin" \
+"$SERVER" -m "$MODEL" -c 16896 -t 5 --host 127.0.0.1 --port 8080 \
+  -ctk q8_0 -ctv q4_0
+```
+
+Low-bit DSpark with batched verification and the oracle:
+
+```sh
+export INK2_DSPARK_VERIFY=batched
+export INK2_DRAFT_DTYPE=w4a8 INK2_DRAFT_KV=int4 INK2_DRAFT_W1=host_bf16
+export INK2_DSPARK_MARKOV=folded
+export INK2_ORACLE=1 INK2_ORACLE_MODE=both
+export INK2_ORACLE_CODA="$ORACLE/best_coda_tap01_i8.bin"
+export INK2_ORACLE_PRE="$ORACLE/best_pre_tap6emb_i8.bin"
+"$SERVER" -m "$MODEL" -c 16896 -t 5 --spec-type draft-dspark \
+  --spec-draft-model "$MODEL/mtp.safetensors" --spec-draft-n-max 3 \
+  --host 127.0.0.1 --port 8080 -ctk q8_0 -ctv q4_0
+```
+
+Mixed MLA/CISA uses the validated rank-512 FP8 projection and six sparse latent visits. It is a
+manual long-context profile; do not use it with DSpark. The previously validated 262K retrieval
+result was 5/5 at 25.6 tok/s, below the throughput target.
+
+```sh
+export INK2_ALLOW_TUNING_OVERRIDE=1
+export INK2_KV_LATENT="$HOME/fluxaeros-data/betelgeuse-v0.8-mla/assets/latent/lat2_r512.bin"
+export INK2_LATENT_FMT=fp8 INK2_LATENT_DECODE=tiled INK2_LATENT_MASK=3f
+export INK2_CISA=4 INK2_CISA_TOPK=32 INK2_CISA_WIN=1024 INK2_CISA_MASK=3f
+export INK2_CISA_SORT_SHORTLIST=1 INK2_CISA_REUSE_LOGITS=1
+export INK2_ORACLE=1 INK2_ORACLE_MODE=both
+export INK2_ORACLE_CODA="$ORACLE/best_coda_tap01_i8.bin"
+export INK2_ORACLE_PRE="$ORACLE/best_pre_tap6emb_i8.bin"
+"$SERVER" -m "$MODEL" -c 262144 -t 5 --host 127.0.0.1 --port 8080 \
+  -ctk q8_0 -ctv q4_0
+```
+
+For a short MLA checkpoint check, use `-c 4096` and set `INK2_SERVER_ATTENTION_AUDIT=1` plus
+exactly one of `INK2_SERVER_SAVE_PROMPT_STATE=/path/to/state.ink2` or
+`INK2_SERVER_LOAD_PROMPT_STATE=/path/to/state.ink2`. A restore must use the same projection basis,
+rank, latent format, sparse layout and recurrent-state configuration as the capture. The save path
+must not already exist.
+
+### Compatibility and limitations
+
+| Profile | Oracle | DSpark | MLA/CISA | Image input |
+| --- | --- | --- | --- | --- |
+| Native text | Optional | Off | Off | Unsupported by direct server |
+| Low-bit DSpark | Optional; batched mode tested | On | Rejected by engine | Unsupported |
+| Mixed MLA/CISA | Optional | Rejected by engine | On | Unsupported |
+| CPU image projector | - | - | - | Not implemented |
+
+The direct Inkling server does not accept `--mmproj` or OpenAI image content. Its existing custom
+vision code runs the encoder on CUDA, while the required native server request bridge and CPU-only
+vision execution are absent. No `CPU-resident multimodal` launch command is available in this build.
+Audio and multiple simultaneous requests per process are also unsupported in direct mode. Image
+prefilled sessions must not be combined with DSpark until target-feature handoff is validated.
 
 ## Release validation
 

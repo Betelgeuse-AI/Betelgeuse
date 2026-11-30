@@ -68,6 +68,16 @@ betelgeuse run inkling-2-mini --path /path/to/Inkling-2-Mini
 Advanced flags such as `--context`, `--threads`, `--no-oracle` and `--set KEY=VALUE` are documented
 in [docs/betelgeuse.md](docs/betelgeuse.md).
 
+### Local v0.8 development integration
+
+The local `main` branch now includes opt-in native DSpark, the batched CPU routing oracle, mixed
+MLA/CISA and prompt-state save/restore. These are available only in a source build from this tree;
+the published v0.8.0 release binaries remain unchanged. Use the profiles in
+[docs/betelgeuse.md](docs/betelgeuse.md#local-v08-development-profiles) for manual testing. DSpark
+and MLA/CISA cannot run together. Direct Inkling mode supports text and streaming requests but
+rejects structured function/tool calls because its sampler cannot enforce the required grammar.
+The CPU-only image projector and OpenAI image path are not implemented.
+
 ## Release
 
 **v0.8.0 · Final release**

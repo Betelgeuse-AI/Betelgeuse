@@ -5,9 +5,8 @@
 // visit: the full-attention K / V rows [0, n) (8 visits), the sliding-window rows of positions [n - WINDOW, n) in
 // their ring (40 visits), the four causal-conv rings (khist / vhist / ahist / mhist, HR rows each, 48 visits); with
 // --spec the drafter's K / V (its global layer: rows [0, n), its two local layers: their ring's window); and the
-// logits after token n - 1.  Every --kv format is bytes per row here (codes and scales alike, kv_cell_bytes).  Not
-// per conversation, not saved: the expert pools and the CPU experts' placement, the drafter's Markov context (the
-// serve loop always reads at least the prompt's last token with --spec, which recomputes it), the sampler.
+// logits after token n - 1. Every --kv format is bytes per row here (codes and scales alike, kv_cell_bytes).
+// The sequential drafter also saves the latest projected Markov context alongside the convolution state.
 //
 // A checkpoint (Ck) is the "tail" of a state at n: everything above except the full-attention rows, ~190 MiB at f16,
 // in page-locked host memory.  The full rows [0, n) are free to keep: a later position never writes them.  So:
@@ -76,28 +75,39 @@ void sess_discard_live() {
     g_sess.split = -1;
 }
 
-void sess_init(int mib, int min_tokens) {
-    if (mib <= 0) return;
-    g_sess.min_tokens = min_tokens;
+void sess_bind_arrays() {
+    g_sess.full.clear();
+    g_sess.ring.clear();
+    g_sess.conv.clear();
     for (int s = 0; s < NCALLS; ++s) {
         Slot& S = E.S[s];
         void* arr[4] = {S.K, S.V, S.ksc, S.vsc};
         for (int a = 0; a < 4; ++a) {
-            const size_t b = kv_cell_bytes(a);
+            const size_t b = lat_slot_cell_bytes(s, a);
             if (!b) continue;
             (S.full ? g_sess.full : g_sess.ring).push_back({(uint8_t*) arr[a], b, S.cap});
         }
-        g_sess.conv.push_back({S.khist, (size_t) HR * KVD * 4});
-        g_sess.conv.push_back({S.vhist, (size_t) HR * KVD * 4});
-        g_sess.conv.push_back({S.ahist, (size_t) HR * H * 4});
-        g_sess.conv.push_back({S.mhist, (size_t) HR * H * 4});
+        g_sess.conv.push_back({S.khist, (size_t) HR * KVD * sizeof(float)});
+        g_sess.conv.push_back({S.vhist, (size_t) HR * KVD * sizeof(float)});
+        g_sess.conv.push_back({S.ahist, (size_t) HR * H * sizeof(float)});
+        g_sess.conv.push_back({S.mhist, (size_t) HR * H * sizeof(float)});
     }
     if (D.on)
         for (int i = 0; i < DL; ++i)
-            for (__half* x : {D.L[i].K, D.L[i].V}) (D.L[i].local ? g_sess.ring : g_sess.full).push_back({(uint8_t*) x, (size_t) KVD * 2, D.L[i].cap});
+            for (uint8_t* x : {D.L[i].kv.k, D.L[i].kv.v})
+                (D.L[i].local ? g_sess.ring : g_sess.full).push_back({x, (size_t) D.L[i].kv.stride, D.L[i].kv.cap});
+    if (g_spec_sequential) g_sess.conv.push_back({D.cf, 3 * MR * sizeof(float)});
+    g_sess.tail_bytes = 0;
+    g_sess.row_bytes = 0;
     for (auto& a : g_sess.ring) g_sess.tail_bytes += (size_t) WINDOW * a.b;
     for (auto& c : g_sess.conv) g_sess.tail_bytes += c.second;
     for (auto& a : g_sess.full) g_sess.row_bytes += a.b;
+}
+
+void sess_init(int mib, int min_tokens) {
+    if (mib <= 0) return;
+    g_sess.min_tokens = min_tokens;
+    sess_bind_arrays();
     g_sess.budget = (size_t) mib << 20;
     if (g_sess.budget < 3 * g_sess.tail_bytes) {
         std::fprintf(stderr, "--conversation-cache-mib %d: below %zu MiB (three checkpoints of %zu MiB): cache off\n", mib,
@@ -110,26 +120,7 @@ void sess_init(int mib, int min_tokens) {
 }
 
 void sess_rebind() {
-    if (!g_sess.on) return;
-    g_sess.full.clear();
-    g_sess.ring.clear();
-    for (int s = 0; s < NCALLS; ++s) {
-        Slot& S = E.S[s];
-        void* arr[4] = {S.K, S.V, S.ksc, S.vsc};
-        for (int a = 0; a < 4; ++a) {
-            const size_t b = kv_cell_bytes(a);
-            if (!b) continue;
-            (S.full ? g_sess.full : g_sess.ring).push_back({(uint8_t*) arr[a], b, S.cap});
-        }
-    }
-    if (D.on)
-        for (int i = 0; i < DL; ++i)
-            for (__half* x : {D.L[i].K, D.L[i].V}) (D.L[i].local ? g_sess.ring : g_sess.full).push_back({(uint8_t*) x, (size_t) KVD * 2, D.L[i].cap});
-    g_sess.tail_bytes = 0;
-    g_sess.row_bytes = 0;
-    for (auto& a : g_sess.ring) g_sess.tail_bytes += (size_t) WINDOW * a.b;
-    for (auto& c : g_sess.conv) g_sess.tail_bytes += c.second;
-    for (auto& a : g_sess.full) g_sess.row_bytes += a.b;
+    if (g_sess.on) sess_bind_arrays();
 }
 
 size_t sess_lcp(const std::vector<int>& a, const std::vector<int>& b) {
@@ -298,6 +289,7 @@ size_t sess_begin(const std::vector<int>& pr, std::vector<int>& hist, vec& last_
             const uint8_t* h = v.full->p;
             for (auto& a : g_sess.full) { sess_rows(a, 0, c.n, const_cast<uint8_t*>(h), false); h += v.ids.size() * a.b; }
             CK(cudaDeviceSynchronize());
+            cisa_reindex(c.n);
         }
         sess_tail(c.n, c.tail->p, false);
         last_logits = c.logits;
