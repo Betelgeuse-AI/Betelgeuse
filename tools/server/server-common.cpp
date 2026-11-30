@@ -1561,10 +1561,12 @@ json oaicompat_chat_params_parse(
 
     // parse the "enable_thinking" kwarg to override the default value
     auto enable_thinking_kwarg = json_value(inputs.chat_template_kwargs, "enable_thinking", std::string(""));
+    bool thinking_disabled = false;
     if (enable_thinking_kwarg == "true") {
         inputs.enable_thinking = true;
     } else if (enable_thinking_kwarg == "false") {
         inputs.enable_thinking = false;
+        thinking_disabled = true;
     } else if (!enable_thinking_kwarg.empty() && enable_thinking_kwarg[0] == '"') {
         throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
     }
@@ -1574,10 +1576,17 @@ json oaicompat_chat_params_parse(
         auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
         if (reasoning_effort == "none") {
             inputs.enable_thinking = false;
-            inputs.chat_template_kwargs.erase("reasoning_effort");
+            thinking_disabled = true;
+            inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
         } else if (!reasoning_effort.empty()) {
             inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
         }
+    }
+
+    const bool template_supports_thinking = common_chat_templates_support_enable_thinking(opt.tmpls.get());
+    const bool template_supports_effort = caps.value("supports_reasoning_effort", false);
+    if (thinking_disabled && !template_supports_thinking && template_supports_effort) {
+        inputs.chat_template_kwargs["reasoning_effort"] = json("none").dump();
     }
 
     inputs.force_pure_content = opt.force_pure_content;

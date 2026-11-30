@@ -53,7 +53,7 @@ static std::vector<std::pair<std::string, size_t>> auto_completion_callback(std:
             ++it;
         }
     } else {
-        const auto * it = std::find_if(cmds.begin(), cmds.end(), [line](std::string_view prefix) {
+        auto it = std::find_if(cmds.begin(), cmds.end(), [line](std::string_view prefix) {
             return prefix.back() == ' ' && string_starts_with(line, prefix);
         });
 

@@ -15,6 +15,7 @@
 #include "betelgeuse-splash.h"
 #include "speculative.h"
 #include "betelgeuse-profile.h"
+#include "betelgeuse-endpoints.h"
 
 #include <algorithm>
 #include <atomic>
@@ -608,6 +609,7 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
         return 1;
     }
     ctx_http.is_ready.store(true);
+    betelgeuse_endpoints::registration monitor_endpoint(ctx_http.port);
 
     shutdown_handler = [&](int) {
         if (models_routes.has_value()) {
@@ -726,6 +728,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
 
     routes.update_meta(ctx_server);
     ctx_http.is_ready.store(true);
+    betelgeuse_endpoints::registration monitor_endpoint(ctx_http.port);
 
     SRV_INF("%s", "model loaded\n");
 

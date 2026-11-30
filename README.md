@@ -121,15 +121,25 @@ Start `bel-server` and open `/betelgeuse` on the same host. The `bel-monitor` pr
 running server and displays live telemetry without loading another model:
 
 ```sh
-bel-monitor --url http://127.0.0.1:8080
+bel-monitor
 ```
 
 On a default Windows install:
 
 ```powershell
-& "$env:LOCALAPPDATA\Programs\Betelgeuse\bin\bel-monitor.exe" `
-  --url http://127.0.0.1:8080
+& "$env:LOCALAPPDATA\Programs\Betelgeuse\bin\bel-monitor.exe"
 ```
+
+### Interface preview
+
+<p align="center"><img src="assets/betelgeuse-dashboard-preview.png" alt="Betelgeuse web dashboard with decode, prefill, GPU, VRAM, host RAM and PCIe telemetry" width="1100"></p>
+
+<p align="center"><img src="assets/betelgeuse-monitor-preview.png" alt="Betelgeuse terminal monitor with decode, prefill, GPU, VRAM, host RAM and PCIe telemetry" width="1100"></p>
+
+<sub>These previews use illustrative demo telemetry from the supplied interface references. Their sample values are not benchmark results.</sub>
+
+The monitor finds Betelgeuse servers started by the current user. Use `--url URL` only to select a
+remote or otherwise undiscovered endpoint.
 
 See [GUI and TUI](docs/gui-tui.md) for remote connections, API keys and controls.
 

@@ -1,9 +1,11 @@
 #include "json.h"
 #include "httplib.h"
+#include "betelgeuse-endpoints.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
@@ -29,7 +31,7 @@ using json = common_json;
 namespace {
 
 struct options {
-    std::string url = "http://127.0.0.1:8080";
+    std::string url;
     std::string api_key;
     int view = 1;
     int columns = 0;
@@ -42,6 +44,7 @@ struct response {
     json data;
     bool connected = false;
     std::string error = "not connected";
+    bool transient = false;
 };
 
 std::string env(const char * name) {
@@ -51,6 +54,7 @@ std::string env(const char * name) {
 
 std::string help_text() {
     return "Usage: bel-monitor [--url URL] [--api-key KEY] [--once] [--cols N] [--rows N] [--ansi]\n"
+           "By default, connects to a running local Betelgeuse server automatically.\n"
            "Views: 1-7 | c choose next-launch method | s save method | r refresh | t theme | / filter | ? help | q quit\n";
 }
 
@@ -90,6 +94,7 @@ struct endpoint {
     std::string host;
     int port = 80;
     std::string base_path;
+    std::string url;
 };
 
 endpoint parse_endpoint(const std::string & url) {
@@ -100,6 +105,7 @@ endpoint parse_endpoint(const std::string & url) {
         throw std::runtime_error("bel-monitor supports local HTTP server URLs");
     }
     endpoint out;
+    out.url = url;
     const auto slash = rest.find('/');
     const std::string authority = rest.substr(0, slash);
     out.base_path = slash == std::string::npos ? "" : rest.substr(slash);
@@ -149,6 +155,10 @@ std::string fmt(double n, int precision = 0) {
     return out.str();
 }
 
+std::string with_unit(double value, const std::string & unit, int precision = 0) {
+    return std::isfinite(value) ? fmt(value, precision) + unit : "Unavailable";
+}
+
 std::string count(double n) {
     if (!std::isfinite(n)) return "Unavailable";
     std::ostringstream out;
@@ -160,6 +170,46 @@ std::string repeat_utf8(const std::string & value, int count) {
     std::string result;
     for (int i = 0; i < count; ++i) result += value;
     return result;
+}
+
+std::string fit_terminal_width(const std::string & value, int max_cells) {
+    std::string result;
+    int cells = 0;
+    for (size_t i = 0; i < value.size() && cells < max_cells;) {
+        if (value[i] == '\033' && i + 1 < value.size() && value[i + 1] == '[') {
+            size_t end = i + 2;
+            while (end < value.size() && !(value[end] >= '@' && value[end] <= '~')) ++end;
+            if (end < value.size()) {
+                result.append(value, i, end - i + 1);
+                i = end + 1;
+                continue;
+            }
+        }
+
+        const unsigned char lead = (unsigned char) value[i];
+        size_t length = lead < 0x80 ? 1 : (lead & 0xe0) == 0xc0 ? 2 : (lead & 0xf0) == 0xe0 ? 3 : (lead & 0xf8) == 0xf0 ? 4 : 1;
+        length = std::min(length, value.size() - i);
+        uint32_t codepoint = lead & (length == 1 ? 0x7f : length == 2 ? 0x1f : length == 3 ? 0x0f : 0x07);
+        for (size_t j = 1; j < length; ++j) codepoint = (codepoint << 6) | ((unsigned char) value[i + j] & 0x3f);
+
+        const bool combining = (codepoint >= 0x0300 && codepoint <= 0x036f) ||
+                               (codepoint >= 0x1ab0 && codepoint <= 0x1aff) ||
+                               (codepoint >= 0x1dc0 && codepoint <= 0x1dff) ||
+                               (codepoint >= 0x20d0 && codepoint <= 0x20ff) ||
+                               (codepoint >= 0xfe20 && codepoint <= 0xfe2f);
+        const bool wide = (codepoint >= 0x1100 && codepoint <= 0x115f) || codepoint == 0x2329 || codepoint == 0x232a ||
+                          (codepoint >= 0x2e80 && codepoint <= 0xa4cf && codepoint != 0x303f) ||
+                          (codepoint >= 0xac00 && codepoint <= 0xd7a3) || (codepoint >= 0xf900 && codepoint <= 0xfaff) ||
+                          (codepoint >= 0xfe10 && codepoint <= 0xfe19) || (codepoint >= 0xfe30 && codepoint <= 0xfe6f) ||
+                          (codepoint >= 0xff00 && codepoint <= 0xff60) || (codepoint >= 0xffe0 && codepoint <= 0xffe6) ||
+                          (codepoint >= 0x1f300 && codepoint <= 0x1faff);
+        const int char_cells = combining ? 0 : wide ? 2 : 1;
+        if (cells + char_cells > max_cells) break;
+        result.append(value, i, length);
+        cells += char_cells;
+        i += length;
+    }
+    return result + "\033[0m";
 }
 
 std::string method_name(const json & data) {
@@ -184,27 +234,83 @@ std::string value_or_unavailable(const json & object, const std::string & key, c
 
 class client {
 public:
-    explicit client(const options & o) : endpoint_(parse_endpoint(o.url)), api_key_(o.api_key) {}
+    explicit client(const options & o) : requested_url_(o.url), api_key_(o.api_key) {}
 
     response get() const {
-        httplib::Client http(endpoint_.host, endpoint_.port);
-        http.set_connection_timeout(1, 0);
-        http.set_read_timeout(2, 0);
-        http.set_write_timeout(2, 0);
-        httplib::Headers headers;
-        if (!api_key_.empty()) headers.emplace("Authorization", "Bearer " + api_key_);
-        const std::string path = endpoint_.base_path + "/betelgeuse/telemetry";
-        const auto res = http.Get(path.c_str(), headers);
-        if (!res) return {{}, false, "cannot connect to " + endpoint_.host + ":" + std::to_string(endpoint_.port)};
-        if (res->status != 200) return {{}, false, "telemetry returned HTTP " + std::to_string(res->status)};
-        try {
-            return {json::parse(res->body), true, {}};
-        } catch (const std::exception & e) {
-            return {{}, false, std::string("invalid telemetry response: ") + e.what()};
+        std::vector<betelgeuse_endpoints::endpoint_record> candidates;
+        const auto add_candidate = [&candidates](const std::string & url, const std::filesystem::path & path) {
+            const auto found = std::find_if(candidates.begin(), candidates.end(), [&](const auto & item) { return item.url == url; });
+            if (found == candidates.end()) candidates.push_back({url, path});
+            else if (found->path.empty() && !path.empty()) found->path = path;
+        };
+        if (!requested_url_.empty()) {
+            add_candidate(requested_url_, {});
+        } else {
+            if (!endpoint_.url.empty()) add_candidate(endpoint_.url, {});
+            try {
+                for (const auto & record : betelgeuse_endpoints::read_all()) add_candidate(record.url, record.path);
+            } catch (const std::exception &) {
+            }
+            for (const int port : {8080, 8081, 18080, 18090}) {
+                add_candidate("http://127.0.0.1:" + std::to_string(port), {});
+            }
         }
+
+        std::string last_error = "No local Betelgeuse server found. Start bel-server and try again.";
+        bool transient_error = false;
+        for (const auto & candidate_record : candidates) {
+            const auto & url = candidate_record.url;
+            try {
+                const endpoint candidate = parse_endpoint(url);
+                httplib::Client http(candidate.host, candidate.port);
+                http.set_connection_timeout(0, requested_url_.empty() ? 250000 : 1000000);
+                http.set_read_timeout(0, 2000000);
+                http.set_write_timeout(0, 500000);
+                httplib::Headers headers;
+                if (!api_key_.empty()) headers.emplace("Authorization", "Bearer " + api_key_);
+                const std::string path = candidate.base_path + "/betelgeuse/telemetry";
+                const auto res = http.Get(path.c_str(), headers);
+                if (!res) {
+                    const auto error = res.error();
+                    last_error = "Telemetry at " + url + " failed: " + httplib::to_string(error);
+                    const bool known_server = endpoint_.url == url;
+                    const bool slow_transport = error == httplib::Error::Timeout || error == httplib::Error::Read ||
+                                                error == httplib::Error::ConnectionClosed || error == httplib::Error::ConnectionTimeout;
+                    bool server_alive = false;
+                    if (known_server) {
+                        httplib::Client health(candidate.host, candidate.port);
+                        health.set_connection_timeout(0, 200000);
+                        health.set_read_timeout(0, 200000);
+                        const std::string health_path = candidate.base_path + "/health";
+                        const auto health_res = health.Get(health_path.c_str());
+                        server_alive = health_res && health_res->status == 200;
+                    }
+                    transient_error = transient_error || slow_transport || server_alive;
+                    if (known_server && (slow_transport || server_alive)) return {{}, false, last_error, true};
+                    continue;
+                }
+                if (res->status != 200) {
+                    last_error = "Telemetry at " + url + " returned HTTP " + std::to_string(res->status);
+                    transient_error = transient_error || res->status >= 500 || res->status == 429;
+                    continue;
+                }
+                endpoint_ = candidate;
+                return {json::parse(res->body), true, {}};
+            } catch (const std::exception & e) {
+                last_error = e.what();
+                transient_error = true;
+            }
+        }
+        return {{}, false, last_error, transient_error};
+    }
+
+    std::string url() const {
+        if (!endpoint_.url.empty()) return endpoint_.url;
+        return requested_url_.empty() ? "auto-detecting local server" : requested_url_;
     }
 
     std::string save_profile(const std::string & method) const {
+        if (endpoint_.url.empty()) return "Connect to bel-server before saving a profile.";
         httplib::Client http(endpoint_.host, endpoint_.port);
         http.set_connection_timeout(1, 0);
         http.set_read_timeout(2, 0);
@@ -220,7 +326,8 @@ public:
     }
 
 private:
-    endpoint endpoint_;
+    std::string requested_url_;
+    mutable endpoint endpoint_;
     std::string api_key_;
 };
 
@@ -351,15 +458,15 @@ private:
 struct colors {
     std::string reset = "\033[0m";
     std::string bold = "\033[1m";
-    std::string red, amber, fg, muted, line, dim, bg, bfg, red_bg, amber_bg;
+    std::string red, star, amber, fg, muted, line, dim, bg, bfg, red_bg, amber_bg;
 
     explicit colors(bool ansi) {
         if (ansi) {
-            red = "\033[91m"; amber = "\033[93m"; fg = "\033[97m"; muted = "\033[37m";
+            red = "\033[91m"; star = "\033[31m"; amber = "\033[93m"; fg = "\033[97m"; muted = "\033[37m";
             line = "\033[90m"; dim = "\033[90m"; bg = "\033[40m"; bfg = "\033[30m";
             red_bg = "\033[41m"; amber_bg = "\033[43m";
         } else {
-            red = "\033[38;2;220;102;109m"; amber = "\033[38;2;237;170;67m";
+            red = "\033[38;2;220;102;109m"; star = "\033[38;2;152;30;50m"; amber = "\033[38;2;237;170;67m";
             fg = "\033[38;2;233;225;223m"; muted = "\033[38;2;144;134;138m";
             line = "\033[38;2;75;55;62m"; dim = "\033[38;2;65;48;54m";
             bg = "\033[48;2;16;15;17m"; bfg = "\033[38;2;16;15;17m";
@@ -373,7 +480,16 @@ public:
     monitor(options opts, client & api) : opts_(std::move(opts)), api_(api), colors_(opts_.ansi) {}
 
     void update() {
-        current_ = api_.get();
+        response next = api_.get();
+        if (!next.connected && current_.connected && next.transient) {
+            current_.error = std::move(next.error);
+            return;
+        }
+        current_ = std::move(next);
+        if (current_.connected) {
+            remember(generation_history_, number_at(performance(), "generation_tokens_per_second"));
+            remember(prompt_history_, number_at(performance(), "prompt_tokens_per_second"));
+        }
     }
 
     void render(int cols, int rows, bool once) {
@@ -397,13 +513,36 @@ public:
             }
             while ((int) frame_.size() < height_ - 3) add("");
             rule();
-            add(colors_.muted + "1-7 views  / filter  Space freeze display  c next method  s save  r refresh  t theme  ? help  q quit");
-            add(colors_.muted + (current_.connected ? "Live telemetry" : "Disconnected") + "  |  " + method_status());
+            const std::string shortcuts = width_ < 100
+                ? "1-7 views / filter Space freeze c/s method r refresh t theme ? help q quit"
+                : "1-7 views  / filter  Space freeze display  c next method  s save  r refresh  t theme  ? help  q quit";
+            add(colors_.muted + shortcuts);
+            const std::string telemetry_status = !current_.connected ? "Disconnected" :
+                (current_.error.empty() ? "Live telemetry" : "Update delayed; last sample shown");
+            add(colors_.muted + telemetry_status + "  |  " + method_status());
         }
-        std::ostream & out = std::cout;
-        if (!once && terminal_.interactive()) out << "\033[H\033[J";
-        for (const auto & line : frame_) out << colors_.bg << line << colors_.reset << "\033[K\n";
-        out << colors_.reset << std::flush;
+        if (once || !terminal_.interactive()) {
+            for (const auto & line : frame_) std::cout << line << colors_.reset << "\033[K\n";
+            std::cout << colors_.reset << std::flush;
+            return;
+        }
+
+        std::string output;
+        const bool resized = cols != previous_cols_ || rows != previous_rows_;
+        for (size_t i = 0; i < frame_.size(); ++i) {
+            if (resized || i >= previous_frame_.size() || frame_[i] != previous_frame_[i]) {
+                output += "\033[" + std::to_string(i + 1) + ";1H" + frame_[i] + colors_.bg + "\033[K" + colors_.reset;
+            }
+        }
+        for (size_t i = frame_.size(); i < previous_frame_.size(); ++i) {
+            output += "\033[" + std::to_string(i + 1) + ";1H" + colors_.bg + "\033[K" + colors_.reset;
+        }
+        if (!output.empty()) {
+            std::cout << output << "\033[" << std::min(height_, (int) frame_.size() + 1) << ";1H" << std::flush;
+        }
+        previous_frame_ = frame_;
+        previous_cols_ = cols;
+        previous_rows_ = rows;
     }
 
     char read_key(int timeout_ms) { return terminal_.read_key(timeout_ms); }
@@ -432,6 +571,7 @@ private:
     colors colors_;
     response current_;
     std::vector<std::string> frame_;
+    std::vector<std::string> previous_frame_;
     std::vector<double> generation_history_;
     std::vector<double> prompt_history_;
     std::vector<std::string> methods_;
@@ -442,6 +582,8 @@ private:
     bool frozen_ = false;
     int width_ = 120;
     int height_ = 32;
+    int previous_cols_ = 0;
+    int previous_rows_ = 0;
 
     json server() const { return object_at(current_.data, "server"); }
     json model() const { return object_at(current_.data, "model"); }
@@ -489,15 +631,65 @@ private:
         update();
     }
 
-    void add(const std::string & value) { frame_.push_back(colors_.bg + value + colors_.reset); }
+    void add(const std::string & value) { frame_.push_back(colors_.bg + fit_terminal_width(value, width_) + colors_.reset); }
     void blank() { add(""); }
-    void rule() { add(colors_.line + std::string(std::max(0, width_), '-') + colors_.reset); }
+    void rule() { add(colors_.line + repeat_utf8("\342\224\200", std::max(0, width_)) + colors_.reset); }
     void section(const std::string & title) { blank(); add(colors_.red + colors_.bold + title + colors_.reset); rule(); }
     void kv(const std::string & key, const std::string & value) { add(colors_.muted + pad(key, 27) + colors_.fg + value); }
 
     static std::string pad(const std::string & value, int width) {
         if ((int) value.size() >= width) return value.substr(0, std::max(0, width));
         return value + std::string(width - value.size(), ' ');
+    }
+
+    static void remember(std::vector<double> & values, double value) {
+        if (!std::isfinite(value)) return;
+        if (!values.empty() && std::round(value * 10.0) == std::round(values.back() * 10.0)) return;
+        values.push_back(value);
+        if (values.size() > 60) values.erase(values.begin());
+    }
+
+    std::string sparkline(const std::vector<double> & values, int width, const std::string & color) const {
+        if (values.size() < 2) return colors_.muted + pad("Collecting samples", width) + colors_.reset;
+        static const std::vector<std::string> glyphs = {"\342\226\201", "\342\226\202", "\342\226\203", "\342\226\204",
+                                                        "\342\226\205", "\342\226\206", "\342\226\207", "\342\226\210"};
+        const double high = *std::max_element(values.begin(), values.end());
+        const double low = *std::min_element(values.begin(), values.end());
+        std::string result = color;
+        const size_t shown = std::min(values.size(), (size_t) std::max(width, 1));
+        const size_t start = values.size() - shown;
+        for (size_t i = start; i < values.size(); ++i) {
+            const double range = high - low;
+            const int level = range > 0 ? std::clamp((int) ((values[i] - low) * 7 / range), 0, 7) : 3;
+            result += glyphs[level];
+        }
+        return result + colors_.reset;
+    }
+
+    static std::string memory_pair(const json & memory) {
+        const double used = number_at(memory, "used_bytes"), total = number_at(memory, "total_bytes");
+        if (!std::isfinite(used) || !std::isfinite(total) || total <= 0) return "Unavailable";
+        constexpr double gib = 1024.0 * 1024.0 * 1024.0;
+        return fmt(used / gib, 1) + " / " + fmt(total / gib, 1) + " GiB";
+    }
+
+    static double memory_percent(const json & memory) {
+        const double used = number_at(memory, "used_bytes"), total = number_at(memory, "total_bytes");
+        return std::isfinite(used) && std::isfinite(total) && total > 0 ? used * 100.0 / total : NAN;
+    }
+
+    static std::string pcie_rates(double tx_kib_s, double rx_kib_s) {
+        const std::string tx = std::isfinite(tx_kib_s) ? fmt(tx_kib_s / 1024.0, 1) : "Unavailable";
+        const std::string rx = std::isfinite(rx_kib_s) ? fmt(rx_kib_s / 1024.0, 1) : "Unavailable";
+        return tx + " / " + rx + " MiB/s";
+    }
+
+    static std::string byte_count(double bytes) {
+        if (!std::isfinite(bytes)) return "Unavailable";
+        constexpr double mib = 1024.0 * 1024.0, gib = mib * 1024.0;
+        if (bytes >= gib) return fmt(bytes / gib, 2) + " GiB";
+        if (bytes >= mib) return fmt(bytes / mib, 1) + " MiB";
+        return fmt(bytes, 0) + " bytes";
     }
 
     std::string logo_line(int row, bool large) const {
@@ -508,7 +700,7 @@ private:
         std::string result;
         for (size_t i = 0; i < top.size(); ++i) {
             const char a = top[i], b = bottom[i];
-            const std::string & fg = a == 'R' ? colors_.red : a == 'A' ? colors_.amber : colors_.bfg;
+            const std::string & fg = a == 'R' ? colors_.star : a == 'A' ? colors_.amber : colors_.bfg;
             const std::string & bg = b == 'R' ? colors_.red_bg : b == 'A' ? colors_.amber_bg : colors_.bg;
             result += fg + bg + "\342\226\200";
         }
@@ -524,7 +716,7 @@ private:
             colors_.red + colors_.bold + "BETELGEUSE" + colors_.reset + colors_.muted + "  /  Inference monitor",
             colors_.amber + "A L P H A - O R I O N I S" + colors_.reset + colors_.muted + "  \302\267  v0.9.0",
             colors_.fg + string_at(model(), "name", "Waiting for bel-server") + colors_.muted + "  /  " + string_at(model(), "format", "model unknown"),
-            colors_.muted + opts_.url + "  " + colors_.amber + "\342\227\217 " + state + colors_.reset,
+            colors_.muted + api_.url() + "  " + colors_.amber + "\342\227\217 " + state + colors_.reset,
         };
         if (large) {
             labels.push_back(colors_.muted + "Backend: " + string_at(object_at(current_.data, "backend"), "name"));
@@ -544,41 +736,50 @@ private:
     }
 
     std::string progress(double percent, int size = 32) const {
-        if (!std::isfinite(percent)) return "Unavailable";
+        size = std::max(0, size);
+        if (!std::isfinite(percent)) return pad("Unavailable", size);
         const int n = std::max(0, std::min(100, (int) percent)) * size / 100;
         return colors_.red + repeat_utf8("\342\226\210", n) + colors_.dim + repeat_utf8("\342\226\221", size - n) + colors_.reset;
     }
 
     void cards(const std::vector<std::string> & labels, const std::vector<std::string> & values,
                const std::vector<std::string> & details, const std::vector<double> & percentages) {
-        const int inner = std::max(8, (width_ + 1) / 4 - 3);
+        const int inner = std::max(8, width_ / 4 - 3);
         std::string row;
+        const auto flush_row = [&]() {
+            if (!row.empty() && row.back() == ' ') row.pop_back();
+            else {
+                const size_t reset = row.rfind(colors_.reset);
+                if (reset != std::string::npos && reset > 0 && row[reset - 1] == ' ') row.erase(reset - 1, 1);
+            }
+            add(row);
+            row.clear();
+        };
         for (size_t i = 0; i < labels.size(); ++i) {
             row += colors_.line + "\342\225\255\342\224\200" + colors_.muted + labels[i] + colors_.line +
                    repeat_utf8("\342\224\200", std::max(0, inner - (int) labels[i].size() - 1)) + "\342\225\256 " + colors_.reset;
         }
-        add(row);
-        row.clear();
+        flush_row();
         for (const auto & value : values) {
             row += colors_.line + "\342\224\202 " + colors_.bold + colors_.fg + pad(value, inner - 2) + colors_.reset + colors_.line + " \342\224\202 ";
         }
-        add(row);
-        row.clear();
+        flush_row();
         for (const auto & detail : details) {
             row += colors_.line + "\342\224\202 " + colors_.muted + pad(detail, inner - 2) + colors_.reset + colors_.line + " \342\224\202 ";
         }
-        add(row);
-        row.clear();
+        flush_row();
         for (size_t i = 0; i < labels.size(); ++i) {
-            std::string bar = std::isfinite(percentages[i]) ? progress(percentages[i], inner - 2) : colors_.muted + pad("Unavailable", inner - 2) + colors_.reset;
+            std::string bar;
+            if (labels[i] == "Speed") bar = sparkline(generation_history_, inner - 2, colors_.red);
+            else if (labels[i] == "Prefill") bar = sparkline(prompt_history_, inner - 2, colors_.amber);
+            else bar = std::isfinite(percentages[i]) ? progress(percentages[i], inner - 2) : colors_.muted + pad("Unavailable", inner - 2) + colors_.reset;
             row += colors_.line + "\342\224\202 " + bar + colors_.line + " \342\224\202 ";
         }
-        add(row);
-        row.clear();
+        flush_row();
         for (size_t i = 0; i < labels.size(); ++i) {
             row += colors_.line + "\342\225\260" + repeat_utf8("\342\224\200", inner) + "\342\225\257 " + colors_.reset;
         }
-        add(row);
+        flush_row();
     }
 
     void request_table(int max_rows = -1) {
@@ -607,27 +808,33 @@ private:
             colors_.reset + "  " + colors_.fg + count(used) + " / " + count(cap) + " tokens");
         add(progress(pct, width_ - 2));
         blank();
-        const json backend = object_at(current_.data, "backend"), gpu = object_at(mem, "vram");
-        const bool gpu_available = boolean(gpu, "available");
+        const json backend = object_at(current_.data, "backend"), gpu = object_at(mem, "vram"), ram = object_at(mem, "system_ram");
+        const json hardware = object_at(current_.data, "hardware"), sensors = object_at(hardware, "gpu");
         const double generation = number_at(perf, "generation_tokens_per_second");
         const double prefill = number_at(perf, "prompt_tokens_per_second");
-        cards({"Speed", "GPU load", "VRAM", "Temp"},
-              {fmt(generation, 1) + " tok/s", "Unavailable", gpu_available ? value_or_unavailable(gpu, "used_bytes") : "Unavailable", "Unavailable"},
-              {active_method(), string_at(backend, "active_device", "Unavailable"), "live memory", "device sensor"},
-              {NAN, NAN, NAN, NAN});
-        cards({"Power", "PCIe", "CPU", "Prefill"},
-              {"Unavailable", "Unavailable", "Unavailable", fmt(prefill, 1) + " tok/s"},
-              {"device sensor", "transfer rate", "host details", "last prompt"},
+        const double gpu_load = number_at(sensors, "gpu_utilization_percent");
+        const double temperature = number_at(sensors, "temperature_c");
+        const double power = number_at(sensors, "power_w");
+        const double pcie_tx = number_at(sensors, "pcie_tx_kib_s");
+        const double pcie_rx = number_at(sensors, "pcie_rx_kib_s");
+        const std::string pcie_value = pcie_rates(pcie_tx, pcie_rx);
+        cards({"Speed", "VRAM", "System RAM", "GPU load"},
+            {with_unit(generation, " tok/s", 1), memory_pair(gpu), memory_pair(ram), with_unit(gpu_load, "%")},
+              {active_method(), string_at(gpu, "device_name", string_at(backend, "active_device", "Unavailable")), "host memory", "NVIDIA sensor"},
+              {NAN, memory_percent(gpu), memory_percent(ram), gpu_load});
+        cards({"Temp", "Power", "PCIe TX / RX", "Prefill"},
+              {with_unit(temperature, " C"), with_unit(power, " W", 1), pcie_value, with_unit(prefill, " tok/s", 1)},
+              {"GPU temperature", "GPU draw", "device transfer", "last prompt"},
               {NAN, NAN, NAN, NAN});
         if (width_ >= 96) {
             const int left = std::min(55, std::max(25, width_ - 48));
             const int right = width_ - left - 2;
             add(colors_.red + colors_.bold + pad("Context / memory", left) + colors_.reset + "  " + colors_.red + colors_.bold + "Recent requests" + colors_.reset);
             add(colors_.fg + pad("Context " + count(used) + " / " + count(cap), left) + "  " + colors_.muted + pad("TASK      STATE     PROMPT   OUTPUT   TOK/S", right));
-            add(progress(pct, left - 2) + "  " + colors_.fg + pad("No time series is exposed by the telemetry API.", right));
-            add(colors_.fg + pad("Experts " + value_or_unavailable(object_at(current_.data, "experts"), "resident") + " / " + value_or_unavailable(object_at(current_.data, "experts"), "total"), left) + "  " + colors_.muted + pad("", right));
-            add(colors_.muted + pad("Expert map unavailable", left) + "  " + colors_.muted + pad("", right));
-            add(colors_.fg + pad("RAM " + (boolean(object_at(mem, "system_ram"), "available") ? value_or_unavailable(object_at(mem, "system_ram"), "used_bytes") + " bytes" : "Unavailable"), left) + "  " + colors_.muted + pad("", right));
+            add(progress(pct, left - 2) + "  " + colors_.muted + "Decode history " + sparkline(generation_history_, std::max(1, right - 15), colors_.red));
+            add(colors_.fg + pad("GPU expert pool " + value_or_unavailable(object_at(current_.data, "experts"), "resident") + " / " + value_or_unavailable(object_at(current_.data, "experts"), "total"), left) + "  " + colors_.muted + pad("", right));
+            add(colors_.muted + pad("Pool capacity; live expert map is not exposed", left) + "  " + colors_.muted + pad("", right));
+            add(colors_.fg + pad("RAM " + memory_pair(object_at(mem, "system_ram")), left) + "  " + colors_.muted + pad("", right));
             const json rows = array_at(current_.data, "requests");
             for (size_t i = 0; i < 4; ++i) {
                 std::string row;
@@ -645,8 +852,8 @@ private:
             section("Context / memory");
             kv("Context", std::isfinite(pct) ? count(used) + " / " + count(cap) + " (" + fmt(pct, 1) + "%)" : "Unavailable");
             kv("Active requests", count(number_at(server(), "active_requests")));
-            kv("VRAM", gpu_available ? value_or_unavailable(gpu, "used_bytes") + " bytes" : "Unavailable");
-            kv("System RAM", boolean(object_at(mem, "system_ram"), "available") ? value_or_unavailable(object_at(mem, "system_ram"), "used_bytes") + " bytes" : "Unavailable");
+            kv("VRAM", memory_pair(gpu));
+            kv("System RAM", memory_pair(ram));
             section("Recent requests");
             request_table(4);
         }
@@ -677,10 +884,13 @@ private:
         const json expert = object_at(current_.data, "experts"), mla = object_at(current_.data, "mla");
         const json spec = speculative();
         section("Expert residency / physical layers");
-        kv("Expert residency", boolean(expert, "available") ? count(number_at(expert, "resident")) + " / " + count(number_at(expert, "total")) : "Unavailable");
-        kv("CPU offloaded", value_or_unavailable(expert, "cpu_offloaded"));
+        kv("Expert pool capacity", boolean(expert, "available") ? count(number_at(expert, "resident")) + " / " + count(number_at(expert, "total")) : "Unavailable");
+        kv("NVFP4 / MXFP8 pools", boolean(expert, "available") ? count(number_at(expert, "nvfp4_pool_capacity")) + " / " + count(number_at(expert, "mxfp8_pool_capacity")) : "Unavailable");
+        kv("Loop core capacity", boolean(expert, "available") ? count(number_at(expert, "loop_core_capacity")) + " / 1536" : "Unavailable");
+        kv("Nonresident capacity", value_or_unavailable(expert, "nonresident_capacity"));
+        kv("CPU expert execution", value_or_unavailable(expert, "cpu_offloaded"));
         kv("Recurrent core", current_.data.contains("recurrent_core") ? "Available" : "Unavailable");
-        kv("Global KV bytes", boolean(object_at(memory(), "kv_cache"), "available") ? value_or_unavailable(object_at(memory(), "kv_cache"), "used_bytes") : "Unavailable");
+        kv("KV allocation", boolean(object_at(memory(), "kv_cache"), "available") ? byte_count(number_at(object_at(memory(), "kv_cache"), "allocated_bytes")) : "Unavailable");
         kv("Routing oracle", value_or_unavailable(object_at(current_.data, "oracle"), "enabled"));
         section("Speculative decoding");
         kv("Active method", active_method());
@@ -701,13 +911,18 @@ private:
     void hardware() {
         const json backend = object_at(current_.data, "backend"), mem = memory();
         const json gpu = object_at(mem, "vram"), ram = object_at(mem, "system_ram");
+        const json hardware = object_at(current_.data, "hardware"), sensors = object_at(hardware, "gpu");
         section("GPU / active device");
         kv("Backend", string_at(backend, "name"));
-        kv("Device", string_at(backend, "active_device"));
-        kv("VRAM", boolean(gpu, "available") ? value_or_unavailable(gpu, "used_bytes") + " / " + value_or_unavailable(gpu, "total_bytes") + " bytes" : "Unavailable");
+        kv("Device", string_at(gpu, "device_name", string_at(backend, "active_device")));
+        kv("VRAM", memory_pair(gpu));
+        kv("GPU load", with_unit(number_at(sensors, "gpu_utilization_percent"), "%"));
+        kv("Temperature / power", with_unit(number_at(sensors, "temperature_c"), " C") + " / " + with_unit(number_at(sensors, "power_w"), " W", 1));
+        kv("PCIe TX / RX", pcie_rates(number_at(sensors, "pcie_tx_kib_s"), number_at(sensors, "pcie_rx_kib_s")));
         kv("GPU layers requested", value_or_unavailable(backend, "gpu_layers_requested"));
         section("Host / CPU");
-        kv("System RAM", boolean(ram, "available") ? value_or_unavailable(ram, "used_bytes") + " / " + value_or_unavailable(ram, "total_bytes") + " bytes" : "Unavailable");
+        kv("System RAM", memory_pair(ram));
+        kv("CPU load", with_unit(number_at(hardware, "cpu_utilization_percent"), "%"));
         kv("CPU offloaded experts", value_or_unavailable(object_at(current_.data, "experts"), "cpu_offloaded"));
         kv("Device details", "Unavailable");
     }
@@ -720,7 +935,7 @@ private:
 
     void connect() {
         section("Connection / startup profile");
-        kv("Endpoint", opts_.url);
+        kv("Endpoint", api_.url());
         kv("Telemetry", current_.connected ? "Connected \302\267 JSON schema " + fmt(number_at(current_.data, "schema_version")) : current_.error);
         kv("Active method", active_method());
         kv("Next launch", configured_method());

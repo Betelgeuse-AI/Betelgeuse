@@ -13,6 +13,8 @@ support is not included in those packages.
   disabled by default and cannot run at the same time as another speculative method.
 - Embed the Betelgeuse dashboard and shared live telemetry API in `bel-server`; add `bel-monitor`
   for an existing server.
+- Enable native Inkling structured function/tool calls through the checkpoint chat template and
+  OpenAI-compatible response parser.
 - Include experimental native Inkling MLA and sparse latent attention controls. Use only the
   documented basis/rank/cache profile; other configurations remain experimental.
 - Add CUDA 12 and CUDA 13 Windows x86-64 GGUF packages, built with native MSVC and NVCC. The packages
@@ -44,8 +46,8 @@ this result is not a full regression analysis. See the [README](README.md#perfor
   been measured.
 - DeepSeek-V4.1-Flash and Alpha-Orionis-XS configurations from earlier releases are deprecated and
   not revalidated.
-- Image input/projector support is not included. Direct native Inkling mode rejects unsupported
-  tool-call and structured-output sampling requests.
+- Image input/projector support is not included. Native Inkling tool arguments are not constrained
+  by the sampler grammar; user JSON schema and GBNF constraints remain unsupported.
 - No model weights are included in the release archives.
 
 ## Documentation
