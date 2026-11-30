@@ -21,6 +21,7 @@
 // LRU over whole parked conversations under the budget.  Off: none of this runs (the serve loop is the base one).
 
 constexpr int SPLIT_MIN = 512;     // a branch point is taken when it covers this many tokens more than the best state
+constexpr int END_MESSAGE_ID = 200010;   // <|end_message|>: branch points snap back to a message boundary
 
 struct Pinned {   // page-locked host memory (DMA only: any NUMA node)
     uint8_t* p = nullptr;
@@ -269,6 +270,12 @@ size_t sess_begin(const std::vector<int>& pr, std::vector<int>& hist, vec& last_
     // or continued)
     const bool same = (!hist.empty() && l_live == hist.size()) || (g_sess.live_prompt > 0 && (int) l_live >= g_sess.live_prompt);
     // a branch point between conversations only (a re-render diverging deep in the generated tail is not one)
+    // snap the branch point to just after the last <|end_message|>: a checkpoint inside a user message is useless to a chat that starts differently
+    if (!same && share < pr.size()) {
+        size_t b = share;
+        while (b > 0 && pr[b - 1] != END_MESSAGE_ID) --b;
+        if (b >= best + SPLIT_MIN) share = b;
+    }
     if (!same && share >= best + SPLIT_MIN && share < pr.size()) g_sess.split = (int) share;
     if (pv >= 0) g_sess.parked[pv].hold = true;
     if (!same && !hist.empty()) sess_park(hist, last_logits);   // (may evict parked conversations, not the held one)
