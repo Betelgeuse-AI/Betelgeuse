@@ -7,6 +7,7 @@ extern "C" {
 }
 #include <cuda_runtime.h>
 #include <cuda.h>
+#include <cuda_fp16.h>
 #include <cuda/atomic>
 #include <cooperative_groups.h>
 #if defined(__x86_64__) || defined(_M_X64)
