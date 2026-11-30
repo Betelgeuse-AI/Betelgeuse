@@ -20,6 +20,8 @@
 #include "llama-moe-cache.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
+#include "moe-platform.h"
+#include "moe-uring.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -27,19 +29,12 @@
 #include <chrono>
 #include <algorithm>
 #include <climits>
-#include <fcntl.h>
 #include <fstream>
-#include <dlfcn.h>
 #include <map>
 #include <mutex>
 #include <string>
 #include <thread>
-#include <unistd.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
 #include <cuda_runtime.h>
-#include <liburing.h>
-#include <linux/ioprio.h>
 
 static thread_local double moe_diag_publish_ms = 0.0;
 #include <cmath>
@@ -50,7 +45,9 @@ static thread_local double moe_diag_publish_ms = 0.0;
 #include <cstdlib>
 #include <vector>
 #include <csignal>
+#ifndef _WIN32
 #include <execinfo.h>
+#endif
 
 static void moe_startup_memory(const char * stage) {
     const char * env = getenv("MOE_IO_DIAG");
@@ -78,6 +75,9 @@ static void moe_startup_memory(const char * stage) {
 
 // MOE_CRASH_TRACE=1 installs SIGSEGV/SIGABRT handlers that write raw frame
 // addresses to stderr with no heap allocation; gdb/addr2line resolve them.
+#ifdef _WIN32
+static void moe_crash_trace_init() {}
+#else
 static void moe_crash_trace_init() {
     static bool installed = []() {
         const char * e = getenv("MOE_CRASH_TRACE");
@@ -116,6 +116,7 @@ static void moe_crash_trace_init() {
     }();
     (void) installed;
 }
+#endif
 
 
 static inline int moe_get_layer_slots(int il, int n_layer);
@@ -361,8 +362,8 @@ static bool moe_conveyor_init(llama_context * ctx) {
     }
     const size_t count = 2 * 2560 + 128 * 10240 + 2560 * 128 + 512 * 5;
     const size_t pair_bytes = count * sizeof(float);
-    struct stat file_stat;
-    if (fstat(fileno(f), &file_stat) != 0 || file_stat.st_size != (off_t) (29 + 182 * (12 + pair_bytes))) {
+    uint64_t file_size = 0;
+    if (!moe_file_size(moe_fileno(f), file_size) || file_size != (uint64_t) (29 + 182 * (12 + pair_bytes))) {
         fclose(f);
         return false;
     }
@@ -451,7 +452,7 @@ struct moe_dma_trace {
         enabled = env && atoi(env) != 0;
         if (!enabled) return;
         timed = true;
-        activity_phase = reinterpret_cast<phase_fn>(dlsym(RTLD_DEFAULT, "moe_dma_activity_phase"));
+        activity_phase = reinterpret_cast<phase_fn>(moe_dynamic_symbol("moe_dma_activity_phase"));
         for (auto & s : slots) {
             for (auto * ev : {&s.h0, &s.h1, &s.h2, &s.d0, &s.d1}) {
                 if (cudaEventCreate(ev) != cudaSuccess) timed = false;
@@ -520,7 +521,7 @@ struct moe_dma_trace {
         int fd_gguf = -1;
         moe_dma_trace dma_trace;
         if (!ctx->pager.pack_mode()) {
-            fd_gguf = open(ctx->pager.path(), O_RDONLY);
+            fd_gguf = moe_open(ctx->pager.path(), O_RDONLY);
         }
         // Buffered reads: the page cache holds the hot expert set, and io_uring
         // submits the whole layer at once so the reads overlap.
@@ -686,7 +687,7 @@ struct moe_dma_trace {
                 for (int r = 0; r < need && ok; r++) {
                     struct io_uring_sqe * cancellation = io_uring_get_sqe(&spec_ring);
                     if (!cancellation) { ok = false; break; }
-                    io_uring_prep_cancel64(cancellation, (uint64_t) s * 4 + r + 1, IORING_ASYNC_CANCEL_USERDATA);
+                    io_uring_prep_cancel64(cancellation, (uint64_t) s * 4 + r + 1, 0);
                     cancellation->user_data = UINT64_MAX;
                 }
             }
@@ -773,7 +774,7 @@ struct moe_dma_trace {
                                 if (!read) break;
                                 // O_DIRECT: mispredicted spec reads must not pollute the page cache
                                 io_uring_prep_read(read, spec_fd, dst,
-                                        location.len, (off_t) location.off);
+                                        location.len, (moe_off_t) location.off);
                                 read->ioprio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
                                 if (spec_async) read->flags |= IOSQE_ASYNC;
                                 read->user_data = (uint64_t) selected * 4 + 1;
@@ -808,7 +809,7 @@ struct moe_dma_trace {
                                     struct io_uring_sqe * read = io_uring_get_sqe(&spec_ring);
                                     if (!read) { ok = false; break; }
                                     io_uring_prep_read(read, items[r].fd, items[r].dst, items[r].len,
-                                            (off_t) items[r].off);
+                                            (moe_off_t) items[r].off);
                                     read->ioprio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
                                     if (spec_async) read->flags |= IOSQE_ASYNC;
                                     read->user_data = (uint64_t) selected * 4 + r + 1;
@@ -863,7 +864,7 @@ struct moe_dma_trace {
                 if (!read) return false;
                 io_uring_prep_read(read, spec_fd,
                         spec_stage + (size_t) slot * stride,
-                        (uint32_t) location.len, (off_t) location.off);
+                        (uint32_t) location.len, (moe_off_t) location.off);
                 read->ioprio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
                 if (spec_async) read->flags |= IOSQE_ASYNC;
                 read->user_data = (uint64_t) slot * 4 + 1;
@@ -1261,7 +1262,7 @@ struct moe_dma_trace {
                     if (moe_drop_pages() && ctx->pager.pack_mode() && (ctx->hot_k > 0 || (victim_cache && pl->pad0 && moe_doorbell_dma_enabled()))) {
                         const moe_pager::moe_pack_loc & l = locs[(size_t) ci];
                         if (l.fd >= 0) {
-                            posix_fadvise(l.fd, (off_t) l.off, (off_t) l.len, POSIX_FADV_DONTNEED);
+                            moe_file_advise(l.fd, (moe_off_t) l.off, (moe_off_t) l.len, POSIX_FADV_DONTNEED);
                         }
                     }
                 };
@@ -1361,8 +1362,8 @@ struct moe_dma_trace {
                             const moe_pager::moe_pack_loc & loc = locs[(size_t) ci];
                             size_t got = 0;
                             while (got < loc.len) {
-                                const ssize_t r = pread(rfd[(size_t) ci], dst + got, loc.len - got,
-                                        (off_t) (loc.off + got));
+                                const moe_ssize_t r = moe_pread(rfd[(size_t) ci], dst + got, loc.len - got,
+                                        (moe_off_t) (loc.off + got));
                                 if (r <= 0) break;
                                 got += (size_t) r;
                             }
@@ -1374,8 +1375,8 @@ struct moe_dma_trace {
                             for (int r = 0; r < 3 && ok; ++r) {
                                 size_t got = 0;
                                 while (got < want[r]) {
-                                    const ssize_t rr = pread(s[r].fd >= 0 ? s[r].fd : fd_gguf, dst + off[r] + got,
-                                            want[r] - got, (off_t) (s[r].off + s[r].pre + got));
+                                    const moe_ssize_t rr = moe_pread(s[r].fd >= 0 ? s[r].fd : fd_gguf, dst + off[r] + got,
+                                            want[r] - got, (moe_off_t) (s[r].off + s[r].pre + got));
                                     if (rr <= 0) break;
                                     got += (size_t) rr;
                                 }
@@ -1531,7 +1532,7 @@ struct moe_dma_trace {
                     for (const SqeWork & w : works) {
                         struct io_uring_sqe * sqe = io_uring_get_sqe(&ring);
                         if (!sqe) { submit_ok = false; break; }
-                        io_uring_prep_read(sqe, w.fd, w.dst, (uint32_t) w.len, (off_t) w.off);
+                        io_uring_prep_read(sqe, w.fd, w.dst, (uint32_t) w.len, (moe_off_t) w.off);
                         io_uring_sqe_set_data(sqe, (void *) (uintptr_t) w.tag);
                         n_sqe++;
                     }
@@ -1609,7 +1610,7 @@ struct moe_dma_trace {
                                     if (!read) break;
                                     io_uring_prep_read(read, spec_fd,
                                             spec_stage + (size_t) selected * stride,
-                                            (uint32_t) location.len, (off_t) location.off);
+                                            (uint32_t) location.len, (moe_off_t) location.off);
                                     read->ioprio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
                                     if (spec_async) read->flags |= IOSQE_ASYNC;
                                     read->user_data = (uint64_t) selected * 4 + 1;
@@ -1631,7 +1632,7 @@ struct moe_dma_trace {
                                         io_uring_prep_read(read, kfd,
                                                 spec_stage + (size_t) selected * stride + off[r],
                                                 (uint32_t) want[r],
-                                                (off_t) (s[r].off + s[r].pre));
+                                                (moe_off_t) (s[r].off + s[r].pre));
                                         read->ioprio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
                                         if (spec_async) read->flags |= IOSQE_ASYNC;
                                         read->user_data = (uint64_t) selected * 4 + r + 1;
@@ -1685,9 +1686,9 @@ struct moe_dma_trace {
                                         const auto location = locs[(size_t) spec_copy];
                                         size_t got = 0;
                                         while (got < location.len) {
-                                            const ssize_t result = pread(rfd[(size_t) spec_copy],
+                                            const moe_ssize_t result = moe_pread(rfd[(size_t) spec_copy],
                                                     stage_host + (size_t) spec_copy * stride + got,
-                                                    location.len - got, (off_t) (location.off + got));
+                                                    location.len - got, (moe_off_t) (location.off + got));
                                             if (result < 0 && errno == EINTR) continue;
                                             if (result <= 0) break;
                                             got += (size_t) result;
@@ -1703,9 +1704,9 @@ struct moe_dma_trace {
                                             const int kfd = s[r].fd >= 0 ? s[r].fd : fd_gguf;
                                             size_t got = 0;
                                             while (got < want[r]) {
-                                                const ssize_t result = pread(kfd,
+                                                const moe_ssize_t result = moe_pread(kfd,
                                                         stage_host + (size_t) spec_copy * stride + off[r] + got,
-                                                        want[r] - got, (off_t) (s[r].off + s[r].pre + got));
+                                                        want[r] - got, (moe_off_t) (s[r].off + s[r].pre + got));
                                                 if (result < 0 && errno == EINTR) continue;
                                                 if (result <= 0) break;
                                                 got += (size_t) result;
@@ -1753,9 +1754,9 @@ struct moe_dma_trace {
                                 const auto location = locs[(size_t) spec_copy];
                                 size_t got = 0;
                                 while (got < location.len) {
-                                    const ssize_t result = pread(rfd[(size_t) spec_copy],
+                                    const moe_ssize_t result = moe_pread(rfd[(size_t) spec_copy],
                                             stage_host + (size_t) spec_copy * stride + got,
-                                            location.len - got, (off_t) (location.off + got));
+                                            location.len - got, (moe_off_t) (location.off + got));
                                     if (result < 0 && errno == EINTR) continue;
                                     if (result <= 0) break;
                                     got += (size_t) result;
@@ -1770,9 +1771,9 @@ struct moe_dma_trace {
                                     const int kfd = s[r].fd >= 0 ? s[r].fd : fd_gguf;
                                     size_t got = 0;
                                     while (got < want[r]) {
-                                        const ssize_t result = pread(kfd,
+                                        const moe_ssize_t result = moe_pread(kfd,
                                                 stage_host + (size_t) spec_copy * stride + off[r] + got,
-                                                want[r] - got, (off_t) (s[r].off + s[r].pre + got));
+                                                want[r] - got, (moe_off_t) (s[r].off + s[r].pre + got));
                                         if (result < 0 && errno == EINTR) continue;
                                         if (result <= 0) break;
                                         got += (size_t) result;
@@ -1836,8 +1837,8 @@ struct moe_dma_trace {
                                     const size_t want = exp_len[(size_t) it.ci * 3 + (size_t) it.r];
                                     size_t got = 0;
                                     while (got < want) {
-                                        const ssize_t rr = pread(kfd, it.dst + got, want - got,
-                                                (off_t) (s[it.r].off + s[it.r].pre + got));
+                                        const moe_ssize_t rr = moe_pread(kfd, it.dst + got, want - got,
+                                                (moe_off_t) (s[it.r].off + s[it.r].pre + got));
                                         if (rr <= 0) break;
                                         got += (size_t) rr;
                                     }
@@ -1867,8 +1868,8 @@ struct moe_dma_trace {
                                 const moe_pager::moe_pack_loc & loc = locs[(size_t) ci];
                                 size_t got = 0;
                                 while (got < want) {
-                                    const ssize_t rr = pread(rfd[(size_t) ci], dst + got, want - got,
-                                            (off_t) (loc.off + got));
+                                    const moe_ssize_t rr = moe_pread(rfd[(size_t) ci], dst + got, want - got,
+                                            (moe_off_t) (loc.off + got));
                                     if (rr <= 0) break;
                                     got += (size_t) rr;
                                 }
@@ -1878,8 +1879,8 @@ struct moe_dma_trace {
                                 const size_t off[3] = { 0, gb, gb + ub };
                                 size_t got = 0;
                                 while (got < want) {
-                                    const ssize_t rr = pread(s[r].fd >= 0 ? s[r].fd : fd_gguf, dst + off[r] + got, want - got,
-                                            (off_t) (s[r].off + s[r].pre + got));
+                                    const moe_ssize_t rr = moe_pread(s[r].fd >= 0 ? s[r].fd : fd_gguf, dst + off[r] + got, want - got,
+                                            (moe_off_t) (s[r].off + s[r].pre + got));
                                     if (rr <= 0) break;
                                     got += (size_t) rr;
                                 }
@@ -2018,7 +2019,7 @@ struct moe_dma_trace {
         free(stage_bounce_orig_);
         log_io();
         if (fd_gguf >= 0) {
-            close(fd_gguf);
+            moe_close(fd_gguf);
         }
         if (destructor_trace()) fprintf(stderr, "[~llama_context] doorbell_worker: lambda returning\n");
     });
@@ -2420,7 +2421,7 @@ static void moe_slot_resolve_sync(
 // Page-cache read-ahead pool. The NVMe needs 4+ concurrent 1.4 MiB requests to
 // reach full bandwidth, but one MoE layer only offers ~2 misses, so the queue
 // must be filled from the predictor's cross-layer candidates instead. These
-// threads issue readahead() only: no CUDA, no VRAM, no slot tables.
+// threads issue moe_readahead() only: no CUDA, no VRAM, no slot tables.
 static void moe_ra_worker(llama_context * ctx) {
     const int fd = ctx->pager.pack_fd_buf();
     if (fd < 0) return;
@@ -2449,7 +2450,7 @@ static void moe_ra_worker(llama_context * ctx) {
             const int e = (int) (batch[i] & 0xffff);
             if (il < 0 || il >= ctx->moe.n_layer || e < 0 || e >= ctx->moe.n_expert) continue;
             const moe_expert_slice * s = ctx->pager.slices(il, e);
-            readahead(fd, (off_t) s->off, (size_t) s->len);
+            moe_readahead(fd, (moe_off_t) s->off, (size_t) s->len);
             ctx->moe.ra_done++;
         }
     }
@@ -2513,7 +2514,7 @@ static void moe_io_worker(llama_context * ctx) {
             size_t left = len, done = 0;
             const auto t_io0 = std::chrono::high_resolution_clock::now();
             while (left > 0) {
-                ssize_t r = pread(fd, dst + done, left, (off_t) (off + done));
+                moe_ssize_t r = moe_pread(fd, dst + done, left, (moe_off_t) (off + done));
                 if (r <= 0) break;
                 done += (size_t) r;
                 left -= (size_t) r;
@@ -2540,25 +2541,30 @@ static constexpr double MOE_WARM_RATE_MB = 200.0;
 
 // 1 when the whole expert range is already in the page cache. Used to keep the
 // background warmer from re-issuing reads for data that is already there.
-static bool moe_ra_resident(int fd, off_t off, size_t len) {
+#ifdef _WIN32
+static bool moe_ra_resident(int, moe_off_t, size_t) {
+    return false;
+}
+#else
+static bool moe_ra_resident(int fd, moe_off_t off, size_t len) {
     static std::mutex mtx;
     static int     cfd = -1;
     static char *  map = nullptr;
     static size_t  map_len = 0;
     std::lock_guard<std::mutex> lock(mtx);
     if (fd != cfd) {
-        if (map) { munmap(map, map_len); map = nullptr; map_len = 0; }
-        struct stat st;
-        if (fstat(fd, &st) != 0 || st.st_size <= 0) return false;
-        map = (char *) mmap(nullptr, (size_t) st.st_size, PROT_READ, MAP_SHARED, fd, 0);
-        if (map == MAP_FAILED) { map = nullptr; return false; }
-        map_len = (size_t) st.st_size;
+        if (map) { moe_munmap(map, map_len); map = nullptr; map_len = 0; }
+        uint64_t file_size = 0;
+        if (!moe_file_size(fd, file_size) || file_size == 0) return false;
+        map = (char *) moe_mmap(nullptr, (size_t) file_size, false, fd, 0);
+        if (map == MOE_MAP_FAILED) { map = nullptr; return false; }
+        map_len = (size_t) file_size;
         cfd = fd;
     }
     if (!map || (size_t) off + len > map_len) return false;
     const size_t page = 4096;
-    const off_t  a = off & ~(off_t) (page - 1);
-    const size_t n = (size_t) ((off + (off_t) len - a + (off_t) page - 1) / (off_t) page);
+    const moe_off_t  a = off & ~(moe_off_t) (page - 1);
+    const size_t n = (size_t) ((off + (moe_off_t) len - a + (moe_off_t) page - 1) / (moe_off_t) page);
     unsigned char vec[512];
     if (n > sizeof(vec)) return false;
     if (mincore(map + a, n * page, vec) != 0) return false;
@@ -2567,6 +2573,7 @@ static bool moe_ra_resident(int fd, off_t off, size_t len) {
     }
     return true;
 }
+#endif
 
 // Residency census over the pack file: how much of the VRAM pool is duplicated
 // in the page cache, and how much of the warm tail the page cache actually
@@ -2584,7 +2591,7 @@ static void moe_cache_scan(llama_context * ctx, const char * tag, bool drop_dup)
             const moe_pager::moe_pack_loc loc = ctx->pager.pack_loc(il, e);
             if (loc.fd < 0) continue;
             const bool vram = ctx->moe.slot_of[(size_t) il * n_exp + e] >= 0;
-            const bool ram  = moe_ra_resident(loc.fd, (off_t) loc.off, (size_t) loc.len);
+            const bool ram  = moe_ra_resident(loc.fd, (moe_off_t) loc.off, (size_t) loc.len);
             const bool warm = !vram && pad > 0 && g_hot_rank_valid.load(std::memory_order_relaxed) &&
                 ctx->moe.exp_rank.size() == (size_t) n_layer * n_exp &&
                 ctx->moe.exp_rank[(size_t) il * n_exp + e] < (uint16_t) (s_l + pad);
@@ -2593,7 +2600,7 @@ static void moe_cache_scan(llama_context * ctx, const char * tag, bool drop_dup)
             if (vram && ram) n_both++;
             if (warm) { n_warm++; if (ram) n_warm_ram++; }
             if (drop_dup && moe_drop_pages() && vram && ram) {
-                if (posix_fadvise(loc.fd, (off_t) loc.off, (off_t) loc.len, POSIX_FADV_DONTNEED) == 0) {
+                if (moe_file_advise(loc.fd, (moe_off_t) loc.off, (moe_off_t) loc.len, POSIX_FADV_DONTNEED) == 0) {
                     dropped += (double) loc.len;
                 }
             }
@@ -2628,22 +2635,22 @@ void llama_context::moe_hot_cycle(int fd) {
         const uint16_t * rk = moe.exp_rank.data() + (size_t) il * n_exp;
         if (rk[e] >= (uint16_t) (s_l + k_hot)) continue;
         int rfd = fd;
-        off_t roff = 0;
+        moe_off_t roff = 0;
         size_t rlen = 0;
         if (pager.pack_mode()) {
             // the doorbell reads the pack blob, not the GGUF
             const moe_pager::moe_pack_loc loc = pager.pack_loc(il, e);
             if (loc.fd < 0) continue;
-            rfd = loc.fd; roff = (off_t) loc.off; rlen = (size_t) loc.len;
+            rfd = loc.fd; roff = (moe_off_t) loc.off; rlen = (size_t) loc.len;
         } else {
             const moe_expert_slice * s = pager.slices(il, e);
-            roff = (off_t) s->off; rlen = (size_t) s->len;
+            roff = (moe_off_t) s->off; rlen = (size_t) s->len;
             rfd = s->fd >= 0 ? s->fd : fd;
         }
         // skip experts that are already in the page cache: re-issuing
         // readahead for resident data only churns the cache
         if (moe_ra_resident(rfd, roff, rlen)) continue;
-        readahead(rfd, roff, rlen);
+        moe_readahead(rfd, roff, rlen);
         moe.ra_done++;
         issued += rlen;
     }
@@ -3864,7 +3871,7 @@ llama_context::~llama_context() {
                     (unsigned long long) g_moe_prof.misses[il].load());
         }
     }
-    if (destructor_trace()) fprintf(stderr, "[~llama_context] flush done pid=%d, entering synchronize()\n", (int) getpid());
+    if (destructor_trace()) fprintf(stderr, "[~llama_context] flush done pid=%d, entering synchronize()\n", (int) moe_getpid());
     synchronize();
     if (destructor_trace()) fprintf(stderr, "[~llama_context] synchronize() returned\n");
     if (g_moe_resolve_ctx == this) {
@@ -5135,7 +5142,7 @@ void llama_context::oracle_trace_dump(const llama_ubatch & ubatch, llm_graph_res
         std::fflush(fp);
         if ((g_oracle_trace.decode_tokens % 32) == 0) {
             // keep the trace out of the page cache so it never builds up cgroup memory
-            posix_fadvise(fileno(fp), 0, 0, POSIX_FADV_DONTNEED);
+            moe_file_advise(moe_fileno(fp), 0, 0, POSIX_FADV_DONTNEED);
         }
     }
 }
@@ -8836,7 +8843,7 @@ bool llama_context::moe_page_host_batch(int il, const int32_t * uniq, size_t nun
             }
             size_t left = jobs[i].len, done = 0;
             while (left > 0) {
-                ssize_t r = pread(jobs[i].fd, dst + done, left, (off_t) (jobs[i].off + done));
+                moe_ssize_t r = moe_pread(jobs[i].fd, dst + done, left, (moe_off_t) (jobs[i].off + done));
                 if (r <= 0) break;
                 done += (size_t) r;
                 left -= (size_t) r;

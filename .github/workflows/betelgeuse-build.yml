@@ -22,7 +22,16 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential cmake git libssl-dev liburing-dev python3 python3-venv
+            build-essential ccache cmake git libssl-dev liburing-dev python3 python3-venv
+          ccache --set-config=max_size=8G
+
+      - name: Restore CUDA compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: betelgeuse-linux-cuda13-${{ github.sha }}
+          restore-keys: |
+            betelgeuse-linux-cuda13-
 
       - name: Configure SM86 release build
         run: |
@@ -35,6 +44,9 @@ jobs:
             -DGGML_CUDA_ARCHITECTURES=86 \
             -DCMAKE_CUDA_ARCHITECTURES=86 \
             -DGGML_NATIVE=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
             -DLLAMA_BUILD_INKLING2_ENGINE=ON \
             -DLLAMA_BUILD_SERVER=ON \
             -DLLAMA_BUILD_TESTS=ON \
@@ -48,6 +60,7 @@ jobs:
         run: |
           cmake --build build --config Release --parallel 2 --target \
             bel-server bel-cli bel-monitor llama-ink2 llama-bench test-arg-parser test-ink2-ngram
+          ccache --show-stats
 
       - name: Upload compiled files
         uses: actions/upload-artifact@v4
