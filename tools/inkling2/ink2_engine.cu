@@ -3780,7 +3780,19 @@ void update_nv_core_prefix(const std::vector<int>& owner) {
     for (int s = 0; E.nv_core_prefix && s < LOOP_NV_SLOTS; ++s)
         if (owner[s] < LOOP_BEGIN * NE || owner[s] >= LOOP_END * NE) E.nv_core_prefix = false;
 }
+// The vision encoder's cuBLAS handle, made before the expert pools take the free VRAM: cublasCreate and lazy kernel loads need VRAM of their own.
+cublasHandle_t g_vis_handle = nullptr;
+bool vis_available();                // ink2_vision.cuh
+void vis_warmup(cublasHandle_t h);   // ink2_vision.cuh: runs the encoder's GEMM shapes once so their kernels are loaded now
+void vis_handle_early() {
+    if (g_vis_handle || !vis_available()) return;
+    if (cublasCreate(&g_vis_handle) != CUBLAS_STATUS_SUCCESS) { g_vis_handle = nullptr; return; }
+    cublasSetStream(g_vis_handle, cudaStreamPerThread);
+    cublasSetMathMode(g_vis_handle, CUBLAS_PEDANTIC_MATH);
+    vis_warmup(g_vis_handle);
+}
 void setup_offload() {
+    vis_handle_early();
     size_t fr = 0, tot = 0;
     CK(cudaMemGetInfo(&fr, &tot));
     const size_t keep = ((size_t) E.reserve_mib << 20) + ((size_t) g_off_margin_mib << 20);

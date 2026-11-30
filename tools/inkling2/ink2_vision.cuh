@@ -73,7 +73,10 @@ double vis_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-bool vis_available() { return !g_is_gguf && E.ck && E.ck->st.tensors.count("model.visual.proj_out.weight"); }
+bool vis_available() {   // INK2_VISION=0: text only (no encoder handle, no image input)
+    const char* v = std::getenv("INK2_VISION");
+    return !(v && std::strcmp(v, "0") == 0) && !g_is_gguf && E.ck && E.ck->st.tensors.count("model.visual.proj_out.weight");
+}
 
 void vis_load() {
     if (g_vis.loaded) return;
@@ -121,12 +124,45 @@ void vis_load() {
         g_vis.s_l[l] = o;
         for (int j = 0; j < 12; ++j) put(B + "layers." + std::to_string(l) + "." + sm[j], j == 4 ? VFF : VH);
     }
-    CK(cublasCreate(&g_vis.cb) == CUBLAS_STATUS_SUCCESS ? cudaSuccess : cudaErrorUnknown);
-    cublasSetStream(g_vis.cb, cudaStreamPerThread);
-    cublasSetMathMode(g_vis.cb, CUBLAS_PEDANTIC_MATH);
+    if (g_vis_handle) {   // made before the expert pools (setup_offload): no VRAM of its own needed now
+        g_vis.cb = g_vis_handle;
+    } else {
+        CK(cublasCreate(&g_vis.cb) == CUBLAS_STATUS_SUCCESS ? cudaSuccess : cudaErrorUnknown);
+        cublasSetStream(g_vis.cb, cudaStreamPerThread);
+        cublasSetMathMode(g_vis.cb, CUBLAS_PEDANTIC_MATH);
+    }
     g_vis.loaded = true;
     std::fprintf(stderr, "[vision] weights read: %.0f MB BF16 + %.1f MB fp32 in pinned host memory, %.2f s\n", nb * 2 / 1e6,
                  g_vis.ns * 4 / 1e6, (vis_ms() - t0) / 1000);
+}
+
+// Every GEMM shape of vis_run at four picture sizes (1 to 4096 image tokens), on scratch buffers: with CUDA lazy loading the
+// SGEMM kernels load here, before the expert pools leave no VRAM for a module load.
+void vis_warmup(cublasHandle_t h) {
+    // floats per operand: the largest of the shapes below at the 4096-token cap (the patch input, N x PIN)
+    const size_t cap = std::max({(size_t) 4 * 4096 * ink2img::PIN, (size_t) (4 * 4096 + 1) * VH, (size_t) 4096 * VMERGE_IN,
+                                 (size_t) VPROJ * VMERGE_IN, (size_t) H * VPROJ, VSC});
+    float* b = nullptr;
+    if (cudaMalloc((void**) &b, 3 * cap * 4) != cudaSuccess) { (void) cudaGetLastError(); return; }
+    float *X = b, *W = b + cap, *Y = b + 2 * cap;
+    const float one = 1.0f, zero = 0.0f;
+    auto g = [&](int T, int n, int K, int ldx, int ldw, int ldy) {   // as vis_run's gemm: Y[T][n] = X[T][K] . W[n][K]^T
+        cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, n, T, K, &one, W, ldw, X, ldx, &zero, Y, ldy);
+    };
+    for (const int NT : {1, 64, 561, 4096}) {
+        const int N = 4 * NT, S = N + 1, qc = (int) std::max<size_t>(1, std::min<size_t>(S, VSC / S)), m = std::min<int>(S, (int) (VSC / VFF));
+        g(N, VH, ink2img::PIN, ink2img::PIN, ink2img::PIN, VH);
+        g(S, VH, VH, VH, VH, VH);
+        g(qc, S, VHD, VH, VH, S);
+        cublasSgemm(h, CUBLAS_OP_N, CUBLAS_OP_N, VHD, qc, S, &one, W, VH, X, S, &zero, Y, VH);
+        g(m, VFF, VH, VH, VH, VFF);
+        g(m, VH, VFF, VFF, VFF, VH);
+        g(NT, VPROJ, VMERGE_IN, VMERGE_IN, VMERGE_IN, VPROJ);
+        g(NT, H, VPROJ, VPROJ, VPROJ, H);
+    }
+    CK(cudaDeviceSynchronize());
+    CK(cudaFree(b));
+    (void) cudaGetLastError();
 }
 
 // ---------------------------------------------------------------------------------------------------------------- kernels
