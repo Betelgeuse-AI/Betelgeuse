@@ -9332,7 +9332,14 @@ int ink2_engine_main(int argc, char** argv) {
         });
         reader.detach();
         ink2_emit("INFO images=%d", vis_available() ? 1 : 0);   // GEN takes image=<path> keys
-        ink2_emit("READY %d stop", E.ctx);
+        size_t kv_allocated_bytes = 0;
+        for (const Slot & slot : E.S) {
+            if (slot.K && slot.V) {
+                kv_allocated_bytes += (size_t) slot.cap * (kv_cell_bytes(0) + kv_cell_bytes(1) + kv_cell_bytes(2) + kv_cell_bytes(3));
+            }
+        }
+        ink2_emit("READY %d stop nv_slots=%d mx_slots=%d core_slots=%d total_experts=%d kv_allocated_bytes=%zu",
+                  E.ctx, E.nslot_nv, E.nslot_mx, std::min(E.nslot_nv, LOOP_NV_SLOTS), NL * NE, kv_allocated_bytes);
         std::vector<int> hist;   // tokens whose KV / conv state is in the slots; last_logits follow hist.back()
         vec last_logits;
         Sampler smp;

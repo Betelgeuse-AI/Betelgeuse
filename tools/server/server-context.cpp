@@ -29,23 +29,39 @@
 #include "speculative.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "ggml-backend.h"
 #include "base64.hpp"
 #ifdef LLAMA_BUILD_INKLING2_ENGINE
 #include "ink2_embedded.h"
 #endif
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <cinttypes>
+#include <condition_variable>
+#include <cstdio>
 #include <deque>
 #include <exception>
 #include <memory>
+#include <map>
 #include <filesystem>
 #include <random>
 #include <utility>
 #include <fstream>
 #include <sstream>
+#include <cstdint>
+
+#if defined(_WIN32)
+#elif defined(__linux__)
+#include <sys/sysinfo.h>
+#endif
+
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -57,6 +73,265 @@
 #endif
 
 constexpr int HTTP_POLLING_SECONDS = 1;
+
+static json server_host_memory() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (!GlobalMemoryStatusEx(&status)) return {{"available", false}};
+    return {{"available", true}, {"used_bytes", status.ullTotalPhys - status.ullAvailPhys},
+            {"total_bytes", status.ullTotalPhys}, {"available_bytes", status.ullAvailPhys}};
+#elif defined(__linux__)
+    std::ifstream input("/proc/meminfo");
+    std::string key, unit;
+    uint64_t value = 0, total_kb = 0, available_kb = 0;
+    while (input >> key >> value >> unit) {
+        if (key == "MemTotal:") total_kb = value;
+        else if (key == "MemAvailable:") available_kb = value;
+        if (total_kb && available_kb) break;
+    }
+    if (!total_kb) return {{"available", false}};
+    const uint64_t total = total_kb * 1024;
+    const uint64_t available = std::min(available_kb, total_kb) * 1024;
+    return {{"available", true}, {"used_bytes", total - available},
+            {"total_bytes", total}, {"available_bytes", available}};
+#else
+    return {{"available", false}};
+#endif
+}
+
+static json server_gpu_memory() {
+    ggml_backend_dev_t device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!device) return {{"available", false}, {"used_bytes", nullptr}, {"total_bytes", nullptr}, {"free_bytes", nullptr}};
+    size_t free_bytes = 0, total_bytes = 0;
+    ggml_backend_dev_memory(device, &free_bytes, &total_bytes);
+    if (!total_bytes || free_bytes > total_bytes) {
+        return {{"available", false}, {"used_bytes", nullptr}, {"total_bytes", nullptr}, {"free_bytes", nullptr}};
+    }
+    return {{"available", true}, {"used_bytes", total_bytes - free_bytes},
+            {"total_bytes", total_bytes}, {"free_bytes", free_bytes},
+            {"device_name", ggml_backend_dev_description(device)},
+            {"device_backend", ggml_backend_reg_name(ggml_backend_dev_backend_reg(device))}};
+}
+
+static json server_cpu_load() {
+    static std::mutex mutex;
+    static uint64_t previous_total = 0;
+    static uint64_t previous_idle = 0;
+    uint64_t total = 0, idle = 0;
+#if defined(_WIN32)
+    FILETIME idle_time{}, kernel_time{}, user_time{};
+    if (!GetSystemTimes(&idle_time, &kernel_time, &user_time)) return nullptr;
+    auto ticks = [](const FILETIME & value) {
+        return (uint64_t(value.dwHighDateTime) << 32) | value.dwLowDateTime;
+    };
+    idle = ticks(idle_time);
+    total = ticks(kernel_time) + ticks(user_time);
+#elif defined(__linux__)
+    std::ifstream input("/proc/stat");
+    std::string label;
+    uint64_t user = 0, nice = 0, system = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
+    if (!(input >> label >> user >> nice >> system >> idle >> iowait >> irq >> softirq >> steal)) return nullptr;
+    idle += iowait;
+    total = user + nice + system + idle + irq + softirq + steal;
+#else
+    return nullptr;
+#endif
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!previous_total || total < previous_total || idle < previous_idle) {
+        previous_total = total;
+        previous_idle = idle;
+        return nullptr;
+    }
+    const uint64_t delta_total = total - previous_total;
+    const uint64_t delta_idle = idle - previous_idle;
+    previous_total = total;
+    previous_idle = idle;
+    if (!delta_total) return nullptr;
+    return 100.0 * (delta_total - std::min(delta_idle, delta_total)) / delta_total;
+}
+
+static std::vector<std::string> split_csv_row(const std::string & row) {
+    std::vector<std::string> values;
+    std::stringstream input(row);
+    std::string value;
+    while (std::getline(input, value, ',')) {
+        const size_t first = value.find_first_not_of(" \t\r\n");
+        const size_t last = value.find_last_not_of(" \t\r\n");
+        values.push_back(first == std::string::npos ? "" : value.substr(first, last - first + 1));
+    }
+    return values;
+}
+
+static json number_or_null(const std::string & value) {
+    try {
+        if (value.empty() || value == "N/A" || value == "[Not Supported]") return nullptr;
+        return std::stod(value);
+    } catch (const std::exception &) {
+        return nullptr;
+    }
+}
+
+class nvml_pcie_sampler {
+public:
+    nvml_pcie_sampler() {
+#if defined(_WIN32)
+        library_ = LoadLibraryA("nvml.dll");
+#else
+        library_ = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (!library_) library_ = dlopen("libnvidia-ml.so", RTLD_NOW | RTLD_LOCAL);
+#endif
+        if (!library_) return;
+        init_ = load_symbol<init_fn>("nvmlInit_v2");
+        if (!init_) init_ = load_symbol<init_fn>("nvmlInit");
+        shutdown_ = load_symbol<shutdown_fn>("nvmlShutdown");
+        get_device_ = load_symbol<get_device_fn>("nvmlDeviceGetHandleByIndex_v2");
+        if (!get_device_) get_device_ = load_symbol<get_device_fn>("nvmlDeviceGetHandleByIndex");
+        get_pcie_ = load_symbol<get_pcie_fn>("nvmlDeviceGetPcieThroughput");
+        if (!init_ || !get_device_ || !get_pcie_ || init_() != 0) {
+            close_library();
+            return;
+        }
+        initialized_ = true;
+    }
+
+    ~nvml_pcie_sampler() {
+        if (initialized_ && shutdown_) shutdown_();
+        close_library();
+    }
+
+    nvml_pcie_sampler(const nvml_pcie_sampler &) = delete;
+    nvml_pcie_sampler & operator=(const nvml_pcie_sampler &) = delete;
+
+    std::pair<json, json> sample(unsigned int device_index) const {
+        if (!initialized_) return {nullptr, nullptr};
+        void * device = nullptr;
+        if (get_device_(device_index, &device) != 0 || !device) return {nullptr, nullptr};
+        unsigned int tx = 0, rx = 0;
+        const json tx_value = get_pcie_(device, 0, &tx) == 0 ? json(tx) : json(nullptr);
+        const json rx_value = get_pcie_(device, 1, &rx) == 0 ? json(rx) : json(nullptr);
+        return {tx_value, rx_value};
+    }
+
+private:
+#if defined(_WIN32)
+    using library_handle = HMODULE;
+#else
+    using library_handle = void *;
+#endif
+    using init_fn = int (*)();
+    using shutdown_fn = int (*)();
+    using get_device_fn = int (*)(unsigned int, void **);
+    using get_pcie_fn = int (*)(void *, int, unsigned int *);
+
+    library_handle library_ = nullptr;
+    init_fn init_ = nullptr;
+    shutdown_fn shutdown_ = nullptr;
+    get_device_fn get_device_ = nullptr;
+    get_pcie_fn get_pcie_ = nullptr;
+    bool initialized_ = false;
+
+    template<typename T>
+    T load_symbol(const char * name) const {
+#if defined(_WIN32)
+        return reinterpret_cast<T>(GetProcAddress(library_, name));
+#else
+        return reinterpret_cast<T>(dlsym(library_, name));
+#endif
+    }
+
+    void close_library() {
+        if (!library_) return;
+#if defined(_WIN32)
+        FreeLibrary(library_);
+#else
+        dlclose(library_);
+#endif
+        library_ = nullptr;
+    }
+};
+
+class nvidia_sensor_sampler {
+public:
+    nvidia_sensor_sampler() : worker_([this] { run(); }) {}
+
+    ~nvidia_sensor_sampler() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+        }
+        wake_.notify_all();
+        if (worker_.joinable()) worker_.join();
+    }
+
+    json snapshot() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return current_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::condition_variable wake_;
+    bool stopping_ = false;
+    json current_ = {{"available", false}};
+    nvml_pcie_sampler pcie_;
+    std::thread worker_;
+
+    json sample() const {
+        const auto [pcie_tx, pcie_rx] = pcie_.sample(0);
+#if defined(_WIN32)
+        const char * command = "nvidia-smi --query-gpu=utilization.gpu,temperature.gpu,power.draw --format=csv,noheader,nounits 2>NUL";
+        FILE * pipe = _popen(command, "r");
+#else
+        const char * command = "nvidia-smi --query-gpu=utilization.gpu,temperature.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null";
+        FILE * pipe = popen(command, "r");
+#endif
+        if (!pipe) return {{"available", false}, {"gpu_utilization_percent", nullptr}, {"temperature_c", nullptr},
+                           {"power_w", nullptr}, {"pcie_tx_kib_s", pcie_tx}, {"pcie_rx_kib_s", pcie_rx}};
+        std::array<char, 512> buffer{};
+        std::string line;
+        while (std::fgets(buffer.data(), (int) buffer.size(), pipe)) line += buffer.data();
+#if defined(_WIN32)
+        const int status = _pclose(pipe);
+#else
+        const int status = pclose(pipe);
+#endif
+        auto fields = split_csv_row(line);
+        if (status != 0 || fields.size() < 3) return {{"available", false}, {"gpu_utilization_percent", nullptr},
+                                                      {"temperature_c", nullptr}, {"power_w", nullptr},
+                                                      {"pcie_tx_kib_s", pcie_tx}, {"pcie_rx_kib_s", pcie_rx}};
+        return {{"available", true},
+                {"gpu_utilization_percent", number_or_null(fields[0])},
+                {"temperature_c", number_or_null(fields[1])},
+                {"power_w", number_or_null(fields[2])},
+                {"pcie_tx_kib_s", pcie_tx},
+                {"pcie_rx_kib_s", pcie_rx}};
+    }
+
+    void run() {
+        while (true) {
+            json next = sample();
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (stopping_) return;
+                current_ = std::move(next);
+            }
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (wake_.wait_for(lock, std::chrono::seconds(2), [this] { return stopping_; })) return;
+        }
+    }
+};
+
+static json server_gpu_sensors(const json & gpu_memory) {
+    const std::string device_name = gpu_memory.value("device_name", std::string());
+    const std::string device_backend = gpu_memory.value("device_backend", std::string());
+    if (device_name.find("NVIDIA") == std::string::npos && device_backend.find("CUDA") == std::string::npos) {
+        return {{"available", false}, {"gpu_utilization_percent", nullptr}, {"temperature_c", nullptr},
+                {"power_w", nullptr}, {"pcie_tx_kib_s", nullptr}, {"pcie_rx_kib_s", nullptr}};
+    }
+    static nvidia_sensor_sampler sampler;
+    return sampler.snapshot();
+}
 
 struct inkling2_worker_result {
     size_t prompt_tokens = 0;
@@ -79,6 +354,7 @@ struct inkling2_worker_result {
 struct inkling2_server_worker {
     ink2::embedded_server engine;
     std::mutex mutex;
+    json runtime_stats = {{"available", false}};
 
     bool start(const std::vector<std::string> & args) {
         if (!engine.start(args)) {
@@ -87,6 +363,28 @@ struct inkling2_server_worker {
         std::string line;
         while (engine.read_line(line)) {
             if (line.rfind("READY ", 0) == 0) {
+                std::istringstream ready(line);
+                std::string tag, stop_token, item;
+                int context = 0;
+                ready >> tag >> context >> stop_token;
+                std::map<std::string, uint64_t> values;
+                while (ready >> item) {
+                    const size_t split = item.find('=');
+                    if (split == std::string::npos) continue;
+                    try {
+                        values[item.substr(0, split)] = std::stoull(item.substr(split + 1));
+                    } catch (const std::exception &) {
+                    }
+                }
+                const uint64_t nv = values["nv_slots"], mx = values["mx_slots"], total = values["total_experts"];
+                const uint64_t resident = std::min(nv + mx, total);
+                runtime_stats = {{"available", true}, {"context_capacity_tokens", context},
+                                 {"nvfp4_pool_capacity", nv}, {"mxfp8_pool_capacity", mx},
+                                 {"resident", resident}, {"total", total},
+                                 {"nonresident_capacity", total - resident}, {"cpu_offloaded", nullptr},
+                                 {"loop_core_capacity", values["core_slots"]},
+                                 {"kv_allocated_bytes", values["kv_allocated_bytes"]},
+                                 {"counts_are_pool_capacity", true}};
                 return true;
             }
         }
@@ -1258,8 +1556,8 @@ public:
     //  - when not in sleeping state
     //  - and, with thread-safe APIs (e.g., tokenizer calls)
     llama_model * model_tgt = nullptr;
-    std::unique_ptr<llama_vocab> direct_vocab;
 #ifdef LLAMA_BUILD_INKLING2_ENGINE
+    std::unique_ptr<llama_vocab> direct_vocab;
     std::unique_ptr<inkling2_server_worker> direct_worker;
 #endif
     bool direct_backend = false;
@@ -1373,6 +1671,13 @@ public:
                 1000.0 * direct_ngram_spec_tokens / direct_ngram_spec_ms};
     }
 
+    json direct_runtime_stats() const {
+#ifdef LLAMA_BUILD_INKLING2_ENGINE
+        if (direct_backend && direct_worker) return direct_worker->runtime_stats;
+#endif
+        return {{"available", false}};
+    }
+
 private:
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
@@ -1397,8 +1702,8 @@ private:
     void destroy() {
 #ifdef LLAMA_BUILD_INKLING2_ENGINE
         direct_worker.reset();
-#endif
         direct_vocab.reset();
+#endif
         direct_backend = false;
         direct_ctx_train = 0;
         direct_n_embd = 0;
@@ -2520,9 +2825,8 @@ private:
             const bool native_dspark = std::find(spec_types.begin(), spec_types.end(),
                 COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != spec_types.end();
             std::string unsupported_sampling;
-            if (!sampling.grammar.empty()) {
-                unsupported_sampling = sampling.grammar.type == COMMON_GRAMMAR_TYPE_TOOL_CALLS
-                    ? "structured tool calls" : "JSON schema and user grammar constraints";
+            if (!sampling.grammar.empty() && sampling.grammar.type != COMMON_GRAMMAR_TYPE_TOOL_CALLS) {
+                unsupported_sampling = "JSON schema and user grammar constraints";
             } else if (!sampling.logit_bias.empty()) {
                 unsupported_sampling = "logit_bias";
             } else if (sampling.n_probs > 0) {
@@ -2532,10 +2836,8 @@ private:
                 unsupported_sampling = "the requested sampler combination";
             }
             if (!unsupported_sampling.empty()) {
-                std::string message = "direct checkpoint mode does not support " + unsupported_sampling;
-                if (unsupported_sampling != "structured tool calls") {
-                    message += "; use temperature, top-k, top-p, min-p, and repetition penalties";
-                }
+                const std::string message = "direct checkpoint mode does not support " + unsupported_sampling +
+                    "; use temperature, top-k, top-p, min-p, and repetition penalties";
                 send_error(task, message, ERROR_TYPE_NOT_SUPPORTED);
                 return false;
             }
@@ -3828,6 +4130,16 @@ private:
                             json slot_data = slot.to_json(true);
                             slot_data["stats"] = slot.stats.to_json();
                             res->slots_data.push_back(std::move(slot_data));
+                        }
+                        if (ctx_tgt != nullptr) {
+                            try {
+                                size_t context_bytes = 0;
+                                for (const auto & row : common_memory_breakdown_rows(ctx_tgt)) {
+                                    context_bytes += row.context;
+                                }
+                                res->memory_breakdown = {{"available", true}, {"context_allocated_bytes", context_bytes}};
+                            } catch (const std::exception &) {
+                            }
                         }
                     }
 
@@ -6636,7 +6948,8 @@ void server_routes::init_routes() {
 
     this->get_betelgeuse_telemetry = [this](const server_http_req & req) {
         auto res = create_response(true);
-        auto make_payload = [&](const server_metrics & metrics, const json & slots, int active_slots, int deferred, bool sleeping) {
+        auto make_payload = [&](const server_metrics & metrics, const json & slots, const json & memory_breakdown,
+                                int active_slots, int deferred, bool sleeping) {
             json methods = json::array();
             json method_options = json::array({"none", "ngram-mod"});
             bool ngram_mod = false;
@@ -6715,6 +7028,17 @@ void server_routes::init_routes() {
                     ngram_improvement = speculative / ordinary - 1.0;
                 }
             }
+            const json gpu_memory = server_gpu_memory();
+            const json host_memory = server_host_memory();
+            const json gpu_hardware = server_gpu_sensors(gpu_memory);
+            const json cpu_utilization = server_cpu_load();
+            const json native_runtime = ctx_server.direct_runtime_stats();
+            const json kv_cache = native_runtime.value("available", false)
+                ? json{{"available", true}, {"allocated_bytes", native_runtime.value("kv_allocated_bytes", uint64_t(0))}}
+                : json{{"available", false}, {"allocated_bytes", nullptr}};
+            json active_device = nullptr;
+            if (gpu_memory.contains("device_name")) active_device = gpu_memory.at("device_name");
+            else if (direct_inkling) active_device = "CUDA";
 
             return json{
                 {"schema_version", 1},
@@ -6745,17 +7069,21 @@ void server_routes::init_routes() {
                     {"utilization", context_capacity > 0 ? json((double) context_used / context_capacity) : json(nullptr)},
                 }},
                 {"memory", {
-                    {"vram", {{"available", false}, {"used_bytes", nullptr}, {"total_bytes", nullptr}}},
-                    {"system_ram", {{"available", false}, {"used_bytes", nullptr}, {"total_bytes", nullptr}}},
-                    {"kv_cache", {{"available", false}, {"used_bytes", nullptr}, {"total_bytes", nullptr}}},
+                    {"vram", gpu_memory},
+                    {"system_ram", host_memory},
+                    {"context_buffers", memory_breakdown},
+                    {"kv_cache", kv_cache},
                 }},
-                {"experts", {
-                    {"available", false}, {"resident", nullptr}, {"total", nullptr}, {"cpu_offloaded", nullptr},
-                }},
+                {"experts", native_runtime.value("available", false) ? native_runtime :
+                    json{{"available", false}, {"resident", nullptr}, {"total", nullptr}, {"cpu_offloaded", nullptr}}},
                 {"backend", {
                     {"name", backend},
-                    {"active_device", direct_inkling ? json("CUDA") : json(nullptr)},
+                    {"active_device", active_device},
                     {"gpu_layers_requested", params.n_gpu_layers},
+                }},
+                {"hardware", {
+                    {"gpu", gpu_hardware},
+                    {"cpu_utilization_percent", cpu_utilization},
                 }},
                 {"speculative", {
                     {"methods", methods},
@@ -6781,7 +7109,7 @@ void server_routes::init_routes() {
 
         if (queue_tasks.is_sleeping()) {
             std::unique_lock<std::mutex> lock(mutex_cache);
-            res->ok(make_payload(cached_metrics, json::array(), 0, 0, true));
+            res->ok(make_payload(cached_metrics, json::array(), json::object(), 0, 0, true));
             return res;
         }
 
@@ -6794,7 +7122,7 @@ void server_routes::init_routes() {
         if (!result) {
             if (!req.should_stop()) {
                 std::unique_lock<std::mutex> lock(mutex_cache);
-                res->ok(make_payload(cached_metrics, json::array(), 0, 0, true));
+                res->ok(make_payload(cached_metrics, json::array(), json::object(), 0, 0, true));
             }
             return res;
         }
@@ -6804,7 +7132,7 @@ void server_routes::init_routes() {
         }
         auto * metrics_result = dynamic_cast<server_task_result_metrics *>(result.get());
         GGML_ASSERT(metrics_result != nullptr);
-        res->ok(make_payload(metrics_result->metrics, metrics_result->slots_data,
+        res->ok(make_payload(metrics_result->metrics, metrics_result->slots_data, metrics_result->memory_breakdown,
                              metrics_result->n_processing_slots, metrics_result->n_tasks_deferred, false));
         return res;
     };

@@ -1260,8 +1260,10 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 
 Returns the live JSON snapshot used by the Betelgeuse dashboard and `bel-monitor`. This endpoint
 does not require `--metrics`. Fields that the active backend cannot report are returned with
-`available: false` and `null` values. It never estimates VRAM, system RAM, expert residency, KV
-bytes, or MLA state. Router mode accepts the standard `?model={model_id}` parameter.
+`available: false` and `null` values. VRAM and system RAM use live device and host measurements;
+NVIDIA sensor values are sampled in the background when `nvidia-smi` is available. Native Inkling
+reports allocated KV bytes and expert pool capacities, but does not expose a live per-expert map or
+exact CPU expert traffic. Router mode accepts the standard `?model={model_id}` parameter.
 
 The response uses `schema_version: 1` and groups data under `server`, `model`, `performance`,
 `context`, `memory`, `experts`, `backend`, `speculative`, `mla`, and `requests`. The
@@ -1280,8 +1282,11 @@ updates use the same authenticated API as the monitor.
 Build `bel-monitor` with the server target and run it in another terminal:
 
 ```bash
-build/bin/bel-monitor --url http://127.0.0.1:8080
+build/bin/bel-monitor
 ```
+
+The monitor discovers Betelgeuse server endpoints for the current user. Pass `--url URL` only when
+selecting a remote or undiscovered endpoint.
 
 Use `--api-key KEY` or `BETELGEUSE_API_KEY` when the server requires authentication. The `--once`
 option prints one snapshot without entering interactive mode. The monitor connects to an existing

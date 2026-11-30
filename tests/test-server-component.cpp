@@ -740,6 +740,62 @@ static void test_pcm_f32_to_s16(testing & t) {
     t.assert_true ("empty",          pcm_f32_to_s16(nullptr, 0).empty());
 }
 
+static void test_chat_reasoning_effort(testing & t) {
+    const std::string chat_template = R"jinja(
+{%- set effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9} -%}
+{%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 0.9 -%}
+{%- if eff is string -%}
+    {%- if eff not in effort_map -%}{{ raise_exception("Unknown reasoning_effort: " ~ eff) }}{%- endif -%}
+    {%- set num = effort_map[eff] -%}
+{%- else -%}
+    {%- set num = eff | float -%}
+{%- endif -%}
+{{- "Thinking effort level: " ~ num ~ "\n" -}}
+{%- for message in messages -%}{{- "<" ~ message.role ~ ">" ~ message.content ~ "\n" -}}{%- endfor -%}
+{%- if add_generation_prompt -%}assistant:{%- endif -%}
+)jinja";
+
+    auto parse_prompt = [&](json body, const std::map<std::string, std::string> & defaults) {
+        server_chat_params options{};
+        options.use_jinja = true;
+        options.enable_thinking = true;
+        options.chat_template_kwargs = defaults;
+        options.tmpls = common_chat_templates_init(nullptr, chat_template);
+        std::vector<raw_buffer> files;
+        common_chat_session session;
+        oaicompat_chat_params_parse(nullptr, body, options, files, session);
+        return session.prompt().str();
+    };
+
+    t.test("request levels override defaults", [&](testing & t) {
+        json body = {
+            {"messages", json::array({json{{"role", "user"}, {"content", "hello"}}})},
+            {"reasoning_effort", "high"},
+        };
+        const auto prompt = parse_prompt(std::move(body), {{"reasoning_effort", "\"low\""}});
+        t.assert_true("high effort reaches the rendered prompt", prompt.find("Thinking effort level: 0.9") != std::string::npos);
+    });
+
+    t.test("none disables an effort-only template", [&](testing & t) {
+        json body = {
+            {"messages", json::array({json{{"role", "user"}, {"content", "hello"}}})},
+            {"reasoning_effort", "none"},
+        };
+        const auto prompt = parse_prompt(std::move(body), {});
+        t.assert_true("none maps to zero effort", prompt.find("Thinking effort level: 0.0") != std::string::npos);
+        t.assert_true("none does not fall back to default", prompt.find("Thinking effort level: 0.9") == std::string::npos);
+    });
+
+    t.test("explicit thinking off disables an effort-only template", [&](testing & t) {
+        json body = {
+            {"messages", json::array({json{{"role", "user"}, {"content", "hello"}}})},
+            {"chat_template_kwargs", {{"enable_thinking", false}, {"reasoning_effort", "high"}}},
+        };
+        const auto prompt = parse_prompt(std::move(body), {});
+        t.assert_true("off maps to zero effort", prompt.find("Thinking effort level: 0.0") != std::string::npos);
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -767,6 +823,7 @@ int main(int argc, char ** argv) {
     t.test("dry_sequence_breakers", test_dry_sequence_breakers);
     t.test("speech_convert",  test_speech_convert);
     t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);
+    t.test("chat_reasoning_effort", test_chat_reasoning_effort);
 
     return t.summary();
 }

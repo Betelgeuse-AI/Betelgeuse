@@ -620,6 +620,7 @@ struct server_task_result_metrics : server_task_result {
 
     server_metrics metrics;
     json slots_data = json::array();
+    json memory_breakdown = json::object();
 
     virtual json to_json() override;
 

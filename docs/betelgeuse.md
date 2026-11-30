@@ -69,14 +69,16 @@ top-p, min-p, repetition/frequency/presence penalties, `ignore_eos`, `cache_prom
 K8/V4 KV (`-ctk q8_0 -ctv q4_0`). Native DSpark is available with `--spec-type draft-dspark`.
 With DSpark enabled, set `repeat_penalty=1`, `frequency_penalty=0` and `presence_penalty=0`; exact
 target verification rejects requests that use these penalties.
-Direct mode supports text chat and streaming. Structured function/tool calls, user GBNF/JSON-schema
-constraints, logit bias and logprobs are unsupported. Tool-call requests return an explicit
-unsupported-feature error; the engine does not return usable OpenAI `tool_calls` objects.
+Direct mode supports text chat, streaming and structured function/tool calls through the checkpoint's
+chat template. The server parses recognized tool-call output into OpenAI `tool_calls` objects. The
+native sampler does not enforce the generated tool-argument grammar, so malformed model output can
+still produce an unusable call. User GBNF/JSON-schema constraints, logit bias and logprobs remain
+unsupported.
 
 ### Dashboard, monitor and speculative mode
 
 The server publishes live data at `/betelgeuse/telemetry` and embeds the dashboard at
-`/betelgeuse`. Run `build/bin/bel-monitor --url http://127.0.0.1:8080` in a second terminal. Both
+`/betelgeuse`. Run `build/bin/bel-monitor` in a second terminal. Both
 read the same telemetry response. The dashboard and monitor can save the next startup's speculative
 method; they do not change a running server.
 
