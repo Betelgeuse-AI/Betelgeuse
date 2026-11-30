@@ -1,0 +1,5 @@
+add_executable(bel-monitor bel-monitor.cpp)
+target_include_directories(bel-monitor PRIVATE ${PROJECT_SOURCE_DIR}/common ${PROJECT_SOURCE_DIR}/vendor/cpp-httplib)
+target_link_libraries(bel-monitor PRIVATE cpp-httplib llama-common Threads::Threads)
+target_compile_features(bel-monitor PRIVATE cxx_std_17)
+install(TARGETS bel-monitor RUNTIME)

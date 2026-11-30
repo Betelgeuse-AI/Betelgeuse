@@ -64,6 +64,9 @@ static void log_server_request(const httplib::Request & req, const httplib::Resp
         || req.path == "/metrics"
         || req.path == "/betelgeuse/telemetry"
         || req.path == "/v1/betelgeuse/telemetry"
+        || req.path == "/betelgeuse"
+        || req.path == "/betelgeuse/"
+        || req.path == "/dashboard"
     ) {
         return;
     }
@@ -329,7 +332,7 @@ bool server_http_context::init_listener(const common_params & params) {
 
     // Frontend paths - all embedded UI assets
     static const std::unordered_set<std::string> frontend_paths = []() {
-        std::unordered_set<std::string> paths { "/" };
+        std::unordered_set<std::string> paths { "/", "/betelgeuse", "/betelgeuse/", "/dashboard" };
         for (const llama_ui_asset & a : llama_ui_get_assets()) {
             paths.insert("/" + a.name);
         }

@@ -1,5 +1,10 @@
 include_directories(${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
 
+set(BETELGEUSE_DASHBOARD_FILE ${CMAKE_CURRENT_SOURCE_DIR}/betelgeuse-dashboard.html)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${BETELGEUSE_DASHBOARD_FILE} ${CMAKE_CURRENT_SOURCE_DIR}/betelgeuse-dashboard-embed.h.in)
+file(READ ${BETELGEUSE_DASHBOARD_FILE} BETELGEUSE_DASHBOARD_HTML)
+configure_file(betelgeuse-dashboard-embed.h.in ${CMAKE_CURRENT_BINARY_DIR}/betelgeuse-dashboard-embed.h @ONLY)
+
 # server-context containing the core server logic, used by bel-server and CLI
 
 set(TARGET server-context)
@@ -17,6 +22,8 @@ add_library(${TARGET} STATIC
     server-decision.h
     server-context.cpp
     server-context.h
+    betelgeuse-profile.h
+    betelgeuse-dashboard-embed.h.in
     server-realtime.cpp
     server-realtime.h
     server-stream.cpp

@@ -1270,6 +1270,31 @@ baseline. Polling this endpoint does not reset the Prometheus scrape window.
 
 The equivalent `/v1/betelgeuse/telemetry` path is also available.
 
+### Betelgeuse dashboard and monitor
+
+Open `http://127.0.0.1:8080/betelgeuse` to use the embedded dashboard. `/dashboard` is an alias.
+The page is served from the server binary and works offline. If API-key authentication is enabled,
+the page asks for the key and keeps it only for the current browser session. Telemetry and profile
+updates use the same authenticated API as the monitor.
+
+Build `bel-monitor` with the server target and run it in another terminal:
+
+```bash
+build/bin/bel-monitor --url http://127.0.0.1:8080
+```
+
+Use `--api-key KEY` or `BETELGEUSE_API_KEY` when the server requires authentication. The `--once`
+option prints one snapshot without entering interactive mode. The monitor connects to an existing
+server and never loads another model.
+
+`POST /betelgeuse/telemetry/profile` accepts `{"speculative_method":"none"}` or
+`{"speculative_method":"ngram-mod"}` and saves the selection for the next server launch. The
+server does not restart or interrupt active requests when this value changes. The profile is stored
+in the platform user configuration directory and bound to the currently loaded model path, so it is
+not applied when a different model is launched. The UI offers ordinary decoding, `ngram-mod`, and
+the method already active on this server. A request larger than 4 KiB or an unknown method is
+rejected. `/v1/betelgeuse/telemetry/profile` is an equivalent path.
+
 ### POST `/slots/{id_slot}?action=save`: Save the prompt cache of the specified slot to a file.
 
 *Options:*

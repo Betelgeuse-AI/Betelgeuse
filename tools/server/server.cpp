@@ -13,6 +13,8 @@
 #include "llama.h"
 #include "log.h"
 #include "betelgeuse-splash.h"
+#include "speculative.h"
+#include "betelgeuse-profile.h"
 
 #include <algorithm>
 #include <atomic>
@@ -117,6 +119,17 @@ static server_role_type server_role_detect(const common_params & params, server_
 
 // adjust the params for the role; returns false on a configuration error
 static bool server_prepare_params(common_params & params, server_role_type role_type) {
+    size_t speculative_method_count = 0;
+    for (const auto type : params.speculative.types) {
+        if (type != COMMON_SPECULATIVE_TYPE_NONE) {
+            ++speculative_method_count;
+        }
+    }
+    if (speculative_method_count > 1) {
+        SRV_ERR("%s", "only one speculative decoding method can be active at a time\n");
+        return false;
+    }
+
     if (role_type != SERVER_ROLE_ROUTER) {
         // validate batch size for embeddings
         // embeddings require all tokens to be processed in a single ubatch
@@ -177,6 +190,11 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.get ("/metrics",                  ex_wrapper(routes.get_metrics));
     ctx_http.get ("/betelgeuse/telemetry",     ex_wrapper(routes.get_betelgeuse_telemetry));
     ctx_http.get ("/v1/betelgeuse/telemetry",  ex_wrapper(routes.get_betelgeuse_telemetry));
+    ctx_http.post("/betelgeuse/telemetry/profile",    ex_wrapper(routes.post_betelgeuse_profile));
+    ctx_http.post("/v1/betelgeuse/telemetry/profile", ex_wrapper(routes.post_betelgeuse_profile));
+    ctx_http.get ("/betelgeuse",               ex_wrapper(routes.get_betelgeuse_dashboard));
+    ctx_http.get ("/betelgeuse/",              ex_wrapper(routes.get_betelgeuse_dashboard));
+    ctx_http.get ("/dashboard",                 ex_wrapper(routes.get_betelgeuse_dashboard));
     ctx_http.get ("/props",                    ex_wrapper(routes.get_props));
     ctx_http.post("/props",                    ex_wrapper(routes.post_props));
     ctx_http.get ("/models",                   ex_wrapper(routes.get_models));
@@ -821,6 +839,21 @@ int llama_server(int argc, char ** argv) {
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
     }
+    bool explicit_spec_type = false;
+    for (int i = 1; i < argc; ++i) {
+        explicit_spec_type = explicit_spec_type || std::string(argv[i]) == "--spec-type";
+    }
+    if (!explicit_spec_type && !params.speculative.has_dft()) {
+        const auto profile_method = betelgeuse_profile::read_method(params.model.path);
+        if (profile_method) {
+            try {
+                params.speculative.types = common_speculative_types_from_names({*profile_method});
+                SRV_INF("using Betelgeuse startup profile: speculative method %s\n", profile_method->c_str());
+            } catch (const std::exception & e) {
+                SRV_WRN("ignoring invalid Betelgeuse startup profile: %s\n", e.what());
+            }
+        }
+    }
     betelgeuse_show_splash(params.use_color);
 
     SRV_INF("%s", "initializing ...\n");
@@ -838,6 +871,22 @@ int llama_server(common_params & params, int argc, char ** argv) {
     server_run_opts opts;
     opts.install_signal_handlers = false;
     opts.resolve_model           = false;
+
+    bool explicit_spec_type = false;
+    for (int i = 1; i < argc; ++i) {
+        explicit_spec_type = explicit_spec_type || std::string(argv[i]) == "--spec-type";
+    }
+    if (!explicit_spec_type && !params.speculative.has_dft()) {
+        const auto profile_method = betelgeuse_profile::read_method(params.model.path);
+        if (profile_method) {
+            try {
+                params.speculative.types = common_speculative_types_from_names({*profile_method});
+                SRV_INF("using Betelgeuse startup profile: speculative method %s\n", profile_method->c_str());
+            } catch (const std::exception & e) {
+                SRV_WRN("ignoring invalid Betelgeuse startup profile: %s\n", e.what());
+            }
+        }
+    }
 
     server_role role;
     return server_run(params, argc, argv, role, opts);

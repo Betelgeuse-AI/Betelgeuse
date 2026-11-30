@@ -111,6 +111,8 @@ struct server_routes {
     server_http_context::handler_t get_health;
     server_http_context::handler_t get_metrics;
     server_http_context::handler_t get_betelgeuse_telemetry;
+    server_http_context::handler_t post_betelgeuse_profile;
+    server_http_context::handler_t get_betelgeuse_dashboard;
     server_http_context::handler_t get_slots;
     server_http_context::handler_t post_slots;
     server_http_context::handler_t get_props;

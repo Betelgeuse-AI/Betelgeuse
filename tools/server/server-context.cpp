@@ -11,6 +11,8 @@
 #include "server-realtime.h"
 #include "server-schema.h"
 #include "server-stream.h"
+#include "betelgeuse-profile.h"
+#include "betelgeuse-dashboard-embed.h"
 
 #include "build-info.h"
 #include "common.h"
@@ -1037,6 +1039,8 @@ struct server_slot {
         if (ptask) {
             res["id_task"] = ptask->id;
             res["n_prompt_tokens"]           = (int32_t) prompt.tokens.size();
+            res["n_input_tokens"]            = (int32_t) ptask->n_tokens();
+            res["n_context_tokens"]          = (int32_t) prompt.tokens.size();
             res["n_prompt_tokens_processed"] = stats.n_prompt_processed;
             res["n_prompt_tokens_cache"]     = stats.n_prompt_cached;
             res["params"] = ptask->params.to_json(only_metrics);
@@ -6569,6 +6573,7 @@ void server_routes::init_routes() {
         auto res = create_response(true);
         auto make_payload = [&](const server_metrics & metrics, const json & slots, int active_slots, int deferred, bool sleeping) {
             json methods = json::array();
+            json method_options = json::array({"none", "ngram-mod"});
             bool ngram_mod = false;
             for (const auto type : params.speculative.types) {
                 const std::string name = common_speculative_type_to_str(type);
@@ -6577,21 +6582,35 @@ void server_routes::init_routes() {
                 }
                 methods.push_back(name);
                 ngram_mod = ngram_mod || name == "ngram-mod";
+                if (std::find(method_options.begin(), method_options.end(), name) == method_options.end()) {
+                    method_options.push_back(name);
+                }
             }
 
             const int64_t context_capacity = (int64_t) meta->slot_n_ctx * std::max(params.n_parallel, 1);
             int64_t context_used = 0;
             json requests = json::array();
+            json slot_states = json::array();
             for (const auto & slot : slots) {
-                if (!slot.value("is_processing", false)) {
-                    continue;
-                }
-                const int64_t prompt_tokens = slot.value("n_prompt_tokens", 0);
+                const int64_t prompt_tokens = slot.value("n_input_tokens", slot.value("n_prompt_tokens", 0));
                 int64_t generated_tokens = 0;
                 if (slot.contains("next_token") && slot["next_token"].is_array() && !slot["next_token"].empty()) {
                     generated_tokens = slot["next_token"][0].value("n_decoded", 0);
                 }
-                context_used += prompt_tokens + generated_tokens;
+                const int64_t context_tokens = slot.value("n_context_tokens", prompt_tokens + generated_tokens);
+                slot_states.push_back({
+                    {"id", slot.value("id", -1)},
+                    {"active", slot.value("is_processing", false)},
+                    {"prompt_tokens", prompt_tokens},
+                    {"generated_tokens", generated_tokens},
+                    {"context_tokens", context_tokens},
+                    {"context_capacity_tokens", slot.value("n_ctx", 0)},
+                    {"timings", slot.value("stats", json::object())},
+                });
+                context_used += context_tokens;
+                if (!slot.value("is_processing", false)) {
+                    continue;
+                }
                 requests.push_back({
                     {"id", slot.value("id", -1)},
                     {"task_id", slot.value("id_task", -1)},
@@ -6610,6 +6629,11 @@ void server_routes::init_routes() {
             const std::string format = direct_inkling ? "native-safetensors" : "GGUF";
             const std::string backend = direct_inkling ? "native-inkling-cuda" : "llama.cpp";
             const int64_t timestamp = (int64_t) std::time(nullptr) * 1000;
+            const std::string active_method = methods.empty() ? "none" : methods.front().get<std::string>();
+            if (active_method != "none" && std::find(method_options.begin(), method_options.end(), active_method) == method_options.end()) {
+                method_options.push_back(active_method);
+            }
+            const std::string configured_method = betelgeuse_profile::read_method(meta->model_path).value_or(active_method);
 
             return json{
                 {"schema_version", 1},
@@ -6652,12 +6676,16 @@ void server_routes::init_routes() {
                 }},
                 {"speculative", {
                     {"methods", methods},
+                    {"supported_methods", method_options},
+                    {"configured_method", configured_method},
+                    {"restart_required", configured_method != active_method},
                     {"drafted_tokens", metrics.n_draft_tokens},
                     {"accepted_tokens", metrics.n_draft_accepted},
                     {"acceptance_rate", acceptance_rate},
                     {"ngram_cache_bytes", ngram_mod ? json(16 * 1024 * 1024) : json(nullptr)},
                 }},
                 {"mla", {{"available", false}, {"enabled", nullptr}, {"visits", nullptr}}},
+                {"slots", slot_states},
                 {"requests", requests},
             };
         };
@@ -6689,6 +6717,55 @@ void server_routes::init_routes() {
         GGML_ASSERT(metrics_result != nullptr);
         res->ok(make_payload(metrics_result->metrics, metrics_result->slots_data,
                              metrics_result->n_processing_slots, metrics_result->n_tasks_deferred, false));
+        return res;
+    };
+
+    this->post_betelgeuse_profile = [this](const server_http_req & req) {
+        auto res = create_response(true);
+        if (req.body.size() > 4096) {
+            res->error(format_error_response("profile request is too large", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        json body;
+        try {
+            body = json::parse(req.body);
+        } catch (const std::exception &) {
+            res->error(format_error_response("invalid JSON profile request", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (!body.is_object() || !body.contains("speculative_method") || !body["speculative_method"].is_string()) {
+            res->error(format_error_response("expected speculative_method as a string", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const std::string method = body["speculative_method"].get<std::string>();
+        if (!betelgeuse_profile::method_is_supported(method)) {
+            res->error(format_error_response("unsupported speculative method", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const std::string active_method = common_speculative_type_name_str(params.speculative.types);
+        if (method != "none" && method != "ngram-mod" && method != active_method) {
+            res->error(format_error_response("select none, ngram-mod, or the method already configured for this server", ERROR_TYPE_NOT_SUPPORTED));
+            return res;
+        }
+        try {
+            betelgeuse_profile::write_method(method, meta->model_path);
+        } catch (const std::exception & e) {
+            res->error(format_error_response(e.what(), ERROR_TYPE_SERVER));
+            return res;
+        }
+        res->ok({
+            {"saved", true},
+            {"speculative_method", method},
+            {"restart_required", active_method != method},
+        });
+        return res;
+    };
+
+    this->get_betelgeuse_dashboard = [this](const server_http_req &) {
+        auto res = create_response(true);
+        res->content_type = "text/html; charset=utf-8";
+        res->status = 200;
+        res->data = betelgeuse_dashboard::html;
         return res;
     };
 
