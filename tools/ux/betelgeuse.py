@@ -255,11 +255,14 @@ def run_command(argv: list[str], check: bool = False) -> subprocess.CompletedPro
 
 
 def nvidia_info() -> dict:
-    result = run_command([
-        "nvidia-smi",
-        "--query-gpu=name,compute_cap,memory.total,driver_version",
-        "--format=csv,noheader,nounits",
-    ])
+    try:
+        result = subprocess.run([
+            "nvidia-smi",
+            "--query-gpu=name,compute_cap,memory.total,driver_version",
+            "--format=csv,noheader,nounits",
+        ], text=True, capture_output=True)
+    except OSError:
+        return {}
     if result.returncode != 0:
         return {}
     line = result.stdout.splitlines()[0] if result.stdout.strip() else ""
