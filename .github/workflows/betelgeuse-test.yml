@@ -40,10 +40,15 @@ jobs:
         env:
           LD_LIBRARY_PATH: ${{ github.workspace }}/build/bin:/usr/local/cuda/targets/x86_64-linux/lib:/usr/local/cuda/targets/x86_64-linux/lib/stubs:/usr/local/cuda/lib64
         run: |
-          build/bin/bel-server --version | grep -F 'version: ${{ inputs.version }} '
-          build/bin/bel-cli --version | grep -F 'version: ${{ inputs.version }} '
+          build/bin/bel-server --version 2>&1 | grep -F 'version: ${{ inputs.version }} '
+          build/bin/bel-cli --version 2>&1 | grep -F 'version: ${{ inputs.version }} '
           build/bin/bel-monitor --help
-          build/bin/bel-inkling2 --help
+          set +e
+          build/bin/bel-inkling2 > /tmp/bel-inkling2-usage.txt 2>&1
+          status=$?
+          set -e
+          test "$status" -eq 2
+          grep -F 'usage: bel-inkling2 --model' /tmp/bel-inkling2-usage.txt
 
       - name: Run focused C++ tests
         env:
