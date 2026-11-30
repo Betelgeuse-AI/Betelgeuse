@@ -3571,7 +3571,8 @@ private:
     bool process_single_task(server_task && task, bool is_yielding) {
         if (direct_backend && task.type != SERVER_TASK_TYPE_COMPLETION && task.type != SERVER_TASK_TYPE_INFILL &&
             task.type != SERVER_TASK_TYPE_CANCEL && task.type != SERVER_TASK_TYPE_CONTROL &&
-            task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
+            task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_BETELGEUSE_TELEMETRY &&
+            task.type != SERVER_TASK_TYPE_SLOT_GET) {
             send_error(task, "direct checkpoint mode supports text generation only", ERROR_TYPE_NOT_SUPPORTED);
             return true;
         }
@@ -3580,7 +3581,8 @@ private:
             return true;
         }
         // while yielding, an encode / decode is running and only reading the server state is safe
-        if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
+        if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_BETELGEUSE_TELEMETRY &&
+            task.type != SERVER_TASK_TYPE_SLOT_GET) {
             SRV_DBG("decoding, decline task, id_task = %d\n", task.id);
             return false;
         }
@@ -3748,6 +3750,7 @@ private:
                     // do nothing
                 } break;
             case SERVER_TASK_TYPE_METRICS:
+            case SERVER_TASK_TYPE_BETELGEUSE_TELEMETRY:
                 {
                     int n_processing_slots = 0;
 
@@ -3763,6 +3766,13 @@ private:
                     res->n_processing_slots  = n_processing_slots;
                     res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
                     res->metrics             = metrics;
+                    if (task.type == SERVER_TASK_TYPE_BETELGEUSE_TELEMETRY) {
+                        for (const server_slot & slot : slots) {
+                            json slot_data = slot.to_json(true);
+                            slot_data["stats"] = slot.stats.to_json();
+                            res->slots_data.push_back(std::move(slot_data));
+                        }
+                    }
 
                     if (task.metrics_reset_bucket) {
                         metrics.reset_bucket();
@@ -6552,6 +6562,133 @@ void server_routes::init_routes() {
             res->data = res_task->to_metrics();
         }
 
+        return res;
+    };
+
+    this->get_betelgeuse_telemetry = [this](const server_http_req & req) {
+        auto res = create_response(true);
+        auto make_payload = [&](const server_metrics & metrics, const json & slots, int active_slots, int deferred, bool sleeping) {
+            json methods = json::array();
+            bool ngram_mod = false;
+            for (const auto type : params.speculative.types) {
+                const std::string name = common_speculative_type_to_str(type);
+                if (name == "none") {
+                    continue;
+                }
+                methods.push_back(name);
+                ngram_mod = ngram_mod || name == "ngram-mod";
+            }
+
+            const int64_t context_capacity = (int64_t) meta->slot_n_ctx * std::max(params.n_parallel, 1);
+            int64_t context_used = 0;
+            json requests = json::array();
+            for (const auto & slot : slots) {
+                if (!slot.value("is_processing", false)) {
+                    continue;
+                }
+                const int64_t prompt_tokens = slot.value("n_prompt_tokens", 0);
+                int64_t generated_tokens = 0;
+                if (slot.contains("next_token") && slot["next_token"].is_array() && !slot["next_token"].empty()) {
+                    generated_tokens = slot["next_token"][0].value("n_decoded", 0);
+                }
+                context_used += prompt_tokens + generated_tokens;
+                requests.push_back({
+                    {"id", slot.value("id", -1)},
+                    {"task_id", slot.value("id_task", -1)},
+                    {"prompt_tokens", prompt_tokens},
+                    {"generated_tokens", generated_tokens},
+                    {"context_capacity_tokens", slot.value("n_ctx", 0)},
+                    {"timings", slot.value("stats", json::object())},
+                });
+            }
+
+            json acceptance_rate = nullptr;
+            if (metrics.n_draft_tokens > 0) {
+                acceptance_rate = (double) metrics.n_draft_accepted / (double) metrics.n_draft_tokens;
+            }
+            const bool direct_inkling = meta->model_ftype.find("safetensors") != std::string::npos;
+            const std::string format = direct_inkling ? "native-safetensors" : "GGUF";
+            const std::string backend = direct_inkling ? "native-inkling-cuda" : "llama.cpp";
+            const int64_t timestamp = (int64_t) std::time(nullptr) * 1000;
+
+            return json{
+                {"schema_version", 1},
+                {"timestamp_unix_ms", timestamp},
+                {"server", {
+                    {"state", sleeping ? "sleeping" : (active_slots > 0 ? "processing" : "idle")},
+                    {"active_requests", active_slots},
+                    {"queued_requests", deferred},
+                }},
+                {"model", {
+                    {"name", meta->model_name},
+                    {"path", meta->model_path},
+                    {"format", format},
+                    {"context_capacity_tokens", context_capacity},
+                }},
+                {"performance", {
+                    {"prompt_tokens_per_second", metrics.prompt.n_per_second()},
+                    {"generation_tokens_per_second", metrics.predict.n_per_second()},
+                    {"generation_speed_vs_ordinary", nullptr},
+                    {"prompt_tokens_total", metrics.prompt.count},
+                    {"generated_tokens_total", metrics.predict.count},
+                }},
+                {"context", {
+                    {"capacity_tokens", context_capacity},
+                    {"active_tokens", context_used},
+                    {"utilization", context_capacity > 0 ? json((double) context_used / context_capacity) : json(nullptr)},
+                }},
+                {"memory", {
+                    {"vram", {{"available", false}, {"used_bytes", nullptr}, {"total_bytes", nullptr}}},
+                    {"system_ram", {{"available", false}, {"used_bytes", nullptr}, {"total_bytes", nullptr}}},
+                    {"kv_cache", {{"available", false}, {"used_bytes", nullptr}, {"total_bytes", nullptr}}},
+                }},
+                {"experts", {
+                    {"available", false}, {"resident", nullptr}, {"total", nullptr}, {"cpu_offloaded", nullptr},
+                }},
+                {"backend", {
+                    {"name", backend},
+                    {"active_device", direct_inkling ? json("CUDA") : json(nullptr)},
+                    {"gpu_layers_requested", params.n_gpu_layers},
+                }},
+                {"speculative", {
+                    {"methods", methods},
+                    {"drafted_tokens", metrics.n_draft_tokens},
+                    {"accepted_tokens", metrics.n_draft_accepted},
+                    {"acceptance_rate", acceptance_rate},
+                    {"ngram_cache_bytes", ngram_mod ? json(16 * 1024 * 1024) : json(nullptr)},
+                }},
+                {"mla", {{"available", false}, {"enabled", nullptr}, {"visits", nullptr}}},
+                {"requests", requests},
+            };
+        };
+
+        if (queue_tasks.is_sleeping()) {
+            std::unique_lock<std::mutex> lock(mutex_cache);
+            res->ok(make_payload(cached_metrics, json::array(), 0, 0, true));
+            return res;
+        }
+
+        server_task task(SERVER_TASK_TYPE_BETELGEUSE_TELEMETRY);
+        task.id = res->rd.get_new_id();
+        res->rd.post_task(std::move(task), true);
+        auto result = res->rd.next([&] {
+            return req.should_stop() || queue_tasks.is_sleeping();
+        });
+        if (!result) {
+            if (!req.should_stop()) {
+                std::unique_lock<std::mutex> lock(mutex_cache);
+                res->ok(make_payload(cached_metrics, json::array(), 0, 0, true));
+            }
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        auto * metrics_result = dynamic_cast<server_task_result_metrics *>(result.get());
+        GGML_ASSERT(metrics_result != nullptr);
+        res->ok(make_payload(metrics_result->metrics, metrics_result->slots_data,
+                             metrics_result->n_processing_slots, metrics_result->n_tasks_deferred, false));
         return res;
     };
 

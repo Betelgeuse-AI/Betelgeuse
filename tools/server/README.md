@@ -1256,6 +1256,20 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
 | `llamacpp:spec_decode_num_drafts_total` | Counter | Total speculative decoding verification steps (0 when spec-decode is off). |
 | `llamacpp:spec_decode_num_accepted_tokens_per_pos_total` | Counter | Accepted tokens per draft position (labeled `position="N"`; absent when spec-decode is off or before the first completed speculative request). |
 
+### GET `/betelgeuse/telemetry`: Betelgeuse dashboard and monitor telemetry
+
+Returns the live JSON snapshot used by the Betelgeuse dashboard and `bel-monitor`. This endpoint
+does not require `--metrics`. Fields that the active backend cannot report are returned with
+`available: false` and `null` values. It never estimates VRAM, system RAM, expert residency, KV
+bytes, or MLA state. Router mode accepts the standard `?model={model_id}` parameter.
+
+The response uses `schema_version: 1` and groups data under `server`, `model`, `performance`,
+`context`, `memory`, `experts`, `backend`, `speculative`, `mla`, and `requests`. The
+`generation_speed_vs_ordinary` field stays `null` because the server has no paired ordinary-decode
+baseline. Polling this endpoint does not reset the Prometheus scrape window.
+
+The equivalent `/v1/betelgeuse/telemetry` path is also available.
+
 ### POST `/slots/{id_slot}?action=save`: Save the prompt cache of the specified slot to a file.
 
 *Options:*
