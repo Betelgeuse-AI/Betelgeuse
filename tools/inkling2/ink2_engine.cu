@@ -31,8 +31,10 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <mma.h>
 #include <cuda_runtime.h>
+#include <cub/block/block_radix_sort.cuh>
 
 #include <algorithm>
 #include <set>
@@ -59,6 +61,7 @@
 #include <vector>
 #include <fstream>
 #include <filesystem>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -150,6 +153,16 @@ __device__ float block_sum(float v) {
     __syncthreads();
     float t = l < nw ? red[l] : 0.0f;
     return warp_sum(t);
+}
+
+__device__ float block_max(float v) {
+    __shared__ float red[32];
+    v = warp_max(v);
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, count = blockDim.x / 32;
+    __syncthreads();
+    if (lane == 0) red[warp] = v;
+    __syncthreads();
+    return warp_max(lane < count ? red[lane] : -INFINITY);
 }
 
 // y[row] = W[row] . x  (BF16 W [N, K], K % 8 == 0), one warp per R rows, x read through __ldg float4.
@@ -2520,6 +2533,7 @@ struct CacheArgs {
     int is_pre_layer = 0;
     const float* oracle_bonus = nullptr;
     unsigned long long* oracle_stats = nullptr;
+    unsigned long long* demand_by_layer = nullptr;
     unsigned long long* verify_stats = nullptr;
     uint8_t* verify_hit = nullptr;
     VerifyExpertPlan verify_plan = {};
@@ -2675,6 +2689,7 @@ __global__ void k_cache_plan(int l, const int* __restrict__ ids, int n, CacheArg
         *c.clock = clk;
         *c.nfetch = nm;
         *c.fbytes += (unsigned long long) nm * c.eb;
+        if (c.demand_by_layer) atomicAdd(c.demand_by_layer + l, (unsigned long long) nm);
         if constexpr (VERIFY) c.verify_stats[3] += (unsigned long long) nm * c.eb;
     }
 }
@@ -3045,6 +3060,7 @@ struct Engine {
     int cpu_threads = 0;
     bool cpu = false;
     unsigned long long* decode_misses = nullptr;    // optional per-physical-layer miss counts for plain decode
+    unsigned long long* audit_demand = nullptr;
     int cpu_nodes = 1;
     // one doorbell per node, in that node's memory: its pool reads and writes local memory only, the GPU crosses
     ink2cpu::InkBell* bell[2] = {};
@@ -4332,6 +4348,19 @@ void kv_trim(int need) {
     std::fprintf(stderr, "kv-grow: back to %d cells, expert slots %d + %d\n", nc, E.nslot_nv, E.nslot_mx);
 }
 
+bool lat_direct_slot(int slot);
+size_t lat_slot_cell_bytes(int slot, int a);
+void lat_alloc_decode(int nc);
+void lat_alloc_prefill_vmm(size_t T);
+void lat_decode_attn(int slot, const Layer& Y, Slot& S, float* P, int nch);
+bool cisa_slot_enabled(int slot);
+bool cisa_covers_all_visits();
+int cisa_min_nch();
+void cisa_alloc_decode(int ctx);
+void cisa_alloc_prefill_vmm(size_t T);
+void cisa_decode_raw(int slot, const Layer& Y, Slot& S, float* P);
+void cisa_decode_lat(int slot, const Layer& Y, Slot& S, float* P);
+
 void alloc_state() {
     if (E.grow) {
         g_kvr.reserve(4 * NCALLS + 8);   // VRange addresses are handed out: no reallocation
@@ -4346,7 +4375,7 @@ void alloc_state() {
         S.cap = S.full ? E.ctx : WINDOW + PF_RING_EXTRA;
         void** arr[4] = {&S.K, &S.V, (void**) &S.ksc, (void**) &S.vsc};
         for (int a = 0; a < 4; ++a) {
-            const size_t b = kv_cell_bytes(a);
+            const size_t b = lat_slot_cell_bytes(s, a);
             if (!b) continue;
             if (E.grow && S.full) {
                 g_kvr.emplace_back();
@@ -4386,8 +4415,12 @@ void alloc_state() {
     CK(cudaHostAlloc((void**) &E.h_argmax, 4, cudaHostAllocDefault));
     E.am_v = dfloats(256);
     E.am_i = (int*) dalloc(256 * 4);
-    const int nc = std::max(E.nchunk_full, E.nchunk_slide);
+    const int sparse_splits = cisa_min_nch();
+    const int dense_splits = cisa_covers_all_visits() && sparse_splits ? 0 : E.nchunk_full;
+    const int nc = std::max({E.nchunk_slide, sparse_splits, dense_splits});
     E.pm = dfloats((size_t) NQ * nc); E.pl = dfloats((size_t) NQ * nc); E.po = dfloats((size_t) NQ * nc * HD);
+    lat_alloc_decode(nc);
+    cisa_alloc_decode(E.ctx);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -4516,6 +4549,17 @@ void attention(const Layer& Y, Slot& S, const float* xq, const float* xk, const 
     }
     float *q = P, *k = P + Y.off_k, *v = P + Y.off_v;
     float *rs = P + OFF_REL, *sink = P + OFF_SINK, *gate = P + OFF_GATE;
+    if (Y.full && cisa_slot_enabled(g_slot)) {
+        if (lat_direct_slot(g_slot)) cisa_decode_lat(g_slot, Y, S, P);
+        else cisa_decode_raw(g_slot, Y, S, P);
+        gemv(Y.wo, E.att, E.attn_out);
+        return;
+    }
+    if (Y.full && lat_direct_slot(g_slot)) {
+        lat_decode_attn(g_slot, Y, S, P, E.nchunk_full);
+        gemv(Y.wo, E.att, E.attn_out);
+        return;
+    }
     static_assert(HD == 128, "k_attn_prep: 128-thread blocks for q heads, rs heads and k / v groups");
     if (Y.full)
         k_attn_prep<true><<<2 * NQ + NKV, 128>>>(q, Y.q_scale, rs, Y.rel_scale, Y.rel_proj, E.rel, 1, k, v, S.khist, S.vhist,
@@ -4569,6 +4613,7 @@ void expert_cache(int l, const int* ids, int n, int split_mode = 0, unsigned lon
         c.oracle_stats = E.oracle_stats_d;
     }
     c.verify_stats = stats;
+    c.demand_by_layer = E.audit_demand;
     if (plan.jobs) {
         c.verify_plan = plan;
         c.verify_rows = rows;
@@ -6382,6 +6427,8 @@ void alloc_prefill(bool full_wf = true) {
     PF.kc = pf_floats(T * KVD); PF.vc = pf_floats(T * KVD); PF.att = pf_floats(((T + 63) / 64 * 64) * QD);
     PF.attn_out = pf_floats(TH); PF.att2 = pf_floats(TH); PF.r = pf_floats(TH);
     PF.rl = pf_floats(T * NE); PF.wts = pf_floats(T * TOPK);
+    lat_alloc_prefill_vmm(T);
+    cisa_alloc_prefill_vmm(T);
     // One region, phases with disjoint lifetimes (saves ~217 KB per chunk token, 445 MB at chunk 2048):
     //   attention: P [T][np_max], rel [T][NQ][EXTENT];  MoE: gu [T*TOPK][2FF] then ey (same rows, H = 2FF) after the
     //   SwiGLU has read gu, act [T*TOPK][FF] after gu;  after the last layer: lg [T][8192] (all-logits dumps only)
@@ -6633,6 +6680,9 @@ void conv_b(const float* x, int sx, float* hist, const float* w, const float* dw
     kb_hist_store<<<dim3(C / 256, std::min(HR, T)), 256>>>(x, sx, hist, C, T, pos0);
 }
 
+#include "ink2_latent.cuh"
+#include "ink2_cisa.cuh"
+
 void attention_b(RowWorkspace& w, const Layer& Y, Slot& S, const float* xq, int sq, const float* xk, int sk, const float* xv, int sv,
                  int T, int pos0, bool verify) {
     const int np = Y.proj.n;
@@ -6665,7 +6715,8 @@ void attention_b(RowWorkspace& w, const Layer& Y, Slot& S, const float* xq, int 
         sgemm(W + (size_t) Y.off_v * H, Y.n_v, H, xv, sv, P + Y.off_v, np, T);
     }
     kb_head_clip<<<dim3(NQ, T), 128>>>(P, np, Y.q_scale, HD, QK_CLIP, Y.full, pos0);
-    if (E.kvm == 3) kb_wht<<<dim3(NQ, T), 128>>>(P, np);
+    const bool latent = Y.full && lat_direct_slot(g_slot);
+    if (E.kvm == 3 && !latent) kb_wht<<<dim3(NQ, T), 128>>>(P, np);
     float *k = P + Y.off_k, *v = P + Y.off_v;
     if (Y.full) {
         conv_b(k, np, S.khist, Y.k_static, k + KVD, w.kc, KVD, KVD, T, pos0);
@@ -6674,7 +6725,7 @@ void attention_b(RowWorkspace& w, const Layer& Y, Slot& S, const float* xq, int 
         conv_b(k, np, S.khist, Y.k_conv, nullptr, w.kc, KVD, KVD, T, pos0);
         conv_b(v, np, S.vhist, Y.v_conv, nullptr, w.vc, KVD, KVD, T, pos0);
     }
-    kb_kv_store<<<dim3(NKV, T), HD>>>(w.kc, w.vc, S.K, S.V, S.ksc, S.vsc, S.cap, pos0);
+    if (!latent) kb_kv_store<<<dim3(NKV, T), HD>>>(w.kc, w.vc, S.K, S.V, S.ksc, S.vsc, S.cap, pos0);
     kb_head_clip<<<dim3(NQ, T), 128>>>(P + OFF_REL, np, Y.rel_scale, DREL, REL_CLIP, Y.full, pos0);
     kb_rel_logits<<<dim3(NQ, T), 256>>>(P + OFF_REL, np, Y.rel_proj, w.rel);
     if (verify) {
@@ -6687,7 +6738,11 @@ void attention_b(RowWorkspace& w, const Layer& Y, Slot& S, const float* xq, int 
         gemm(Y.wo, w.att, QD, w.attn_out, H, T);
         return;
     }
-    if (tc) {
+    if (latent) {
+        lat_prefill_attn(PF.cb, g_slot, S, P, np, w.kc, w.vc, w.rel, T, pos0, w.att);
+    } else if (Y.full && cisa_prefill_raw(PF.cbh ? PF.cbh : PF.cb, g_slot, S, P, np, w.rel, T, pos0, w.att)) {
+        // Sparse prefill has already accumulated attention.
+    } else if (tc) {
         const size_t nqh = (size_t) T * QD;
         kb_f32_to_f16<<<(unsigned) ((nqh + 255) / 256), 256>>>(P, np, QD, PF.qh, nqh);
         // verify blocks: the keys split over blocks (8 blocks would walk the whole context otherwise)
@@ -6704,8 +6759,10 @@ void attention_b(RowWorkspace& w, const Layer& Y, Slot& S, const float* xq, int 
         kb_attn<<<dim3((T + FQ - 1) / FQ, NQ), 256, FA_SMEM>>>(P, np, S.K, S.V, S.ksc, S.vsc, w.rel, S.cap, S.full ? 0 : WINDOW, pos0,
                                                              T, w.att);
     }
-    if (kv_rot_v(E.kvm)) kb_wht<<<dim3(NQ, T), 128>>>(w.att, QD);
-    kb_mul_sigmoid<<<dim3(QD / 256, T), 256>>>(w.att, P + OFF_GATE, np);
+    if (!latent) {
+        if (kv_rot_v(E.kvm)) kb_wht<<<dim3(NQ, T), 128>>>(w.att, QD);
+        kb_mul_sigmoid<<<dim3(QD / 256, T), 256>>>(w.att, P + OFF_GATE, np);
+    }
     if (tc) hgemm(Y.wo, true, 0, H, w.att, QD, QD, 0, w.attn_out, H, T);
     else gemm(Y.wo, w.att, QD, w.attn_out, H, T);
 }
@@ -8447,6 +8504,7 @@ int sample(const float* lg, Sampler& s) {
 int sample(const vec& lg, Sampler& s) { return sample(lg.data(), s); }
 
 #include "ink2_session.cuh"
+#include "ink2_prompt_state.cuh"
 
 }  // namespace
 
@@ -8500,6 +8558,7 @@ int ink2_engine_main(int argc, char** argv) {
     }
     std::string dir, dump_logits, rec_path, freq_path, placement_path, export_placement_path, replay_tokens_path, wait_trace_path;
     std::string draft_checkpoint;
+    std::string save_prompt_state, load_prompt_state;
     std::vector<std::string> vis_paths;   // --image (one per placeholder of --tokens, in order)
     std::string vis_pixels;               // --vis-pixels: the ViT alone on a processor pixel tensor
     std::vector<int> ids, replay_ids;
@@ -8533,6 +8592,8 @@ int ink2_engine_main(int argc, char** argv) {
         else if (a == "--n") n_gen = std::atoi(v);
         else if (a == "--ctx" || a == "--max-context") E.ctx = std::atoi(v);
         else if (a == "--dump-logits") dump_logits = v;
+        else if (a == "--save-prompt-state") save_prompt_state = v;
+        else if (a == "--load-prompt-state") load_prompt_state = v;
         else if (a == "--graph") E.graph = std::atoi(v) != 0;
         else if (a == "--chunk") PF.TP = std::atoi(v);
         else if (a == "--tc") PF.tc = std::atoi(v) != 0;
@@ -8609,6 +8670,31 @@ int ink2_engine_main(int argc, char** argv) {
         std::fprintf(stderr, "route and placement replay options need standalone mode\n");
         return 2;
     }
+    const char* latent_path = std::getenv("INK2_KV_LATENT");
+    const char* sparse_mode = std::getenv("INK2_CISA");
+    const bool experimental_attention = (latent_path && *latent_path) || (sparse_mode && std::atoi(sparse_mode) != 0);
+    const bool server_audit = serve && !spec && std::getenv("INK2_ALLOW_TUNING_OVERRIDE") &&
+                              std::getenv("INK2_SERVER_ATTENTION_AUDIT");
+    if ((!save_prompt_state.empty() || !load_prompt_state.empty()) &&
+        ((serve && !server_audit) || spec || PF.TP <= 0 || !vis_paths.empty() || !vis_pixels.empty() || !dump_logits.empty() ||
+         E.rec_mode || (!save_prompt_state.empty() && !load_prompt_state.empty()))) {
+        std::fprintf(stderr, "prompt state needs chunked text decode without speculation, logit dumps or route replay\n");
+        return 2;
+    }
+    if (!save_prompt_state.empty() && std::filesystem::exists(save_prompt_state)) {
+        std::fprintf(stderr, "prompt state already exists: %s\n", save_prompt_state.c_str());
+        return 2;
+    }
+    if (experimental_attention) {
+        if (spec) {
+            std::fprintf(stderr, "latent attention development requires --spec 0\n");
+            return 2;
+        }
+        if (E.ctx <= 0 || E.ctx > 262144) {
+            std::fprintf(stderr, "latent attention development supports up to 262144 positions\n");
+            return 2;
+        }
+    }
     g_spec_sequential = spec && !draft_checkpoint.empty();
     if (!draft_checkpoint.empty() && (!g_spec_sequential || !serve || DBLK != 8 ||
                                       g_spec_draft_n_max < 1 || g_spec_draft_n_max >= DBLK)) {
@@ -8656,6 +8742,10 @@ int ink2_engine_main(int argc, char** argv) {
     Ckpt ck;
     Gguf gg;
     g_is_gguf = dir.size() > 5 && dir.compare(dir.size() - 5, 5, ".gguf") == 0;
+    if (g_is_gguf && (!save_prompt_state.empty() || !load_prompt_state.empty())) {
+        std::fprintf(stderr, "prompt state requires the native safetensors checkpoint\n");
+        return 2;
+    }
     // CBA: no GGUF CPU expert kernels (ink2_cpu decodes NVFP4 / MXFP8 only) and no drafter tensors in a GGUF: refused
     // until IQ3_S / IQ4_NL / Q8_0 CPU dots and a GGUF drafter exist
     if (g_is_gguf && E.cpu) { std::fprintf(stderr, "--cpu-threads: not with a GGUF model (no GGUF CPU expert kernels yet)\n"); return 2; }
@@ -8692,7 +8782,18 @@ int ink2_engine_main(int argc, char** argv) {
         }
     }
     if (g_spec_batch) PF_RING_EXTRA = std::max(PF_RING_EXTRA, SMALL_T);
+    if (!load_prompt_state.empty()) {
+        PF_RING_EXTRA = 0;
+        g_slide_compact = true;
+    }
+    g_latent.init_from_env();
+    g_cisa.init_from_env();
+    if (g_cisa.sparse_prefill && (!save_prompt_state.empty() || !load_prompt_state.empty())) {
+        std::fprintf(stderr, "prompt state requires dense prefill\n");
+        return 2;
+    }
     alloc_state();
+    if (server_audit) E.audit_demand = (unsigned long long*) dalloc(NL * sizeof(unsigned long long));
     // Small-batch DSpark uses a compact verify workspace after the prompt buffers are released.
     g_pf_elastic = E.grow && E.offload && (!spec || g_spec_draft_n_max > 0);
     if (PF.TP > 0) alloc_prefill(!dump_logits.empty());
@@ -9024,6 +9125,20 @@ int ink2_engine_main(int argc, char** argv) {
         std::vector<int> hist;   // tokens whose KV / conv state is in the slots; last_logits follow hist.back()
         vec last_logits;
         Sampler smp;
+        bool audited = false;
+        std::vector<int> teacher;
+        const char* teacher_out = server_audit ? std::getenv("INK2_SERVER_TEACHER_LOGITS") : nullptr;
+        if (const char* teacher_path = server_audit ? std::getenv("INK2_SERVER_TEACHER_IDS") : nullptr) {
+            std::ifstream file(teacher_path);
+            std::string ids_text;
+            if (file) std::getline(file, ids_text);
+            teacher = parse_ids(ids_text.c_str());
+            if (teacher.empty() || teacher.size() >= (size_t) E.ctx ||
+                std::any_of(teacher.begin(), teacher.end(), [](int t) { return t < 0 || t >= VOCAB; })) {
+                std::fprintf(stderr, "attention audit: invalid teacher IDs\n");
+                return 2;
+            }
+        }
         for (;;) {
             std::string line;
             {
@@ -9075,6 +9190,11 @@ int ink2_engine_main(int argc, char** argv) {
                 continue;
             }
             max_new = std::max(0, std::min(max_new, E.ctx - (int) pr.size()));
+            if (server_audit && (audited || !imgs.empty() || max_new <= 0 ||
+                (!teacher.empty() && teacher.size() != (size_t) max_new))) {
+                ink2_emit("ERR attention audit needs one text request and a matching positive generation count");
+                continue;
+            }
             if (!cache_prompt) {
                 hist.clear();
                 last_logits.clear();
@@ -9106,7 +9226,19 @@ int ink2_engine_main(int argc, char** argv) {
                 smp.rng = std::move(s.rng);
                 continue;
             }
-            if (start == pr.size()) {
+            const bool restore = server_audit && !load_prompt_state.empty();
+            if (restore) {
+                if (!prompt_state_io(load_prompt_state, pr, logits, false)) {
+                    ink2_emit("ERR unable to restore this prompt state");
+                    continue;
+                }
+                start = pr.size();
+                pools_fill(false);
+                gpu_fetch_enable();
+                refill_lazy_pool();
+                full_split_fit(g_slide_last_pos);
+                capture_decode_graph();
+            } else if (start == pr.size()) {
                 logits = last_logits;
             } else {
                 slide_expand((int) start - 1, (int) (pr.size() - start));
@@ -9139,10 +9271,36 @@ int ink2_engine_main(int argc, char** argv) {
                 if (spec && !g_spec_sequential && max_new > 0) slide_expand((int) pr.size() - 1);
                 if (spec && !g_spec_sequential && max_new > 0 && g_spec_draft_n_max > 0 && g_pf_elastic) pf_map(g_spec_draft_n_max + 1);
             }
+            if (server_audit && !save_prompt_state.empty() && !prompt_state_io(save_prompt_state, pr, logits, true)) {
+                ink2_emit("ERR unable to save the prompt state");
+                continue;
+            }
             if (cache_prompt) sess_prompt_end(pr, logits);
+            audited = true;
+            DecodeTrace profile;
+            if (server_audit && !profile.begin(std::getenv("INK2_DECODE_CUPTI_LIBRARY"))) {
+                ink2_emit("ERR unable to start CUPTI");
+                continue;
+            }
+            std::unique_ptr<FILE, decltype(&std::fclose)> audit_logits(nullptr, std::fclose);
+            if (teacher_out) {
+                const int fd = open(teacher_out, O_WRONLY | O_CREAT | O_EXCL, 0600);
+                if (fd >= 0) {
+                    if (FILE* fp = fdopen(fd, "wb")) audit_logits.reset(fp);
+                    else close(fd);
+                }
+                if (!audit_logits) {
+                    if (profile.stop) profile.stop();
+                    ink2_emit("ERR cannot create attention audit logits file");
+                    continue;
+                }
+            }
+            unsigned long long bytes_before = 0;
+            if (E.audit_demand) CK(cudaMemset(E.audit_demand, 0, NL * sizeof(unsigned long long)));
+            if (server_audit && E.fbytes) CK(cudaMemcpy(&bytes_before, E.fbytes, 8, cudaMemcpyDeviceToHost));
             const double t1 = now_ms();
             const double pure_prompt_ms = (start == pr.size()) ? 0.0 : (t_pf_end - t0);
-            const double transition_ms = (start == pr.size()) ? 0.0 : (t1 - t_pf_end);
+            const double transition_ms = restore ? t1 - t0 : (start == pr.size()) ? 0.0 : (t1 - t_pf_end);
             double ttft_ms = t1 - t0;
             bool got_first_tok = false;
             auto emit_tok = [&](int tok) {
@@ -9171,7 +9329,7 @@ int ink2_engine_main(int argc, char** argv) {
                 }, &stop);
                 if (stop.load() && std::strcmp(finish, "stop") != 0) finish = "cancel";
             }
-            const bool fast_greedy = !legacy_verify && s.temp <= 0.0f && !debug_step_logits && E.d_argmax;
+            const bool fast_greedy = !legacy_verify && s.temp <= 0.0f && !debug_step_logits && !audit_logits && E.d_argmax;
             const int skip_tok = s.ignore_eos ? EOS_ID : -1;
             auto oracle_record = [&](int tok_in, int tok_pos, int tok_out) {
                 if (!oracle_dump_fp || !E.oracle_d) return;
@@ -9415,16 +9573,21 @@ int ink2_engine_main(int argc, char** argv) {
                                   (size_t) VOCAB * sizeof(float), cudaMemcpyDeviceToHost));
                 }
             }
+            bool write_ok = true;
             for (int k = 0; k < (legacy_verify || batch_request ? 0 : max_new); ++k) {
                 if (stop.load()) { finish = "cancel"; break; }
-                const int next = next_tok;
+                if (audit_logits && std::fwrite(logits.data(), sizeof(float), logits.size(), audit_logits.get()) != logits.size()) {
+                    write_ok = false;
+                    break;
+                }
+                const int next = teacher.empty() ? next_tok : teacher[k];
                 gen.push_back(next);
                 if (!s.ignore_eos && next == EOS_ID) {
                     emit_tok(next);
                     finish = "stop";
                     break;
                 }
-                if (k + 1 < max_new) {
+                if (k + 1 < max_new || server_audit) {
                     if (!kv_room(pos + 1)) {
                         emit_tok(next);
                         std::fprintf(stderr, "kv-grow: the answer ends at %d tokens: the K/V cannot grow\n", pos);
@@ -9442,6 +9605,7 @@ int ink2_engine_main(int argc, char** argv) {
                         for (int i = 0; i < width; ++i) ++offered_at[i];
                     }
                     const double tv = g_spec_sequential ? now_ms() : 0.0;
+                    if (profile.mark) profile.mark("begin", pos);
                     if (fast_greedy) {
                         const int step_pos = pos++;
                         if (k > 0) {
@@ -9460,6 +9624,7 @@ int ink2_engine_main(int argc, char** argv) {
                         next_tok = sample(logits, s);
                         oracle_record(next, step_pos, next_tok);
                     }
+                    if (profile.mark) profile.mark("end", pos - 1);
                     if (g_spec_sequential) {
                         D.verify_ms += now_ms() - tv;
                         // Use only the token drawn by the original target sampler. No proposal writes target state.
@@ -9484,7 +9649,7 @@ int ink2_engine_main(int argc, char** argv) {
                 std::fflush(oracle_dump_fp);
                 ++oracle_req_id;
             }
-            const size_t n_fed = g_spec_sequential ? (size_t) pos - pr.size() : gen.empty() ? 0 : gen.size() - 1;
+            const size_t n_fed = g_spec_sequential || server_audit ? (size_t) pos - pr.size() : gen.empty() ? 0 : gen.size() - 1;
             if (!batch_request && fast_greedy && cache_prompt && n_fed > 0) {
                 CK(cudaMemcpy(logits.data(), E.logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToHost));
             }
@@ -9568,6 +9733,40 @@ int ink2_engine_main(int argc, char** argv) {
                              core_rows / mean_verifies, outer_rows / mean_verifies);
             }
             const double t2 = now_ms();
+            if (profile.stop) profile.stop();
+            if (audit_logits && std::fflush(audit_logits.get()) != 0) write_ok = false;
+            if (!write_ok) { ink2_emit("ERR writing attention audit logits"); continue; }
+            if (server_audit) {
+                if (g_cisa.d_candidate_trace) {
+                    std::vector<int> trace((size_t) Ink2Cisa::TRACE_TOKENS * Ink2Cisa::NV * NQ * Ink2Cisa::TRACE_ROW);
+                    CK(cudaMemcpy(trace.data(), g_cisa.d_candidate_trace, trace.size() * sizeof(int), cudaMemcpyDeviceToHost));
+                    const char* path = std::getenv("INK2_CISA_CANDIDATE_TRACE");
+                    FILE* file = std::fopen(path, "wbx");
+                    bool ok = file != nullptr;
+                    if (file) {
+                        ok = std::fwrite(trace.data(), sizeof(int), trace.size(), file) == trace.size();
+                        if (std::fclose(file) != 0) ok = false;
+                    }
+                    if (!ok) { ink2_emit("ERR writing CISA candidate trace"); continue; }
+                }
+                unsigned long long bytes_after = bytes_before;
+                if (E.fbytes) CK(cudaMemcpy(&bytes_after, E.fbytes, 8, cudaMemcpyDeviceToHost));
+                size_t bytes_per_row = 0;
+                for (int slot = 0; slot < NCALLS; ++slot) if (E.S[slot].full)
+                    for (int a = 0; a < 4; ++a) bytes_per_row += lat_slot_cell_bytes(slot, a);
+                size_t free = 0, total = 0;
+                CK(cudaMemGetInfo(&free, &total));
+                std::fprintf(stderr, "INK2_ATTENTION_AUDIT prompt=%zu fed=%zu restored=%d global_kv=%zu mapped_kv=%zu "
+                             "nv_slots=%d mx_slots=%d expert_pool=%zu device_free=%zu device_total=%zu expert_transfer=%llu teacher=%d\n",
+                             pr.size(), n_fed, restore ? 1 : 0, (pr.size() + n_fed) * bytes_per_row, kv_mapped_for(E.kv_cells),
+                             E.nslot_nv, E.nslot_mx, (size_t) E.nslot_nv * NV_BYTES + (size_t) E.nslot_mx * MX_BYTES,
+                             free, total, bytes_after - bytes_before, teacher.empty() ? 0 : 1);
+                unsigned long long demand[NL] = {};
+                CK(cudaMemcpy(demand, E.audit_demand, sizeof(demand), cudaMemcpyDeviceToHost));
+                std::fprintf(stderr, "INK2_ATTENTION_DEMAND");
+                for (int l = 0; l < NL; ++l) std::fprintf(stderr, " %d:%llu", l, demand[l]);
+                std::fputc('\n', stderr);
+            }
             if (legacy_verify && g_spec_draft_n_max > 0 && g_pf_elastic) pf_unmap();
             if (E.decode_misses) {
                 unsigned long long misses[NL] = {};
@@ -9654,7 +9853,15 @@ int ink2_engine_main(int argc, char** argv) {
     }
     FILE* fg = dump_logits.empty() ? nullptr : std::fopen(dump_logits.c_str(), "wb");
     const double t0 = now_ms();
-    if (PF.TP > 0) {   // chunked prefill
+    if (!load_prompt_state.empty()) {
+        if (!prompt_state_io(load_prompt_state, ids, logits, false)) return 1;
+        pools_fill(false);
+        gpu_fetch_enable();
+        refill_lazy_pool();
+        full_split_fit(g_slide_last_pos);
+    } else if (PF.TP > 0) {   // chunked prefill
+        const bool report_progress = std::getenv("INK2_PREFILL_PROGRESS") != nullptr;
+        size_t next_progress = 16384;
         std::vector<float> all(fg ? (size_t) PF.TP * VOCAB : 0);
         for (size_t p0 = 0, T = 0; p0 < ids.size(); p0 += T) {
             T = (size_t) pf_fit((int) std::min((size_t) PF.TP, ids.size() - p0), (int) p0);
@@ -9662,6 +9869,11 @@ int ink2_engine_main(int argc, char** argv) {
             pf_map((int) T);
             forward_prefill(&ids[p0], T, (int) p0, fg ? all.data() : nullptr);
             if (fg) std::fwrite(all.data(), 4, (size_t) T * VOCAB, fg);
+            const size_t done = p0 + T;
+            if (report_progress && (done >= next_progress || done == ids.size())) {
+                std::fprintf(stderr, "prefill progress: %zu/%zu tokens in %.1f s\n", done, ids.size(), (now_ms() - t0) / 1000);
+                next_progress = done + 16384;
+            }
         }
         CK(cudaMemcpy(logits.data(), E.logits, (size_t) VOCAB * 4, cudaMemcpyDeviceToHost));
         pf_unmap();
@@ -9674,10 +9886,14 @@ int ink2_engine_main(int argc, char** argv) {
     CK(cudaDeviceSynchronize());
     const double t1 = now_ms();
     if (fg) std::fclose(fg);
+    if (!save_prompt_state.empty() && !prompt_state_io(save_prompt_state, ids, logits, true)) return 1;
     if (E.grow) kv_fit((int) ids.size() + n_gen);
     write_placement_file(export_placement_path);
     apply_placement_file(placement_path);
     if (!placement_path.empty()) warm_cpu_workers((int) ids.size(), n_gen);
+    if (!load_prompt_state.empty()) capture_decode_graph();
+    DecodeTrace profile;
+    if (!profile.begin(std::getenv("INK2_DECODE_CUPTI_LIBRARY"))) return 1;
     const double t_decode0 = now_ms();
     unsigned long long fb1 = 0, fb2 = 0;
     if (E.offload) CK(cudaMemcpy(&fb1, E.fbytes, 8, cudaMemcpyDeviceToHost));
@@ -9687,22 +9903,30 @@ int ink2_engine_main(int argc, char** argv) {
     if (!replay_tokens_path.empty()) {
         for (int next : replay_ids) {
             std::printf(" %d", next);
+            if (profile.mark) profile.mark("begin", pos);
             step(next, pos++, false);
+            if (profile.mark) {
+                CK(cudaStreamSynchronize(cudaStreamPerThread));
+                profile.mark("end", pos - 1);
+            }
         }
     } else {
         int next = (int) (std::max_element(logits.begin(), logits.end()) - logits.begin());
         for (int k = 0; k < n_gen; ++k) {
             std::printf(" %d", next);
+            if (profile.mark) profile.mark("begin", pos);
             if (!debug_step_logits && E.d_argmax) {
                 next = step_greedy(next, pos++);
             } else {
                 step(next, pos++, true);
                 next = (int) (std::max_element(logits.begin(), logits.end()) - logits.begin());
             }
+            if (profile.mark) profile.mark("end", pos - 1);
         }
     }
     CK(cudaDeviceSynchronize());
     const double t2 = now_ms();
+    if (profile.stop) profile.stop();
     oracle_req_end_and_log((size_t) n_gen);
     if (E.offload) {
         CK(cudaMemcpy(&fb2, E.fbytes, 8, cudaMemcpyDeviceToHost));
