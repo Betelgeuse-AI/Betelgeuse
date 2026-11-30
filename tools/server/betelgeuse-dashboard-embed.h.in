@@ -1,0 +1,5 @@
+#pragma once
+
+namespace betelgeuse_dashboard {
+inline constexpr char html[] = R"BELHTML(@BETELGEUSE_DASHBOARD_HTML@)BELHTML";
+}

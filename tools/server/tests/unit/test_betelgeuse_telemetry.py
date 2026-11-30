@@ -1,9 +1,12 @@
+import json
+
 import pytest
 from utils import ServerPreset
 
 
 @pytest.fixture
-def server():
+def server(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     instance = ServerPreset.tinyllama2()
     instance.server_metrics = False
     instance.start()
@@ -42,3 +45,28 @@ def test_betelgeuse_telemetry_tracks_generation(server):
     assert telemetry["performance"]["prompt_tokens_total"] > 0
     assert telemetry["performance"]["generated_tokens_total"] > 0
     assert telemetry["server"]["active_requests"] == 0
+    assert telemetry["context"]["active_tokens"] == sum(slot["context_tokens"] for slot in telemetry["slots"])
+
+
+def test_betelgeuse_dashboard_and_startup_profile(server, tmp_path):
+    dashboard = server.make_request("GET", "/betelgeuse")
+    assert dashboard.status_code == 200
+    assert "Betelgeuse / Inference monitor" in dashboard.body
+
+    response = server.make_request(
+        "POST", "/betelgeuse/telemetry/profile", data={"speculative_method": "ngram-mod"}
+    )
+    assert response.status_code == 200
+    assert response.body["saved"] is True
+    assert response.body["restart_required"] is True
+
+    profile = tmp_path / "betelgeuse" / "server-profile.json"
+    assert profile.is_file()
+    saved_profile = json.loads(profile.read_text(encoding="utf-8"))
+    assert saved_profile["schema_version"] == 2
+    assert saved_profile["speculative_method"] == "ngram-mod"
+    assert saved_profile["model_path"]
+
+    telemetry = server.make_request("GET", "/betelgeuse/telemetry").body
+    assert telemetry["speculative"]["configured_method"] == "ngram-mod"
+    assert telemetry["speculative"]["restart_required"] is True
