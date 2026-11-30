@@ -58,10 +58,17 @@ struct inkling2_worker_result {
     size_t prompt_tokens = 0;
     size_t prompt_tokens_processed = 0;
     size_t prompt_tokens_cached = 0;
+    size_t draft_tokens = 0;
+    size_t draft_accepted = 0;
     double prompt_ms = 0.0;
     double decode_ms = 0.0;
     double transition_ms = -1.0;
     double ttft_ms = -1.0;
+    double ngram_plain_ms = 0.0;
+    size_t ngram_plain_tokens = 0;
+    double ngram_spec_ms = 0.0;
+    size_t ngram_spec_tokens = 0;
+    size_t draft_verifications = 0;
 };
 
 #ifdef LLAMA_BUILD_INKLING2_ENGINE
@@ -133,7 +140,7 @@ struct inkling2_server_worker {
                 std::string finish;
                 std::istringstream done(line.substr(5));
                 done >> generated >> result.prompt_tokens >> result.prompt_ms >> result.decode_ms >> finish >> accepted >> verify >> cached;
-                if (done.fail() || cached > result.prompt_tokens) {
+                if (done.fail() || cached > result.prompt_tokens || accepted > verify) {
                     error_message = "direct checkpoint engine returned invalid generation statistics";
                     return false;
                 }
@@ -145,6 +152,10 @@ struct inkling2_server_worker {
                         result.ttft_ms = first_ms;
                     }
                 }
+                result.draft_accepted = accepted;
+                result.draft_tokens = verify;
+                done >> result.ngram_plain_ms >> result.ngram_plain_tokens >> result.ngram_spec_ms >> result.ngram_spec_tokens
+                     >> result.draft_verifications;
                 result.prompt_tokens_cached = cached;
                 result.prompt_tokens_processed = result.prompt_tokens - cached;
                 return true;
@@ -1341,6 +1352,24 @@ private:
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
     server_metrics metrics;
+    std::mutex direct_ngram_metrics_mutex;
+    double direct_ngram_plain_ms = 0.0;
+    uint64_t direct_ngram_plain_tokens = 0;
+    double direct_ngram_spec_ms = 0.0;
+    uint64_t direct_ngram_spec_tokens = 0;
+
+public:
+    std::pair<double, double> direct_ngram_rates() {
+        std::lock_guard<std::mutex> lock(direct_ngram_metrics_mutex);
+        if (direct_ngram_plain_tokens == 0 || direct_ngram_plain_ms <= 0.0 ||
+            direct_ngram_spec_tokens == 0 || direct_ngram_spec_ms <= 0.0) {
+            return {0.0, 0.0};
+        }
+        return {1000.0 * direct_ngram_plain_tokens / direct_ngram_plain_ms,
+                1000.0 * direct_ngram_spec_tokens / direct_ngram_spec_ms};
+    }
+
+private:
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
     // note: kept out of server_metrics, which is copied as-is into the task result
@@ -1443,12 +1472,18 @@ private:
 #else
         const auto & spec_types = params_base.speculative.types;
         const bool native_dspark = std::find(spec_types.begin(), spec_types.end(), COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != spec_types.end();
+        const bool native_ngram_mod = std::find(spec_types.begin(), spec_types.end(), COMMON_SPECULATIVE_TYPE_NGRAM_MOD) != spec_types.end();
         const bool unsupported_spec = std::any_of(spec_types.begin(), spec_types.end(), [](auto type) {
-            return type != COMMON_SPECULATIVE_TYPE_NONE && type != COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+            return type != COMMON_SPECULATIVE_TYPE_NONE && type != COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK &&
+                   type != COMMON_SPECULATIVE_TYPE_NGRAM_MOD;
         });
         if (!params_base.mmproj.path.empty() || params_base.embedding ||
             params_base.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED || params_base.sleep_idle_seconds > 0 || unsupported_spec) {
-            SRV_ERR("%s", "direct checkpoint mode supports text generation with optional native DSpark\n");
+            SRV_ERR("%s", "direct checkpoint mode supports text generation with optional native DSpark or ngram-mod\n");
+            return false;
+        }
+        if (native_dspark && native_ngram_mod) {
+            SRV_ERR("%s", "native DSpark and ngram-mod cannot run together\n");
             return false;
         }
         if (params_base.n_parallel != 1) {
@@ -1492,6 +1527,17 @@ private:
                 if (std::filesystem::exists(sidecar_config) && !std::filesystem::equivalent(sidecar_config, dir / "config.json")) {
                     const json sidecar = json::parse(read_checkpoint_file(sidecar_config, 1024 * 1024));
                     validate_draft_config(sidecar.contains("mtp_config") ? sidecar.at("mtp_config") : sidecar);
+                }
+            }
+            int native_ngram_min = 1;
+            int native_ngram_max = 7;
+            int native_ngram_match = params_base.speculative.ngram_mod.n_match;
+            if (native_ngram_mod) {
+                const auto & ngram = params_base.speculative.ngram_mod;
+                native_ngram_max = ngram.n_max == 64 ? 7 : std::clamp(ngram.n_max, 1, 7);
+                native_ngram_min = ngram.n_min == 48 ? 1 : std::clamp(ngram.n_min, 0, native_ngram_max);
+                if (native_ngram_match < 1 || native_ngram_match > 256) {
+                    throw std::runtime_error("native ngram-mod n-match must be between 1 and 256");
                 }
             }
             const int direct_cache_mib = native_dspark && params_base.cache_ram_explicit ? params_base.cache_ram_mib : 0;
@@ -1636,7 +1682,7 @@ private:
                 "bel-inkling2", "--model", dir.string(), "--serve", "--max-context", std::to_string(n_ctx),
                 "--chunk", std::to_string(chunk), "--graph", "1", "--tc", "1", "--kv", direct_kv,
                 "--vram-reserve-mib", "0", "--cpu-threads", std::to_string(cpu_threads),
-                "--kv-grow", "1", "--kv-grow-step", "4096", "--spec", native_dspark ? "1" : "0"
+                "--kv-grow", "1", "--kv-grow-step", "4096", "--spec", (native_dspark || native_ngram_mod) ? "1" : "0"
             };
             if (native_dspark) {
                 const auto & draft = params_base.speculative.draft;
@@ -1644,8 +1690,11 @@ private:
                 if (direct_cache_mib > 0) {
                     args.insert(args.end(), {"--conversation-cache-mib", std::to_string(direct_cache_mib)});
                 }
+            } else if (native_ngram_mod) {
+                args.insert(args.end(), {"--spec-ngram-mod", "1", "--spec-ngram-mod-n-match", std::to_string(native_ngram_match),
+                    "--spec-ngram-mod-n-min", std::to_string(native_ngram_min), "--spec-ngram-mod-n-max", std::to_string(native_ngram_max)});
             }
-            if (allow_tuning_override && !native_dspark) {
+            if (allow_tuning_override && !native_dspark && !native_ngram_mod) {
                 for (const auto & [env_name, option] : {
                          std::pair{"INK2_SERVER_SAVE_PROMPT_STATE", "--save-prompt-state"},
                          std::pair{"INK2_SERVER_LOAD_PROMPT_STATE", "--load-prompt-state"}}) {
@@ -4184,6 +4233,9 @@ private:
 
             slot.stats.n_prompt_processed = result.prompt_tokens_processed;
             slot.stats.n_prompt_cached = result.prompt_tokens_cached;
+            slot.stats.n_draft_tokens += result.draft_tokens;
+            slot.stats.n_draft_accepted += result.draft_accepted;
+            slot.stats.n_draft_verif_steps += result.draft_verifications;
             slot.stats.t_transition_ms = result.transition_ms;
             slot.stats.t_ttft_ms = result.ttft_ms;
             slot.stats.t_prompt_last = std::max<int64_t>(slot.stats.t_start + 1,
@@ -4191,6 +4243,15 @@ private:
             slot.stats.t_gen_last = std::max<int64_t>(slot.stats.t_prompt_last + 1,
                 slot.stats.t_prompt_last + (int64_t) (result.decode_ms * 1000.0));
             metrics.add_prompt(result.prompt_tokens_processed, (uint64_t) (result.prompt_ms * 1000.0));
+            const bool native_ngram_mod = std::find(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                COMMON_SPECULATIVE_TYPE_NGRAM_MOD) != params_base.speculative.types.end();
+            if (native_ngram_mod) {
+                std::lock_guard<std::mutex> lock(direct_ngram_metrics_mutex);
+                direct_ngram_plain_ms += result.ngram_plain_ms;
+                direct_ngram_plain_tokens += result.ngram_plain_tokens;
+                direct_ngram_spec_ms += result.ngram_spec_ms;
+                direct_ngram_spec_tokens += result.ngram_spec_tokens;
+            }
 
             if (slot.stop == STOP_TYPE_NONE) {
                 slot.stop = STOP_TYPE_LIMIT;
@@ -6634,6 +6695,22 @@ void server_routes::init_routes() {
                 method_options.push_back(active_method);
             }
             const std::string configured_method = betelgeuse_profile::read_method(meta->model_path).value_or(active_method);
+            json ngram_ordinary_tps = nullptr;
+            json ngram_speculative_tps = nullptr;
+            json ngram_block_tps = nullptr;
+            json ngram_speedup = nullptr;
+            json ngram_improvement = nullptr;
+            const double effective_generation_tps = metrics.predict.n_per_second();
+            if (ngram_mod) {
+                const auto [ordinary, speculative] = ctx_server.direct_ngram_rates();
+                if (ordinary > 0.0 && speculative > 0.0) {
+                    ngram_ordinary_tps = ordinary;
+                    ngram_speculative_tps = speculative;
+                    ngram_block_tps = speculative;
+                    ngram_speedup = speculative / ordinary;
+                    ngram_improvement = speculative / ordinary - 1.0;
+                }
+            }
 
             return json{
                 {"schema_version", 1},
@@ -6651,8 +6728,9 @@ void server_routes::init_routes() {
                 }},
                 {"performance", {
                     {"prompt_tokens_per_second", metrics.prompt.n_per_second()},
-                    {"generation_tokens_per_second", metrics.predict.n_per_second()},
-                    {"generation_speed_vs_ordinary", nullptr},
+                    {"generation_tokens_per_second", effective_generation_tps},
+                    {"generation_speed_vs_ordinary", ngram_speedup},
+                    {"effective_generation_tokens_per_second", effective_generation_tps},
                     {"prompt_tokens_total", metrics.prompt.count},
                     {"generated_tokens_total", metrics.predict.count},
                 }},
@@ -6683,6 +6761,12 @@ void server_routes::init_routes() {
                     {"accepted_tokens", metrics.n_draft_accepted},
                     {"acceptance_rate", acceptance_rate},
                     {"ngram_cache_bytes", ngram_mod ? json(16 * 1024 * 1024) : json(nullptr)},
+                    {"ordinary_decode_tokens_per_second", ngram_ordinary_tps},
+                    {"speculative_decode_tokens_per_second", ngram_speculative_tps},
+                    {"speculative_block_tokens_per_second", ngram_block_tps},
+                    {"speed_comparison_basis", ngram_mod ? json("speculative decode loop vs ordinary single-step probes; excludes request and prefill overhead") : json(nullptr)},
+                    {"speedup_over_ordinary", ngram_speedup},
+                    {"performance_improvement_over_ordinary", ngram_improvement},
                 }},
                 {"mla", {{"available", false}, {"enabled", nullptr}, {"visits", nullptr}}},
                 {"slots", slot_states},

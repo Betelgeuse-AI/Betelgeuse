@@ -33,6 +33,7 @@ def test_betelgeuse_telemetry_reports_available_fields(server):
     assert telemetry["memory"]["vram"]["used_bytes"] is None
     assert telemetry["backend"]["name"] == "llama.cpp"
     assert telemetry["speculative"]["methods"] == []
+    assert telemetry["speculative"]["speed_comparison_basis"] is None
     assert telemetry["mla"]["available"] is False
 
 

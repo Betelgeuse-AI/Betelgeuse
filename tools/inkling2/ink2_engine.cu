@@ -24,6 +24,7 @@
 #include "ink2_embedded.h"
 #include "ink2_iq_tables.h"
 #include "ink2_image.hpp"
+#include "ink2_ngram.hpp"
 #include "ink2_native_lowbit.cuh"
 #include "ink2_oracle.hpp"
 
@@ -74,6 +75,8 @@
 
 namespace {
 
+using ink2::NativeNgramMod;
+
 // serve protocol lines go to the embedded queue when the engine runs inside bel-server
 static void ink2_emit(const char * fmt, ...) {
     char buf[8192];
@@ -110,6 +113,7 @@ constexpr int LOOP_NV_SLOTS = NLOOP * NE;
 constexpr int NCALLS = NL + (PASSES - 1) * NLOOP;
 constexpr int MXFP8_FIRST = 20;
 constexpr float EPS = 1e-6f, QK_CLIP = 22.627416997969522f, REL_CLIP = 8.0f, LOG_ALPHA = 0.1f, LOG_FLOOR = 8192.0f;
+
 void invalidate_engine_graphs();
 void gpu_fetch_enable();
 constexpr float GATE_CAP = 4.0f, UP_CAP = 25.0f, ROUTE_SCALE = 8.0f, LOGIT_CAP = 30.0f;
@@ -3917,6 +3921,11 @@ bool g_batch_graph_oom = false;
 int g_spec_draft_n_max = 0;
 bool g_spec_sequential = false; // unified server route, including its sequential reference
 bool g_spec_batch = false;
+bool g_spec_ngram_mod = false;
+int g_ngram_match = 24;
+int g_ngram_min = 1;
+int g_ngram_max = 7;
+std::unique_ptr<NativeNgramMod> g_ngram_mod;
 extern bool g_pf_route_active;
 bool g_slide_compact = false;
 int g_slide_last_pos = -1;
@@ -8513,7 +8522,7 @@ double prob(const Dist& d, int tok) {
     for (size_t i = 0; i < d.keep; ++i) if (d.c[i].second == tok) return d.p[i] / d.total;
     return 0.0;
 }
-int sample(const float* lg, Sampler& s) {
+std::vector<float> adjust_logits(const float* lg, const Sampler& s) {
     std::vector<float> adjusted;
     if (s.has_penalties()) {
         adjusted.assign(lg, lg + VOCAB);
@@ -8524,8 +8533,12 @@ int sample(const float* lg, Sampler& s) {
             else logit /= s.repeat_penalty;
             logit -= (float) count * s.frequency_penalty + s.presence_penalty;
         }
-        lg = adjusted.data();
     }
+    return adjusted;
+}
+int sample(const float* lg, Sampler& s) {
+    std::vector<float> adjusted = adjust_logits(lg, s);
+    if (!adjusted.empty()) lg = adjusted.data();
     int token = -1;
     if (s.temp <= 0.0f) {
         int best = -1;
@@ -8600,7 +8613,7 @@ int ink2_engine_main(int argc, char** argv) {
     std::string vis_pixels;               // --vis-pixels: the ViT alone on a processor pixel tensor
     std::vector<int> ids, replay_ids;
     int n_gen = 32;
-    bool serve = false, spec = false;
+    bool serve = false, spec = false, spec_ngram_mod = false;
     int cc_mib = 0, cc_min = 512;   // --conversation-cache-mib / -min-tokens (ink2_session.cuh)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -8636,6 +8649,10 @@ int ink2_engine_main(int argc, char** argv) {
         else if (a == "--tc") PF.tc = std::atoi(v) != 0;
         else if (a == "--vram-reserve-mib") E.reserve_mib = std::atoi(v);
         else if (a == "--spec") spec = std::atoi(v) != 0;
+        else if (a == "--spec-ngram-mod") spec_ngram_mod = std::atoi(v) != 0;
+        else if (a == "--spec-ngram-mod-n-match") g_ngram_match = std::atoi(v);
+        else if (a == "--spec-ngram-mod-n-min") g_ngram_min = std::atoi(v);
+        else if (a == "--spec-ngram-mod-n-max") g_ngram_max = std::atoi(v);
         else if (a == "--draft-checkpoint") draft_checkpoint = v;
         else if (a == "--spec-draft-n-max") g_spec_draft_n_max = std::atoi(v);
         else if (a == "--cpu-threads") E.cpu_threads = std::atoi(v);
@@ -8667,6 +8684,19 @@ int ink2_engine_main(int argc, char** argv) {
         else if (a == "--image-max-tokens") g_vis.max_tokens = std::atoi(v);
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
+    if (spec_ngram_mod) {
+        spec = true;
+        g_spec_ngram_mod = true;
+        if (!draft_checkpoint.empty() || g_ngram_match < 1 || g_ngram_match > 256 || g_ngram_min < 0 ||
+            g_ngram_max < 1 || g_ngram_max >= DBLK || g_ngram_min > g_ngram_max) {
+            std::fprintf(stderr, "native ngram-mod needs no draft checkpoint, n-match 1..256, n-min 0..n-max, and n-max 1..%d\n", DBLK - 1);
+            return 2;
+        }
+        g_spec_draft_n_max = g_ngram_max;
+        g_ngram_mod = std::make_unique<NativeNgramMod>(g_ngram_match);
+        std::fprintf(stderr, "native ngram-mod: n-match=%d n-min=%d n-max=%d cache=%.1f MiB\n",
+                     g_ngram_match, g_ngram_min, g_ngram_max, g_ngram_mod->size_bytes() / 1048576.0);
+    }
     if (!freq_path.empty()) {
         FILE* f = std::fopen(freq_path.c_str(), "r");
         if (!f) { std::fprintf(stderr, "cannot open %s\n", freq_path.c_str()); return 1; }
@@ -8689,7 +8719,7 @@ int ink2_engine_main(int argc, char** argv) {
     if (E.grow) vmm_init();
     if (dir.empty() || (ids.empty() && !serve && vis_pixels.empty())) {
         std::fprintf(stderr, "usage: bel-inkling2 --model DIR (--serve | --tokens IDS | --tokens-file F) [--n N] [--ctx N] "
-                             "[--chunk N] [--tc 0|1] [--kv f16|fp16|f32|i8|int8|i8r|k8v4|k8v8] [--kv-grow 1 [--kv-grow-step N]] [--vram-reserve-mib N [--cpu-threads N]] [--expert-frequencies FILE] [--record-routing F | --force-routing F] [--replay-tokens-file F] [--expert-placement F] [--export-placement F] [--wait-trace F] [--spec 0|1 [--spec-draft-n-max 1|2]] [--dump-logits F] [--conversation-cache-mib N [--conversation-cache-min-tokens N]] [--image FILE ... [--image-max-tokens N] [--dump-image-emb F]] [--vis-pixels F]\n");
+                             "[--chunk N] [--tc 0|1] [--kv f16|fp16|f32|i8|int8|i8r|k8v4|k8v8] [--kv-grow 1 [--kv-grow-step N]] [--vram-reserve-mib N [--cpu-threads N]] [--expert-frequencies FILE] [--record-routing F | --force-routing F] [--replay-tokens-file F] [--expert-placement F] [--export-placement F] [--wait-trace F] [--spec 0|1 [--spec-draft-n-max 1|2] | --spec-ngram-mod 1 [--spec-ngram-mod-n-match N --spec-ngram-mod-n-min N --spec-ngram-mod-n-max N]] [--dump-logits F] [--conversation-cache-mib N [--conversation-cache-min-tokens N]] [--image FILE ... [--image-max-tokens N] [--dump-image-emb F]] [--vis-pixels F]\n");
         return 2;
     }
     if (!replay_tokens_path.empty() && (replay_ids.empty() || (int) replay_ids.size() != n_gen)) {
@@ -8710,6 +8740,7 @@ int ink2_engine_main(int argc, char** argv) {
     const char* latent_path = std::getenv("INK2_KV_LATENT");
     const char* sparse_mode = std::getenv("INK2_CISA");
     const bool experimental_attention = (latent_path && *latent_path) || (sparse_mode && std::atoi(sparse_mode) != 0);
+    const bool sparse_attention = sparse_mode && std::atoi(sparse_mode) != 0;
     const bool server_audit = serve && !spec && std::getenv("INK2_ALLOW_TUNING_OVERRIDE") &&
                               std::getenv("INK2_SERVER_ATTENTION_AUDIT");
     if ((!save_prompt_state.empty() || !load_prompt_state.empty()) &&
@@ -8723,8 +8754,8 @@ int ink2_engine_main(int argc, char** argv) {
         return 2;
     }
     if (experimental_attention) {
-        if (spec) {
-            std::fprintf(stderr, "latent attention development requires --spec 0\n");
+        if (spec && (!g_spec_ngram_mod || sparse_attention)) {
+            std::fprintf(stderr, "latent attention supports native ngram-mod only with dense attention; DSpark and sparse CISA are unsupported\n");
             return 2;
         }
         if (E.ctx <= 0 || E.ctx > 262144) {
@@ -8753,18 +8784,18 @@ int ink2_engine_main(int argc, char** argv) {
             std::fprintf(stderr, "DSpark verifier: batched GPU, batched oracle=%d\n", E.oracle_on ? 1 : 0);
         }
     }
-    if (!g_spec_sequential && (g_spec_draft_n_max < 0 || g_spec_draft_n_max > 2)) {
+    if (!g_spec_ngram_mod && !g_spec_sequential && (g_spec_draft_n_max < 0 || g_spec_draft_n_max > 2)) {
         std::fprintf(stderr, "--spec-draft-n-max must be 1 or 2\n");
         return 2;
     }
-    if (g_spec_draft_n_max > 0 && (!spec || !E.graph || E.cpu_threads <= 0 || E.reserve_mib < 0)) {
+    if (!g_spec_ngram_mod && g_spec_draft_n_max > 0 && (!spec || !E.graph || E.cpu_threads <= 0 || E.reserve_mib < 0)) {
         std::fprintf(stderr, "--spec-draft-n-max needs --spec 1, --graph 1, --vram-reserve-mib, and --cpu-threads\n");
         return 2;
     }
     if (serve && PF.TP <= 0) { std::fprintf(stderr, "--serve needs --chunk > 0\n"); return 2; }
     if (E.cpu_threads > 0) {   // CPU decode and verifier misses
         if (E.reserve_mib < 0) { std::fprintf(stderr, "--cpu-threads needs --vram-reserve-mib (expert offload)\n"); return 2; }
-        if (spec && E.graph && g_spec_draft_n_max == 0) {
+        if (spec && !g_spec_ngram_mod && E.graph && g_spec_draft_n_max == 0) {
             std::fprintf(stderr, "--cpu-threads with --spec needs --graph 0 until the captured CPU verifier matches the uncaptured path\n");
             return 2;
         }
@@ -8779,6 +8810,10 @@ int ink2_engine_main(int argc, char** argv) {
     Ckpt ck;
     Gguf gg;
     g_is_gguf = dir.size() > 5 && dir.compare(dir.size() - 5, 5, ".gguf") == 0;
+    if (g_spec_ngram_mod && g_is_gguf) {
+        std::fprintf(stderr, "native ngram-mod requires a native safetensors Inkling checkpoint\n");
+        return 2;
+    }
     if (g_is_gguf && (!save_prompt_state.empty() || !load_prompt_state.empty())) {
         std::fprintf(stderr, "prompt state requires the native safetensors checkpoint\n");
         return 2;
@@ -8860,7 +8895,7 @@ int ink2_engine_main(int argc, char** argv) {
                 }
         CK(cudaMemcpy(E.rec, r.data(), rec_n * sizeof(int), cudaMemcpyHostToDevice));
     }
-    if (spec) {
+    if (spec && !g_spec_ngram_mod) {
         if (PF.TP < 256) { std::fprintf(stderr, "--spec needs --chunk >= 256\n"); return 2; }
         draft_load(g_spec_sequential ? draft_checkpoint : dir + "/mtp.safetensors");
         const size_t features = (size_t) PF.TP * 4 * H * sizeof(__nv_bfloat16);
@@ -8986,11 +9021,20 @@ int ink2_engine_main(int argc, char** argv) {
     constexpr double SPEC_MIN_GAIN = 0.05;
     const int spec_window = g_spec_draft_n_max > 0 ? g_spec_draft_n_max : DBLK - 1;
     const bool spec_force = std::getenv("INK2_SPEC_FORCE") != nullptr;   // tests: never fall back
-    auto spec_continue = [&](int first, int p, int max_new, Sampler& s, const std::function<bool(int)>& emit,
+    auto spec_continue = [&](int first, int p, int max_new, Sampler& s, const std::vector<int>& prompt,
+                             const std::function<bool(int)>& emit,
                              const std::atomic<bool>* stop) {
         int n = 1, anchor = first, spec_iters = 0;
         double ms_plain = 0.0, ms_spec = 0.0;   // EMA, ms per emitted token (0: not measured yet)
         bool go = true, spec_disabled = false;
+        std::vector<int> ngram_history;
+        size_t ngram_next_start = 0;
+        if (g_spec_ngram_mod) {
+            g_ngram_mod->reset();
+            ngram_history = prompt;
+            ngram_history.push_back(first);
+            g_ngram_mod->add_ready(ngram_history, ngram_next_start);
+        }
         if (!spec_force && D.spec_committed > 0 && D.plain_samples > 0) {
             const double historical_spec = D.spec_ms / D.spec_committed;
             const double historical_plain = D.plain_ms / D.plain_samples;
@@ -9003,22 +9047,152 @@ int ink2_engine_main(int argc, char** argv) {
         }
         int plain_left = spec_disabled || spec_force ? 0 : PLAIN_PROBE;
         while (go && n < max_new && !(stop && stop->load())) {
-            if (plain_left > 0 || spec_disabled || p + DBLK > E.ctx) {   // one token: decode graph, drafter context from its features
+            if (plain_left > 0 || spec_disabled || p + (g_spec_ngram_mod ? 1 : DBLK) > E.ctx) {   // one token: decode graph, drafter context from its features
                 const double t0 = now_ms();
                 step(anchor, p, true);
                 CK(cudaDeviceSynchronize());
                 const double step_ms = now_ms() - t0;
-                if (!spec_disabled) draft_context(g_fring + (size_t) (p % FRING) * 4 * H, p, 1);
+                if (!g_spec_ngram_mod && !spec_disabled) draft_context(g_fring + (size_t) (p % FRING) * 4 * H, p, 1);
                 ++p;
                 anchor = sample(logits, s);
+                if (g_spec_ngram_mod) {
+                    ngram_history.push_back(anchor);
+                    g_ngram_mod->add_ready(ngram_history, ngram_next_start);
+                }
                 ++n;
                 go = emit(anchor);
                 CK(cudaDeviceSynchronize());
                 ms_plain = ms_plain > 0.0 ? 0.9 * ms_plain + 0.1 * step_ms : step_ms;
                 D.plain_ms += step_ms;
                 ++D.plain_samples;
-                if (plain_left > 0 && --plain_left == 0) draft_frnn(g_fring + (size_t) ((p - 1) % FRING) * 4 * H);
+                if (!g_spec_ngram_mod && plain_left > 0 && --plain_left == 0)
+                    draft_frnn(g_fring + (size_t) ((p - 1) % FRING) * 4 * H);
+                else if (g_spec_ngram_mod && plain_left > 0) --plain_left;
                 ++D.plain;
+                continue;
+            }
+            if (g_spec_ngram_mod) {
+                const double t0 = now_ms();
+                const double td = now_ms();
+                const int remain = std::max(0, max_new - n);
+                auto candidates = g_ngram_mod->draft(ngram_history, std::min(g_ngram_max, remain), g_ngram_min);
+                const double draft_ms = now_ms() - td;
+                D.draft_ms += draft_ms;
+                const int context_room = std::max(0, E.ctx - p - 1);
+                if ((int) candidates.size() > context_room) candidates.resize(context_room);
+                if (candidates.empty()) {
+                    const double t0 = now_ms();
+                    step(anchor, p, true);
+                    CK(cudaDeviceSynchronize());
+                    const double step_ms = now_ms() - t0;
+                    ++p;
+                    anchor = sample(logits, s);
+                    ngram_history.push_back(anchor);
+                    g_ngram_mod->add_ready(ngram_history, ngram_next_start);
+                    ++n;
+                    go = emit(anchor);
+                    CK(cudaDeviceSynchronize());
+                    ms_plain = ms_plain > 0.0 ? 0.9 * ms_plain + 0.1 * step_ms : step_ms;
+                    D.plain_ms += step_ms;
+                    ++D.plain_samples;
+                    ++D.plain;
+                    continue;
+                }
+
+                const int offered = (int) candidates.size();
+                const int T = offered + 1;
+                std::vector<int> draft(T);
+                draft[0] = anchor;
+                std::copy(candidates.begin(), candidates.end(), draft.begin() + 1);
+                kv_fit(p + T);
+                PF.rows_argmax = true;
+                const bool copy_rows = s.temp > 0.0f || s.has_penalties();
+                PF.rows_copy = copy_rows;
+                forward_prefill(draft.data(), T, p, nullptr);
+                int target[DBLK] = {};
+                CK(cudaMemcpy(target, PF.am, (size_t) T * sizeof(int), cudaMemcpyDeviceToHost));
+                Sampler verified = s;
+                int accepted = 0;
+                int next = -1;
+                for (int row = 0; row < T; ++row) {
+                    const float * row_logits = copy_rows ? PF.rows_host + (size_t) row * VOCAB : nullptr;
+                    if (row == offered) {
+                        if (row_logits) {
+                            next = sample(row_logits, verified);
+                        } else {
+                            next = target[row];
+                            verified.accept(next);
+                        }
+                        break;
+                    }
+                    if (verified.temp <= 0.0f) {
+                        int expected = target[row];
+                        Sampler row_state = verified;
+                        if (verified.has_penalties()) {
+                            expected = sample(row_logits, row_state);
+                        }
+                        if (draft[row + 1] != expected) {
+                            next = expected;
+                            if (!verified.has_penalties()) verified.accept(next);
+                            else verified = std::move(row_state);
+                            break;
+                        }
+                        if (!verified.has_penalties()) verified.accept(draft[row + 1]);
+                        else verified = std::move(row_state);
+                        ++accepted;
+                    } else {
+                        std::vector<float> adjusted = adjust_logits(row_logits, verified);
+                        const float * distribution_logits = adjusted.empty() ? row_logits : adjusted.data();
+                        const Dist distribution = make_dist(distribution_logits, verified);
+                        const double u = std::uniform_real_distribution<double>(0.0, 1.0)(verified.rng);
+                        if (u < prob(distribution, draft[row + 1])) {
+                            verified.accept(draft[row + 1]);
+                            ++accepted;
+                        } else {
+                            next = draw(distribution, verified.rng, draft[row + 1]);
+                            verified.accept(next);
+                            break;
+                        }
+                    }
+                }
+                PF.rows_argmax = PF.rows_copy = false;
+                if (next < 0) {
+                    throw std::runtime_error("native ngram verifier did not produce a target token");
+                }
+                s = std::move(verified);
+                const int n0 = n;
+                for (int j = 1; j <= accepted && go; ++j) {
+                    ++n;
+                    go = emit(draft[j]) && n < max_new;
+                    ngram_history.push_back(draft[j]);
+                    g_ngram_mod->add_ready(ngram_history, ngram_next_start);
+                }
+                if (go) {
+                    ++n;
+                    go = emit(next);
+                    ngram_history.push_back(next);
+                    g_ngram_mod->add_ready(ngram_history, ngram_next_start);
+                }
+                p += accepted + 1;
+                g_slide_last_pos = p - 1;
+                anchor = next;
+                ++D.verifies;
+                D.accepted += accepted;
+                D.offered += offered;
+                ++D.hk[accepted];
+                CK(cudaDeviceSynchronize());
+                const double dt = now_ms() - t0;
+                const int committed = std::max(1, n - n0);
+                D.spec_ms += dt;
+                D.verify_ms += std::max(0.0, dt - draft_ms);
+                D.spec_committed += committed;
+                const double per_token = dt / committed;
+                ms_spec = ms_spec > 0.0 ? 0.8 * ms_spec + 0.2 * per_token : per_token;
+                if (++spec_iters >= SPEC_MIN && ms_plain > 0.0 && ms_spec >= (1.0 - SPEC_MIN_GAIN) * ms_plain && !spec_force) {
+                    spec_disabled = true;
+                    ++D.switches;
+                    std::fprintf(stderr, "ngram-mod switch: %.2f ms/token vs %.2f plain; continuing without drafts\n", ms_spec, ms_plain);
+                }
                 continue;
             }
             const double t0 = now_ms();
@@ -9225,7 +9399,7 @@ int ink2_engine_main(int argc, char** argv) {
                 smp.rng = std::move(s.rng);
                 continue;
             }
-            if (spec && s.has_penalties()) {
+            if (spec && !g_spec_ngram_mod && s.has_penalties()) {
                 ink2_emit("ERR native DSpark requires repetition penalties to be disabled for exact target verification");
                 smp.rng = std::move(s.rng);
                 continue;
@@ -9265,7 +9439,7 @@ int ink2_engine_main(int argc, char** argv) {
             size_t start = reuse ? hist.size() : 0;
             if (g_sess.on && cache_prompt) start = sess_begin(pr, hist, last_logits, start);   // conversation cache (ink2_session.cuh)
             kv_trim((int) pr.size() + 1);
-            if (spec && !g_spec_sequential && start == pr.size()) start = pr.size() - 1;   // re-fed: the drafter needs its features
+            if (spec && !g_spec_ngram_mod && !g_spec_sequential && start == pr.size()) start = pr.size() - 1;   // re-fed: the drafter needs its features
             if (E.decode_misses) CK(cudaMemset(E.decode_misses, 0, NL * sizeof(unsigned long long)));
             if (PF.verify_cpu_unique) {
                 CK(cudaMemsetAsync(PF.verify_cpu_unique, 0, NL * sizeof(unsigned), cudaStreamPerThread));
@@ -9274,6 +9448,8 @@ int ink2_engine_main(int argc, char** argv) {
             }
             const double t0 = now_ms();
             const long acc0 = D.accepted, ver0 = D.verifies, off0 = D.offered;
+            const long plain_tokens0 = D.plain_samples, spec_tokens0 = D.spec_committed;
+            const double plain_ms0 = D.plain_ms, spec_ms0 = D.spec_ms;
             if (const std::string ve = vis_encode(start); !ve.empty()) {
                 ink2_emit("ERR image: %s", ve.c_str());
                 smp.rng = std::move(s.rng);
@@ -9302,7 +9478,7 @@ int ink2_engine_main(int argc, char** argv) {
                     if (T < g_pf_mapped_T) pf_unmap(false);
                     pf_map(T);
                     forward_prefill(&pr[p0], T, (int) p0, nullptr);
-                    if (spec) {
+                    if (spec && !g_spec_ngram_mod) {
                         draft_context(PF.feat, (int) p0, T);
                         if (g_spec_sequential || p0 + T == pr.size()) draft_frnn(PF.feat + (size_t) (T - 1) * 4 * H);
                     }
@@ -9374,7 +9550,7 @@ int ink2_engine_main(int argc, char** argv) {
                 gen.push_back(first);
                 emit_tok(first);
                 if (first == EOS_ID) finish = "stop";
-                else spec_continue(first, pos, max_new, s, [&](int t) {
+                else spec_continue(first, pos, max_new, s, pr, [&](int t) {
                     gen.push_back(t);
                     emit_tok(t);
                     if (t == EOS_ID) { finish = "stop"; return false; }
@@ -9840,8 +10016,10 @@ int ink2_engine_main(int argc, char** argv) {
             }
             smp.rng = std::move(s.rng);
             // + drafts accepted / offered, prompt tokens not read (DONE fields 6-8: usage.cached_tokens, 9-10: transition/ttft)
-            ink2_emit("DONE %zu %zu %.0f %.0f %s %ld %ld %zu %.1f %.1f", gen.size(), pr.size(), pure_prompt_ms,
-                      t2 - t1, finish, D.accepted - acc0, D.offered - off0, start, transition_ms, ttft_ms);
+            ink2_emit("DONE %zu %zu %.0f %.0f %s %ld %ld %zu %.1f %.1f %.3f %ld %.3f %ld %ld", gen.size(), pr.size(),
+                      pure_prompt_ms, t2 - t1, finish, D.accepted - acc0, D.offered - off0, start, transition_ms, ttft_ms,
+                      D.plain_ms - plain_ms0, D.plain_samples - plain_tokens0, D.spec_ms - spec_ms0,
+                      D.spec_committed - spec_tokens0, D.verifies - ver0);
         }
         return 0;
     }
@@ -9852,7 +10030,7 @@ int ink2_engine_main(int argc, char** argv) {
         if (ve.empty()) ve = vis_encode(0);
         if (!ve.empty()) { std::fprintf(stderr, "%s\n", ve.c_str()); return 1; }
     }
-    if (spec) {   // greedy speculative decoding: prompt in chunks, then draft and verify
+    if (spec) {   // speculative decoding: prompt in chunks, then draft and verify
         const double s0 = now_ms();
         for (size_t p0 = 0; p0 < ids.size();) {
             int T = (int) std::min((size_t) PF.TP, ids.size() - p0);
@@ -9862,8 +10040,10 @@ int ink2_engine_main(int argc, char** argv) {
                 pf_map(T);
             }
             forward_prefill(&ids[p0], T, (int) p0, nullptr);
-            draft_context(PF.feat, (int) p0, T);
-            if (p0 + T == ids.size()) draft_frnn(PF.feat + (size_t) (T - 1) * 4 * H);
+            if (!g_spec_ngram_mod) {
+                draft_context(PF.feat, (int) p0, T);
+                if (p0 + T == ids.size()) draft_frnn(PF.feat + (size_t) (T - 1) * 4 * H);
+            }
             p0 += T;
         }
         if (g_pf_elastic) {
@@ -9878,7 +10058,7 @@ int ink2_engine_main(int argc, char** argv) {
         if (const char* t = std::getenv("INK2_TEMP")) smp.temp = std::strtof(t, nullptr);
         if (const char* t = std::getenv("INK2_SEED")) smp.rng.seed(std::strtoull(t, nullptr, 10));
         std::vector<int> out = {sample(logits, smp)};
-        spec_continue(out[0], (int) ids.size(), n_gen, smp, [&](int t) { out.push_back(t); return true; }, nullptr);
+        spec_continue(out[0], (int) ids.size(), n_gen, smp, ids, [&](int t) { out.push_back(t); return true; }, nullptr);
         CK(cudaDeviceSynchronize());
         const double s2 = now_ms();
         out.resize(std::min((size_t) n_gen, out.size()));
