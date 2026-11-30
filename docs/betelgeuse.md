@@ -1,7 +1,7 @@
 # Betelgeuse build and release guide
 
-This document covers the validated v0.8.0 native Inkling 2 Mini path and the v0.9.0 draft
-development build. It is a fork-specific supplement to the upstream [build instructions](build.md).
+This document covers the validated v0.8.0 native Inkling 2 Mini path and the v0.9.0 release build.
+It is a fork-specific supplement to the upstream [build instructions](build.md).
 
 ## Requirements
 
@@ -10,7 +10,8 @@ Validated release build:
 - Linux x86-64
 - CMake 3.24 or newer
 - C++20 compiler (GCC 16.1.1 used for the release build)
-- CUDA 13.3 / NVIDIA driver 610.43.02 used for the release build; CUDA 12 is expected to work
+- CUDA 13.3 / NVIDIA driver 610.43.02 used for the Linux native release build; CUDA 12.4 is
+  compile-tested for the Windows GGUF build only
 - NVIDIA RTX 3060 12 GB, compute capability SM86
 - 16 GB system memory
 - ccache (optional, recommended)
@@ -301,9 +302,9 @@ streaming and warm-continuation requests complete, GPU-fetch defaults remain in 
 override, and KV growth with graph recapture completes. Full details, including the oracle-disabled
 control, are in `tools/inkling2/benchmarks/v0.8.0-release-validation/RESULTS.md`.
 
-## v0.9.0 candidate package layout
+## v0.9.0 release package layout
 
-The candidate Linux CUDA 13 archive contains the following files:
+The Linux CUDA 13 archive contains the following files:
 
 ```
 bin/              # bel-server, bel-cli, bel-monitor, bel-bench, bel-inkling2
@@ -317,10 +318,15 @@ THIRD_PARTY_LICENSES
 build-info.json
 ```
 
-The archive uses `$ORIGIN/../lib` runtime search paths. The NVIDIA driver is supplied by the host.
-The model and routing-oracle weights are never included. `install.sh` installs into the user's
-application directory and leaves model/configuration data untouched; `install.ps1` is included for
-future Windows archives, which are not yet produced.
+The Linux archive uses `$ORIGIN/../lib` runtime search paths. Windows CUDA archives place required
+runtime DLLs beside the executables in `bin/`, as required by Windows DLL loading. Windows packages
+are GGUF-only; native Inkling and the routing Oracle are not enabled there. Both operating systems
+require an NVIDIA display driver. Model and routing-oracle weights are never included. Installers
+leave model and configuration data outside the application directory.
+
+The Linux CUDA 13.3 package is runtime-validated on RTX 3060 SM86. Windows CUDA 12 and 13 builds use
+native MSVC/NVCC and pass compile/archive startup checks in CI; those runners do not provide a GPU
+for runtime validation.
 
 ```sh
 ./bin/bel-cli --help
@@ -334,10 +340,8 @@ choices.
 
 ## Integration provenance
 
-The release branch `betelgeuse-v6.1` is based on `b65771836` (`feat/learned-routing-oracle`), a
-descendant of the verified native consolidation tip `db1f05d1b` from `feat/v61-cupti-opt`. The
-validated native-lowbit work (packed FP16 tensor-core prefill, fused/bf16 expert GEMM paths, Ampere
-low-bit GEMV kernels) is already present in that tip. The v0.8.0 release adds the CPU routing oracle
-only. Experimental activation and target-weight quantisation, DSpark speculative decoding, MLA/CISA,
-the heterogeneous verification probe and other unfinished research remain on their own branches and
-are excluded from the release line; see `docs/research-handover.md`.
+The release line retains the validated native-lowbit work (packed FP16 tensor-core prefill,
+fused/BF16 expert GEMM paths and Ampere low-bit GEMV kernels) and CPU routing oracle from v0.8.0.
+Betelgeuse v0.9.0 also includes optional ngram-mod and experimental MLA/CISA. DSpark, quantised
+target-weight experiments and unfinished research profiles remain opt-in or excluded as described
+in [the research handover](research-handover.md).

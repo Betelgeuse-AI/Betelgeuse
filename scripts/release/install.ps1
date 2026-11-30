@@ -25,13 +25,22 @@ if ($Uninstall) {
     exit 0
 }
 if ($CpuOnly) { $Backend = "cpu" }
+if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne [Runtime.InteropServices.Architecture]::X64) {
+    throw "This release has no Windows package for this CPU architecture."
+}
 if ($Backend -eq "auto") {
     if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
         $Driver = (& nvidia-smi --query-gpu=driver_version --format=csv,noheader | Select-Object -First 1).Trim()
         $Capability = (& nvidia-smi --query-gpu=compute_cap --format=csv,noheader | Select-Object -First 1).Trim()
-        if ([int]$Driver.Split('.')[0] -lt 580) { throw "CUDA 13 requires NVIDIA driver 580 or newer; found $Driver." }
         if ($Capability -ne "8.6") { throw "This verified archive targets SM86; detected compute capability $Capability." }
-        $Backend = "cuda13"
+        $DriverVersion = [version]$Driver
+        if ($DriverVersion -ge [version]"580.65.6") {
+            $Backend = "cuda13"
+        } elseif ($DriverVersion -ge [version]"551.61") {
+            $Backend = "cuda12"
+        } else {
+            throw "CUDA 12.4 requires NVIDIA driver 551.61 or newer for this installer profile; found $Driver."
+        }
     }
     else { throw "No supported NVIDIA CUDA installation was detected. This release has no CPU-only fallback." }
 }

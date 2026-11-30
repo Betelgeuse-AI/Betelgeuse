@@ -1,0 +1,127 @@
+param(
+    [Parameter(Mandatory = $true)][string]$BuildDir,
+    [Parameter(Mandatory = $true)][string]$OutputDir,
+    [Parameter(Mandatory = $true)][string]$Version,
+    [Parameter(Mandatory = $true)][string]$Commit,
+    [Parameter(Mandatory = $true)][ValidateSet("cuda12", "cuda13")][string]$Backend
+)
+
+$ErrorActionPreference = "Stop"
+$Root = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
+$BuildBin = Join-Path (Resolve-Path $BuildDir).Path "bin"
+$CudaBin = Join-Path $env:CUDA_PATH "bin"
+$Out = [IO.Path]::GetFullPath($OutputDir)
+$ArchiveName = "betelgeuse-$Version-windows-x86_64-$Backend.zip"
+$Temp = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+$Stage = Join-Path $Temp "package"
+$StageBin = Join-Path $Stage "bin"
+New-Item -ItemType Directory -Path $StageBin, $Out -Force | Out-Null
+
+try {
+    foreach ($Name in @("bel-server.exe", "bel-cli.exe", "bel-monitor.exe")) {
+        $Source = Join-Path $BuildBin $Name
+        if (-not (Test-Path $Source -PathType Leaf)) { throw "Required executable missing: $Source" }
+        Copy-Item $Source $StageBin
+    }
+    Get-ChildItem $BuildBin -Filter "*.dll" -File | Copy-Item -Destination $StageBin
+
+    $Redist = Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -ErrorAction SilentlyContinue
+    if ($Redist) {
+        $VsPath = (& $Redist.FullName -latest -products '*' -property installationPath | Select-Object -First 1).Trim()
+        if ($VsPath) {
+            $RuntimeRoots = Get-ChildItem (Join-Path $VsPath "VC\Redist\MSVC") -Directory -ErrorAction SilentlyContinue |
+                Sort-Object Name -Descending
+            foreach ($Runtime in $RuntimeRoots) {
+                $Crt = Join-Path $Runtime.FullName "x64\Microsoft.VC*.CRT"
+                foreach ($RuntimeDll in Get-ChildItem $Crt -Filter "*.dll" -File -ErrorAction SilentlyContinue) {
+                    Copy-Item $RuntimeDll.FullName $StageBin -Force
+                }
+                if (Get-ChildItem $Crt -Filter "*.dll" -File -ErrorAction SilentlyContinue) { break }
+            }
+        }
+    }
+
+    $Dumpbin = (Get-Command dumpbin.exe -ErrorAction Stop).Source
+    $Queue = [Collections.Generic.Queue[string]]::new()
+    Get-ChildItem $StageBin -File | Where-Object { $_.Extension -in @(".exe", ".dll") } |
+        ForEach-Object { $Queue.Enqueue($_.FullName) }
+    $Visited = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $System32 = Join-Path $env:windir "System32"
+    while ($Queue.Count -gt 0) {
+        $Image = $Queue.Dequeue()
+        if (-not $Visited.Add($Image)) { continue }
+        $Output = & $Dumpbin /nologo /DEPENDENTS $Image 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "dumpbin dependency scan failed for $Image" }
+        foreach ($Line in $Output) {
+            if ($Line -notmatch '^\s+([A-Za-z0-9_.-]+\.dll)\s*$') { continue }
+            $Name = $Matches[1]
+            if (Test-Path (Join-Path $StageBin $Name)) { continue }
+            if ($Name -ieq "nvcuda.dll") { continue }
+            $Candidates = @((Join-Path $CudaBin $Name), (Join-Path $System32 $Name))
+            $Source = $Candidates | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
+            if (-not $Source) { throw "Unresolved runtime dependency $Name required by $Image" }
+            if ($Source.StartsWith($System32, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            Copy-Item $Source $StageBin
+            $Queue.Enqueue((Join-Path $StageBin $Name))
+        }
+    }
+
+    foreach ($Item in @(
+        @{ Source = "README.md"; Target = "README.md" },
+        @{ Source = "LICENSE"; Target = "LICENSE" },
+        @{ Source = "AUTHORS"; Target = "AUTHORS" },
+        @{ Source = "tools/inkling2/LICENSE.Strata"; Target = "LICENSE.Strata" },
+        @{ Source = "tools/inkling2/CONTRIBUTING.md"; Target = "CONTRIBUTING-Inkling.md" },
+        @{ Source = "vendor/cpp-httplib/LICENSE"; Target = "LICENSE.cpp-httplib" },
+        @{ Source = "licenses/LICENSE-jsonhpp"; Target = "LICENSE.jsonhpp" },
+        @{ Source = "RELEASE_NOTES-0.9.0.md"; Target = "RELEASE_NOTES.md" }
+    )) {
+        Copy-Item (Join-Path $Root $Item.Source) (Join-Path $Stage $Item.Target)
+    }
+
+    $CudaNotice = Get-ChildItem $env:CUDA_PATH -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -in @("EULA.txt", "LICENSE") } | Select-Object -First 1 -ExpandProperty FullName
+    if (-not $CudaNotice) { throw "CUDA redistribution notice is missing from $env:CUDA_PATH" }
+    Copy-Item $CudaNotice (Join-Path $Stage "NVIDIA-EULA.txt")
+
+    $Notes = @(
+        "Betelgeuse and llama.cpp: MIT; see LICENSE and AUTHORS.",
+        "Native Inkling provenance notices: see LICENSE.Strata and CONTRIBUTING-Inkling.md.",
+        "cpp-httplib and nlohmann/json notices: see LICENSE.cpp-httplib and LICENSE.jsonhpp.",
+        "CUDA runtime and cuBLAS redistributables: NVIDIA CUDA Toolkit license terms apply; see NVIDIA-EULA.txt.",
+        "The NVIDIA display-driver library nvcuda.dll is not included and must be installed separately.",
+        "This Windows package is GGUF-only. The native Inkling engine is not enabled in this build."
+    ) -join "`n"
+    Set-Content (Join-Path $Stage "THIRD_PARTY_LICENSES") $Notes -Encoding utf8
+
+    $BuildInfo = @{
+        schema_version = 1
+        version = $Version
+        commit = $Commit
+        os = "windows"
+        architecture = "x86_64"
+        backend = $Backend
+        supported_gpu_architectures = @("sm_86")
+        model_formats = @("GGUF")
+        validation = "compile-tested; GitHub-hosted runners have no supported GPU for runtime testing"
+    } | ConvertTo-Json -Depth 4
+    Set-Content (Join-Path $Stage "build-info.json") $BuildInfo -Encoding utf8
+
+    $Archive = Join-Path $Out $ArchiveName
+    if (Test-Path $Archive) { Remove-Item $Archive -Force }
+    Compress-Archive -Path (Join-Path $Stage "*") -DestinationPath $Archive -CompressionLevel Optimal
+
+    $Extracted = Join-Path $Temp "verify"
+    Expand-Archive -Path $Archive -DestinationPath $Extracted
+    $ExtractBin = Join-Path $Extracted "bin"
+    $env:PATH = "$ExtractBin;$env:PATH"
+    foreach ($Name in @("bel-server.exe", "bel-cli.exe", "bel-monitor.exe")) {
+        $Result = & (Join-Path $ExtractBin $Name) --version 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "$Name did not start from the extracted archive: $Result" }
+    }
+    $MonitorHelp = & (Join-Path $ExtractBin "bel-monitor.exe") --help 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "bel-monitor.exe --help failed: $MonitorHelp" }
+    Write-Output $Archive
+} finally {
+    Remove-Item $Temp -Recurse -Force -ErrorAction SilentlyContinue
+}
