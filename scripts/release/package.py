@@ -45,7 +45,12 @@ def copy_runtime_libraries(stage: Path, build_bin: Path) -> None:
             cuda_paths.append(str(root))
     env["LD_LIBRARY_PATH"] = os.pathsep.join([str(lib_dir), str(build_bin), *cuda_paths])
 
-    queue = [path for path in stage.rglob("*") if path.is_file() and (path.parent.name == "bin" or ".so" in path.name)]
+    def is_elf(path: Path) -> bool:
+        with path.open("rb") as stream:
+            return stream.read(4) == b"\x7fELF"
+
+    queue = [path for path in stage.rglob("*") if path.is_file() and
+             (path.parent.name == "bin" or ".so" in path.name) and is_elf(path)]
     seen: set[str] = set()
     while queue:
         current = queue.pop()
@@ -84,7 +89,7 @@ def main() -> int:
 
     build_bin = args.build_dir / "bin"
     root = Path(__file__).resolve().parents[2]
-    name = f"betelgeuse-{args.version}-linux-x86_64-cuda13.tar.gz"
+    archive_name = f"betelgeuse-{args.version}-linux-x86_64-cuda13.tar.gz"
     args.output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="betelgeuse-package-", dir=args.output_dir) as temp:
         stage = Path(temp) / "package"
@@ -112,12 +117,12 @@ def main() -> int:
         shutil.copy2(root / "tools/inkling2/CONTRIBUTING.md", stage / "CONTRIBUTING-Inkling.md")
         shutil.copy2(root / "vendor/cpp-httplib/LICENSE", stage / "LICENSE.cpp-httplib")
         shutil.copy2(root / "licenses/LICENSE-jsonhpp", stage / "LICENSE.jsonhpp")
-        for source, name in ((Path("/usr/share/licenses/liburing/LICENSE"), "liburing-LICENSE"),
-                             (Path("/usr/share/licenses/libstdc++/RUNTIME.LIBRARY.EXCEPTION"), "libstdc++-RUNTIME-EXCEPTION"),
-                             (Path("/usr/share/licenses/libgcc/RUNTIME.LIBRARY.EXCEPTION"), "libgcc-RUNTIME-EXCEPTION"),
-                             (Path("/usr/share/licenses/libgomp/RUNTIME.LIBRARY.EXCEPTION"), "libgomp-RUNTIME-EXCEPTION")):
+        for source, license_name in ((Path("/usr/share/licenses/liburing/LICENSE"), "liburing-LICENSE"),
+                                     (Path("/usr/share/licenses/libstdc++/RUNTIME.LIBRARY.EXCEPTION"), "libstdc++-RUNTIME-EXCEPTION"),
+                                     (Path("/usr/share/licenses/libgcc/RUNTIME.LIBRARY.EXCEPTION"), "libgcc-RUNTIME-EXCEPTION"),
+                                     (Path("/usr/share/licenses/libgomp/RUNTIME.LIBRARY.EXCEPTION"), "libgomp-RUNTIME-EXCEPTION")):
             if source.is_file():
-                shutil.copy2(source, stage / "licenses" / name)
+                shutil.copy2(source, stage / "licenses" / license_name)
         for cuda_notice in (Path("/opt/cuda/EULA.txt"), Path("/opt/cuda/LICENSE"),
                             Path("/usr/local/cuda/EULA.txt"), Path("/usr/local/cuda/LICENSE")):
             if cuda_notice.is_file():
@@ -141,7 +146,7 @@ def main() -> int:
             '  "model_formats": ["native-inkling-safetensors", "GGUF"]\n}\n',
             encoding="utf-8",
         )
-        output = args.output_dir / name
+        output = args.output_dir / archive_name
         with tarfile.open(output, "w:gz", compresslevel=6) as archive:
             for item in sorted(stage.iterdir()):
                 archive.add(item, arcname=item.name, recursive=True)
