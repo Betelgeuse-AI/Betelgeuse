@@ -50,6 +50,14 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
+      - name: Restore Windows CUDA build cache
+        uses: actions/cache@v4
+        with:
+          path: build
+          key: betelgeuse-windows-${{ matrix.backend }}-${{ github.sha }}
+          restore-keys: |
+            betelgeuse-windows-${{ matrix.backend }}-
+
       - name: Set up MSVC x64
         uses: ilammy/msvc-dev-cmd@v1
         with:

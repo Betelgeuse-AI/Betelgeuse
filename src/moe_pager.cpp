@@ -8,8 +8,9 @@
 
 #include "ggml.h"
 #include "gguf.h"
+#include "moe-platform.h"
+#include "moe-uring.h"
 
-#include <liburing.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -21,14 +22,10 @@
 #include <cstring>
 #include <limits>
 #include <filesystem>
-#include <fcntl.h>
-#include <unistd.h>
-#include <sys/mman.h>
 #include <time.h>
 
 static double now_s() {
-    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec + t.tv_nsec * 1e-9;
+    return moe_now_s();
 }
 
 moe_pager::~moe_pager() {
@@ -53,7 +50,7 @@ moe_pager::~moe_pager() {
     if (cache_) {
         if (cache_registered_) {
             cudaHostUnregister(cache_);
-            munmap(cache_, cache_bytes_);
+            moe_munmap(cache_, cache_bytes_);
         } else {
             cudaFreeHost(cache_);
         }
@@ -61,13 +58,13 @@ moe_pager::~moe_pager() {
     }
     // fd_ may also be in fds_ (multi-shard); close it once via the fd_ branch below
     for (int sfd : fds_) {
-        if (sfd >= 0 && sfd != fd_) close(sfd);
+        if (sfd >= 0 && sfd != fd_) moe_close(sfd);
     }
     fds_.clear();
-    if (fd_ >= 0) { close(fd_); fd_ = -1; }
-    if (fd_pack_ >= 0) { close(fd_pack_); fd_pack_ = -1; }
-    if (fd_pack_buf_ >= 0) { close(fd_pack_buf_); fd_pack_buf_ = -1; }
-    if (fd_warm_ >= 0) { close(fd_warm_); fd_warm_ = -1; }
+    if (fd_ >= 0) { moe_close(fd_); fd_ = -1; }
+    if (fd_pack_ >= 0) { moe_close(fd_pack_); fd_pack_ = -1; }
+    if (fd_pack_buf_ >= 0) { moe_close(fd_pack_buf_); fd_pack_buf_ = -1; }
+    if (fd_warm_ >= 0) { moe_close(fd_warm_); fd_warm_ = -1; }
 }
 
 void moe_pager::ensure_stage_events() {
@@ -100,9 +97,9 @@ void moe_pager::sync_stage(int st) {
 int moe_pager::pack_fd_buf() {
     std::lock_guard<std::mutex> lock(mtx_);
     if (fd_pack_buf_ < 0 && !pack_path_.empty()) {
-        fd_pack_buf_ = open(pack_path_.c_str(), O_RDONLY);
+        fd_pack_buf_ = moe_open(pack_path_.c_str(), O_RDONLY);
         if (fd_pack_buf_ >= 0) {
-            posix_fadvise(fd_pack_buf_, 0, 0, POSIX_FADV_RANDOM);
+            moe_file_advise(fd_pack_buf_, 0, 0, POSIX_FADV_RANDOM);
         }
     }
     return fd_pack_buf_;
@@ -141,14 +138,14 @@ bool moe_pager::drop_gguf_pages() {
     for (int fd : fds_) {
         if (fd == embedding_fd_) {
             if (embedding_begin_) {
-                ok &= posix_fadvise(fd, 0, embedding_begin_, POSIX_FADV_DONTNEED) == 0;
+                ok &= moe_file_advise(fd, 0, embedding_begin_, POSIX_FADV_DONTNEED) == 0;
             }
-            ok &= posix_fadvise(fd, embedding_end_, 0, POSIX_FADV_DONTNEED) == 0;
+            ok &= moe_file_advise(fd, embedding_end_, 0, POSIX_FADV_DONTNEED) == 0;
         } else {
-            ok &= posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) == 0;
+            ok &= moe_file_advise(fd, 0, 0, POSIX_FADV_DONTNEED) == 0;
         }
     }
-    if (fd_pack_ >= 0) ok &= posix_fadvise(fd_pack_, 0, 0, POSIX_FADV_DONTNEED) == 0;
+    if (fd_pack_ >= 0) ok &= moe_file_advise(fd_pack_, 0, 0, POSIX_FADV_DONTNEED) == 0;
     return ok;
 }
 
@@ -157,16 +154,16 @@ long moe_pager::warm_pack_ranges(const uint64_t * offs, const size_t * lens, siz
     std::vector<size_t> order(n);
     for (size_t i = 0; i < n; i++) order[i] = i;
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return offs[a] < offs[b]; });
-    int fd = open(pack_path_.c_str(), O_RDONLY);
+    int fd = moe_open(pack_path_.c_str(), O_RDONLY);
     if (fd < 0) return 0;
-    posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+    moe_file_advise(fd, 0, 0, POSIX_FADV_RANDOM);
     long done = 0;
     for (size_t k = 0; k < n; k++) {
         const size_t i = order[k];
         if (lens[i] == 0) continue;
-        if (posix_fadvise(fd, (off_t) offs[i], (off_t) lens[i], POSIX_FADV_WILLNEED) == 0) done++;
+        if (moe_file_advise(fd, (moe_off_t) offs[i], (moe_off_t) lens[i], POSIX_FADV_WILLNEED) == 0) done++;
     }
-    close(fd);
+    moe_close(fd);
     return done;
 }
 
@@ -199,8 +196,8 @@ bool moe_pager::init(const char * gguf_path, int n_layer, int n_expert, int n_us
         n_split = gguf_get_val_u16(gctx, kid_split);
     }
 
-    fd_ = open(gguf_path, O_RDONLY | O_DIRECT);
-    if (fd_ < 0) fd_ = open(gguf_path, O_RDONLY);
+    fd_ = moe_open(gguf_path, O_RDONLY | O_DIRECT);
+    if (fd_ < 0) fd_ = moe_open(gguf_path, O_RDONLY);
     if (fd_ < 0) { err = "open gguf_path failed"; gguf_free(gctx); return false; }
     fds_.push_back(fd_);
     shards.push_back({gguf_path, gctx, (int64_t) gguf_get_data_offset(gctx), fd_, false});
@@ -218,8 +215,8 @@ bool moe_pager::init(const char * gguf_path, int n_layer, int n_expert, int n_us
             }
             struct gguf_context * sctx = gguf_init_from_file(spath.c_str(), gp);
             if (!sctx) continue;
-            int sfd = open(spath.c_str(), O_RDONLY | O_DIRECT);
-            if (sfd < 0) sfd = open(spath.c_str(), O_RDONLY);
+            int sfd = moe_open(spath.c_str(), O_RDONLY | O_DIRECT);
+            if (sfd < 0) sfd = moe_open(spath.c_str(), O_RDONLY);
             if (sfd >= 0) fds_.push_back(sfd);
             shards.push_back({spath, sctx, (int64_t) gguf_get_data_offset(sctx), sfd, true});
         }
@@ -229,7 +226,7 @@ bool moe_pager::init(const char * gguf_path, int n_layer, int n_expert, int n_us
     for (const auto & shard : shards) {
         const int64_t id = gguf_find_tensor(shard.ctx, "token_embd.weight");
         if (id < 0 || shard.fd < 0) continue;
-        const size_t page = sysconf(_SC_PAGESIZE);
+        const size_t page = moe_page_size();
         const size_t begin = shard.data_off + gguf_get_tensor_offset(shard.ctx, id);
         const size_t end = begin + gguf_get_tensor_size(shard.ctx, id);
         embedding_fd_ = shard.fd;
@@ -319,7 +316,7 @@ bool moe_pager::use_pack(const char * experts_bin, const char * index_txt, std::
     std::ifstream f(index_txt);
     if (!f) { err = "cannot open pack index"; return false; }
     if (fd_pack_ < 0) {
-        fd_pack_ = open(experts_bin, O_RDONLY | O_DIRECT);
+        fd_pack_ = moe_open(experts_bin, O_RDONLY | O_DIRECT);
         if (fd_pack_ < 0) { err = "open experts.bin O_DIRECT failed"; return false; }
         pack_path_ = experts_bin;
     }
@@ -468,7 +465,7 @@ int moe_pager::submit_(int key, bool demand) {
         }
         io_uring_prep_read(sqe, pack_mode_ ? fd_pack_ : (s[r].fd >= 0 ? s[r].fd : fd_),
                            stage_ + (size_t) st * stage_bytes_ + boff[r],
-                           s[r].len, (off_t) s[r].off);
+                           s[r].len, (moe_off_t) s[r].off);
         sqe->user_data = (uint64_t)((ridx * 4) + r);
     }
     const size_t boff_total = pack_mode_ ? s[0].len : boff[2] + s[2].len;
@@ -711,14 +708,14 @@ bool moe_pager::init_cache(size_t bytes) {
     const char * victim_env = getenv("MOE_VICTIM_CACHE");
     const bool anonymous = anonymous_env ? atoi(anonymous_env) != 0 : (!victim_env || atoi(victim_env) != 0);
     if (anonymous) {
-        void * memory = mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (memory == MAP_FAILED) {
+        void * memory = moe_mmap(nullptr, total_bytes, true, -1, 0);
+        if (memory == MOE_MAP_FAILED) {
             cache_slots_ = 0;
             return false;
         }
         cache_ = (char *) memory;
         if (cudaHostRegister(cache_, total_bytes, cudaHostRegisterDefault) != cudaSuccess) {
-            munmap(cache_, total_bytes);
+            moe_munmap(cache_, total_bytes);
             cache_ = nullptr;
             cache_slots_ = 0;
             return false;
@@ -1067,8 +1064,8 @@ bool moe_pager::fetch_direct_io(int il, int e, void * dst_gate, size_t gate_byte
     if (pack_mode_) {
         const int fd = fd_pack_;
         if (fd < 0 || !stage_) return false;
-        ssize_t r = pread(fd, src, s[0].len, (off_t) s[0].off);
-        if (r != (ssize_t) s[0].len) {
+        moe_ssize_t r = moe_pread(fd, src, s[0].len, (moe_off_t) s[0].off);
+        if (r != (moe_ssize_t) s[0].len) {
             n_io_fail_++;
             return false;
         }
@@ -1078,8 +1075,8 @@ bool moe_pager::fetch_direct_io(int il, int e, void * dst_gate, size_t gate_byte
         for (int k = 0; k < 3; k++) {
             const int kfd = s[k].fd >= 0 ? s[k].fd : fd_;
             if (kfd < 0) return false;
-            ssize_t r = pread(kfd, src + boff, s[k].len, (off_t) s[k].off);
-            if (r != (ssize_t) s[k].len) {
+            moe_ssize_t r = moe_pread(kfd, src + boff, s[k].len, (moe_off_t) s[k].off);
+            if (r != (moe_ssize_t) s[k].len) {
                 n_io_fail_++;
                 return false;
             }
@@ -1251,17 +1248,17 @@ bool moe_pager::use_warm_pack(const char * path, const char * index_txt, std::st
         widx[(size_t) il * n_expert_ + e] = moe_expert_slice{-1, (uint64_t) off, (uint32_t) len, 0};
         whas[(size_t) il * n_expert_ + e] = 1;
     }
-    int fd = open(path, O_RDONLY);
+    int fd = moe_open(path, O_RDONLY);
     if (fd < 0) { err = "open warm pack failed"; return false; }
-    posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+    moe_file_advise(fd, 0, 0, POSIX_FADV_RANDOM);
     {
         std::vector<char> buf(8 << 20);
         for (;;) {
-            ssize_t r = read(fd, buf.data(), buf.size());
+            moe_ssize_t r = read(fd, buf.data(), buf.size());
             if (r <= 0) break;
         }
     }
-    if (fd_warm_ >= 0) close(fd_warm_);
+    if (fd_warm_ >= 0) moe_close(fd_warm_);
     fd_warm_ = fd;
     warm_path_ = path;
     warm_idx_.swap(widx);
@@ -1277,8 +1274,8 @@ bool moe_pager::warm_has(int il, int e) const {
 int moe_pager::warm_fd() {
     std::lock_guard<std::mutex> lock(mtx_);
     if (fd_warm_ < 0 && !warm_path_.empty()) {
-        fd_warm_ = open(warm_path_.c_str(), O_RDONLY);
-        if (fd_warm_ >= 0) posix_fadvise(fd_warm_, 0, 0, POSIX_FADV_RANDOM);
+        fd_warm_ = moe_open(warm_path_.c_str(), O_RDONLY);
+        if (fd_warm_ >= 0) moe_file_advise(fd_warm_, 0, 0, POSIX_FADV_RANDOM);
     }
     return fd_warm_;
 }
@@ -1575,7 +1572,7 @@ bool moe_pager::fetch_batch(int il, const moe_batch_target * targets, int n_targ
             }
             io_uring_prep_read(sqe, pack_mode_ ? fd_pack_ : (s[r].fd >= 0 ? s[r].fd : fd_),
                                stage_ + (size_t) st * stage_bytes_ + boff[r],
-                               s[r].len, (off_t) s[r].off);
+                               s[r].len, (moe_off_t) s[r].off);
             sqe->user_data = (uint64_t)((ridx * 4) + r);
         }
         const size_t boff_total = pack_mode_ ? s[0].len : boff[2] + s[2].len;
