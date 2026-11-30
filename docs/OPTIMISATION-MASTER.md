@@ -26,7 +26,9 @@ The candidate build keeps the validated `Release`, CUDA 13.3, SM86, CUDA FlashAt
 `GGML_NATIVE=ON` profile. See [RELEASE_NOTES-0.9.0.md](../RELEASE_NOTES-0.9.0.md) for test evidence.
 One short 4K Chat Completions request on the RTX 3060 decoded 47 tokens at 48.78 tok/s after the
 one-time phase transition. This is a smoke result and does not replace the v0.8.0 multi-prompt
-performance validation.
+performance validation. A matched 512-token rate-limiter prompt with the CPU oracle enabled decoded
+at 49.11 tok/s on the CUDA 13 candidate, versus 48.42 tok/s for that v0.8.0 workload. The other
+short prompts and the 16K run were not repeated.
 
 This file is a chronological research ledger. Sections below that name an older feature branch are
 historical measurements from that branch, not the current `main` configuration.

@@ -30,8 +30,11 @@ jobs:
             -DBETELGEUSE_VERSION='${{ inputs.version }}' \
             -DLLAMA_BUILD_IS_DEV=OFF \
             -DGGML_CUDA=ON \
+            -DGGML_CUDA_FA=ON \
+            -DGGML_CUDA_GRAPHS=ON \
             -DGGML_CUDA_ARCHITECTURES=86 \
             -DCMAKE_CUDA_ARCHITECTURES=86 \
+            -DGGML_NATIVE=ON \
             -DLLAMA_BUILD_INKLING2_ENGINE=ON \
             -DLLAMA_BUILD_SERVER=ON \
             -DLLAMA_BUILD_TESTS=ON \
