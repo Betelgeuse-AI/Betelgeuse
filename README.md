@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="#release"><img alt="Release" src="https://img.shields.io/badge/release-v0.8.0-b22222"></a>
+  <a href="#release"><img alt="Release" src="https://img.shields.io/badge/release-v0.8.0%20stable%20%C2%B7%20v0.9.0%20draft-b22222"></a>
   <a href="#model-support"><img alt="Model" src="https://img.shields.io/badge/native-Inkling%202%20Mini-b22222"></a>
   <a href="#build"><img alt="Target" src="https://img.shields.io/badge/target-sm__86%20%C2%B7%20RTX%203060-76b900"></a>
   <a href="#current-limitations"><img alt="Status" src="https://img.shields.io/badge/status-research%20preview-d4a017"></a>
@@ -68,17 +68,27 @@ betelgeuse run inkling-2-mini --path /path/to/Inkling-2-Mini
 Advanced flags such as `--context`, `--threads`, `--no-oracle` and `--set KEY=VALUE` are documented
 in [docs/betelgeuse.md](docs/betelgeuse.md).
 
-### Local v0.8 development integration
+### v0.9.0 development candidate
 
-The local `main` branch now includes opt-in native DSpark, the batched CPU routing oracle, mixed
-MLA/CISA and prompt-state save/restore. These are available only in a source build from this tree;
-the published v0.8.0 release binaries remain unchanged. Use the profiles in
-[docs/betelgeuse.md](docs/betelgeuse.md#local-v08-development-profiles) for manual testing. DSpark
-and MLA/CISA cannot run together. Direct Inkling mode supports text and streaming requests but
-rejects structured function/tool calls because its sampler cannot enforce the required grammar.
-The CPU-only image projector and OpenAI image path are not implemented.
+The v0.9.0 candidate adds a live dashboard and terminal monitor, Hugging Face snapshot resolution,
+and optional native Inkling `ngram-mod` with exact target verification. The candidate is still a
+draft; the published v0.8.0 release remains the stable download. The candidate Linux archive targets
+CUDA 13 / SM86. Windows CUDA is still a compile probe and is not a supported package. CPU-only and
+Metal archives are not included. See [RELEASE_NOTES-0.9.0.md](RELEASE_NOTES-0.9.0.md) for validation
+and limitations. Existing DSpark and mixed MLA/CISA profiles remain opt-in. DSpark cannot be
+combined with MLA/CISA or ngram-mod. Direct Inkling mode rejects tool-call/structured-output
+requests. Image input and a CPU-resident projector are not implemented.
 
 ## Release
+
+**v0.9.0 · draft candidate**
+
+Issue #10's Hugging Face resolution fix, shared telemetry, the embedded dashboard and native TUI are
+included in the current source candidate. `ngram-mod` is optional, startup-configured and verified
+against the exact target model. Build, test, package and draft-release workflows are split into
+reusable actions. Draft assets must pass the final review before the release is made public. The
+v0.8.0 performance results below remain the last complete end-to-end measurement set; no new full
+benchmark sweep was run for this candidate.
 
 **v0.8.0 · Final release**
 

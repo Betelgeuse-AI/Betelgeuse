@@ -1,7 +1,7 @@
 # Betelgeuse build and release guide
 
-This document covers the native Inkling 2 Mini path in Betelgeuse v0.8.0. It is a fork-specific
-supplement to the upstream [build instructions](build.md).
+This document covers the validated v0.8.0 native Inkling 2 Mini path and the v0.9.0 draft
+development build. It is a fork-specific supplement to the upstream [build instructions](build.md).
 
 ## Requirements
 
@@ -68,6 +68,18 @@ target verification rejects requests that use these penalties.
 Direct mode supports text chat and streaming. Structured function/tool calls, user GBNF/JSON-schema
 constraints, logit bias and logprobs are unsupported. Tool-call requests return an explicit
 unsupported-feature error; the engine does not return usable OpenAI `tool_calls` objects.
+
+### Dashboard, monitor and speculative mode
+
+The server publishes live data at `/betelgeuse/telemetry` and embeds the dashboard at
+`/betelgeuse`. Run `build/bin/bel-monitor --url http://127.0.0.1:8080` in a second terminal. Both
+read the same telemetry response. The dashboard and monitor can save the next startup's speculative
+method; they do not change a running server.
+
+Native Inkling `ngram-mod` is optional and disabled by default. It uses no draft model weights and
+checks every proposal against the exact target. Enable it at server startup with the common
+`--spec-ngram-mod 1` option. Do not combine it with DSpark or another speculative method. The
+candidate's 4K correctness check does not establish long-context acceptance or speed.
 
 ## Engine environment
 
@@ -283,33 +295,36 @@ streaming and warm-continuation requests complete, GPU-fetch defaults remain in 
 override, and KV growth with graph recapture completes. Full details, including the oracle-disabled
 control, are in `tools/inkling2/benchmarks/v0.8.0-release-validation/RESULTS.md`.
 
-## Package layout
+## v0.9.0 candidate package layout
 
-The Linux binary archive uses the same structure as the previous release:
+The candidate Linux CUDA 13 archive contains the following files:
 
 ```
-betelgeuse-v0.8.0-linux-x86_64-sm86/
-  LICENSE
-  README.txt
-  AUTHORS
-  run
-  bin/            # betelgeuse CLI, bel-server, bel-cli, bel-inkling2 and shared libraries
-  install.sh      # one-command user installer
-  docs/           # this guide, install notes, Windows installer and research handover
-  licenses/       # upstream, Strata and CUDA notices
-  validation/     # fresh release benchmark results
-  SHA256SUMS
+bin/              # bel-server, bel-cli, bel-monitor, bel-bench, bel-inkling2
+                  # optional betelgeuse helper and required CUDA/Linux shared libraries
+lib/              # relocatable CUDA runtime, cuBLAS and native Betelgeuse libraries
+README.md
+LICENSE
+LICENSE.Strata
+CONTRIBUTING-Inkling.md
+THIRD_PARTY_LICENSES
+build-info.json
 ```
 
-Run binaries through the launcher so the bundled libraries are used:
+The archive uses `$ORIGIN/../lib` runtime search paths. The NVIDIA driver is supplied by the host.
+The model and routing-oracle weights are never included. `install.sh` installs into the user's
+application directory and leaves model/configuration data untouched; `install.ps1` is included for
+future Windows archives, which are not yet produced.
 
 ```sh
-./run bel-cli --help
-./run bel-server --help
-./run bel-inkling2 --help
+./bin/bel-cli --help
+./bin/bel-server --help
+./bin/bel-monitor --help
 ```
 
-Verify the archive with `sha256sum -c SHA256SUMS`.
+Verify release assets with `sha256sum -c SHA256SUMS.txt`. `latest.json` and
+`install-manifest.txt` use schema version 1. Only artifacts present in the manifest are installer
+choices.
 
 ## Integration provenance
 

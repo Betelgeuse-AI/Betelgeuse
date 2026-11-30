@@ -6717,6 +6717,7 @@ void server_routes::init_routes() {
                 {"timestamp_unix_ms", timestamp},
                 {"server", {
                     {"state", sleeping ? "sleeping" : (active_slots > 0 ? "processing" : "idle")},
+                    {"version", BETELGEUSE_VERSION},
                     {"active_requests", active_slots},
                     {"queued_requests", deferred},
                 }},

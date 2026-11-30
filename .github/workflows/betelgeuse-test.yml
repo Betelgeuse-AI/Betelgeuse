@@ -1,0 +1,49 @@
+name: Betelgeuse reusable Linux CUDA tests
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Download compiled files
+        uses: actions/download-artifact@v4
+        with:
+          name: betelgeuse-linux-x86_64-cuda13-build
+          path: build/bin
+
+      - name: Restore executable permissions
+        run: chmod +x build/bin/bel-server build/bin/bel-cli build/bin/bel-monitor build/bin/bel-inkling2 build/bin/llama-bench build/bin/test-arg-parser build/bin/test-ink2-ngram
+
+      - name: Test command-line tools
+        env:
+          LD_LIBRARY_PATH: ${{ github.workspace }}/build/bin
+        run: |
+          build/bin/bel-server --version | grep -F 'version: ${{ inputs.version }} '
+          build/bin/bel-cli --version | grep -F 'version: ${{ inputs.version }} '
+          build/bin/bel-monitor --help
+          build/bin/bel-inkling2 --help
+
+      - name: Run focused C++ tests
+        env:
+          LD_LIBRARY_PATH: ${{ github.workspace }}/build/bin
+        run: |
+          build/bin/test-arg-parser
+          build/bin/test-ink2-ngram
+
+      - name: Test Hugging Face CLI and installer helpers
+        run: |
+          python3 -m unittest tools.ux.tests.test_betelgeuse_cli -v
+          sh scripts/release/install.sh --help

@@ -2,11 +2,13 @@ cmake_minimum_required(VERSION 3.14...3.28) # for add_link_options and implicit 
 project("llama.cpp" C CXX)
 include(CheckIncludeFileCXX)
 
+set(BETELGEUSE_VERSION "0.9.0" CACHE STRING "Betelgeuse product version")
+
 ### llama.cpp version
 set(LLAMA_VERSION_MAJOR 1)
 set(LLAMA_VERSION_MINOR 0)
 set(LLAMA_VERSION_PATCH 0)
-set(LLAMA_VERSION_BASE "${LLAMA_VERSION_MAJOR}.${LLAMA_VERSION_MINOR}.${LLAMA_VERSION_PATCH}")
+set(LLAMA_VERSION_BASE "${BETELGEUSE_VERSION}")
 
 # whether this is a development/nightly build
 # set this to OFF when making a release from a release tag (vX.Y.Z)
@@ -21,6 +23,7 @@ else()
 endif()
 
 message(STATUS "llama.cpp version: ${LLAMA_VERSION}")
+add_compile_definitions(BETELGEUSE_VERSION="${LLAMA_VERSION}")
 
 #set(CMAKE_WARN_DEPRECATED YES)
 set(CMAKE_WARN_UNUSED_CLI YES)

@@ -20,8 +20,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.8.0"
-TAG = "v0.8.0"
+VERSION = "0.9.0"
+TAG = "v0.9.0"
 REPO = "Betelgeuse-AI/Betelgeuse"
 MODEL_REPO = "thinkingmachines/Inkling-2-Mini"
 ORACLE_REPO = "Betelgeuse-AI/Inkling-2-Mini-Routing-Oracle"

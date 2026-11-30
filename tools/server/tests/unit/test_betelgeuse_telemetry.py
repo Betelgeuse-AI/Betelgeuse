@@ -24,6 +24,7 @@ def test_betelgeuse_telemetry_reports_available_fields(server):
     assert telemetry["schema_version"] == 1
     assert telemetry["server"]["state"] == "idle"
     assert telemetry["server"]["active_requests"] == 0
+    assert telemetry["server"]["version"] == "0.9.0"
     assert telemetry["model"]["name"] == "tinyllama-2"
     assert telemetry["model"]["context_capacity_tokens"] > 0
     assert telemetry["context"]["active_tokens"] == 0
