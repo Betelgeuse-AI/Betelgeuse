@@ -31,6 +31,7 @@ int nodes() { return 1; }
 void* node_alloc(size_t bytes, int) { return std::malloc(bytes); }
 void node_free(void* p, size_t) { std::free(p); }
 const char* isa() { return nullptr; }
+bool affinity_allows(int) { return true; }
 void start(const Setup&) {}
 void stop() {}
 }  // namespace ink2cpu
@@ -89,7 +90,19 @@ bool numa_off() {
     if (!e) e = std::getenv("STRATA_NUMA_POOL");
     return e && std::string(e) == "0";
 }
-// physical cores of a node (the first thread of each core), in order; NUMA off: of the whole machine
+// CPUs the process may use, captured before the engine re-pins its own threads (systemd CPUAffinity=, taskset)
+const cpu_set_t& start_affinity() {
+    static const cpu_set_t set = [] {
+        cpu_set_t s;
+        CPU_ZERO(&s);
+        if (sched_getaffinity(0, sizeof s, &s) != 0) for (int c = 0; c < CPU_SETSIZE; ++c) CPU_SET(c, &s);
+        return s;
+    }();
+    return set;
+}
+bool cpu_allowed(int c) { return c >= 0 && c < CPU_SETSIZE && CPU_ISSET(c, &start_affinity()); }
+// physical cores of a node (the first allowed thread of each core), in order; NUMA off: of the whole machine.
+// Only CPUs in the start affinity count, so a service confined to some CPUs keeps its workers there.
 std::vector<int> node_cores(int node) {
     std::vector<int> cpus = parse_list(read_line(numa_off() ? std::string("/sys/devices/system/cpu/online")
                                                            : "/sys/devices/system/node/node" + std::to_string(node) + "/cpulist"));
@@ -100,10 +113,18 @@ std::vector<int> node_cores(int node) {
     const char* ht_env = std::getenv("INK2_CPU_HT");
     const bool ht = ht_env != nullptr && std::atoi(ht_env) != 0;
     std::vector<int> cores;
-    for (int c : cpus) {
-        const std::vector<int> sib = parse_list(read_line("/sys/devices/system/cpu/cpu" + std::to_string(c) +
-                                                          "/topology/thread_siblings_list"));
-        if (ht || sib.empty() || sib[0] == c) cores.push_back(c);
+    for (const bool affinity : {true, false}) {   // a node with no allowed CPU keeps its own cores rather than none
+        for (int c : cpus) {
+            const std::vector<int> sib = parse_list(read_line("/sys/devices/system/cpu/cpu" + std::to_string(c) +
+                                                              "/topology/thread_siblings_list"));
+            const auto ok = [&](int x) { return !affinity || cpu_allowed(x); };
+            if (!ok(c)) continue;
+            int first = c;   // the first sibling this process may use
+            for (int x : sib) if (ok(x)) { first = x; break; }
+            if (ht || sib.empty() || first == c) cores.push_back(c);
+        }
+        if (!cores.empty()) break;
+        std::fprintf(stderr, "cpu experts: node %d has no CPU in the process affinity, using its own cores\n", node);
     }
     return cores;
 }
@@ -811,7 +832,10 @@ const char* isa() {
     return nullptr;
 }
 
+bool affinity_allows(int cpu) { return cpu_allowed(cpu); }
+
 void start(const Setup& s) {
+    (void) start_affinity();   // capture before this thread is re-pinned below
     S = s;
     for (int i = 0; i < 256; ++i) {
         E4H[i] = 0.5f * e4m3_decode(i);
@@ -840,8 +864,10 @@ void start(const Setup& s) {
         std::vector<int> cores = node_cores(n);
         // node 0 keeps its first core for the engine's own thread (graph launches, the serve loop)
         if (n == 0 && cores.size() > 1) {
-            const std::vector<int> sib = parse_list(read_line("/sys/devices/system/cpu/cpu" + std::to_string(cores[0]) +
-                                                              "/topology/thread_siblings_list"));
+            std::vector<int> sib = parse_list(read_line("/sys/devices/system/cpu/cpu" + std::to_string(cores[0]) +
+                                                        "/topology/thread_siblings_list"));
+            sib.erase(std::remove_if(sib.begin(), sib.end(), [](int c) { return !cpu_allowed(c); }), sib.end());
+            if (sib.empty()) sib.push_back(cores[0]);
             if (g_opt & 16) {
                 // ... and the caller is put there (both hyperthreads): left to the scheduler it sat on the second
                 // hyperthread of a pool core (seen: cpu 78, pool thread 6 of node 1), whose thread then ran at half

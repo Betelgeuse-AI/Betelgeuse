@@ -1,4 +1,5 @@
 #include "ink2_oracle.hpp"
+#include "ink2_cpu.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -476,6 +477,7 @@ static std::vector<int> pick_oracle_cpus(int need) {
         int cid = -1;
         f >> cid;
         if (cid < 0) continue;
+        if (!ink2cpu::affinity_allows(cpu)) continue;   // stay inside the process affinity (systemd CPUAffinity=)
         // Skip sibling SMT threads of already-picked physical cores
         if (std::find(seen_cores.begin(), seen_cores.end(), cid) != seen_cores.end()) continue;
         seen_cores.push_back(cid);
