@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "The optional betelgeuse helper needs Python 3. Core bel-* binaries do not." >&2
+    exit 127
+fi
+exec python3 "$HERE/betelgeuse.py" "$@"

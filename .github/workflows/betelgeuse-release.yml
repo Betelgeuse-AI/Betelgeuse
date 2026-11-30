@@ -1,0 +1,68 @@
+name: Betelgeuse v0.9 release preparation
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Product version
+        required: true
+        default: "0.9.0"
+        type: string
+      create_draft:
+        description: Attach verified artifacts to a GitHub draft release
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/betelgeuse-build.yml
+    with:
+      version: ${{ inputs.version }}
+
+  test:
+    needs: build
+    uses: ./.github/workflows/betelgeuse-test.yml
+    with:
+      version: ${{ inputs.version }}
+
+  package:
+    needs: test
+    uses: ./.github/workflows/betelgeuse-package.yml
+    secrets: inherit
+    with:
+      version: ${{ inputs.version }}
+
+  draft-release:
+    if: ${{ inputs.create_draft }}
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Check out release notes
+        uses: actions/checkout@v4
+
+      - name: Download verified release files
+        uses: actions/download-artifact@v4
+        with:
+          name: betelgeuse-v${{ inputs.version }}-linux-cuda13-release
+          path: release
+
+      - name: Create or refresh draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ inputs.version }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            DRAFT=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+            [ "$DRAFT" = "true" ] || { echo "Refusing to alter the published release $TAG." >&2; exit 1; }
+            gh release upload "$TAG" release/* --clobber
+          else
+            gh release create "$TAG" release/* --draft --target '${{ github.sha }}' \
+              --title "Betelgeuse $TAG" --notes-file RELEASE_NOTES-0.9.0.md
+          fi

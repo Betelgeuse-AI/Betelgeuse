@@ -26,6 +26,11 @@ identify which PRs require a version bump before cutting a release._
 
 ## Making a release
 
+Betelgeuse uses the separate [`betelgeuse-release`](../.github/workflows/betelgeuse-release.yml)
+workflow. It calls reusable build, test and package workflows and creates only a draft release when
+the `create_draft` input is enabled. The workflow refuses to modify a published release. A human
+must review validation and artifact manifests before publishing.
+
 Releases are created by running the [make-release](.github/workflows/make-release.yml)
 which is a manual workflow.
 

@@ -1,0 +1,66 @@
+name: Betelgeuse reusable Linux CUDA packaging
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Download tested build
+        uses: actions/download-artifact@v4
+        with:
+          name: betelgeuse-linux-x86_64-cuda13-build
+          path: build/bin
+
+      - name: Restore executable permissions
+        run: chmod +x build/bin/bel-server build/bin/bel-cli build/bin/bel-monitor build/bin/bel-inkling2 build/bin/llama-bench
+
+      - name: Package verified Linux CUDA artifact
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+        run: |
+          mkdir -p release
+          if [ -n "$MINISIGN_SECRET_KEY" ]; then
+            sudo apt-get update
+            sudo apt-get install -y minisign
+            printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key"
+            chmod 600 "$RUNNER_TEMP/minisign.key"
+            echo "MINISIGN_SECRET_KEY=$RUNNER_TEMP/minisign.key" >> "$GITHUB_ENV"
+          fi
+          python3 scripts/release/package.py --build-dir build --output-dir release \
+            --version '${{ inputs.version }}' --commit '${{ github.sha }}'
+          install -m 0644 scripts/release/install.sh release/install.sh
+          install -m 0644 scripts/release/install.ps1 release/install.ps1
+          python3 scripts/release/manifests.py --release-dir release \
+            --version '${{ inputs.version }}' --commit '${{ github.sha }}'
+
+      - name: Verify archive contents and hashes
+        run: |
+          cd release
+          sha256sum --check SHA256SUMS.txt
+          cd ..
+          mkdir -p /tmp/betelgeuse-extract
+          tar -xzf release/betelgeuse-${{ inputs.version }}-linux-x86_64-cuda13.tar.gz -C /tmp/betelgeuse-extract
+          /tmp/betelgeuse-extract/bin/bel-server --version
+          ldd /tmp/betelgeuse-extract/bin/bel-server | tee /tmp/betelgeuse-ldd.txt
+          ! grep -q 'not found' /tmp/betelgeuse-ldd.txt
+
+      - name: Upload release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: betelgeuse-v${{ inputs.version }}-linux-cuda13-release
+          path: release/
+          if-no-files-found: error
+          retention-days: 30

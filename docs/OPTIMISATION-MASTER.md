@@ -1,5 +1,33 @@
 # Inkling-2-Mini optimisation ledger
 
+## v0.9.0 release engineering (2026-11-30)
+
+This stage freezes kernel research and prepares release engineering. It retains the v0.8.0
+Linux/SM86 CUDA release profile and reported performance as the last complete benchmark baseline.
+The v0.9.0 candidate changes do not alter expert arithmetic, target weights, routing, CUDA kernel
+selection or default speculative behavior.
+
+- Hugging Face snapshot resolution, nested resources, revision pinning and authenticated downloads
+  are covered by CLI regression tests; the fix references issue #10.
+- `GET /betelgeuse/telemetry` is the shared source for the embedded dashboard and `bel-monitor`.
+  Startup-only speculative selection is explicit in both interfaces.
+- Optional ngram-mod uses exact target verification and is mutually exclusive with other draft
+  methods. Native long-context ngram-mod performance remains unvalidated.
+- Linux CUDA 13 / SM86 is the only package built locally. Windows CUDA has a native MSVC/NVCC
+  compile probe but the core MoE runtime still has POSIX/io_uring dependencies. No Windows, CPU-only,
+  Metal, HIP, Vulkan or SYCL archive is claimed by this candidate.
+- The v0.9.0 workflow separates build, test, package and draft creation. It bundles CUDA runtime
+  redistributables and emits versioned manifests/checksums. Signatures are generated only when a
+  signing key is configured.
+- The native Inkling image projector remains unavailable. No populated 262K/1M prefill or broad
+  performance sweep was run.
+
+The candidate build keeps the validated `Release`, CUDA 13.3, SM86, CUDA FlashAttention, CUDA graph,
+`GGML_NATIVE=ON` profile. See [RELEASE_NOTES-0.9.0.md](../RELEASE_NOTES-0.9.0.md) for test evidence.
+One short 4K Chat Completions request on the RTX 3060 decoded 47 tokens at 48.78 tok/s after the
+one-time phase transition. This is a smoke result and does not replace the v0.8.0 multi-prompt
+performance validation.
+
 This file is a chronological research ledger. Sections below that name an older feature branch are
 historical measurements from that branch, not the current `main` configuration.
 

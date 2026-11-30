@@ -229,7 +229,7 @@ namespace ui {
     ) {
         if (!simple_io && use_color) {
             console::log("\n%s\n", betelgeuse_banner);
-            console::log("  \033[1;38;2;170;30;45mBetelgeuse\033[0m \033[38;2;160;140;135m(Alpha-Orionis)\033[0m\033[38;2;100;75;70m · \033[0;38;2;237;170;67mbel-cli\033[0m\033[38;2;100;75;70m · \033[0;38;2;160;140;135mv1.0.0 · demand-paged MoE\033[0m\n\n");
+            console::log("  \033[1;38;2;170;30;45mBetelgeuse\033[0m \033[38;2;160;140;135m(Alpha-Orionis)\033[0m\033[38;2;100;75;70m · \033[0;38;2;237;170;67mbel-cli\033[0m\033[38;2;100;75;70m · \033[0;38;2;160;140;135mv%s · demand-paged MoE\033[0m\n\n", BETELGEUSE_VERSION);
             console::log("  \033[2;38;2;160;140;135mTip: bel-cli runs directly with -m, or connects to bel-server via --server-base\033[0m\n");
             console::log("  \033[2;38;2;160;140;135m     /clear resets session · /exit quits · --color off for plain text\033[0m\n\n");
             console::log("  \033[1;38;2;75;180;95m✔\033[0m \033[1;38;2;250;240;235mSession initialized\033[0m\n");
