@@ -33,6 +33,16 @@ jobs:
           restore-keys: |
             betelgeuse-linux-cuda13-
 
+      - name: Expose CUDA driver stub to the linker
+        run: |
+          stub_dir=/usr/local/cuda/targets/x86_64-linux/lib/stubs
+          if [ ! -f "$stub_dir/libcuda.so" ]; then
+            stub_dir=/usr/local/cuda/lib64/stubs
+          fi
+          test -f "$stub_dir/libcuda.so"
+          ln -sf libcuda.so "$stub_dir/libcuda.so.1"
+          echo "LDFLAGS=-Wl,-rpath-link,$stub_dir ${LDFLAGS:-}" >> "$GITHUB_ENV"
+
       - name: Configure SM86 release build
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \

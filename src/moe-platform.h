@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <mutex>
 
@@ -16,6 +17,7 @@
 #endif
 #include <fcntl.h>
 #include <io.h>
+#include <malloc.h>
 #include <process.h>
 #include <sys/stat.h>
 #include <windows.h>
@@ -63,6 +65,15 @@ static inline moe_ssize_t moe_pread(int fd, void * dst, size_t size, moe_off_t o
     const int result = _read(fd, dst, (unsigned int) std::min(size, (size_t) INT_MAX));
     _lseeki64(fd, current, SEEK_SET);
     return result;
+}
+
+static inline int moe_aligned_alloc(void ** ptr, size_t alignment, size_t size) {
+    *ptr = _aligned_malloc(size, alignment);
+    return *ptr ? 0 : ENOMEM;
+}
+
+static inline void moe_aligned_free(void * ptr) {
+    _aligned_free(ptr);
 }
 
 static inline int moe_fileno(FILE * file) {
@@ -159,6 +170,14 @@ static inline moe_ssize_t moe_pread(int fd, void * dst, size_t size, moe_off_t o
     return ::pread(fd, dst, size, offset);
 }
 
+static inline int moe_aligned_alloc(void ** ptr, size_t alignment, size_t size) {
+    return ::posix_memalign(ptr, alignment, size);
+}
+
+static inline void moe_aligned_free(void * ptr) {
+    std::free(ptr);
+}
+
 static inline int moe_fileno(FILE * file) {
     return ::fileno(file);
 }
@@ -203,3 +222,16 @@ static inline double moe_now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 #endif
+
+static inline bool moe_atomic_compare_exchange_u32(volatile std::uint32_t * ptr, std::uint32_t * expected,
+        std::uint32_t desired) {
+#ifdef _WIN32
+    const std::uint32_t observed = (std::uint32_t) InterlockedCompareExchange(
+            reinterpret_cast<volatile LONG *>(ptr), (LONG) desired, (LONG) *expected);
+    if (observed == *expected) return true;
+    *expected = observed;
+    return false;
+#else
+    return __atomic_compare_exchange_n(ptr, expected, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+#endif
+}

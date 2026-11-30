@@ -558,7 +558,7 @@ struct moe_dma_trace {
         char * stage_bounce_ = nullptr;
         void * stage_bounce_orig_ = nullptr;
         size_t stage_bounce_bytes_ = 0;
-        if (spec_ok && posix_memalign((void **) &spec_stage, 4096, stride * 8) != 0) {
+        if (spec_ok && moe_aligned_alloc((void **) &spec_stage, 4096, stride * 8) != 0) {
             io_uring_queue_exit(&spec_ring);
             spec_ok = false;
         }
@@ -723,8 +723,7 @@ struct moe_dma_trace {
                         if (prediction->state != 1) continue;
                         if (moe_prof_enabled()) g_moe_prof.pk_state1_seen++;
                         uint32_t expected_state = 1;
-                        if (!__atomic_compare_exchange_n(&prediction->state, &expected_state, 2, false,
-                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) continue;
+                        if (!moe_atomic_compare_exchange_u32(&prediction->state, &expected_state, 2)) continue;
                         std::atomic_thread_fence(std::memory_order_seq_cst);
                         spec_layer[0] = layer;
                         spec_generation[0] = prediction->generation;
@@ -886,8 +885,7 @@ struct moe_dma_trace {
                     for (int layer = 0; layer < n_layer; ++layer) {
                         if (dbs[layer].pred_state == 1) {
                             uint32_t expected_pred = 1;
-                            if (__atomic_compare_exchange_n(&dbs[layer].pred_state, &expected_pred, 2, false,
-                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+                            if (moe_atomic_compare_exchange_u32(&dbs[layer].pred_state, &expected_pred, 2)) {
                                 std::atomic_thread_fence(std::memory_order_seq_cst);
                                 const int target = (int) dbs[layer].pred_layer;
                                 if (target != layer + 1 || target >= n_layer) continue;
@@ -1458,7 +1456,7 @@ struct moe_dma_trace {
                             // CPU-only backstop; 24 MiB keeps memory.peak under MemoryHigh
                             const size_t bounce_bytes = (size_t)(24ull << 20);
                             void * bp = nullptr;
-                            if (posix_memalign(&bp, 512, bounce_bytes) != 0) {
+                            if (moe_aligned_alloc(&bp, 512, bounce_bytes) != 0) {
                                 GGML_ABORT("coalesce bounce alloc failed");
                             }
                             memset(bp, 0, bounce_bytes);
@@ -2014,9 +2012,9 @@ struct moe_dma_trace {
             }
             if (destructor_trace()) fprintf(stderr, "[~llama_context] doorbell_worker: drain loop exited, inflight=%d cancel=%d\n", spec_inflight_count(), (int) spec_cancel_pending);
             io_uring_queue_exit(&spec_ring);
-            free(spec_stage);
+            moe_aligned_free(spec_stage);
         }
-        free(stage_bounce_orig_);
+        moe_aligned_free(stage_bounce_orig_);
         log_io();
         if (fd_gguf >= 0) {
             moe_close(fd_gguf);
@@ -2148,7 +2146,7 @@ static void moe_slot_resolve_sync(
         return;
     }
     (void) full; (void) fnk; (void) fnt; (void) full_nb1;
-    static long s_nres = 0, s_nmiss = 0, s_ntok = 0, s_host = 0;
+    static long moe_n_resolves = 0, moe_n_misses = 0, moe_n_tokens = 0, moe_n_host = 0;
     static double s_tres = 0.0, s_ta = 0.0, s_tio = 0.0;
     cudaStream_t st = (cudaStream_t) stream;
     auto t_a = std::chrono::high_resolution_clock::now();
@@ -2323,7 +2321,7 @@ static void moe_slot_resolve_sync(
     }
     auto t_res0 = std::chrono::high_resolution_clock::now();
     bool host_ok = ctx->moe_page_host_batch(il, uniq.data(), uniq.size(), pinned, base, s_pl, st);
-    s_host += host_ok ? 1 : 0;
+    moe_n_host += host_ok ? 1 : 0;
     s_tio += std::chrono::duration<double, std::milli>(
         std::chrono::high_resolution_clock::now() - t_res0).count();
     if (!host_ok) {
@@ -2382,10 +2380,10 @@ static void moe_slot_resolve_sync(
     }
     s_tres += std::chrono::duration<double, std::milli>(
         std::chrono::high_resolution_clock::now() - t_res0).count();
-    s_nres++;
-    s_ntok += nt;
-    s_nmiss += (long) uniq.size();
-    if (s_nres % 1024 == 0) {
+    moe_n_resolves++;
+    moe_n_tokens += nt;
+    moe_n_misses += (long) uniq.size();
+    if (moe_n_resolves % 1024 == 0) {
         static long p_warm = 0, p_pack = 0;
         const long d_warm = ctx->moe.n_warm_hit - p_warm;
         const long d_pack = ctx->moe.n_pack_hit - p_pack;
@@ -2394,9 +2392,9 @@ static void moe_slot_resolve_sync(
         const long cus = ctx->io_cold_us.load(), cn = ctx->io_cold_n.load();
         fprintf(stderr,
                 "[moe_res] n=%ld tok=%ld nt=%ld sync_ms=%.1f io_ms=%.1f tot_ms=%.1f miss=%ld host=%ld warm=%ld/%ld warm_ms=%.2f cold_ms=%.2f\n",
-                s_nres, s_ntok, nt, s_ta, s_tio, s_tres, s_nmiss, s_host, d_warm, d_warm + d_pack,
+                moe_n_resolves, moe_n_tokens, nt, s_ta, s_tio, s_tres, moe_n_misses, moe_n_host, d_warm, d_warm + d_pack,
                 wn ? (double) wus / wn / 1000.0 : 0.0, cn ? (double) cus / cn / 1000.0 : 0.0);
-        s_tres = 0.0; s_ta = 0.0; s_tio = 0.0; s_nres = 0; s_ntok = 0; s_nmiss = 0; s_host = 0;
+        s_tres = 0.0; s_ta = 0.0; s_tio = 0.0; moe_n_resolves = 0; moe_n_tokens = 0; moe_n_misses = 0; moe_n_host = 0;
     }
     if (!uniq.empty()) {
         cudaStream_t ws = (cudaStream_t) moe_pager::worker_stream();
