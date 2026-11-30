@@ -14,6 +14,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 CLI = Path(__file__).resolve().parents[1] / "betelgeuse.py"
@@ -204,6 +205,12 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(module.choose_threads(hw, 0), 5)
         self.assertEqual(module.choose_context({**hw, "gpu": {"vram_mib": 24576}}, 0), 65536)
         self.assertEqual(module.choose_context({**hw, "ram_gib": 8}, 0), 8192)
+
+
+class HardwareProbeTest(unittest.TestCase):
+    def test_nvidia_smi_is_optional(self):
+        with patch.object(module.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertEqual(module.nvidia_info(), {})
 
 
 class CommandMappingTest(unittest.TestCase):
