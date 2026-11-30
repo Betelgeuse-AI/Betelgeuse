@@ -43,15 +43,14 @@ Invoke-WebRequest `
 powershell -ExecutionPolicy Bypass -File "$env:TEMP\betelgeuse-install.ps1"
 ```
 
-Automatic Windows selection requires an x86-64 system and an SM86 NVIDIA GPU. It selects CUDA 13
-with driver 580.65.6 or newer, or CUDA 12.4 with driver 551.61 or newer. Override the choice with
+Automatic Windows selection requires an x86-64 system and an SM86 NVIDIA GPU. It selects CUDA 13.5
+with driver 620 or newer, or CUDA 12.4 with driver 551.61 or newer. Override the choice with
 `--backend cuda12` or `--backend cuda13`. The installer checks the selected archive's SHA-256
 before extracting. Each package passes native MSVC/NVCC compilation and archive startup checks;
 GitHub-hosted runners do not provide GPU hardware for runtime validation. The archive bundles
 redistributable runtime DLLs; the NVIDIA display driver is still required.
 The driver thresholds follow NVIDIA's [CUDA 12.4](https://docs.nvidia.com/cuda/archive/12.4.0/cuda-toolkit-release-notes/index.html)
-and [CUDA 13 compatibility](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-toolkit-release-notes/index.html)
-documentation.
+and [CUDA 13.5](https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/) release documentation.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File "$env:TEMP\betelgeuse-install.ps1" `
