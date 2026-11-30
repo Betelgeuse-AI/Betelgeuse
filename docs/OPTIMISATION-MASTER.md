@@ -2,9 +2,9 @@
 
 ## v0.9.0 release engineering (2026-11-30)
 
-This stage freezes kernel research and prepares release engineering. It retains the v0.8.0
+This release freezes kernel research and completes release engineering. It retains the v0.8.0
 Linux/SM86 CUDA release profile and reported performance as the last complete benchmark baseline.
-The v0.9.0 candidate changes do not alter expert arithmetic, target weights, routing, CUDA kernel
+The v0.9.0 changes do not alter expert arithmetic, target weights, routing, CUDA kernel
 selection or default speculative behavior.
 
 - Hugging Face snapshot resolution, nested resources, revision pinning and authenticated downloads
@@ -13,21 +13,22 @@ selection or default speculative behavior.
   Startup-only speculative selection is explicit in both interfaces.
 - Optional ngram-mod uses exact target verification and is mutually exclusive with other draft
   methods. Native long-context ngram-mod performance remains unvalidated.
-- Linux CUDA 13 / SM86 is the only package built locally. Windows CUDA has a native MSVC/NVCC
-  compile probe but the core MoE runtime still has POSIX/io_uring dependencies. No Windows, CPU-only,
-  Metal, HIP, Vulkan or SYCL archive is claimed by this candidate.
-- The v0.9.0 workflow separates build, test, package and draft creation. It bundles CUDA runtime
-  redistributables and emits versioned manifests/checksums. Signatures are generated only when a
-  signing key is configured.
+- Linux CUDA 13 / SM86 is the native Inkling package and performance reference. Windows CUDA 12/13
+  packages build the GGUF engine with native MSVC/NVCC; the native Inkling runtime still depends on
+  POSIX/io_uring and is not enabled in those archives. Windows CI performs compile and archive
+  startup checks but has no GPU for runtime validation.
+- The v0.9.0 workflow separates build, test, package and publication. It bundles permitted CUDA
+  runtime redistributables and generates versioned manifests/checksums from completed archives.
+  Signatures are generated only when a signing key is configured.
 - The native Inkling image projector remains unavailable. No populated 262K/1M prefill or broad
   performance sweep was run.
 
-The candidate build keeps the validated `Release`, CUDA 13.3, SM86, CUDA FlashAttention, CUDA graph,
+The Linux build keeps the validated `Release`, CUDA 13.3, SM86, CUDA FlashAttention, CUDA graph,
 `GGML_NATIVE=ON` profile. See [RELEASE_NOTES-0.9.0.md](../RELEASE_NOTES-0.9.0.md) for test evidence.
 One short 4K Chat Completions request on the RTX 3060 decoded 47 tokens at 48.78 tok/s after the
 one-time phase transition. This is a smoke result and does not replace the v0.8.0 multi-prompt
 performance validation. A matched 512-token rate-limiter prompt with the CPU oracle enabled decoded
-at 49.11 tok/s on the CUDA 13 candidate, versus 48.42 tok/s for that v0.8.0 workload. The other
+at 49.11 tok/s on the CUDA 13 build, versus 48.42 tok/s for that v0.8.0 workload. The other
 short prompts and the 16K run were not repeated.
 
 This file is a chronological research ledger. Sections below that name an older feature branch are
