@@ -14,7 +14,16 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04
+    container: nvidia/cuda:13.3.0-devel-ubuntu24.04
     steps:
+      - name: Install test tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates git python3
+          stub_dir=/usr/local/cuda/targets/x86_64-linux/lib/stubs
+          test -f "$stub_dir/libcuda.so"
+          ln -sf libcuda.so "$stub_dir/libcuda.so.1"
+
       - name: Check out source
         uses: actions/checkout@v4
 
@@ -29,7 +38,7 @@ jobs:
 
       - name: Test command-line tools
         env:
-          LD_LIBRARY_PATH: ${{ github.workspace }}/build/bin
+          LD_LIBRARY_PATH: ${{ github.workspace }}/build/bin:/usr/local/cuda/targets/x86_64-linux/lib:/usr/local/cuda/targets/x86_64-linux/lib/stubs:/usr/local/cuda/lib64
         run: |
           build/bin/bel-server --version | grep -F 'version: ${{ inputs.version }} '
           build/bin/bel-cli --version | grep -F 'version: ${{ inputs.version }} '
@@ -38,7 +47,7 @@ jobs:
 
       - name: Run focused C++ tests
         env:
-          LD_LIBRARY_PATH: ${{ github.workspace }}/build/bin
+          LD_LIBRARY_PATH: ${{ github.workspace }}/build/bin:/usr/local/cuda/targets/x86_64-linux/lib:/usr/local/cuda/targets/x86_64-linux/lib/stubs:/usr/local/cuda/lib64
         run: |
           build/bin/test-arg-parser
           build/bin/test-ink2-ngram

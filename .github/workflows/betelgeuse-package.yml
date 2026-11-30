@@ -14,7 +14,17 @@ permissions:
 jobs:
   package:
     runs-on: ubuntu-24.04
+    container: nvidia/cuda:13.3.0-devel-ubuntu24.04
     steps:
+      - name: Install package tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates git python3
+          stub_dir=/usr/local/cuda/targets/x86_64-linux/lib/stubs
+          test -f "$stub_dir/libcuda.so"
+          ln -sf libcuda.so "$stub_dir/libcuda.so.1"
+          echo "LD_LIBRARY_PATH=$stub_dir:/usr/local/cuda/targets/x86_64-linux/lib:/usr/local/cuda/lib64" >> "$GITHUB_ENV"
+
       - name: Check out source
         uses: actions/checkout@v4
 
@@ -33,8 +43,8 @@ jobs:
         run: |
           mkdir -p release
           if [ -n "$MINISIGN_SECRET_KEY" ]; then
-            sudo apt-get update
-            sudo apt-get install -y minisign
+            apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends minisign
             printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/minisign.key"
             chmod 600 "$RUNNER_TEMP/minisign.key"
             echo "MINISIGN_SECRET_KEY=$RUNNER_TEMP/minisign.key" >> "$GITHUB_ENV"
