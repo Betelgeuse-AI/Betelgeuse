@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -13,11 +14,13 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 CLI = Path(__file__).resolve().parents[1] / "betelgeuse.py"
 spec = importlib.util.spec_from_file_location("betelgeuse_cli", CLI)
 module = importlib.util.module_from_spec(spec)
 assert spec.loader is not None
+sys.modules[spec.name] = module
 spec.loader.exec_module(module)
 
 
@@ -60,6 +63,136 @@ class DownloadResumeTest(unittest.TestCase):
                 self.assertEqual(dest.read_bytes(), payload)
                 self.assertFalse(part.exists())
         finally:
+            server.shutdown()
+            server.server_close()
+
+
+class HubHandler(BaseHTTPRequestHandler):
+    payloads = {}
+    requests = []
+    commit = "0123456789abcdef0123456789abcdef01234567"
+
+    def do_GET(self):  # noqa: N802
+        HubHandler.requests.append((self.path, self.headers.get("Authorization")))
+        parsed = urlsplit(self.path)
+        if parsed.path.startswith("/api/models/"):
+            siblings = []
+            for name, payload in HubHandler.payloads.items():
+                siblings.append({
+                    "rfilename": name,
+                    "size": len(payload),
+                    "lfs": {"sha256": hashlib.sha256(payload).hexdigest()},
+                })
+            data = json.dumps({"sha": HubHandler.commit, "siblings": siblings}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        prefix = f"/org/repo/resolve/{HubHandler.commit}/"
+        if not parsed.path.startswith(prefix):
+            self.send_error(404)
+            return
+        name = parsed.path[len(prefix):]
+        data = HubHandler.payloads.get(name)
+        if data is None:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+class HubPullTest(unittest.TestCase):
+    def test_nested_file_auth_revision_and_download(self):
+        payloads = {
+            "config.json": b'{"model_type":"inkling2"}',
+            "tiktoken/tokenizer.model": b"small tokenizer fixture",
+        }
+        HubHandler.payloads = payloads
+        HubHandler.requests = []
+        server = ThreadingHTTPServer(("127.0.0.1", 0), HubHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        saved = {
+            "HF": module.HF,
+            "MODEL_REPO": module.MODEL_REPO,
+            "MODEL_FILES": module.MODEL_FILES,
+        }
+        old_token = os.environ.get("HF_TOKEN")
+        try:
+            module.HF = f"http://127.0.0.1:{server.server_port}"
+            module.MODEL_REPO = "org/repo"
+            module.MODEL_FILES = [
+                (name, hashlib.sha256(data).hexdigest()) for name, data in payloads.items()
+            ]
+            os.environ["HF_TOKEN"] = "test-token"
+            with tempfile.TemporaryDirectory() as folder:
+                module.cmd_pull(type("Args", (), {
+                    "what": "inkling-2-mini",
+                    "dir": folder,
+                    "revision": "refs/pr/3",
+                    "no_oracle": True,
+                })())
+                self.assertEqual((Path(folder) / "config.json").read_bytes(), payloads["config.json"])
+                self.assertEqual(
+                    (Path(folder) / "tiktoken" / "tokenizer.model").read_bytes(),
+                    payloads["tiktoken/tokenizer.model"],
+                )
+            self.assertTrue(any("revision/refs%2Fpr%2F3" in path for path, _ in HubHandler.requests))
+            self.assertTrue(any("/resolve/" + HubHandler.commit + "/tiktoken/tokenizer.model" in path
+                                for path, _ in HubHandler.requests))
+            self.assertTrue(all(token == "Bearer test-token" for _, token in HubHandler.requests))
+        finally:
+            if old_token is None:
+                os.environ.pop("HF_TOKEN", None)
+            else:
+                os.environ["HF_TOKEN"] = old_token
+            module.HF = saved["HF"]
+            module.MODEL_REPO = saved["MODEL_REPO"]
+            module.MODEL_FILES = saved["MODEL_FILES"]
+            server.shutdown()
+            server.server_close()
+
+    def test_checkpoint_discovery_uses_shard_index(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "config.json").write_text("{}")
+            (root / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": {"a": "model-00001-of-00002.safetensors", "b": "model-00002-of-00002.safetensors"}})
+            )
+            self.assertFalse(module.has_checkpoint(root))
+            (root / "model-00001-of-00002.safetensors").write_bytes(b"a")
+            (root / "model-00002-of-00002.safetensors").write_bytes(b"b")
+            self.assertTrue(module.has_checkpoint(root))
+
+    def test_public_repository_needs_no_token(self):
+        payload = b"public fixture"
+        HubHandler.payloads = {"config.json": payload}
+        HubHandler.requests = []
+        server = ThreadingHTTPServer(("127.0.0.1", 0), HubHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        old_hf = module.HF
+        old_tokens = {name: os.environ.pop(name, None) for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")}
+        try:
+            module.HF = f"http://127.0.0.1:{server.server_port}"
+            resources = module.resolve_hf_snapshot(
+                "org/repo", "main", [("config.json", hashlib.sha256(payload).hexdigest())]
+            )
+            self.assertEqual(resources["config.json"].size, len(payload))
+            self.assertTrue(HubHandler.requests)
+            self.assertTrue(all(token is None for _, token in HubHandler.requests))
+        finally:
+            module.HF = old_hf
+            for name, value in old_tokens.items():
+                if value is not None:
+                    os.environ[name] = value
             server.shutdown()
             server.server_close()
 

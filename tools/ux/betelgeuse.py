@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -27,24 +29,33 @@ HF = "https://huggingface.co"
 GH = "https://github.com"
 
 MODEL_FILES = [
-    ("config.json", 2722, "a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2"),
-    ("generation_config.json", 98, "a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7"),
-    ("hf_quant_config.json", 67924, "7c656207d3ce37879c7be209a036b0dde43bf01f78159bff06880b868ed57143"),
-    ("chat_template.jinja", 6868, "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc"),
-    ("processor_config.json", 461, "d7350adce18c8be4b607f261c8f0f7eabbf720bb7aaf648a43d4f8372bbacc2d"),
-    ("special_tokens_map.json", 529, "c16f44b3594563d82743ddb0417a2be1bfe3e2000dfad2da4b8f32554593e1a0"),
-    ("tokenizer_config.json", 13235, "bf09342d285139fd37ce10c70878af1d52cb390e9901e10248654293a80ee636"),
-    ("tokenizer.json", 26178626, "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"),
-    ("tokenizer.model", 3386494, "f170372dd655728909228220d77cf6b8104a59f38a91262a7d2c4027906ec0d8"),
-    ("model.safetensors.index.json", 109300, "c1631065b7b00787993522dddc66a68b3abee869192977fb3dcb796e63bc5838"),
-    ("model-00001-of-00001.safetensors", 19526019168, "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1"),
-    ("mtp.safetensors", 635801416, "7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2"),
+    ("config.json", "a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2"),
+    ("generation_config.json", "a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7"),
+    ("hf_quant_config.json", "7c656207d3ce37879c7be209a036b0dde43bf01f78159bff06880b868ed57143"),
+    ("chat_template.jinja", "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc"),
+    ("processor_config.json", "d7350adce18c8be4b607f261c8f0f7eabbf720bb7aaf648a43d4f8372bbacc2d"),
+    ("special_tokens_map.json", "c16f44b3594563d82743ddb0417a2be1bfe3e2000dfad2da4b8f32554593e1a0"),
+    ("tokenizer_config.json", "bf09342d285139fd37ce10c70878af1d52cb390e9901e10248654293a80ee636"),
+    ("tokenizer.json", "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"),
+    ("tiktoken/tokenizer.model", "f170372dd655728909228220d77cf6b8104a59f38a91262a7d2c4027906ec0d8"),
+    ("model.safetensors.index.json", "c1631065b7b00787993522dddc66a68b3abee869192977fb3dcb796e63bc5838"),
+    ("model-00001-of-00001.safetensors", "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1"),
+    ("mtp.safetensors", "7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2"),
 ]
 ORACLE_FILES = [
-    ("best_coda_tap01_i8.bin", 5532704, "6216a46913f684fbeafe39eb8571753e624a9031915c13207c102b0010ae58c7"),
-    ("best_pre_tap6_i8.bin", 3959840, "14852cc61cb3aa434635415278f75337c87a143c25a114c15b463bf40349def9"),
+    ("best_coda_tap01_i8.bin", "6216a46913f684fbeafe39eb8571753e624a9031915c13207c102b0010ae58c7"),
+    ("best_pre_tap6_i8.bin", "14852cc61cb3aa434635415278f75337c87a143c25a114c15b463bf40349def9"),
 ]
 CONFIG_NAME = "config.json"
+
+
+@dataclass(frozen=True)
+class HubResource:
+    path: str
+    size: int
+    digest: str
+    revision: str
+    url: str
 
 
 def say(text: str = "") -> None:
@@ -116,7 +127,81 @@ def verified(path: Path, size: int, digest: str) -> bool:
     return path.is_file() and path.stat().st_size == size and sha256(path) == digest
 
 
-def download(url: str, dest: Path, size: int, digest: str, label: str) -> None:
+def hf_token() -> str | None:
+    return os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+
+
+def hf_headers(token: str | None = None) -> dict[str, str]:
+    headers = {"User-Agent": f"betelgeuse/{VERSION}"}
+    token = token or hf_token()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _hf_json(url: str, token: str | None = None) -> dict:
+    request = urllib.request.Request(url, headers=hf_headers(token))
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.load(response)
+
+
+def _safe_hf_path(path: str) -> bool:
+    return bool(path) and not path.startswith("/") and "\\" not in path and all(
+        part not in ("", ".", "..") for part in path.split("/")
+    )
+
+
+def resolve_hf_snapshot(
+    repo: str,
+    revision: str,
+    files: list[tuple[str, str]],
+    token: str | None = None,
+) -> dict[str, HubResource]:
+    """Resolve required files to one immutable Hub commit and its metadata."""
+    if not revision.strip():
+        raise ValueError("Hugging Face revision cannot be empty")
+    if any(not _safe_hf_path(path) for path, _ in files):
+        raise ValueError("unsafe Hugging Face file path in required file list")
+
+    encoded_repo = "/".join(urllib.parse.quote(part, safe="") for part in repo.split("/"))
+    encoded_revision = urllib.parse.quote(revision, safe="")
+    api_url = f"{HF}/api/models/{encoded_repo}/revision/{encoded_revision}?blobs=true"
+    snapshot = _hf_json(api_url, token)
+    commit = snapshot.get("sha")
+    siblings = snapshot.get("siblings")
+    if not isinstance(commit, str) or not commit or not isinstance(siblings, list):
+        raise ValueError(f"Hugging Face returned an invalid snapshot for {repo}@{revision}")
+
+    by_path = {
+        item.get("rfilename"): item
+        for item in siblings
+        if isinstance(item, dict) and isinstance(item.get("rfilename"), str)
+    }
+    result = {}
+    for path, expected_digest in files:
+        item = by_path.get(path)
+        if item is None:
+            raise ValueError(f"required file {path!r} is missing from {repo}@{revision}")
+        try:
+            size = int(item["size"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"Hugging Face returned an invalid size for {path!r}") from exc
+        if size < 0:
+            raise ValueError(f"Hugging Face returned an invalid size for {path!r}")
+        lfs = item.get("lfs") or {}
+        remote_digest = lfs.get("sha256") if isinstance(lfs, dict) else None
+        if remote_digest and remote_digest.lower() != expected_digest.lower():
+            raise ValueError(
+                f"pinned SHA-256 for {path!r} does not match {repo}@{commit}; "
+                "review and update the trusted resource manifest"
+            )
+        encoded_path = "/".join(urllib.parse.quote(part, safe="") for part in path.split("/"))
+        url = f"{HF}/{encoded_repo}/resolve/{urllib.parse.quote(commit, safe='')}/{encoded_path}?download=true"
+        result[path] = HubResource(path, size, expected_digest, commit, url)
+    return result
+
+
+def download(url: str, dest: Path, size: int, digest: str, label: str, headers: dict[str, str] | None = None) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
     for attempt in range(3):
@@ -124,10 +209,12 @@ def download(url: str, dest: Path, size: int, digest: str, label: str) -> None:
         if start > size:
             part.unlink()
             start = 0
-        headers = {"User-Agent": f"betelgeuse/{VERSION}"}
+        request_headers = hf_headers()
+        if headers:
+            request_headers.update(headers)
         if start:
-            headers["Range"] = f"bytes={start}-"
-        request = urllib.request.Request(url, headers=headers)
+            request_headers["Range"] = f"bytes={start}-"
+        request = urllib.request.Request(url, headers=request_headers)
         try:
             with urllib.request.urlopen(request, timeout=60) as response:
                 if start and response.status != 206:
@@ -272,6 +359,35 @@ def save_config(config: dict) -> None:
     say(f"Saved configuration: {path}")
 
 
+def has_checkpoint(candidate: Path) -> bool:
+    if not (candidate / "config.json").is_file():
+        return False
+    index_path = candidate / "model.safetensors.index.json"
+    if index_path.is_file():
+        try:
+            index = json.loads(index_path.read_text())
+            weight_map = index.get("weight_map", {})
+            weight_files = set(weight_map.values())
+        except (AttributeError, OSError, ValueError):
+            return False
+        if not weight_files or any(not isinstance(name, str) or not _safe_hf_path(name) for name in weight_files):
+            return False
+        root = candidate.resolve()
+        for name in weight_files:
+            path = (candidate / name).resolve()
+            try:
+                path.relative_to(root)
+            except ValueError:
+                return False
+            if not path.is_file():
+                return False
+        return True
+    return (
+        (candidate / "model.safetensors").is_file()
+        or any(candidate.glob("model-*-of-*.safetensors"))
+    )
+
+
 def find_model(explicit: str | None, config: dict) -> Path | None:
     candidates = []
     if explicit:
@@ -287,7 +403,7 @@ def find_model(explicit: str | None, config: dict) -> Path | None:
         Path.cwd(),
     ]
     for candidate in candidates:
-        if (candidate / "model-00001-of-00001.safetensors").is_file() and (candidate / "config.json").is_file():
+        if has_checkpoint(candidate):
             return candidate.resolve()
     return None
 
@@ -321,10 +437,10 @@ def oracle_state(hw: dict, config: dict) -> tuple[bool, str]:
         return False, "disabled in configuration"
     if not hw["cpu"]["vnni"]:
         return False, "CPU lacks AVX-VNNI; using ordinary native decode"
-    files = [(oracle_home() / name, size, digest) for name, size, digest in ORACLE_FILES]
-    if not all(path.is_file() for path, _, _ in files):
+    files = [(oracle_home() / name, digest) for name, digest in ORACLE_FILES]
+    if not all(path.is_file() for path, _ in files):
         return False, "oracle files not installed; using ordinary native decode"
-    bad = [path.name for path, size, digest in files if not verified(path, size, digest)]
+    bad = [path.name for path, digest in files if sha256(path) != digest]
     if bad:
         return False, f"oracle checksum mismatch ({', '.join(bad)}); using ordinary native decode"
     return True, "enabled (I2O2 INT8 pair verified)"
@@ -350,29 +466,34 @@ def runtime_env(hw: dict, config: dict, use_oracle: bool) -> dict:
 
 
 def cmd_pull(args: argparse.Namespace) -> None:
-    hw = hardware()
     if args.what != "inkling-2-mini":
         fail(f"unknown model {args.what}; supported: inkling-2-mini")
     destination = Path(args.dir).expanduser() if args.dir else model_home()
     destination.mkdir(parents=True, exist_ok=True)
-    say(f"Pulling inkling-2-mini into {destination}")
-    for name, size, digest in MODEL_FILES:
+    try:
+        resources = resolve_hf_snapshot(MODEL_REPO, args.revision, MODEL_FILES)
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        fail(f"could not resolve Hugging Face repository {MODEL_REPO}@{args.revision}: {exc}")
+    say(f"Pulling inkling-2-mini into {destination} (snapshot {next(iter(resources.values())).revision})")
+    for name, resource in resources.items():
         target = destination / name
-        if verified(target, size, digest):
+        if verified(target, resource.size, resource.digest):
             say(f"  {name}: already present")
             continue
         say(f"  {name}:")
-        url = f"{HF}/{MODEL_REPO}/resolve/main/{name}?download=true"
-        download(url, target, size, digest, name)
+        download(resource.url, target, resource.size, resource.digest, name)
     if not args.no_oracle:
-        say("Pulling routing oracle")
-        for name, size, digest in ORACLE_FILES:
+        try:
+            oracle_resources = resolve_hf_snapshot(ORACLE_REPO, "main", ORACLE_FILES)
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            fail(f"could not resolve Hugging Face repository {ORACLE_REPO}: {exc}")
+        say(f"Pulling routing oracle (snapshot {next(iter(oracle_resources.values())).revision})")
+        for name, resource in oracle_resources.items():
             target = oracle_home() / name
-            if verified(target, size, digest):
+            if verified(target, resource.size, resource.digest):
                 say(f"  {name}: already present")
                 continue
-            url = f"{HF}/{ORACLE_REPO}/resolve/main/{name}?download=true"
-            download(url, target, size, digest, name)
+            download(resource.url, target, resource.size, resource.digest, name)
     say("Done. Run: betelgeuse run inkling-2-mini")
 
 
@@ -399,7 +520,7 @@ def cmd_info(args: argparse.Namespace) -> None:
     say("inkling-2-mini")
     say(f"  Source:        {HF}/{MODEL_REPO}")
     say(f"  Local path:    {model or 'not installed'}")
-    say(f"  Weight bytes:  {sum(size for _, size, _ in MODEL_FILES):,}")
+    say("  Weight bytes:  resolved from Hugging Face metadata during pull")
     say(f"  Files:         {len(MODEL_FILES)}")
     say(f"  Native repo:   {GH}/{REPO} {TAG}")
     say(f"  GPU:           {hw['gpu'].get('name', 'none detected')} (SM {hw['gpu'].get('compute_cap', '?')})")
@@ -563,6 +684,7 @@ def build_parser() -> argparse.ArgumentParser:
     pull = sub.add_parser("pull", help="download a model and the routing oracle")
     pull.add_argument("what", nargs="?", default="inkling-2-mini")
     pull.add_argument("--dir", help="model directory (default: XDG data home)")
+    pull.add_argument("--revision", default="main", help="Hugging Face revision to download (default: main)")
     pull.add_argument("--no-oracle", action="store_true")
     pull.set_defaults(func=cmd_pull)
 
