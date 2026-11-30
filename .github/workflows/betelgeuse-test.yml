@@ -19,7 +19,7 @@ jobs:
       - name: Install test tools
         run: |
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates git python3
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates git liburing2 python3
           stub_dir=/usr/local/cuda/targets/x86_64-linux/lib/stubs
           test -f "$stub_dir/libcuda.so"
           ln -sf libcuda.so "$stub_dir/libcuda.so.1"
