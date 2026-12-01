@@ -138,6 +138,11 @@ jobs:
               $Source = @((Join-Path $CudaBin $Name), (Join-Path $System32 $Name)) |
                 Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
               if (-not $Source) {
+                # CUDA 13 redist keeps DLLs under bin\x64, so search the whole toolkit.
+                $Rec = Get-ChildItem $env:CUDA_PATH -Recurse -Filter $Name -File -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($Rec) { $Source = $Rec.FullName }
+              }
+              if (-not $Source) {
                 # Fall back to any directory on PATH (e.g. OpenSSL's libssl-3-x64.dll).
                 $PathDir = $env:PATH -split ';' | Where-Object { $_ -and (Test-Path (Join-Path $_ $Name) -PathType Leaf) } | Select-Object -First 1
                 if ($PathDir) { $Source = Join-Path $PathDir $Name }
