@@ -61,6 +61,11 @@ try {
             if ($Name -match '^(api|ext)-ms-win-') { continue }
             $Candidates = @((Join-Path $CudaBin $Name), (Join-Path $System32 $Name))
             $Source = $Candidates | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
+            if (-not $Source) {
+                # Fall back to any directory on PATH (e.g. OpenSSL's libssl-3-x64.dll).
+                $PathDir = $env:PATH -split ';' | Where-Object { $_ -and (Test-Path (Join-Path $_ $Name) -PathType Leaf) } | Select-Object -First 1
+                if ($PathDir) { $Source = Join-Path $PathDir $Name }
+            }
             if (-not $Source) { throw "Unresolved runtime dependency $Name required by $Image" }
             if ($Source.StartsWith($System32, [StringComparison]::OrdinalIgnoreCase)) { continue }
             Copy-Item $Source $StageBin
