@@ -94,17 +94,20 @@ jobs:
 
       - name: Build server, CLI, monitor and parser test
         shell: pwsh
-        run: cmake --build build --config Release --parallel 2 --target bel-server bel-cli bel-monitor test-arg-parser
+        run: cmake --build build --config Release --parallel 4 --target bel-server bel-cli bel-monitor test-arg-parser
 
       - name: Run Windows smoke checks
         shell: pwsh
         run: |
           $Bin = Join-Path $PWD 'build\bin'
-          $env:PATH = "$Bin;$env:CUDA_PATH\bin;$env:PATH"
+          $CudaBin = Join-Path $env:CUDA_PATH 'bin'
+          $System32 = Join-Path $env:windir 'System32'
+          $env:PATH = "$Bin;$CudaBin;$env:PATH"
 
-          # The binaries link the dynamic MSVC runtime, which the hosted runner does not
-          # guarantee on PATH at the version used to build. Stage the matching redist next
-          # to the executables, the same way scripts/release/package_windows.ps1 does.
+          # The binaries link the dynamic MSVC runtime (/MD). Stage the matching redist next
+          # to them, then resolve any remaining load-time imports with dumpbin, copying the
+          # CUDA redistributables in. This mirrors scripts/release/package_windows.ps1 so the
+          # smoke check runs in the same self-contained layout as the shipped archive.
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           if (Test-Path $vswhere) {
             $vsPath = (& $vswhere -latest -products '*' -property installationPath | Select-Object -First 1).Trim()
@@ -115,6 +118,30 @@ jobs:
                 $dlls = Get-ChildItem (Join-Path $root.FullName 'x64\Microsoft.VC*.CRT') -Filter '*.dll' -File -ErrorAction SilentlyContinue
                 if ($dlls) { $dlls | Copy-Item -Destination $Bin -Force; break }
               }
+            }
+          }
+
+          $Dumpbin = (Get-Command dumpbin.exe -ErrorAction Stop).Source
+          $Queue = [Collections.Generic.Queue[string]]::new()
+          Get-ChildItem $Bin -File | Where-Object { $_.Extension -in @('.exe', '.dll') } |
+            ForEach-Object { $Queue.Enqueue($_.FullName) }
+          $Visited = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          while ($Queue.Count -gt 0) {
+            $Image = $Queue.Dequeue()
+            if (-not $Visited.Add($Image)) { continue }
+            $Output = & $Dumpbin /nologo /DEPENDENTS $Image 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin dependency scan failed for $Image" }
+            foreach ($Line in $Output) {
+              if ($Line -notmatch '^\s+([A-Za-z0-9_.-]+\.dll)\s*$') { continue }
+              $Name = $Matches[1]
+              if (Test-Path (Join-Path $Bin $Name)) { continue }
+              if ($Name -ieq 'nvcuda.dll') { continue }
+              $Source = @((Join-Path $CudaBin $Name), (Join-Path $System32 $Name)) |
+                Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
+              if (-not $Source) { throw "Unresolved runtime dependency $Name required by $Image" }
+              if ($Source.StartsWith($System32, [StringComparison]::OrdinalIgnoreCase)) { continue }
+              Copy-Item $Source (Join-Path $Bin $Name) -Force
+              $Queue.Enqueue((Join-Path $Bin $Name))
             }
           }
 
