@@ -81,6 +81,7 @@ jobs:
           -DGGML_CUDA=ON
           -DGGML_CUDA_FA=ON
           -DGGML_CUDA_GRAPHS=ON
+          -DGGML_BACKEND_DL=ON
           -DGGML_CUDA_ARCHITECTURES=86
           -DCMAKE_CUDA_ARCHITECTURES=86
           -DLLAMA_BUILD_INKLING2_ENGINE=OFF
@@ -166,10 +167,6 @@ jobs:
 
           Write-Output "=== staged DLLs in $Bin ==="
           (Get-ChildItem $Bin -Filter *.dll | Select-Object -ExpandProperty Name) -join ', '
-          foreach ($core in @('bel-server.exe','llama-server-impl.dll','llama-common.dll','llama.dll','ggml.dll','ggml-cuda.dll')) {
-            Write-Output "=== $core dependents ==="
-            & $Dumpbin /nologo /DEPENDENTS (Join-Path $Bin $core) 2>&1
-          }
 
           $Version = if ('${{ github.event_name }}' -eq 'push') { '0.9.0' } else { '${{ inputs.version }}' }
           $ServerVersion = (& (Join-Path $Bin 'bel-server.exe') --version 2>&1 | Out-String)
