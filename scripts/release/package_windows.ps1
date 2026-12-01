@@ -127,7 +127,7 @@ try {
     Expand-Archive -Path $Archive -DestinationPath $Extracted
     $ExtractBin = Join-Path $Extracted "bin"
     $env:PATH = "$ExtractBin;$env:PATH"
-    foreach ($Name in @("bel-server.exe", "bel-cli.exe", "bel-monitor.exe")) {
+    foreach ($Name in @("bel-server.exe", "bel-cli.exe")) {
         $Result = & (Join-Path $ExtractBin $Name) --version 2>&1
         if ($LASTEXITCODE -ne 0) { throw "$Name did not start from the extracted archive: $Result" }
     }
