@@ -156,14 +156,6 @@ jobs:
             }
           }
 
-          # Belt-and-suspenders: copy every CUDA runtime DLL (CUDA 12 uses bin, CUDA 13 uses bin\x64).
-          foreach ($d in @($CudaBin, (Join-Path $env:CUDA_PATH 'lib'), (Join-Path $env:CUDA_PATH 'bin\x64'))) {
-            if (Test-Path $d) {
-              Get-ChildItem $d -Filter *.dll -File -ErrorAction SilentlyContinue |
-                Copy-Item -Destination $Bin -Force -ErrorAction SilentlyContinue
-            }
-          }
-
           # Provide a stub nvcuda.dll so the CUDA backend loads without a real driver.
           & (Join-Path $PWD 'scripts\release\stub-nvcuda.ps1') -Bin $Bin
 
