@@ -139,6 +139,8 @@ class HubPullTest(unittest.TestCase):
                     "dir": folder,
                     "revision": "refs/pr/3",
                     "no_oracle": True,
+                    "no_latent": True,
+                    "no_dspark": True,
                 })())
                 self.assertEqual((Path(folder) / "config.json").read_bytes(), payloads["config.json"])
                 self.assertEqual(
