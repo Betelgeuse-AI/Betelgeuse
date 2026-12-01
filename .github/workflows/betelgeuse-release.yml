@@ -50,13 +50,10 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Restore Windows CUDA build cache
-        uses: actions/cache@v4
+      - name: ccache
+        uses: ggml-org/ccache-action@v1.2.24
         with:
-          path: build
-          key: betelgeuse-windows-${{ matrix.backend }}-${{ github.sha }}
-          restore-keys: |
-            betelgeuse-windows-${{ matrix.backend }}-
+          key: betelgeuse-windows-${{ matrix.backend }}-cuda-${{ matrix.cuda_version }}
 
       - name: Set up MSVC x64
         uses: ilammy/msvc-dev-cmd@v1
@@ -95,6 +92,11 @@ jobs:
       - name: Build server, CLI, monitor and parser test
         shell: pwsh
         run: cmake --build build --config Release --parallel 4 --target bel-server bel-cli bel-monitor test-arg-parser
+
+      - name: ccache-clear
+        uses: ./.github/actions/ccache-clear
+        with:
+          key: betelgeuse-windows-${{ matrix.backend }}-cuda-${{ matrix.cuda_version }}
 
       - name: Run Windows smoke checks
         shell: pwsh
@@ -136,6 +138,8 @@ jobs:
               $Name = $Matches[1]
               if (Test-Path (Join-Path $Bin $Name)) { continue }
               if ($Name -ieq 'nvcuda.dll') { continue }
+              # api-ms-win-*/ext-ms-win-* are virtual UCRT API sets with no on-disk file.
+              if ($Name -match '^(api|ext)-ms-win-') { continue }
               $Source = @((Join-Path $CudaBin $Name), (Join-Path $System32 $Name)) |
                 Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
               if (-not $Source) { throw "Unresolved runtime dependency $Name required by $Image" }
