@@ -693,9 +693,9 @@ private:
     }
 
     std::string logo_line(int row, bool large) const {
-        static const std::vector<std::string> small = {"...RR...", ".R.RR...", "..RRRR..", "RRRAARRR", "RRRAARRR", "..RRRR..", "...RR.R.", "...RR..."};
-        static const std::vector<std::string> big = {".....RR.....", ".R...RR.....", ".....RR.....", "...RRRRR....", "...RRAAR....", "RRRRAAAARRR.", "RRRRAAAARRR.", "...RRAAR....", ".....RR.....", ".....RR..R..", ".....RR.....", "............"};
-        const auto & pixels = large ? big : small;
+        static const std::vector<std::string> compact_logo_rows = {"...RR...", ".R.RR...", "..RRRR..", "RRRAARRR", "RRRAARRR", "..RRRR..", "...RR.R.", "...RR..."};
+        static const std::vector<std::string> full_logo_rows = {".....RR.....", ".R...RR.....", ".....RR.....", "...RRRRR....", "...RRAAR....", "RRRRAAAARRR.", "RRRRAAAARRR.", "...RRAAR....", ".....RR.....", ".....RR..R..", ".....RR.....", "............"};
+        const auto & pixels = large ? full_logo_rows : compact_logo_rows;
         const std::string & top = pixels[row * 2], & bottom = pixels[row * 2 + 1];
         std::string result;
         for (size_t i = 0; i < top.size(); ++i) {
