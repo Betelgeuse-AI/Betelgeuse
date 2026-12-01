@@ -524,7 +524,7 @@ def cmd_pull(args: argparse.Namespace) -> None:
                 say(f"  {name}: already present")
                 continue
             download(resource.url, target, resource.size, resource.digest, name)
-    if not args.no_latent:
+    if not getattr(args, "no_latent", False):
         try:
             latent_resources = resolve_hf_snapshot(MLA_REPO, "main", LATENT_FILES)
         except (OSError, ValueError, urllib.error.URLError) as exc:
@@ -537,7 +537,7 @@ def cmd_pull(args: argparse.Namespace) -> None:
                 say(f"  {name}: already present")
                 continue
             download(resource.url, target, resource.size, resource.digest, name)
-    if not args.no_dspark:
+    if not getattr(args, "no_dspark", False):
         try:
             dspark_resources = resolve_hf_snapshot(DSPARK_REPO, "main", DSPARK_FILES)
         except (OSError, ValueError, urllib.error.URLError) as exc:
