@@ -32,11 +32,12 @@ try {
             $RuntimeRoots = Get-ChildItem (Join-Path $VsPath "VC\Redist\MSVC") -Directory -ErrorAction SilentlyContinue |
                 Sort-Object Name -Descending
             foreach ($Runtime in $RuntimeRoots) {
-                $Crt = Join-Path $Runtime.FullName "x64\Microsoft.VC*.CRT"
-                foreach ($RuntimeDll in Get-ChildItem $Crt -Filter "*.dll" -File -ErrorAction SilentlyContinue) {
-                    Copy-Item $RuntimeDll.FullName $StageBin -Force
+                $CrtDirs = Get-ChildItem (Join-Path $Runtime.FullName "x64") -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue
+                $RuntimeDlls = $CrtDirs | ForEach-Object { Get-ChildItem $_.FullName -Filter "*.dll" -File -ErrorAction SilentlyContinue }
+                if ($RuntimeDlls) {
+                    $RuntimeDlls | ForEach-Object { Copy-Item $_.FullName $StageBin -Force }
+                    break
                 }
-                if (Get-ChildItem $Crt -Filter "*.dll" -File -ErrorAction SilentlyContinue) { break }
             }
         }
     }
