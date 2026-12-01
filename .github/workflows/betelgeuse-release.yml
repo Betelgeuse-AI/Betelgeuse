@@ -155,6 +155,19 @@ jobs:
             }
           }
 
+          # Belt-and-suspenders: copy every CUDA runtime DLL (CUDA 12 uses bin, CUDA 13 uses bin\x64).
+          foreach ($d in @($CudaBin, (Join-Path $env:CUDA_PATH 'bin\x64'))) {
+            if (Test-Path $d) {
+              Get-ChildItem $d -Filter *.dll -File -ErrorAction SilentlyContinue |
+                Copy-Item -Destination $Bin -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          Write-Output "=== staged DLLs in $Bin ==="
+          (Get-ChildItem $Bin -Filter *.dll | Select-Object -ExpandProperty Name) -join ', '
+          Write-Output "=== bel-server.exe direct dependents ==="
+          & $Dumpbin /nologo /DEPENDENTS (Join-Path $Bin 'bel-server.exe') 2>&1
+
           $Version = if ('${{ github.event_name }}' -eq 'push') { '0.9.0' } else { '${{ inputs.version }}' }
           $ServerVersion = (& (Join-Path $Bin 'bel-server.exe') --version 2>&1 | Out-String)
           if ($LASTEXITCODE -ne 0 -or $ServerVersion -notmatch "version: $([regex]::Escape($Version)) ") { throw "bel-server version check failed (exit $LASTEXITCODE): $ServerVersion" }
