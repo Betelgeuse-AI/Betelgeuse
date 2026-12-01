@@ -8,10 +8,6 @@ Betelgeuse is a C++ inference engine based on llama.cpp. Its native Inkling engi
 mixed NVFP4, MXFP8 and BF16 checkpoint without GGUF conversion or additional target-weight
 quantisation. The engine preserves model routing and evaluates all routed experts.
 
-## Star history
-
-[![Star history chart](https://api.star-history.com/svg?repos=Betelgeuse-AI/Betelgeuse&type=Date)](https://star-history.com/#Betelgeuse-AI/Betelgeuse&Date)
-
 ## Install and start
 
 ### Linux
@@ -185,3 +181,7 @@ Betelgeuse and llama.cpp are distributed under the MIT License. See [LICENSE](LI
 [AUTHORS](AUTHORS), and the third-party notices included with each release archive. The native
 Inkling components retain the provenance and notices in `tools/inkling2/LICENSE.Strata` and
 `tools/inkling2/CONTRIBUTING.md`.
+
+## Star history
+
+[![Star history chart](https://api.star-history.com/svg?repos=Betelgeuse-AI/Betelgeuse&type=Date)](https://star-history.com/#Betelgeuse-AI/Betelgeuse&Date)
