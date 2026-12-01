@@ -28,10 +28,11 @@ foreach ($line in $imports) {
 if ($funcs.Count -eq 0) { Write-Output 'ggml-cuda.dll does not import nvcuda.dll; skipping'; exit 0 }
 
 $cPath = Join-Path $Bin 'nvcuda_stub.c'
+$outPath = Join-Path $Bin 'nvcuda.dll'
 $body = ($funcs | ForEach-Object { "__declspec(dllexport) void $_ (void) {}" }) -join "`n"
 Set-Content -Path $cPath -Value $body -Encoding ascii
 
-& cl.exe /nologo /LD /O2 $cPath /link /OUT:(Join-Path $Bin 'nvcuda.dll') /MACHINE:X64 2>&1
+& cl.exe /nologo /LD /O2 $cPath /link "/OUT:$outPath" /MACHINE:X64 2>&1
 if ($LASTEXITCODE -ne 0) { throw 'cl.exe failed to build the nvcuda stub' }
 
 Remove-Item $cPath -Force -ErrorAction SilentlyContinue
