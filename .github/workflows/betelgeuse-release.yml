@@ -52,6 +52,7 @@ jobs:
 
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.24
+        continue-on-error: true
         with:
           key: betelgeuse-windows-${{ matrix.backend }}-cuda-${{ matrix.cuda_version }}
 
