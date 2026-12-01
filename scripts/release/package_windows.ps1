@@ -57,6 +57,8 @@ try {
             $Name = $Matches[1]
             if (Test-Path (Join-Path $StageBin $Name)) { continue }
             if ($Name -ieq "nvcuda.dll") { continue }
+            # api-ms-win-*/ext-ms-win-* are virtual UCRT API sets with no on-disk file.
+            if ($Name -match '^(api|ext)-ms-win-') { continue }
             $Candidates = @((Join-Path $CudaBin $Name), (Join-Path $System32 $Name))
             $Source = $Candidates | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1
             if (-not $Source) { throw "Unresolved runtime dependency $Name required by $Image" }
