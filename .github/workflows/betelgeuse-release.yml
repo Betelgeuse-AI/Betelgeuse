@@ -166,8 +166,10 @@ jobs:
 
           Write-Output "=== staged DLLs in $Bin ==="
           (Get-ChildItem $Bin -Filter *.dll | Select-Object -ExpandProperty Name) -join ', '
-          Write-Output "=== bel-server.exe direct dependents ==="
-          & $Dumpbin /nologo /DEPENDENTS (Join-Path $Bin 'bel-server.exe') 2>&1
+          foreach ($core in @('bel-server.exe','llama-server-impl.dll','llama-common.dll','llama.dll','ggml.dll','ggml-cuda.dll')) {
+            Write-Output "=== $core dependents ==="
+            & $Dumpbin /nologo /DEPENDENTS (Join-Path $Bin $core) 2>&1
+          }
 
           $Version = if ('${{ github.event_name }}' -eq 'push') { '0.9.0' } else { '${{ inputs.version }}' }
           $ServerVersion = (& (Join-Path $Bin 'bel-server.exe') --version 2>&1 | Out-String)
