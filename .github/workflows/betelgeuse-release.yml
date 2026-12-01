@@ -99,16 +99,34 @@ jobs:
       - name: Run Windows smoke checks
         shell: pwsh
         run: |
-          $env:PATH = "$PWD\build\bin;$env:CUDA_PATH\bin;$env:PATH"
+          $Bin = Join-Path $PWD 'build\bin'
+          $env:PATH = "$Bin;$env:CUDA_PATH\bin;$env:PATH"
+
+          # The binaries link the dynamic MSVC runtime, which the hosted runner does not
+          # guarantee on PATH at the version used to build. Stage the matching redist next
+          # to the executables, the same way scripts/release/package_windows.ps1 does.
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (Test-Path $vswhere) {
+            $vsPath = (& $vswhere -latest -products '*' -property installationPath | Select-Object -First 1).Trim()
+            if ($vsPath) {
+              $roots = Get-ChildItem (Join-Path $vsPath 'VC\Redist\MSVC') -Directory -ErrorAction SilentlyContinue |
+                Sort-Object Name -Descending
+              foreach ($root in $roots) {
+                $dlls = Get-ChildItem (Join-Path $root.FullName 'x64\Microsoft.VC*.CRT') -Filter '*.dll' -File -ErrorAction SilentlyContinue
+                if ($dlls) { $dlls | Copy-Item -Destination $Bin -Force; break }
+              }
+            }
+          }
+
           $Version = if ('${{ github.event_name }}' -eq 'push') { '0.9.0' } else { '${{ inputs.version }}' }
-          $ServerVersion = (& .\build\bin\bel-server.exe --version 2>&1 | Out-String)
-          if ($LASTEXITCODE -ne 0 -or $ServerVersion -notmatch "version: $([regex]::Escape($Version)) ") { throw "bel-server version check failed: $ServerVersion" }
-          $CliVersion = (& .\build\bin\bel-cli.exe --version 2>&1 | Out-String)
-          if ($LASTEXITCODE -ne 0 -or $CliVersion -notmatch "version: $([regex]::Escape($Version)) ") { throw "bel-cli version check failed: $CliVersion" }
-          & .\build\bin\bel-monitor.exe --help
-          if ($LASTEXITCODE -ne 0) { throw "bel-monitor help check failed" }
-          & .\build\bin\test-arg-parser.exe
-          if ($LASTEXITCODE -ne 0) { throw "argument parser test failed" }
+          $ServerVersion = (& (Join-Path $Bin 'bel-server.exe') --version 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $ServerVersion -notmatch "version: $([regex]::Escape($Version)) ") { throw "bel-server version check failed (exit $LASTEXITCODE): $ServerVersion" }
+          $CliVersion = (& (Join-Path $Bin 'bel-cli.exe') --version 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $CliVersion -notmatch "version: $([regex]::Escape($Version)) ") { throw "bel-cli version check failed (exit $LASTEXITCODE): $CliVersion" }
+          & (Join-Path $Bin 'bel-monitor.exe') --help
+          if ($LASTEXITCODE -ne 0) { throw "bel-monitor help check failed (exit $LASTEXITCODE)" }
+          & (Join-Path $Bin 'test-arg-parser.exe')
+          if ($LASTEXITCODE -ne 0) { throw "argument parser test failed (exit $LASTEXITCODE)" }
 
       - name: Package and test extracted archive
         shell: pwsh
