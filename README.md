@@ -27,6 +27,14 @@ betelgeuse pull inkling-2-mini
 betelgeuse run inkling-2-mini
 ```
 
+`betelgeuse pull` also fetches the acceleration stack automatically (routing oracle,
+MLA latent projection, low-bit DSpark drafter). The Hugging Face repositories are:
+
+- Target checkpoint: [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
+- Routing oracle: [Betelgeuse-AI/Inkling-2-Mini-Routing-Oracle](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-Routing-Oracle)
+- MLA latent projection: [Betelgeuse-AI/Inkling-2-Mini-MLA](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-MLA)
+- Low-bit DSpark drafter: [Betelgeuse-AI/Inkling-2-Mini-DSpark](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-DSpark)
+
 To start the OpenAI-compatible server and embedded dashboard:
 
 ```sh

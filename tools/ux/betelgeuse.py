@@ -25,6 +25,8 @@ TAG = "v0.9.0"
 REPO = "Betelgeuse-AI/Betelgeuse"
 MODEL_REPO = "thinkingmachines/Inkling-2-Mini"
 ORACLE_REPO = "Betelgeuse-AI/Inkling-2-Mini-Routing-Oracle"
+MLA_REPO = "Betelgeuse-AI/Inkling-2-Mini-MLA"
+DSPARK_REPO = "Betelgeuse-AI/Inkling-2-Mini-DSpark"
 HF = "https://huggingface.co"
 GH = "https://github.com"
 
@@ -45,6 +47,12 @@ MODEL_FILES = [
 ORACLE_FILES = [
     ("best_coda_tap01_i8.bin", "6216a46913f684fbeafe39eb8571753e624a9031915c13207c102b0010ae58c7"),
     ("best_pre_tap6_i8.bin", "14852cc61cb3aa434635415278f75337c87a143c25a114c15b463bf40349def9"),
+]
+LATENT_FILES = [
+    ("lat2_r512.bin", "f311b97832f26eb11ee90e19fe221bc8b6b6421c73dfe67c19ea8ca99148d609"),
+]
+DSPARK_FILES = [
+    ("mtp.safetensors", "fe7eefe52aff44f17af89ff9fd995f9e3973d997203a465e9b81d9f185618f6f"),
 ]
 CONFIG_NAME = "config.json"
 
@@ -85,6 +93,14 @@ def model_home() -> Path:
 
 def oracle_home() -> Path:
     return data_home() / "oracle"
+
+
+def latent_home() -> Path:
+    return data_home() / "latent"
+
+
+def dspark_home() -> Path:
+    return data_home() / "dspark"
 
 
 def install_root() -> Path:
@@ -460,6 +476,17 @@ def runtime_env(hw: dict, config: dict, use_oracle: bool) -> dict:
         env.pop("INK2_ORACLE_CODA", None)
         env.pop("INK2_ORACLE_PRE", None)
     overrides = config.get("overrides") or {}
+    latent_path = latent_home() / LATENT_FILES[0][0]
+    if latent_path.is_file() and sha256(latent_path) == LATENT_FILES[0][1] and "INK2_KV_LATENT" not in overrides:
+        # Validated 262K mixed rank-512 FP8 profile; users no longer locate latent.bin by hand.
+        env["INK2_KV_LATENT"] = str(latent_path)
+        env.setdefault("INK2_LATENT_FMT", "fp8")
+        env.setdefault("INK2_LATENT_DECODE", "tiled")
+        env.setdefault("INK2_LATENT_MASK", "3f")
+        env.setdefault("INK2_CISA", "4")
+        env.setdefault("INK2_CISA_TOPK", "32")
+        env.setdefault("INK2_CISA_WIN", "1024")
+        env.setdefault("INK2_CISA_MASK", "3f")
     if overrides:
         env["INK2_ALLOW_TUNING_OVERRIDE"] = "1"
         for key, value in overrides.items():
@@ -493,6 +520,32 @@ def cmd_pull(args: argparse.Namespace) -> None:
         say(f"Pulling routing oracle (snapshot {next(iter(oracle_resources.values())).revision})")
         for name, resource in oracle_resources.items():
             target = oracle_home() / name
+            if verified(target, resource.size, resource.digest):
+                say(f"  {name}: already present")
+                continue
+            download(resource.url, target, resource.size, resource.digest, name)
+    if not args.no_latent:
+        try:
+            latent_resources = resolve_hf_snapshot(MLA_REPO, "main", LATENT_FILES)
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            fail(f"could not resolve Hugging Face repository {MLA_REPO}: {exc}")
+        say(f"Pulling MLA latent projection (snapshot {next(iter(latent_resources.values())).revision})")
+        latent_home().mkdir(parents=True, exist_ok=True)
+        for name, resource in latent_resources.items():
+            target = latent_home() / name
+            if verified(target, resource.size, resource.digest):
+                say(f"  {name}: already present")
+                continue
+            download(resource.url, target, resource.size, resource.digest, name)
+    if not args.no_dspark:
+        try:
+            dspark_resources = resolve_hf_snapshot(DSPARK_REPO, "main", DSPARK_FILES)
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            fail(f"could not resolve Hugging Face repository {DSPARK_REPO}: {exc}")
+        say(f"Pulling low-bit DSpark drafter (snapshot {next(iter(dspark_resources.values())).revision})")
+        dspark_home().mkdir(parents=True, exist_ok=True)
+        for name, resource in dspark_resources.items():
+            target = dspark_home() / name
             if verified(target, resource.size, resource.digest):
                 say(f"  {name}: already present")
                 continue
@@ -689,6 +742,8 @@ def build_parser() -> argparse.ArgumentParser:
     pull.add_argument("--dir", help="model directory (default: XDG data home)")
     pull.add_argument("--revision", default="main", help="Hugging Face revision to download (default: main)")
     pull.add_argument("--no-oracle", action="store_true")
+    pull.add_argument("--no-latent", action="store_true", help="skip the MLA latent projection")
+    pull.add_argument("--no-dspark", action="store_true", help="skip the low-bit DSpark drafter")
     pull.set_defaults(func=cmd_pull)
 
     listing = sub.add_parser("list", help="show installed models")
