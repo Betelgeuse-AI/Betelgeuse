@@ -57,3 +57,16 @@ this result is not a full regression analysis. See the [README](README.md#perfor
 - [ngram-mod](docs/ngram-mod.md)
 - [Oracle](docs/oracle.md)
 - [GUI and TUI](docs/gui-tui.md)
+
+## Acceleration stack on Hugging Face
+
+The complete acceleration stack is downloadable without training or converting:
+
+- Target checkpoint: [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
+- Routing oracle: [Betelgeuse-AI/Inkling-2-Mini-Routing-Oracle](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-Routing-Oracle)
+- MLA latent projection (262K rank-512 FP8): [Betelgeuse-AI/Inkling-2-Mini-MLA](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-MLA)
+- Low-bit DSpark drafter: [Betelgeuse-AI/Inkling-2-Mini-DSpark](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-DSpark)
+
+`betelgeuse pull` downloads and caches all of the above automatically. DSpark low-bit
+INT8/INT4/W4A8 drafting is a runtime setting (`INK2_DRAFT_*`) applied to the single BF16
+`mtp.safetensors`; it is not a separate weight file.

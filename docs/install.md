@@ -33,8 +33,8 @@ cd betelgeuse-v0.8.0-linux-x86_64-sm86
 ```
 
 The archive requires a compatible NVIDIA driver, SM86 hardware and about 16 GB of system RAM. The
-CLI downloads the original checkpoint and the routing oracle automatically; to place them
-manually:
+CLI downloads the original checkpoint, the routing oracle, the MLA latent projection and the
+low-bit DSpark drafter automatically; to place them manually:
 
 ```sh
 hf download thinkingmachines/Inkling-2-Mini \
@@ -43,7 +43,17 @@ hf download thinkingmachines/Inkling-2-Mini \
   model-00001-of-00001.safetensors mtp.safetensors --local-dir ./inkling-2-mini
 hf download Betelgeuse-AI/Inkling-2-Mini-Routing-Oracle \
   best_coda_tap01_i8.bin best_pre_tap6_i8.bin --local-dir ./inkling2-oracle
+hf download Betelgeuse-AI/Inkling-2-Mini-MLA \
+  lat2_r512.bin basis-audit.json --local-dir ./inkling2-latent
+hf download Betelgeuse-AI/Inkling-2-Mini-DSpark \
+  mtp.safetensors --local-dir ./inkling2-dspark
 ```
+
+The MLA latent projection (`lat2_r512.bin`) enables the validated 262K mixed
+rank-512 FP8 profile; point `INK2_KV_LATENT` at it (the CLI does this automatically
+when present). The DSpark drafter is the BF16 `mtp.safetensors`; low-bit INT8/INT4/W4A8
+drafting is a runtime setting (`INK2_DRAFT_*`), not a separate file. See
+[mla.md](mla.md) and [betelgeuse.md](betelgeuse.md) for the full profiles.
 
 ### Troubleshooting and advanced configuration
 

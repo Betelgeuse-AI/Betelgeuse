@@ -2094,6 +2094,54 @@ static void test_convert_responses_to_chatcmpl() {
     }
 }
 
+// Inkling 2 emits the function name as plain text in front of the JSON tool marker.
+// The generic autoparser folded the analysis probe name into the section marker, so
+// real tool calls were returned as content; these cases pin the dedicated parser.
+static void test_inkling2_parser(const std::string & template_path, bool detailed_debug) {
+    auto tst = peg_tester(template_path, detailed_debug);
+
+    // Plain content
+    tst.test("<|content_text|>Hello, world!\nWhat's up?<|end_message|>")
+        .expect(message_assist)
+        .run();
+
+    // Reasoning followed by content
+    tst.test("<|content_thinking|>I'm\nthinking<|end_message|><|content_text|>Hello, world!\nWhat's up?<|end_message|>")
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .expect(message_assist_thoughts)
+        .run();
+
+    // Tool call; the name before the JSON marker must not leak into content
+    tst.test("<|content_thinking|>I need to call a function.<|end_message|>"
+             "special_function<|content_invoke_tool_json|>"
+             "{\"name\":\"special_function\",\"args\":{\"arg1\":1}}<|end_message|>")
+        .tools({ special_function_tool })
+        .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+        .expect(message_with_tool_calls_and_reasoning("special_function", "{\"arg1\":1}", "I need to call a function."))
+        .run();
+
+    // Content followed by a tool call
+    tst.test("<|content_text|>I'll help you by calling a function.<|end_message|>"
+             "special_function<|content_invoke_tool_json|>"
+             "{\"name\":\"special_function\",\"args\":{\"arg1\":2}}<|end_message|>")
+        .tools({ special_function_tool })
+        .expect(message_with_content_and_tool_call("I'll help you by calling a function.", "special_function", "{\"arg1\":2}"))
+        .run();
+
+    // Two parallel tool calls
+    tst.test("special_function<|content_invoke_tool_json|>"
+             "{\"name\":\"special_function\",\"args\":{\"arg1\":1}}<|end_message|>"
+             "special_function<|content_invoke_tool_json|>"
+             "{\"name\":\"special_function\",\"args\":{\"arg1\":2}}<|end_message|>")
+        .tools({ special_function_tool })
+        .parallel_tool_calls(true)
+        .expect(message_with_reasoning_content_and_multiple_tool_calls("", "", {
+            { "special_function", "{\"arg1\":1}" },
+            { "special_function", "{\"arg1\":2}" },
+        }))
+        .run();
+}
+
 // Shared LFM2 parser cases - all variants use one output format and parser
 static void test_lfm2_parser(const std::string & template_path, bool detailed_debug) {
     auto tst = peg_tester(template_path, detailed_debug);
@@ -5752,6 +5800,8 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
          }) {
         test_lfm2_parser(tmpl, detailed_debug);
     }
+
+    test_inkling2_parser("models/templates/Inkling-2-Mini.jinja", detailed_debug);
 
     {
         auto tst = peg_tester("models/templates/LFM3.jinja", detailed_debug);

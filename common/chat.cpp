@@ -1408,6 +1408,15 @@ static common_chat_params_init_fn common_chat_template_detect_params_init(const 
         return common_chat_params_init_deepseek_v3_2;
     }
 
+    // Inkling 2 / Inkling-2-Mini: the function name is emitted between the role marker
+    // and the <|content_invoke_tool_json|> payload, which the autoparser mistakes for
+    // part of the tool section marker. Use a dedicated parser for this format.
+    if (src.find("tool_declare") != std::string::npos &&
+        src.find("<|content_invoke_tool_json|>") != std::string::npos) {
+        LOG_DBG("Using specialized template: Inkling 2\n");
+        return common_chat_params_init_inkling2;
+    }
+
     // Gemma4 format detection
     if (src.find("'<|tool_call>call:'") != std::string::npos) {
         LOG_DBG("Using specialized template: Gemma4\n");
