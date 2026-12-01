@@ -93,11 +93,6 @@ jobs:
         shell: pwsh
         run: cmake --build build --config Release --parallel 4 --target bel-server bel-cli bel-monitor test-arg-parser
 
-      - name: ccache-clear
-        uses: ./.github/actions/ccache-clear
-        with:
-          key: betelgeuse-windows-${{ matrix.backend }}-cuda-${{ matrix.cuda_version }}
-
       - name: Run Windows smoke checks
         shell: pwsh
         run: |
