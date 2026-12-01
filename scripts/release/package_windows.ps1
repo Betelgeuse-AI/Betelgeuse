@@ -127,6 +127,9 @@ try {
     $Extracted = Join-Path $Temp "verify"
     Expand-Archive -Path $Archive -DestinationPath $Extracted
     $ExtractBin = Join-Path $Extracted "bin"
+    # The driver (nvcuda.dll) is not shipped; add a stub so the CUDA backend loads
+    # on the GPU-less CI runner during this verify step only.
+    & (Join-Path $Root 'scripts\release\stub-nvcuda.ps1') -Bin $ExtractBin
     $env:PATH = "$ExtractBin;$env:PATH"
     foreach ($Name in @("bel-server.exe", "bel-cli.exe")) {
         $Result = & (Join-Path $ExtractBin $Name) --version 2>&1
