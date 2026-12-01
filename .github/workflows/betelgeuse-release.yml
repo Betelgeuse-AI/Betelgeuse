@@ -113,7 +113,8 @@ jobs:
               $roots = Get-ChildItem (Join-Path $vsPath 'VC\Redist\MSVC') -Directory -ErrorAction SilentlyContinue |
                 Sort-Object Name -Descending
               foreach ($root in $roots) {
-                $dlls = Get-ChildItem (Join-Path $root.FullName 'x64\Microsoft.VC*.CRT') -Filter '*.dll' -File -ErrorAction SilentlyContinue
+                $crtDirs = Get-ChildItem (Join-Path $root.FullName 'x64') -Directory -Filter 'Microsoft.VC*.CRT' -ErrorAction SilentlyContinue
+                $dlls = $crtDirs | ForEach-Object { Get-ChildItem $_.FullName -Filter '*.dll' -File -ErrorAction SilentlyContinue }
                 if ($dlls) { $dlls | Copy-Item -Destination $Bin -Force; break }
               }
             }
@@ -156,7 +157,7 @@ jobs:
           }
 
           # Belt-and-suspenders: copy every CUDA runtime DLL (CUDA 12 uses bin, CUDA 13 uses bin\x64).
-          foreach ($d in @($CudaBin, (Join-Path $env:CUDA_PATH 'bin\x64'))) {
+          foreach ($d in @($CudaBin, (Join-Path $env:CUDA_PATH 'lib'), (Join-Path $env:CUDA_PATH 'bin\x64'))) {
             if (Test-Path $d) {
               Get-ChildItem $d -Filter *.dll -File -ErrorAction SilentlyContinue |
                 Copy-Item -Destination $Bin -Force -ErrorAction SilentlyContinue
