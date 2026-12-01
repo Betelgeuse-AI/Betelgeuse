@@ -75,7 +75,7 @@ jobs:
         run: >-
           cmake -S . -B build -G Ninja
           -DCMAKE_BUILD_TYPE=Release
-          -DBETELGEUSE_VERSION=${{ github.event_name == 'push' && '0.9.0' || inputs.version }}
+          -DBETELGEUSE_VERSION="${{ github.event_name == 'push' && '0.9.0' || inputs.version }}"
           -DLLAMA_BUILD_IS_DEV=OFF
           -DGGML_CUDA=ON
           -DGGML_CUDA_FA=ON
