@@ -4,11 +4,12 @@
 from __future__ import annotations
 
 import json
+import os
 from collections import deque
 from pathlib import Path
 import numpy as np
 
-DATA_DIR = Path("/home/zyxciss/fluxaeros-data/phase2_oracle_data")
+DATA_DIR = Path(os.environ.get("BETELGEUSE_DATA_DIR", Path.home() / "fluxaeros-data")) / "phase2_oracle_data"
 
 NL, NE, TOPK, NCALLS, NOUTER = 24, 128, 8, 48, 12
 NV_BYTES, MX_BYTES = 4_478_976, 8_211_456

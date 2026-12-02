@@ -5,7 +5,7 @@
 // - Learning curves + Precision@60/70/80/90% Recall + Recall@Byte/Deadline budgets + exact INT8 quantization
 // Compile:
 //   nvcc -O3 -arch=sm_86 -std=c++17 tools/inkling2/benchmarks/learned-routing-oracle/oracle_lab.cu \
-//        -lcublas -o /home/zyxciss/fluxaeros-data/phase2_oracle_data/oracle_lab
+//        -lcublas -o ./oracle_lab
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1362,7 +1362,7 @@ static void save_bin(const std::string & p, const std::vector<float> & v) {
 }
 
 int main(int argc, char ** argv) {
-    const std::string data_dir = "/home/zyxciss/fluxaeros-data/phase2_oracle_data";
+    const std::string data_dir = (std::getenv("BETELGEUSE_ORACLE_DIR") ? std::string(std::getenv("BETELGEUSE_ORACLE_DIR")) : (std::getenv("HOME") ? (std::string(std::getenv("HOME")) + "/fluxaeros-data/phase2_oracle_data") : std::string("phase2_oracle_data")));
     std::string scale = "50k", mode = "scale";
     bool eval_seal = false;
     for (int i = 1; i < argc; ++i) {
@@ -1442,7 +1442,7 @@ int main(int argc, char ** argv) {
 
     std::vector<uint16_t> emb_bf16;
     std::vector<float> emb_norm;
-    load_embed_table("/home/zyxciss/Models/Inkling-2-Mini/model-00001-of-00001.safetensors", emb_bf16, emb_norm);
+    load_embed_table((std::string(std::getenv("BETELGEUSE_MODEL_DIR") ? std::getenv("BETELGEUSE_MODEL_DIR") : (std::getenv("HOME") ? (std::string(std::getenv("HOME")) + "/Models") : std::string("Models"))) + "/Inkling-2-Mini/model-00001-of-00001.safetensors"), emb_bf16, emb_norm);
 
     auto run_pre_exp = [&](const char * label, const std::vector<int> & taps, int hist_mode, bool use_next_emb,
                            int T, int Lh, int depth, bool gb, const TrainHParams & hp,

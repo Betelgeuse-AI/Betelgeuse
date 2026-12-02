@@ -3,7 +3,7 @@
 // Supports nonresident-focused + byte-cost-weighted + deadline-weighted BCE AND exact AVX-VNNI INT8 simulation.
 // Compile:
 //   nvcc -O3 -arch=sm_86 -std=c++17 tools/inkling2/benchmarks/learned-routing-oracle/train_eval_cpu_oracle.cu \
-//        -lcublas -o /home/zyxciss/fluxaeros-data/phase2_oracle_data/train_eval_cpu_oracle
+//        -lcublas -o ./train_eval_cpu_oracle
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -667,7 +667,7 @@ static void save_bin(const std::string & path, const std::vector<float> & v) {
 }
 
 int main() {
-    const std::string data_dir = "/home/zyxciss/fluxaeros-data/phase2_oracle_data";
+    const std::string data_dir = (std::getenv("BETELGEUSE_ORACLE_DIR") ? std::string(std::getenv("BETELGEUSE_ORACLE_DIR")) : (std::getenv("HOME") ? (std::string(std::getenv("HOME")) + "/fluxaeros-data/phase2_oracle_data") : std::string("phase2_oracle_data")));
     auto steps_tr = load_traj(data_dir + "/train/oracle_traj.bin", 0);
     auto steps_ex = load_traj(data_dir + "/train_extra/oracle_traj.bin", 10);
     steps_tr.insert(steps_tr.end(), steps_ex.begin(), steps_ex.end());

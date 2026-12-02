@@ -1,10 +1,11 @@
-# Instructions for llama.cpp
+# Instructions for Betelgeuse
 
 ## Betelgeuse repository notes
 
-This repository is the Betelgeuse fork of llama.cpp. The canonical development branch is
-`betelgeuse-v6.1`; release `v0.7.0-alpha-orionis` is built from its verified integration tip
-`db1f05d1b` plus the release fixes and documentation.
+This repository is the permanent, standalone Betelgeuse fork of llama.cpp at `~/Betelgeuse`.
+The validated production branch is local `main` at release tag `v0.9.0` (`0c5e5203f`).
+The old development repository `~/llama.cpp` and its linked worktrees are archived only.
+Research changes live in `research/*` and `feat/*` branches; do not merge unvalidated work into `main`.
 
 - Product binaries are `bel-server`, `bel-cli` and the standalone `bel-inkling2`. CMake target names
   remain `llama-server`, `llama-cli` and `llama-ink2` for upstream compatibility.

@@ -11,10 +11,11 @@ import time
 import urllib.request
 from pathlib import Path
 
-PDIR = Path("/home/zyxciss/llama.cpp/tools/inkling2/benchmarks/phase-aware-residency/prompts")
-MODEL = "/home/zyxciss/Models/Inkling-2-Mini"
-SERVER = "/home/zyxciss/llama.cpp/build/bin/bel-server"
-OUT_ROOT = Path("/home/zyxciss/fluxaeros-data/phase2_oracle_data")
+REPO = Path(__file__).resolve().parents[3]
+PDIR = REPO / "tools/inkling2/benchmarks/phase-aware-residency/prompts"
+MODEL = str(Path(os.environ.get("BETELGEUSE_MODEL_DIR", Path.home() / "Models")) / "Inkling-2-Mini")
+SERVER = str(REPO / "build/bin/bel-server")
+OUT_ROOT = Path(os.environ.get("BETELGEUSE_DATA_DIR", Path.home() / "fluxaeros-data")) / "phase2_oracle_data"
 
 TRAIN_PROMPTS = [
     ("train_prog_lru_ttl", "prog", (PDIR / "task-lru_ttl.txt").read_text()),

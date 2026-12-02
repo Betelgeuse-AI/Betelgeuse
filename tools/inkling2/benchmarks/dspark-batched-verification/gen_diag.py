@@ -3,7 +3,7 @@
 from pathlib import Path
 import subprocess
 
-ROOT = Path("/home/zyxciss/llama.cpp")
+ROOT = Path(__file__).resolve().parents[3]
 SRC = (ROOT / "tools/inkling2/ink2_engine.cu").read_text()
 DIAG_DIR = ROOT / "build/dspark-ii4b-results/diag"
 DIAG_DIR.mkdir(parents=True, exist_ok=True)

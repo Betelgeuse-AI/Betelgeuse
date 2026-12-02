@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 namespace ink2oracle {
@@ -11,6 +12,12 @@ constexpr int ORACLE_NL = 6;
 constexpr int ORACLE_TOPK = 8;
 constexpr int ORACLE_PF_MAX = 128;
 constexpr int ORACLE_BATCH_MAX = 8;
+
+inline std::string oracle_data_dir() {
+    if (const char * p = std::getenv("BETELGEUSE_ORACLE_DIR")) return p;
+    if (const char * h = std::getenv("HOME")) return std::string(h) + "/fluxaeros-data/phase2_oracle_data";
+    return "phase2_oracle_data";
+}
 
 // Mapped pinned host memory shared between GPU tap/plan kernels and CPU workers.
 struct OraclePlan {
@@ -91,8 +98,8 @@ struct OracleConfig {
     int max_coda_nv_per_l = ORACLE_TOPK;
     int max_coda_mx_per_l = ORACLE_TOPK;
     int threads = 5;
-    std::string coda_path = "/home/zyxciss/fluxaeros-data/phase2_oracle_data/best_coda_tap01_i8.bin";
-    std::string pre_path = "/home/zyxciss/fluxaeros-data/phase2_oracle_data/best_pre_tap6_i8.bin";
+    std::string coda_path = oracle_data_dir() + "/best_coda_tap01_i8.bin";
+    std::string pre_path = oracle_data_dir() + "/best_pre_tap6_i8.bin";
 };
 
 struct OracleCpuStats {

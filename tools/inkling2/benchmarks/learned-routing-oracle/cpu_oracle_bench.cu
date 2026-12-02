@@ -2,7 +2,7 @@
 // Compile:
 //   nvcc -O3 -arch=sm_86 -std=c++17 -Xcompiler "-O3 -march=native -pthread" \
 //        tools/inkling2/benchmarks/learned-routing-oracle/cpu_oracle_bench.cu \
-//        -o /home/zyxciss/fluxaeros-data/phase2_oracle_data/cpu_oracle_bench
+//        -o ./cpu_oracle_bench
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
