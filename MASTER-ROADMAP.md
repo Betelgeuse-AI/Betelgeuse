@@ -155,3 +155,30 @@ The archived synthetic 16K word-salad prompt is invalid for accepted measurement
 
 Cleanup proposals and exact reclaimable paths are tracked in `CLEANUP-MANIFEST.md`. Nothing was
 deleted during migration.
+
+## 9. Migration validation
+
+A fresh build directory used the release configuration: Release, CUDA 13.3, SM86, CUDA
+FlashAttention and graphs, `GGML_NATIVE=ON`, native Inkling engine, server, tests and no UI.
+`bel-server`, `bel-cli`, `bel-monitor` and `bel-inkling2` were produced and reported version
+0.9.0. The configured RPATH is `$ORIGIN/../lib`; release packaging places shared libraries in the
+archive `lib/` directory. No build output depends on the old repository.
+
+Short smoke tests with 8-16 generated tokens covered:
+
+- native generation and oracle-enabled generation;
+- native tool calling, sampling parameters and streaming;
+- low-bit DSpark with batched verification and the oracle;
+- mixed MLA (dense latent, rank-512 FP8) without a populated 262K prefill;
+- GGUF structured output, sampling, tool calling, streaming and image input with the projector;
+- dashboard HTML, `GET /betelgeuse/telemetry` and `bel-monitor --once`.
+
+Checkpoint restoration was verified by capturing a 2,126-token MLA prompt state with the migrated
+binaries and restoring it in a second server process (97 MiB, 0.167 s, identical logits hash
+`0e55f00b42d51087`). The older `mla-4k-state.ink2` fixture from the v0.8.0 smoke run is preserved
+but is not loadable by v0.9.0 because the state header includes model/latent file identity and
+configuration fields that changed between those builds. The populated 262K MLA checkpoint was not
+modified or re-run.
+
+A small DFlash GGUF could not be used for API smoke tests because it requires `ctx_other`; the
+Qwen3.8-27B Q2_K_XL GGUF plus projector was used instead.
