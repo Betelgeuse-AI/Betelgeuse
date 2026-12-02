@@ -8,11 +8,11 @@ import subprocess
 import time
 from urllib.request import urlopen, Request
 
-ROOT = Path("/home/zyxciss/llama.cpp")
+ROOT = Path(__file__).resolve().parents[3]
 DIAG_BIN = ROOT / "build/dspark-ii4b-results/diag/diag_probe"
 OUT_DIR = ROOT / "build/dspark-ii4b-results/diag"
-MODEL = "/home/zyxciss/Models/Inkling-2-Mini"
-DRAFT = "/home/zyxciss/Models/Inkling-2-Mini-dspark/mtp.safetensors"
+MODEL = str(Path(os.environ.get("BETELGEUSE_MODEL_DIR", Path.home() / "Models")) / "Inkling-2-Mini")
+DRAFT = str(Path(os.environ.get("BETELGEUSE_MODEL_DIR", Path.home() / "Models")) / "Inkling-2-Mini-dspark/mtp.safetensors")
 FREQ = MODEL + "/inkling2-routes-best512.freq"
 
 PROMPTS = {

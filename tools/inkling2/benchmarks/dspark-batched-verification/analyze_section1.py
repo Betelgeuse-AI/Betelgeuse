@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import re
 
-ROOT = Path("/home/zyxciss/llama.cpp/build/dspark-ii4b-results")
+ROOT = Path(__file__).resolve().parents[3] / "build/dspark-ii4b-results"
 MX_FIRST_VISIT = 44
 
 

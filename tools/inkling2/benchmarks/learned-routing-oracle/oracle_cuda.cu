@@ -1,7 +1,7 @@
 // Phase II.2 Inkling-2-Mini Learned Routing Oracle: GPU Trainer, Evaluator, and Latency Microbench.
 // Compile:
 //   nvcc -O3 -arch=sm_86 -std=c++17 tools/inkling2/benchmarks/learned-routing-oracle/oracle_cuda.cu \
-//        -lcublas -lcusolver -o /home/zyxciss/fluxaeros-data/phase2_oracle_data/oracle_cuda
+//        -lcublas -lcusolver -o ./oracle_cuda
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -985,7 +985,7 @@ static double bench_fp16_predictor(cublasHandle_t cublas, int D_in, int K, int M
 }
 
 int main(int argc, char ** argv) {
-    const std::string data_dir = (argc > 1) ? argv[1] : "/home/zyxciss/fluxaeros-data/phase2_oracle_data";
+    const std::string data_dir = (argc > 1) ? argv[1] : (std::getenv("BETELGEUSE_ORACLE_DIR") ? std::string(std::getenv("BETELGEUSE_ORACLE_DIR")) : (std::getenv("HOME") ? (std::string(std::getenv("HOME")) + "/fluxaeros-data/phase2_oracle_data") : std::string("phase2_oracle_data")));
     const std::string export_path = (argc > 2 && std::string(argv[2]) == "--export-small128h" && argc > 3) ? argv[3] : "";
     std::printf("Loading trajectories from %s...\n", data_dir.c_str());
     auto steps_tr = load_traj(data_dir + "/train/oracle_traj.bin");

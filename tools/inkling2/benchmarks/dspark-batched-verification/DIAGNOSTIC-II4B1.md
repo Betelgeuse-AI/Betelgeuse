@@ -23,7 +23,7 @@ Batched DSpark verification (`19.10 - 34.32 tok/s` short median; `29.26 tok/s` 1
 
 ## 1. Critical-Path Decomposition
 
-All GPU costs below are computed from CUPTI interval unions (`libtrace.so`, `rate_limiter` 96 tokens short, and `source_review` 16K context + 256 tokens long) in [analyze_section1.py](file:///home/zyxciss/llama.cpp/tools/inkling2/benchmarks/dspark-batched-verification/analyze_section1.py), avoiding any sequential summing across overlapping `compute`, `fetch`, `draft`, and `commit` streams.
+All GPU costs below are computed from CUPTI interval unions (`libtrace.so`, `rate_limiter` 96 tokens short, and `source_review` 16K context + 256 tokens long) in [analyze_section1.py](./analyze_section1.py), avoiding any sequential summing across overlapping `compute`, `fetch`, `draft`, and `commit` streams.
 
 Note on accounting in batched mode: `near_ties` retries (5-7 occurrences/96 tok, `~2.27-3.44 ms/round`) execute single-token `step()` outside the batched target CUDA graph and appear in `eager_or_retry`; `commit_ctx_gpu` measures `draft_context` + `draft_frnn` + `k_verify_commit_routes`; `host_launch_sync` = `wall_ms - all_gpu_union_ms`. Sequential DSpark (`trace-sequential7`) executes 95 single-token target steps across 38 draft blocks (`c/r = 2.500`).
 
@@ -73,7 +73,7 @@ Note on accounting in batched mode: `near_ties` retries (5-7 occurrences/96 tok,
 
 ## 2. Small-Batch Kernel Efficiency (`M = 1, 2, 3, 4, 8`)
 
-Standalone CUDA microbenchmarks ([bench_kernels.cu](file:///home/zyxciss/llama.cpp/tools/inkling2/benchmarks/dspark-batched-verification/bench_kernels.cu)) compiled with `nvcc -O3 -arch=sm_86 --default-stream=per-thread -Xptxas=-v` on RTX 3060 (28 SMs, 360.0 GB/s peak DRAM bandwidth, ~50.9 TFLOPS sparse / ~25.5 TFLOPS dense FP16-accum-FP32 Tensor Core peak).
+Standalone CUDA microbenchmarks ([bench_kernels.cu](./bench_kernels.cu)) compiled with `nvcc -O3 -arch=sm_86 --default-stream=per-thread -Xptxas=-v` on RTX 3060 (28 SMs, 360.0 GB/s peak DRAM bandwidth, ~50.9 TFLOPS sparse / ~25.5 TFLOPS dense FP16-accum-FP32 Tensor Core peak).
 
 ### 2A. Register Pressure, Shared Memory, and Occupancy (`ptxas` + `cudaOccupancy`)
 
@@ -195,7 +195,7 @@ Using `INK2_ALLOW_TUNING_OVERRIDE=1 INK2_OFF_MARGIN_MIB=<838|1046>` on `bel-serv
 
 ## 4. Heterogeneous Execution Feasibility (`i5-12400` 5T AVX2-VNNI256 vs PCIe H2D + RTX 3060)
 
-Standalone pinned-host benchmark ([bench_hetero.cu](file:///home/zyxciss/llama.cpp/tools/inkling2/benchmarks/dspark-batched-verification/bench_hetero.cu)) running unmodified `ink2_cpu.cpp` 5-thread workers (`q8_rows_vnni256` for NVFP4 int8-act, `mx_rows_avx2` for MXFP8) over pinned host memory, rotating 32 experts to defeat L3 aliasing, alongside GPU `k_fetch` (`23.0 GB/s` isolated PCIe) and resident `k_moe_gemv_grp`:
+Standalone pinned-host benchmark ([bench_hetero.cu](./bench_hetero.cu)) running unmodified `ink2_cpu.cpp` 5-thread workers (`q8_rows_vnni256` for NVFP4 int8-act, `mx_rows_avx2` for MXFP8) over pinned host memory, rotating 32 experts to defeat L3 aliasing, alongside GPU `k_fetch` (`23.0 GB/s` isolated PCIe) and resident `k_moe_gemv_grp`:
 
 | Group | `M` | Rows | `CPU_iso` (us) | `H2D + GPU` (`H2D` us + total us) | `CPU + GPU_res` (us) | `CPU + PCIe` (us, contam factor) | PCIe BW during CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
