@@ -153,8 +153,10 @@ The archived synthetic 16K word-salad prompt is invalid for accepted measurement
   `build-cuda-windows.yml`, `build-msys.yml`, `betelgeuse-windows-cuda-probe.yml` and the
   release/installer scripts for PowerShell.
 
-Cleanup proposals and exact reclaimable paths are tracked in `CLEANUP-MANIFEST.md`. Nothing was
-deleted during migration.
+Cleanup proposals and the completed deletion record are tracked in `CLEANUP-MANIFEST.md`.
+The migration itself deleted nothing; after explicit user approval, 96.31 GiB of old repository,
+worktree and redundant model data was reclaimed. The `~/Betelgeuse/build` tree and `~/.cache/ccache`
+were preserved for incremental builds.
 
 ## 9. Migration validation
 

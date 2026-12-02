@@ -1,12 +1,18 @@
 # Betelgeuse cleanup manifest
 
-Status: PROPOSED ONLY. Nothing in this manifest has been deleted.
+Status: COMPLETED. The user approved deletion of all proposed paths on 2026-12-02.
 Date: 2026-12-02.
-Current permanently freed space: 0 B.
+Space reclaimed by deletion: 103,408,746,804 bytes (96.31 GiB logical file size).
 
-This manifest is generated after a successful migration to `/home/zyxciss/Betelgeuse`.
+This manifest was generated after a successful migration to `/home/zyxciss/Betelgeuse`.
 The migration backup is `/home/zyxciss/fluxaeros-data/betelgeuse-migration-backup-2026-12-02/`
-(about 2.4 GiB) and must be kept until the user approves deletion.
+(about 1.5 GiB) and was retained as a recovery copy, including patches and untracked work from
+three additional worktrees found during the final check.
+
+Preserved for fast incremental builds:
+- `/home/zyxciss/Betelgeuse/build/` (313 MiB) - CMake build tree, intact.
+- `/home/zyxciss/.cache/ccache/` (2.7 GiB, 20 GiB limit) - compiler cache, intact.
+No ccache content or Betelgeuse build output was removed.
 
 ## A. Old development repository
 
@@ -94,4 +100,24 @@ No symlink from a kept asset points into a proposed deletion path except the two
 `Inkling-2-Mini-FP8/`, which point back to the primary `Inkling-2-Mini/` model. No hardlinks were
 found between the primary model and the removal candidates (all relevant link counts were 1).
 
-Deletion requires explicit user approval after review of this manifest.
+## F. Deletion record
+
+The user approved deletion on 2026-12-02. The following paths were removed with `rm -rf`:
+
+- `/home/zyxciss/llama.cpp/` (66.37 GiB)
+- the redundant worktrees listed in section B, including the integration source worktree and
+  `wt-bisect` (total about 3.5 GiB)
+- `/home/zyxciss/Models/Inkling-2-Mini-FP8/` (0.46 GiB)
+- `/home/zyxciss/Models/Inkling-2-Mini-Quantized/` (0.45 GiB)
+- `/home/zyxciss/Models/Inkling-2-Mini-UD-IQ4_XS-repro/` (25.33 GiB)
+
+Total reclaimed: 96.31 GiB logical file size. The measured plan is in
+`/tmp/opencode/deletion-plan.json` and the exact deletion command used that list.
+
+Before deletion, uncommitted work in `betelgeuse-v6.1-integration-2026-11-26`, `hotstore-bench`
+and `wt-bisect` was copied to
+`/home/zyxciss/fluxaeros-data/betelgeuse-migration-backup-2026-12-02/pre-deletion-worktrees/`.
+
+The primary checkpoints, projector, oracle data, MLA assets, populated 262K MLA checkpoint,
+migration backup, `~/Betelgeuse/build` and `~/.cache/ccache` were all verified present after
+deletion.
