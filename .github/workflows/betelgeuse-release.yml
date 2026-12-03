@@ -257,6 +257,8 @@ jobs:
       - name: Create public GitHub release (legacy action)
         id: create_release
         uses: ggml-org/action-create-release@v1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         with:
           tag_name: v0.9.0
           release_name: Betelgeuse v0.9.0
