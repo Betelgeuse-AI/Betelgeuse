@@ -2,6 +2,7 @@
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-moe-cache.h"
 #include "moe_prof.h"
 
 #include <algorithm>
@@ -1382,6 +1383,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         cb(slot_ids, "ffn_moe_slot_ids", il);
     }
 
+    if (!slot_ids && n_tokens == 1 && moe_cache && model.layers[il].ffn_down_exps &&
+        moe_cache->get_experts(model.layers[il].ffn_down_exps)) {
+        ffn_shexp = build_shared();
+    }
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
@@ -1394,11 +1400,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
             router_logits, model.layers[il].ffn_gate_up_exps,
-            selected, nullptr, 1e-5f, lookahead, slot_ids, router_weights);
+            selected, nullptr, 1e-5f, lookahead, slot_ids, router_weights,
+            ffn_shexp);
     cb(moe_out, "ffn_moe_out", il);
 
     // shared experts, as in the Qwen3Next reference
-    if (!slot_ids) ffn_shexp = build_shared();
+    if (!slot_ids && !ffn_shexp) ffn_shexp = build_shared();
     if (ffn_shexp) {
         cur = ggml_add(ctx0, moe_out, ffn_shexp);
         cb(cur, "ffn_out", il);

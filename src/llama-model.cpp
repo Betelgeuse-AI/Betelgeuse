@@ -1467,6 +1467,7 @@ struct llama_model::impl {
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
 
     buft_list_t cpu_buft_list;
+    buft_list_t cpu_unpinned_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
 
     struct layer_dev {
@@ -1880,6 +1881,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     // build a list of buffer types for the CPU and GPU devices
     pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
+    pimpl->cpu_unpinned_buft_list = make_cpu_buft_list(devices, false, true);
     for (const auto & dev : devices) {
         buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
         // add CPU buffer types as a fallback
@@ -1940,8 +1942,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     };
 
     // assign the input layer
-    // there is very little benefit to offloading the input layer, so always keep it on the CPU
-    pimpl->dev_input = { cpu_dev, &pimpl->cpu_buft_list };
+    // input embeddings run lookup-only on CPU, so avoid pinning them in CUDA host memory
+    pimpl->dev_input = { cpu_dev, &pimpl->cpu_unpinned_buft_list };
 
     // assign the repeating layers to the devices according to the splits
     pimpl->dev_layer.resize(n_layer_all);
@@ -2514,8 +2516,13 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
         buft_list_layer = (size_t) tn.bid < pimpl->dev_layer.size() ? pimpl->dev_layer.at(tn.bid).buft_list : pimpl->dev_output.buft_list;
     }
+    static const int pin_limit = []() {
+        const char * e = getenv("BEL_PIN_MOE_LAYERS");
+        return (e && *e) ? atoi(e) : INT32_MAX;
+    }();
+    const buft_list_t * cpu_bufts = (tn.bid >= pin_limit) ? &pimpl->cpu_unpinned_buft_list : &pimpl->cpu_buft_list;
     ggml_tensor * t = ml.create_tensor(
-        hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+        hparams, cpu_bufts, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
         tn, ne, flags);
 
     if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
@@ -2549,7 +2556,7 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
             ne = gguf_get_tensor_ne(ml.metadata, tid);
         }
         ggml_tensor * s = ml.create_tensor(
-            hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+            hparams, cpu_bufts, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
             tn_s, {ne[0], ne[1], ne[2], ne[3]}, scale_flags);
         if (t != nullptr && s != nullptr) {
             if (s->type != GGML_TYPE_F32) {

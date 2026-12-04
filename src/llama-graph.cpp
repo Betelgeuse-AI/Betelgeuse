@@ -2421,7 +2421,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                float   post_exp_norm_eps,
          ggml_tensor * lookahead_in,
          ggml_tensor * slot_ids_in,
-         ggml_tensor * weights_in) const {
+         ggml_tensor * weights_in,
+         ggml_tensor * shared_overlap_in) const {
     return build_moe_ffn(
         cur,
         gate_inp,  /* gate_inp_b  */ nullptr,
@@ -2444,7 +2445,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         post_exp_norm_eps,
         lookahead_in,
         slot_ids_in,
-        weights_in
+        weights_in,
+        shared_overlap_in
     );
 }
 
@@ -2474,7 +2476,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                float   post_exp_norm_eps,
          ggml_tensor * lookahead_in,
          ggml_tensor * slot_ids_in,
-         ggml_tensor * weights_in) const {
+         ggml_tensor * weights_in,
+         ggml_tensor * shared_overlap_in) const {
     const llm_arch arch = model.arch;
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
@@ -2973,7 +2976,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             moe_cache->build_experts(*this, cache, cur, selected_experts,
                     [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
                         return (*static_cast<decltype(build_experts) *>(user_data))(cur, ids, mm_ids, cached);
-                    }, &build_experts));
+                    }, &build_experts, cache.fill_slots ? shared_overlap_in : nullptr));
+    if (cache.slots && !cache.fill_slots && shared_overlap_in) {
+        ggml_build_forward_expand(gf, shared_overlap_in);
+    }
 
     if (down_exps_b) {
         experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);

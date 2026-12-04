@@ -21,9 +21,10 @@ struct llama_moe_cache_layer {
 
 // the lookup of the selected experts of a layer in the MoE cache, see llama_moe_cache::build_lookup
 struct llama_moe_cache_lookup {
-    int32_t       il      = -1;
-    ggml_tensor * slots   = nullptr; // [n_expert_used, n_tokens] slots of the selected experts in the MoE cache, nullptr if the layer does not read the cache
-    ggml_tensor * cpu_ids = nullptr; // [n_expert_used, n_tokens] misses computed from the host experts, -1 for the other experts, or nullptr
+    int32_t       il         = -1;
+    ggml_tensor * slots      = nullptr; // [n_expert_used, n_tokens] slots of the selected experts in the MoE cache, nullptr if the layer does not read the cache
+    ggml_tensor * fill_slots = nullptr; // [n_expert_used, n_tokens] fill slots when hit/transfer overlap splits hits and fills
+    ggml_tensor * cpu_ids    = nullptr; // [n_expert_used, n_tokens] misses computed from the host experts, -1 for the other experts, or nullptr
 };
 
 // builds the experts selected by mm_ids up to the down projection, from the MoE cache if cached: [n_embd, n_expert_used, n_tokens]
@@ -56,8 +57,10 @@ public:
 
     // 2. the experts of a layer with slots, from the cache and from the host experts: [n_embd, n_expert_used, n_tokens]
     // calls build synchronously; does not retain user_data
+    // extra_overlap (optional) is expanded alongside hits so independent work overlaps fill transfers
     ggml_tensor * build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
-            ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const;
+            ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data,
+            ggml_tensor * extra_overlap = nullptr) const;
 
     // weight or input scales of w on the cache device: in cache-slot order, or a copy of the per-tensor scale
     ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const;
