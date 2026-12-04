@@ -1,13 +1,5 @@
 #include "llama-context.h"
-#include "moe_predictor.h"
-#include "moe_doorbell.h"
-#include "moe_prof.h"
-#include "ggml-cuda.h"
-#include <thread>
-#include <atomic>
-#if defined(__x86_64__) || defined(_M_X64)
-#include <immintrin.h>
-#endif
+
 #include "ggml.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
@@ -20,2771 +12,309 @@
 #include "llama-moe-cache.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
-#include "moe-platform.h"
-#include "moe-uring.h"
 #include "llama.h"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
-#include <chrono>
-#include <algorithm>
-#include <climits>
-#include <fstream>
-#include <map>
-#include <mutex>
-#include <string>
-#include <thread>
-#include <cuda_runtime.h>
-
-static thread_local double moe_diag_publish_ms = 0.0;
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
-#include <cstdlib>
-#include <vector>
-#include <csignal>
-#ifndef _WIN32
-#include <execinfo.h>
-#endif
 
-static void moe_startup_memory(const char * stage) {
-    const char * env = getenv("MOE_IO_DIAG");
-    if (!env || atoi(env) == 0) return;
-    std::ifstream membership("/proc/self/cgroup");
-    for (std::string line; std::getline(membership, line);) {
-        if (line.compare(0, 3, "0::") != 0) continue;
-        const std::string root = "/sys/fs/cgroup" + line.substr(3);
-        uint64_t current = 0, peak = 0, file = 0, anon = 0;
-        if (!(std::ifstream(root + "/memory.current") >> current)) return;
-        std::ifstream(root + "/memory.peak") >> peak;
-        std::ifstream stat(root + "/memory.stat");
-        for (std::string name; stat >> name;) {
-            uint64_t value;
-            if (!(stat >> value)) break;
-            if (name == "anon") anon = value;
-            if (name == "file") file = value;
-        }
-        fprintf(stderr, "[moe_startup_ram] %s current=%llu peak=%llu anon=%llu file=%llu\n", stage,
-                (unsigned long long) current, (unsigned long long) peak,
-                (unsigned long long) anon, (unsigned long long) file);
-        return;
-    }
-}
+namespace {
 
-// MOE_CRASH_TRACE=1 installs SIGSEGV/SIGABRT handlers that write raw frame
-// addresses to stderr with no heap allocation; gdb/addr2line resolve them.
-#ifdef _WIN32
-static void moe_crash_trace_init() {}
-#else
-static void moe_crash_trace_init() {
-    static bool installed = []() {
-        const char * e = getenv("MOE_CRASH_TRACE");
-        if (!(e && atoi(e) != 0)) return false;
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_sigaction = [](int sig, siginfo_t *, void *) {
-            const char msg[] = "[moe_crash_trace] signal=";
-            (void) !write(STDERR_FILENO, msg, sizeof(msg) - 1);
-            char num[8];
-            int v = sig, i = (int) sizeof(num);
-            if (v == 0) { num[--i] = '0'; } else { while (v > 0 && i > 0) { num[--i] = (char) ('0' + v % 10); v /= 10; } }
-            (void) !write(STDERR_FILENO, num + i, sizeof(num) - (size_t) i);
-            (void) !write(STDERR_FILENO, "\n", 1);
-            void * bt[48];
-            const int n = backtrace(bt, 48);
-            for (int j = 0; j < n; j++) {
-                uintptr_t a = (uintptr_t) bt[j];
-                char line[40];
-                int p = 0;
-                line[p++] = ' '; line[p++] = ' '; line[p++] = '#';
-                line[p++] = (char) ('0' + j / 10);
-                line[p++] = (char) ('0' + j % 10);
-                line[p++] = ' '; line[p++] = '0'; line[p++] = 'x';
-                for (int nib = 60; nib >= 0; nib -= 4) { line[p++] = "0123456789abcdef"[(a >> nib) & 0xf]; }
-                line[p++] = '\n';
-                (void) !write(STDERR_FILENO, line, (size_t) p);
-            }
-            _exit(128 + sig);
-        };
-        sigemptyset(&sa.sa_mask);
-        sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
-        sigaction(SIGSEGV, &sa, nullptr);
-        sigaction(SIGABRT, &sa, nullptr);
-        return true;
+enum bel_prof_cat {
+    BEL_CAT_META_VIEW = 0,
+    BEL_CAT_ENGRAM_PLE,
+    BEL_CAT_HC_RESIDUAL,
+    BEL_CAT_QSA_INDEXER,
+    BEL_CAT_QSA_PROJ,
+    BEL_CAT_QSA_ATTN,
+    BEL_CAT_GDN_PROJ,
+    BEL_CAT_GDN_STATE,
+    BEL_CAT_MOE_ROUTER,
+    BEL_CAT_MOE_EXPERTS,
+    BEL_CAT_DENSE_SHEXP,
+    BEL_CAT_VOCAB_PROJ,
+    BEL_CAT_MTP_HEAD,
+    BEL_CAT_RMS_NORM,
+    BEL_CAT_OTHER,
+    BEL_CAT_COUNT
+};
+
+static const char * const BEL_CAT_NAMES[BEL_CAT_COUNT] = {
+    "meta_view",
+    "engram_ple",
+    "hc_residual",
+    "qsa_indexer",
+    "qsa_proj",
+    "qsa_sparse_attn",
+    "gdn_proj",
+    "gdn_recurrent",
+    "moe_router",
+    "moe_experts",
+    "dense_shexp",
+    "vocab_proj",
+    "mtp_head",
+    "rms_norm",
+    "other",
+};
+
+enum bel_prof_phase {
+    BEL_PHASE_DECODE = 0,
+    BEL_PHASE_VERIFY,
+    BEL_PHASE_PREFILL,
+    BEL_PHASE_MTP,
+    BEL_PHASE_COUNT
+};
+
+static const char * const BEL_PHASE_NAMES[BEL_PHASE_COUNT] = {
+    "decode_1",
+    "verify_2_8",
+    "prefill_9p",
+    "mtp_ctx",
+};
+
+struct bel_prof_bucket {
+    int64_t steps    = 0;
+    int64_t tokens   = 0;
+    int64_t wall_us  = 0;
+    int64_t copy_us  = 0;
+    int64_t copy_n   = 0;
+    std::array<int64_t, BEL_CAT_COUNT> cat_us = {};
+    std::array<int64_t, BEL_CAT_COUNT> cat_n  = {};
+    std::unordered_map<std::string, int64_t> other_us;
+};
+
+struct bel_prof_state {
+    std::array<bel_prof_bucket, BEL_PHASE_COUNT> phases;
+    int     cur_phase = BEL_PHASE_DECODE;
+    int64_t step_t0   = 0;
+    int64_t op_t0     = 0;
+    bool    active    = false;
+};
+
+static int bel_op_prof_level() {
+    static const int level = []() {
+        const char * v = std::getenv("BEL_OP_PROF");
+        return v ? std::atoi(v) : 0;
     }();
-    (void) installed;
-}
-#endif
-
-
-static inline int moe_get_layer_slots(int il, int n_layer);
-static inline int moe_get_layer_base_slot(int il, int n_layer);
-static void moe_cache_scan(llama_context * ctx, const char * tag, bool drop_dup);
-
-static bool moe_doorbell_on(const llama_context * ctx) {
-    static int on = -1;
-    if (on < 0) {
-        const char * e = getenv("MOE_DOORBELL");
-        on = (!e || atoi(e) != 0) ? 1 : 0;
-    }
-    return on && ctx && ctx->moe_enabled();
+    return level;
 }
 
-static llama_context * g_moe_resolve_ctx = nullptr;
-
-// Per-layer batch plan published by the resolve kernel. Keep in sync with
-// src/moe_doorbell.cu.
-#define MOE_DOORBELL_PLAN_MAX 256
-struct DoorbellPlan {
-    volatile uint32_t state;
-    volatile uint32_t gpu_ready;
-    uint32_t n;
-    uint32_t n_miss;
-    uint32_t n_copy;
-    uint32_t stage_stride;
-    uint32_t gate_bytes;
-    uint32_t up_bytes;
-    uint32_t down_bytes;
-    uint32_t s_pl;
-    uint32_t pad0;
-    uint32_t pad1;
-    int32_t  sel[MOE_DOORBELL_PLAN_MAX];
-    int32_t  assigned[MOE_DOORBELL_PLAN_MAX];
-    int32_t  evicted[MOE_DOORBELL_PLAN_MAX];
-    int32_t  copy_slot[MOE_DOORBELL_PLAN_MAX];
-    uint32_t copy_pre[MOE_DOORBELL_PLAN_MAX];
-    volatile uint32_t copy_ready[MOE_DOORBELL_PLAN_MAX];
-    uint64_t dst_gate;
-    uint64_t dst_up;
-    uint64_t dst_down;
-    uint64_t stage;
-};
-
-extern "C" {
-void * moe_doorbell_plan_host(int il);
-void * moe_doorbell_plan_dev(int il);
-int moe_doorbell_plan_cap();
-bool moe_doorbell_stage_init(size_t stride, int n_slots);
-void * moe_doorbell_stage_host();
-void * moe_doorbell_stage_dev();
-size_t moe_doorbell_stage_stride();
-int moe_doorbell_stage_cap();
+static bool bel_has(const char * s, const char * sub) {
+    return s != nullptr && s[0] != '\0' && std::strstr(s, sub) != nullptr;
 }
 
-// page-cache retention: dropping expert pages is opt-in via MOE_DROP_MMAP=1;
-// default keeps the warm tier resident so buffered io_uring stays fast
-static bool moe_drop_pages() {
-    static int on = -1;
-    if (on < 0) {
-        const char * e = getenv("MOE_DROP_MMAP");
-        on = (e && atoi(e) != 0) ? 1 : 0;
+static bel_prof_cat bel_classify_op(const ggml_tensor * t) {
+    if (t->op == GGML_OP_NONE || t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE ||
+            t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
+        return BEL_CAT_META_VIEW;
     }
-    return on == 1;
+
+    const char * n = t->name;
+    const char * w = (t->src[0] != nullptr) ? t->src[0]->name : "";
+
+    if (bel_has(n, "ple_") || bel_has(w, "per_layer")) {
+        return BEL_CAT_ENGRAM_PLE;
+    }
+    if (bel_has(n, "hc_") || bel_has(w, "hc_")) {
+        return BEL_CAT_HC_RESIDUAL;
+    }
+    if (bel_has(n, "indexer_") || bel_has(n, "kq_mask_qsa") || bel_has(w, "indexer") ||
+            t->op == GGML_OP_LIGHTNING_INDEXER || t->op == GGML_OP_TOP_K_MASK) {
+        return BEL_CAT_QSA_INDEXER;
+    }
+    if (bel_has(n, "Qcur") || bel_has(n, "Kcur") || bel_has(n, "Vcur") || bel_has(n, "kqv_out") ||
+            bel_has(n, "attn_pregate") || bel_has(n, "attn_gated") || bel_has(n, "attn_output") ||
+            bel_has(n, "gate_sigmoid") || bel_has(n, "gate_reshaped") ||
+            t->op == GGML_OP_FLASH_ATTN_EXT) {
+        return BEL_CAT_QSA_ATTN;
+    }
+    if (bel_has(w, ".attn_q") || bel_has(w, ".attn_k") || bel_has(w, ".attn_v") ||
+            bel_has(w, ".attn_o") || bel_has(w, "attn_qkv") || bel_has(w, "attn_gate")) {
+        return BEL_CAT_QSA_PROJ;
+    }
+    if (bel_has(n, "gdn_") || bel_has(n, "linear_attn") || bel_has(n, "conv_output") ||
+            bel_has(n, "_conv") || bel_has(n, "state_predelta") || bel_has(n, "final_output") ||
+            bel_has(n, "beta") || bel_has(n, "alpha") || bel_has(n, "a_softplus") ||
+            t->op == GGML_OP_GATED_DELTA_NET || t->op == GGML_OP_SSM_CONV) {
+        if (t->op == GGML_OP_MUL_MAT || bel_has(n, "_proj") || bel_has(w, ".ssm_")) {
+            return BEL_CAT_GDN_PROJ;
+        }
+        return BEL_CAT_GDN_STATE;
+    }
+    if (bel_has(w, ".ssm_")) {
+        return BEL_CAT_GDN_PROJ;
+    }
+    if (bel_has(n, "ffn_moe_logits") || bel_has(n, "ffn_moe_probs") || bel_has(n, "ffn_moe_argsort") ||
+            bel_has(n, "ffn_moe_topk") || bel_has(n, "ffn_moe_weights") || bel_has(n, "ffn_moe_prekick") ||
+            bel_has(w, "ffn_gate_inp")) {
+        return BEL_CAT_MOE_ROUTER;
+    }
+    if (t->op == GGML_OP_MUL_MAT_ID || bel_has(n, "ffn_moe") || bel_has(w, "_exps")) {
+        return BEL_CAT_MOE_EXPERTS;
+    }
+    if (bel_has(n, "shexp") || bel_has(n, "shared_expert") || bel_has(w, "shexp")) {
+        return BEL_CAT_DENSE_SHEXP;
+    }
+    if (bel_has(n, "result_output") || bel_has(n, "result_norm") ||
+            bel_has(w, "output.weight") || bel_has(w, "output_norm") || bel_has(w, "token_embd")) {
+        return BEL_CAT_VOCAB_PROJ;
+    }
+    if (bel_has(n, "mtp_") || bel_has(w, "mtp")) {
+        return BEL_CAT_MTP_HEAD;
+    }
+    if (bel_has(n, "norm") || bel_has(w, "_norm") || t->op == GGML_OP_RMS_NORM) {
+        return BEL_CAT_RMS_NORM;
+    }
+    return BEL_CAT_OTHER;
 }
 
-static std::atomic<bool> g_doorbell_running{false};
-static std::thread g_doorbell_thread;
-static std::atomic<bool> g_hot_rank_valid{false};
+static std::mutex g_bel_prof_mu;
+static std::unordered_map<const llama_context *, bel_prof_state> g_bel_prof_states;
 
-// Optional oracle trace collector. When MOE_ORACLE_TRACE=<file> is set at
-// process start, a small binary writer is opened. On decode UBATCHES
-// (n_tokens==1) it emits one record per token containing the exact
-// pre-router normalized vector u_t,l for all layers (fp16), plus per-layer
-// top-k ids and normalized scores. When the env var is unset the writer is
-// nullptr and all hooks are no-ops.
-struct OracleTraceWriter {
-    FILE * fp = nullptr;
-    uint64_t magic = 0;             // "ORCTRCE\0"
-    uint16_t n_layer = 48;
-    uint16_t n_expert = 512;
-    uint16_t top_k = 10;
-    uint16_t n_embd = 2560;
-    uint16_t n_checkpoint = 48;
-    int32_t  checkpoints[48] = {};
-    uint64_t n_records = 0;
-    int32_t  prev_token_id = -1;
-    uint32_t prompt_id = 0;          // count of prefill ubatches seen so far
-    uint64_t decode_tokens = 0;      // for fadvise cadence
-    bool     router_dumped = false;  // router-gate one-shot dump guard
-};
-static OracleTraceWriter g_oracle_trace;
-
-static bool oracle_trace_enabled() {
-    static int flag = -1;
-    if (flag < 0) { const char * e = getenv("MOE_ORACLE_TRACE"); flag = (e && e[0]) ? 1 : 0; }
-    return flag == 1;
-}
-
-static void oracle_trace_close() {
-    if (g_oracle_trace.fp) {
-        // rewind and stamp n_records (new layout: magic+5xu16+N_LAYERx int32)
-        std::fflush(g_oracle_trace.fp);
-        if constexpr (sizeof(uint64_t) == 8) {
-            const long off = 8 + 5 * (long) sizeof(uint16_t) + (long) g_oracle_trace.n_checkpoint * (long) sizeof(int32_t);
-            std::fseek(g_oracle_trace.fp, off, SEEK_SET); // u64 n_records slot
-            std::fwrite(&g_oracle_trace.n_records, sizeof(uint64_t), 1, g_oracle_trace.fp);
-        }
-        std::fclose(g_oracle_trace.fp);
-        g_oracle_trace.fp = nullptr;
-    }
-}
-
-static bool oracle_trace_open(int n_layer, int n_expert, int top_k, int n_embd) {
-    if (g_oracle_trace.fp) return true;
-    const char * path = getenv("MOE_ORACLE_TRACE");
-    if (!path || !path[0]) return false;
-    FILE * fp = std::fopen(path, "wb");
-    if (!fp) {
-        fprintf(stderr, "[moe_oracle_trace] cannot open %s for write\n", path);
-        return false;
-    }
-    g_oracle_trace.fp = fp;
-    g_oracle_trace.n_layer = (uint16_t) n_layer;
-    g_oracle_trace.n_expert = (uint16_t) n_expert;
-    g_oracle_trace.top_k = (uint16_t) top_k;
-    g_oracle_trace.n_embd = (uint16_t) n_embd;
-    g_oracle_trace.n_checkpoint = (uint16_t) n_layer;
-    for (uint32_t i = 0; i < (uint32_t) n_layer; i++) g_oracle_trace.checkpoints[i] = (int32_t) i;
-    g_oracle_trace.magic = 0x4f52435452434500ULL; // "ORCTRCE\0" padding-free
-    // File header layout:
-    //   u64 magic
-    //   u16 n_layer, u16 n_expert, u16 top_k, u16 n_embd, u16 n_checkpoint
-    //   int32 checkpoints[n_checkpoint]
-    //   u64 n_records (patched at close)
-    std::fwrite(&g_oracle_trace.magic, sizeof(uint64_t), 1, fp);
-    uint16_t u16 = g_oracle_trace.n_layer;    std::fwrite(&u16, sizeof(u16), 1, fp);
-    u16 = g_oracle_trace.n_expert;             std::fwrite(&u16, sizeof(u16), 1, fp);
-    u16 = g_oracle_trace.top_k;                std::fwrite(&u16, sizeof(u16), 1, fp);
-    u16 = g_oracle_trace.n_embd;               std::fwrite(&u16, sizeof(u16), 1, fp);
-    u16 = g_oracle_trace.n_checkpoint;         std::fwrite(&u16, sizeof(u16), 1, fp);
-    for (uint32_t i = 0; i < (uint32_t) n_layer; i++) std::fwrite(&g_oracle_trace.checkpoints[i], sizeof(int32_t), 1, fp);
-    uint64_t zero = 0;
-    std::fwrite(&zero, sizeof(uint64_t), 1, fp);
-    std::fflush(fp);
-    fprintf(stderr, "[moe_oracle_trace] opened %s for binary trace v2 (n_layer=%u n_expert=%u top_k=%u n_embd=%u checkpoints=0..%u)\n",
-            path, g_oracle_trace.n_layer, g_oracle_trace.n_expert, g_oracle_trace.top_k, g_oracle_trace.n_embd, (uint32_t) n_layer - 1);
-    return true;
-}
-
-// One-shot dump of the router gate matrices blk.0..47.ffn_gate_inp.weight at
-// first decode. Layout of q38_router_gates_fp16.bin:
-//   char[8] "RTGATE01"; u32 version; u32 n_layer; u32 n_embd; u32 n_expert;
-//   payload [n_layer][n_expert][n_embd] fp16 (layer-major, expert-major).
-static void dump_router_gates(const llama_model & model) {
-    const char * path = "<artifact-dir>/q38_router_gates_fp16.bin";
-    const int n_layer = (int) model.hparams.n_layer();
-    const int n_embd  = (int) model.hparams.n_embd;
-    const int n_expert = (int) model.hparams.n_expert;
-    FILE * out = std::fopen(path, "wb");
-    if (!out) {
-        fprintf(stderr, "[moe_oracle_trace] cannot write router gates to %s\n", path);
-        return;
-    }
-    std::fwrite("RTGATE01", 1, 8, out);
-    uint32_t u32 = 1;            std::fwrite(&u32, sizeof(u32), 1, out);
-    u32 = (uint32_t) n_layer;    std::fwrite(&u32, sizeof(u32), 1, out);
-    u32 = (uint32_t) n_embd;     std::fwrite(&u32, sizeof(u32), 1, out);
-    u32 = (uint32_t) n_expert;   std::fwrite(&u32, sizeof(u32), 1, out);
-    std::vector<float> fbuf((size_t) n_embd);
-    std::vector<ggml_fp16_t> hbuf((size_t) n_embd);
-    int ok = 0, bad = 0;
-    for (int il = 0; il < n_layer; il++) {
-        ggml_tensor * w = model.layers[(size_t) il].ffn_gate_inp;
-        const bool good = w && w->type == GGML_TYPE_F32 && (int) w->ne[0] == n_embd && (int) w->ne[1] == n_expert;
-        if (!good) {
-            fprintf(stderr, "[moe_oracle_trace] router gate layer %d: unexpected shape/type; writing zeros\n", il);
-            const size_t zeros = (size_t) n_expert * n_embd * sizeof(ggml_fp16_t);
-            std::vector<char> zero_block(zeros, 0);
-            std::fwrite(zero_block.data(), 1, zeros, out);
-            bad++;
-            continue;
-        }
-        for (int e = 0; e < n_expert; e++) {
-            ggml_backend_tensor_get(w, fbuf.data(), (size_t) e * n_embd * sizeof(float), (size_t) n_embd * sizeof(float));
-            ggml_fp32_to_fp16_row(fbuf.data(), hbuf.data(), (int64_t) n_embd);
-            std::fwrite(hbuf.data(), sizeof(ggml_fp16_t), (size_t) n_embd, out);
-        }
-        ok++;
-    }
-    std::fflush(out);
-    std::fclose(out);
-    fprintf(stderr, "[moe_oracle_trace] router gates dumped to %s (%d layers ok, %d zero-filled)\n", path, ok, bad);
-}
-
-static void oracle_trace_write_u16(FILE * fp, uint16_t v) { std::fwrite(&v, sizeof(v), 1, fp); }
-static void oracle_trace_write_int32(FILE * fp, int32_t v) { std::fwrite(&v, sizeof(v), 1, fp); }
-static void oracle_trace_write_u8(FILE * fp, uint8_t v) { std::fputc((int) v, fp); }
-
-// Refresh the per-layer frequency rank from the decode counters. The doorbell
-// worker is the only place that counts decodes in that mode, so it owns this.
-static void moe_rank_refresh(llama_context * ctx) {
-    const int n_layer = ctx->moe.n_layer;
-    const int n_exp   = ctx->moe.n_expert;
-    if (ctx->moe.exp_rank.size() != (size_t) n_layer * n_exp) return;
-    if (ctx->moe.dec_freq.size() != (size_t) n_layer * n_exp) return;
-    std::vector<int> order((size_t) n_exp);
-    for (int il = 0; il < n_layer; il++) {
-        for (int e = 0; e < n_exp; e++) order[(size_t) e] = e;
-        const uint32_t * d = ctx->moe.dec_freq.data() + (size_t) il * n_exp;
-        std::sort(order.begin(), order.end(), [&](int a, int b) { return d[a] > d[b]; });
-        uint16_t * rk = ctx->moe.exp_rank.data() + (size_t) il * n_exp;
-        for (int k = 0; k < n_exp; k++) rk[order[(size_t) k]] = (uint16_t) k;
-    }
-    g_hot_rank_valid.store(true, std::memory_order_relaxed);
-}
-
-static bool destructor_trace() {
-    static int v = -1;
-    if (v < 0) { const char * e = getenv("MOE_DESTRUCTOR_TRACE"); v = (e && atoi(e) != 0) ? 1 : 0; }
-    return v == 1;
-}
-
-
-static inline bool moe_phase_tg(const llama_context * ctx) {
-    return ctx && (ctx->moe.last_ntok == 1 || ctx->moe.draft_verify.load(std::memory_order_relaxed));
-}
-
-static bool moe_conveyor_init(llama_context * ctx) {
-    const char * path = getenv("MOE_CONVEYOR_ORACLE");
-    if (!path || !path[0]) return true;
-    if (ctx->moe.n_layer != 48 || ctx->moe.n_expert != 512 || ctx->get_model().hparams.n_embd != 2560) return false;
-    FILE * f = fopen(path, "rb");
-    if (!f) return false;
-    char magic[5];
-    uint32_t header[6];
-    if (fread(magic, 1, 5, f) != 5 || memcmp(magic, "ORCL3", 5) != 0 ||
-        fread(header, sizeof(uint32_t), 6, f) != 6 || header[0] != 1 || header[1] != 182 ||
-        header[2] != 128 || header[3] != 2560 || header[4] != 512 || header[5] != 10) {
-        fclose(f);
-        return false;
-    }
-    const size_t count = 2 * 2560 + 128 * 10240 + 2560 * 128 + 512 * 5;
-    const size_t pair_bytes = count * sizeof(float);
-    uint64_t file_size = 0;
-    if (!moe_file_size(moe_fileno(f), file_size) || file_size != (uint64_t) (29 + 182 * (12 + pair_bytes))) {
-        fclose(f);
-        return false;
-    }
-    for (int target = 1; target < 48; target++) {
-        const ggml_tensor * router = ctx->get_model().layers[target].ffn_gate_inp;
-        const ggml_tensor * slots = ctx->moe.slot_table[target];
-        if (!router || router->type != GGML_TYPE_F32 || router->ne[0] != 2560 || router->ne[1] != 512 ||
-            !ggml_is_contiguous(router) || !router->data || ggml_backend_buffer_is_host(router->buffer) ||
-            !slots || slots->type != GGML_TYPE_I32 || !ggml_is_contiguous(slots) || !slots->data || ggml_backend_buffer_is_host(slots->buffer)) {
-            fclose(f);
-            return false;
-        }
-    }
-    if (!moe_conveyor_device_init()) { fclose(f); return false; }
-    std::vector<float> values(count);
-    std::vector<ggml_fp16_t> halves(count);
-    bool loaded[48] = {};
-    int pairs = 0;
-    for (int pair = 0; pair < 182; pair++) {
-        int32_t indices[3];
-        if (fread(indices, sizeof(int32_t), 3, f) != 3) { fclose(f); return false; }
-        const int c = indices[0], target = indices[1], dl = indices[2];
-        if (c < 0 || target < 1 || target >= 48 || dl < 1 || dl > 4 || c != target - dl) { fclose(f); return false; }
-        if (dl != 1) {
-            if (fseek(f, (long) pair_bytes, SEEK_CUR) != 0) { fclose(f); return false; }
-            continue;
-        }
-        if (loaded[target] || fread(values.data(), sizeof(float), count, f) != count) { fclose(f); return false; }
-        for (float value : values) {
-            if (!std::isfinite(value) || std::fabs(value) > 65504.0f) { fclose(f); return false; }
-        }
-        ggml_fp32_to_fp16_row(values.data(), halves.data(), count);
-        if (!moe_conveyor_pair_upload(target, (const uint16_t *) halves.data(), count,
-                (const float *) ctx->get_model().layers[target].ffn_gate_inp->data,
-                (const int32_t *) ctx->moe.slot_table[target]->data, moe_get_layer_slots(target, 48))) {
-            fclose(f);
-            return false;
-        }
-        loaded[target] = true;
-        pairs++;
-    }
-    fclose(f);
-    fprintf(stderr, "[conveyor] loaded %d Delta-l=1 pairs; reuse device F32 routers; host upload buffers released\n", pairs);
-    return pairs == 47;
-}
-
-static void start_doorbell_worker(llama_context * ctx) {
-    if (g_doorbell_running.load()) return;
-    g_doorbell_running.store(true);
-    g_doorbell_thread = std::thread([ctx]() {
-        LayerDoorbell * dbs = moe_doorbell_get_host_ptr();
-        if (!dbs) {
-            g_doorbell_running.store(false);
-            return;
-        }
-        const int n_layer = ctx->moe.n_layer;
-        const int n_exp   = ctx->moe.n_expert;
-        const int n_used  = ctx->moe.n_used;
-// Worker-owned timing events. A completed layer can be harvested without waiting.
-struct moe_dma_trace {
-    struct sample {
-        cudaEvent_t h0 = nullptr, h1 = nullptr, h2 = nullptr, d0 = nullptr, d1 = nullptr;
-        bool upload = false, download = false, waited = false;
-    };
-    sample slots[10];
-    bool enabled = false;
-    bool timed = false;
-    using phase_fn = void (*)(bool);
-    phase_fn activity_phase = nullptr;
-    struct activity_scope {
-        phase_fn fn;
-        explicit activity_scope(phase_fn f) : fn(f) { if (fn) fn(true); }
-        ~activity_scope() { if (fn) fn(false); }
-    };
-    uint64_t plans = 0, waits = 0, not_ready = 0, query_errors = 0;
-    uint64_t h_count = 0, d_count = 0, wait_count = 0, incomplete = 0, event_errors = 0;
-    uint64_t adjacent = 0, adjacent_us = 0, qd_split = 0;
-    int previous_layer = -2;
-    uint64_t published_us = 0;
-    double h_us = 0, d_us = 0, wait_us = 0;
-    struct qd_bucket { uint64_t submits = 0, reads = 0, cqe_us = 0, submit_to_reap_us = 0; };
-    qd_bucket depths[11];
-
-    moe_dma_trace() {
-        const char * env = getenv("MOE_DMA_TRACE");
-        enabled = env && atoi(env) != 0;
-        if (!enabled) return;
-        timed = true;
-        activity_phase = reinterpret_cast<phase_fn>(moe_dynamic_symbol("moe_dma_activity_phase"));
-        for (auto & s : slots) {
-            for (auto * ev : {&s.h0, &s.h1, &s.h2, &s.d0, &s.d1}) {
-                if (cudaEventCreate(ev) != cudaSuccess) timed = false;
-            }
-        }
-    }
-
-    void collect() {
-        auto duration = [&](cudaEvent_t a, cudaEvent_t b, uint64_t & n, double & us) {
-            const auto status = cudaEventQuery(b);
-            float ms = 0;
-            if (status == cudaSuccess && cudaEventElapsedTime(&ms, a, b) == cudaSuccess) {
-                ++n;
-                us += 1000.0 * ms;
-            } else {
-                ++incomplete;
-            }
-        };
-        for (auto & s : slots) {
-            if (s.upload) {
-                duration(s.h1, s.h2, h_count, h_us);
-                if (s.waited) duration(s.h0, s.h1, wait_count, wait_us);
-            }
-            if (s.download) duration(s.d0, s.d1, d_count, d_us);
-            s.upload = s.download = s.waited = false;
-        }
-    }
-
-    bool record(cudaEvent_t event, cudaStream_t stream) {
-        if (cudaEventRecord(event, stream) == cudaSuccess) return true;
-        ++event_errors;
-        return false;
-    }
-
-    ~moe_dma_trace() {
-        if (!enabled) return;
-        collect();
-        for (auto & s : slots) {
-            for (auto ev : {s.h0, s.h1, s.h2, s.d0, s.d1}) if (ev) cudaEventDestroy(ev);
-        }
-        fprintf(stderr, "[moe_dma_trace] plans=%" PRIu64 " sample_stride=16 waits=%" PRIu64
-                " ev_of_v_not_ready_count=%" PRIu64 " query_errors=%" PRIu64
-                " wait_samples=%" PRIu64 " h2d_blocked_on_d2h_sample_us=%.3f"
-                " h2d_samples=%" PRIu64 " h2d_copy_bracket_us=%.3f d2h_samples=%" PRIu64 " d2h_copy_bracket_us=%.3f"
-                " incomplete=%" PRIu64 " event_errors=%" PRIu64 " adjacent_pairs=%" PRIu64
-                " host_publish_to_adjacent_kick_us=%" PRIu64 " qd_split=%" PRIu64 "\n",
-                plans, waits, not_ready, query_errors, wait_count, wait_us, h_count, h_us, d_count, d_us,
-                incomplete, event_errors, adjacent, adjacent_us, qd_split);
-        for (size_t i = 1; i < 11; ++i) {
-            const auto & d = depths[i];
-            fprintf(stderr, "[moe_dma_qd] qd=%zu submits=%" PRIu64 " reads=%" PRIu64
-                    " cqe_wait_us=%" PRIu64 " submit_to_reap_us=%" PRIu64 "\n",
-                    i, d.submits, d.reads, d.cqe_us, d.submit_to_reap_us);
-        }
-    }
-};
-
-        char * stage_host = (char *) moe_doorbell_stage_host();
-        const size_t stride = moe_doorbell_stage_stride();
-        const int stage_cap = moe_doorbell_stage_cap();
-        if (!stage_host || stride == 0 || stage_cap <= 0) {
-            fprintf(stderr, "[doorbell_worker] no pinned stage, worker disabled\n");
-            g_doorbell_running.store(false);
-            return;
-        }
-        int fd_gguf = -1;
-        moe_dma_trace dma_trace;
-        if (!ctx->pager.pack_mode()) {
-            fd_gguf = moe_open(ctx->pager.path(), O_RDONLY);
-        }
-        // Buffered reads: the page cache holds the hot expert set, and io_uring
-        // submits the whole layer at once so the reads overlap.
-        struct io_uring ring;
-        bool ring_ok = io_uring_queue_init(512, &ring, 0) == 0;
-        fprintf(stderr, "[doorbell_worker] STARTED for %d layers, stage %d x %zu, uring=%d\n",
-                n_layer, stage_cap, stride, ring_ok ? 1 : 0);
-
-        std::vector<char>    pinned;
-        std::vector<int32_t> old_keys, misses, sel;
-        std::vector<moe_pager::moe_pack_loc> locs;
-        std::vector<const char *> cached_sources;
-        std::vector<int>     left;
-        std::vector<uint32_t> exp_len;
-        std::vector<char>    read_fail, done;
-        int dma_source_layer = -1;
-        long served = 0, failed = 0;
-        long n_hit = 0, n_sel = 0;
-        double t_read = 0.0, t_wait = 0.0;
-        long n_read = 0;
-
-        const char * prekick_env = getenv("MOE_PREKICK");
-        const char * split_env = getenv("MOE_SPLIT");
-        const char * conveyor_env = getenv("MOE_CONVEYOR_ORACLE");
-        const bool conveyor_on = conveyor_env && conveyor_env[0];
-        struct io_uring spec_ring;
-        bool spec_ok = ring_ok && ((prekick_env && atoi(prekick_env) != 0) || conveyor_on) &&
-            (!split_env || atoi(split_env) != 0) &&
-            io_uring_queue_init(16, &spec_ring, 0) == 0;
-        if (getenv("MOE_IO_DIAG") && atoi(getenv("MOE_IO_DIAG")) != 0) fprintf(stderr, "[doorbell_worker] spec_ring init: ring_ok=%d prekick_env=%s split_env=%s conveyor=%d spec_ok=%d\n",
-                ring_ok ? 1 : 0, prekick_env ? prekick_env : "(null)", split_env ? split_env : "(null)", conveyor_on ? 1 : 0, spec_ok ? 1 : 0);
-        char * spec_stage = nullptr;
-        // 64 MiB backstop for coalesced O_DIRECT span reads (allocated on first use)
-        char * stage_bounce_ = nullptr;
-        void * stage_bounce_orig_ = nullptr;
-        size_t stage_bounce_bytes_ = 0;
-        if (spec_ok && moe_aligned_alloc((void **) &spec_stage, 4096, stride * 8) != 0) {
-            io_uring_queue_exit(&spec_ring);
-            spec_ok = false;
-        }
-        int spec_layer[8] = {};
-        uint32_t spec_generation[8] = {};
-        int spec_count = 0, spec_next = 0;
-        // Mission 68: one pending spec read per slot; up to 4 concurrent in flight.
-        int spec_pending[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
-        int spec_ring_inflight = 0;
-        auto find_free_spec_slot = [&]() -> int {
-            for (int s = 0; s < 8; s++) { if (spec_pending[s] < 0) return s; }
-            return -1;
-        };
-        auto spec_inflight_count = [&]() -> int {
-            int n = 0;
-            for (int s = 0; s < 8; s++) { if (spec_pending[s] >= 0) n++; }
-            return n;
-        };
-        bool spec_cancel_pending = false;
-        int32_t spec_experts[8] = {};
-        uint32_t spec_lengths[8] = {};
-        uint32_t spec_got_bytes[8] = {}, spec_got_roles[8] = {}, spec_got_cancel[8] = {};
-        bool spec_ready[8] = {};
-        long spec_submitted = 0, spec_reused = 0, spec_cache_hits = 0;
-        const char * io_diag_env = getenv("MOE_IO_DIAG");
-        const bool io_diag = io_diag_env && atoi(io_diag_env) != 0;
-        const char * victim_env = getenv("MOE_VICTIM_CACHE");
-        const char * predictor_env = getenv("MOE_PRED");
-        const bool victim_cache = (!victim_env || atoi(victim_env) != 0) && ctx->pager.cache_bytes() > 0 && (!predictor_env || atoi(predictor_env) == 0);
-        uint64_t victim_saved = 0, victim_hits = 0, victim_bytes = 0;
-        uint64_t draft_anchor_saved = 0, draft_saved_skipped = 0, draft_sync_saved = 0;
-        const char * spec_async_env = getenv("MOE_PREKICK_ASYNC");
-        const bool spec_async = !spec_async_env || atoi(spec_async_env) != 0;
-        uint64_t logical_bytes = 0, demand_bytes = 0, spec_bytes = 0;
-        uint64_t tg_demand_reads = 0, tg_demand_bytes = 0;
-        uint64_t dma_copies = 0, dma_bytes = 0;
-        long demand_queued = 0, spec_completed = 0, spec_cancelled = 0, spec_short = 0;
-        long cancel_requested = 0, ready_reused = 0, inflight_eligible = 0, inflight_joined = 0;
-        long join_retries = 0, duplicate_submissions = 0, spec_admitted = 0;
-        double spec_elapsed_ms = 0.0, join_lead_ms = 0.0, spec_submit_ms = 0.0;
-        auto spec_started = std::chrono::steady_clock::now();
-        auto log_io = [&]() {
-            if (!io_diag) return;
-            fprintf(stderr, "[moe_physical_io] tg_reads=%llu tg_bytes=%llu pp_reads=%llu pp_bytes=%llu\n",
-                    (unsigned long long) tg_demand_reads, (unsigned long long) tg_demand_bytes,
-                    (unsigned long long) ((uint64_t) demand_queued - tg_demand_reads),
-                    (unsigned long long) (demand_bytes - tg_demand_bytes));
-            fprintf(stderr, "[moe_io] served=%ld logical_bytes=%llu demand_queued=%ld demand_bytes=%llu spec_submitted=%ld spec_bytes=%llu spec_completed=%ld spec_cancelled=%ld spec_short=%ld cancel_requested=%ld ready_reused=%ld inflight_eligible=%ld inflight_joined=%ld join_retries=%ld duplicate_submissions=%ld spec_reused=%ld cache_admit_from=%ld spec_ms=%.3f join_lead_ms=%.3f submit_ms=%.3f\n",
-                    served, (unsigned long long) logical_bytes, demand_queued, (unsigned long long) demand_bytes,
-                    spec_submitted, (unsigned long long) spec_bytes, spec_completed, spec_cancelled, spec_short,
-                    cancel_requested, ready_reused, inflight_eligible, inflight_joined, join_retries, duplicate_submissions, spec_reused, spec_admitted,
-                    spec_completed ? spec_elapsed_ms / spec_completed : 0.0,
-                    inflight_eligible ? join_lead_ms / inflight_eligible : 0.0,
-                    spec_submitted ? spec_submit_ms / spec_submitted : 0.0);
-            if (moe_doorbell_dma_enabled()) fprintf(stderr, "[moe_dma_io] copies=%llu h2d_bytes=%llu\n",
-                (unsigned long long) dma_copies, (unsigned long long) dma_bytes);
-            if (victim_cache) fprintf(stderr, "[moe_victim_cache] saved=%llu hits=%llu bytes=%llu cache_evict=%ld already_resident=%ld tinylfu_rejected=%ld\n", (unsigned long long) victim_saved, (unsigned long long) victim_hits, (unsigned long long) victim_bytes, ctx->pager.stats_cache_evict(), ctx->pager.stats_cache_already_resident(), ctx->pager.stats_cache_tinylfu_rejected());
-            if (draft_anchor_saved || draft_saved_skipped) {
-                fprintf(stderr, "[moe_draft_victim] anchor_saved=%llu draft_only_skipped=%llu sync_saved=%llu\n",
-                        (unsigned long long) draft_anchor_saved, (unsigned long long) draft_saved_skipped,
-                        (unsigned long long) draft_sync_saved);
-            }
-        };
-        auto drain_spec = [&]() {
-            if (!spec_ok) return;
-            const int64_t t_drain = moe_prof_enabled() ? (int64_t) moe_prof_now() : 0;
-            struct io_uring_cqe * completion = nullptr;
-            while (io_uring_peek_cqe(&spec_ring, &completion) == 0) {
-                const uint64_t tag = completion->user_data;
-                if (tag == UINT64_MAX) {
-                    spec_cancel_pending = false;
-                } else if (tag >= 1 && tag <= 40) {
-                    // per-role tag: selected*4 + role + 1 (roles 4+ unused); pack
-                    // mode sends role 0 read of the blob, non-pack sends 3 reads
-                    const uint64_t t = tag - 1;
-                    const int selected = (int) (t / 4);
-                    const int role = (int) (t % 4);
-                    if (selected >= 0 && selected < 8 && role < 3) {
-                        const int res = completion->res;
-                        if (res > 0) spec_got_bytes[selected] += (uint32_t) res;
-                        if (res == -ECANCELED) spec_got_cancel[selected] += 1;
-                        spec_got_roles[selected] += 1;
-                        const int need = ctx->pager.pack_mode() ? 1 : 3;
-                        if (spec_got_roles[selected] >= (uint32_t) need) {
-                            spec_ready[selected] = spec_got_bytes[selected] == spec_lengths[selected];
-                            if (io_diag) {
-                                if (spec_ready[selected]) {
-                                    spec_completed++;
-                                    spec_elapsed_ms += std::chrono::duration<double, std::milli>(
-                                            std::chrono::steady_clock::now() - spec_started).count();
-                                } else if (spec_got_cancel[selected] >= (uint32_t) need) {
-                                    spec_cancelled++;
-                                } else {
-                                    spec_short++;
-                                }
-                            }
-                            // Mission 68: admit the completed read into the Fate RAM victim cache
-                            if (spec_ready[selected]) {
-                                const int sl = spec_layer[selected];
-                                const int se = spec_experts[selected];
-                                if (sl >= 0 && sl < n_layer && se >= 0 && se < n_exp &&
-                                    ctx->moe.slot_of[(size_t) sl * n_exp + se] < 0) {
-                                    const size_t row_bytes = ctx->moe.host_gate[sl] + ctx->moe.host_up[sl] + ctx->moe.host_down[sl];
-                                    if (ctx->pager.cache_admit_from(sl, se, spec_stage + (size_t) selected * stride,
-                                                                row_bytes, sl == dma_source_layer ? sel.data() : nullptr,
-                                                                sl == dma_source_layer ? sel.size() : 0)) spec_admitted++;
-                                }
-                            }
-                            spec_pending[selected] = -1;
-                        }
-                    }
-                }
-                io_uring_cqe_seen(&spec_ring, completion);
-                if (spec_ring_inflight > 0) spec_ring_inflight--;
-            }
-            if (moe_prof_enabled()) g_moe_prof.nvme_drain_spec_us += (uint64_t) moe_prof_now() - (uint64_t) t_drain;
-        };
-
-        auto cancel_spec = [&]() {
-            if (!spec_ok || spec_cancel_pending) return;
-            // cancel every in-flight slot; pack: 1 SQE per read, non-pack: 3
-            const int need = ctx->pager.pack_mode() ? 1 : 3;
-            bool ok = true;
-            for (int s = 0; s < 8 && ok; s++) {
-                if (spec_pending[s] < 0) continue;
-                for (int r = 0; r < need && ok; r++) {
-                    struct io_uring_sqe * cancellation = io_uring_get_sqe(&spec_ring);
-                    if (!cancellation) { ok = false; break; }
-                    io_uring_prep_cancel64(cancellation, (uint64_t) s * 4 + r + 1, 0);
-                    cancellation->user_data = UINT64_MAX;
-                }
-            }
-            if (ok) {
-                spec_cancel_pending = io_uring_submit(&spec_ring) > 0;
-                if (spec_cancel_pending) cancel_requested++;
-            }
-        };
-
-        int64_t idle_iters = 0;
-        while (g_doorbell_running.load(std::memory_order_relaxed)) {
-            drain_spec();
-            // PREKICK claim sweep hoisted: during the GDN / pre-FFN window of the
-            // next layer the prediction is state == 1 with no dbs flag set; claiming
-            // must not be skipped just because the previous demand is being serviced
-            if (moe_prof_enabled()) g_moe_prof.pk_skip_pred_unset++; // gate evaluation marker
-            if (!conveyor_on && spec_ok && ring_ok && spec_inflight_count() == 0 && !spec_cancel_pending) {
-                bool demand_pending = false;
-                for (int layer = 0; layer < n_layer; ++layer) {
-                    if (dbs[layer].state == 1) demand_pending = true;
-                }
-                if (demand_pending) {
-                    if (moe_prof_enabled()) g_moe_prof.pk_skip_demand++;
-                } else {
-                    bool demand_arrived = false;
-                    for (int layer = 0; layer < n_layer && !demand_arrived; ++layer) {
-                        if (dbs[layer].state == 1) demand_arrived = true;
-                    }
-                    for (int layer = 0; layer < n_layer; ++layer) {
-                        DoorbellPrekick * prediction = moe_doorbell_prekick_host(layer);
-                        // plain volatile pre-filter, same pattern as the demand
-                        // doorbell loop; skips a locked CAS when everyone is gone
-                        if (prediction->state != 1) continue;
-                        if (moe_prof_enabled()) g_moe_prof.pk_state1_seen++;
-                        uint32_t expected_state = 1;
-                        if (!moe_atomic_compare_exchange_u32(&prediction->state, &expected_state, 2)) continue;
-                        std::atomic_thread_fence(std::memory_order_seq_cst);
-                        spec_layer[0] = layer;
-                        spec_generation[0] = prediction->generation;
-                        spec_count = std::min<int>(prediction->n, 8);
-                        spec_next = 0;
-                        for (int selected = 0; selected < spec_count; ++selected) {
-                            spec_experts[selected] = prediction->experts[selected];
-                            spec_lengths[selected] = 0;
-                            spec_ready[selected] = false;
-                            spec_got_bytes[selected] = 0;
-                            spec_got_roles[selected] = 0;
-                            spec_got_cancel[selected] = 0;
-                            spec_pending[selected] = prediction->experts[selected] >= 0 ? 1 : -1;
-                        }
-                        break;
-                    }
-                    if (spec_layer[0] >= 0 && moe_doorbell_prekick_host(spec_layer[0])->state == 2) {
-                        const int64_t t_pk0 = moe_prof_enabled() ? (int64_t) moe_prof_now() : 0;
-                        while (spec_next < spec_count && spec_inflight_count() == 0) {
-                            const int selected = spec_next++;
-                            const int expert = spec_experts[selected];
-                            if (expert < 0 || expert >= n_exp ||
-                                ctx->moe.slot_of[(size_t) spec_layer[0] * n_exp + expert] >= 0) {
-                                if (moe_prof_enabled()) g_moe_prof.pk_skip_vram++;
-                                continue;
-                            }
-                            // predicted expert is arena-resident: no NVMe spec read; the
-                            // KICK demand path will DMA it arena -> pool without touching NVMe
-                            if (ctx->pager.cache_has(spec_layer[0], expert)) {
-                                if (moe_prof_enabled()) g_moe_prof.pk_skip_cache++;
-                                spec_cache_hits++;
-                                continue;
-                            }
-                            bool demand_arrived = false;
-                            for (int layer = 0; layer < n_layer; ++layer) {
-                                if (dbs[layer].state == 1) demand_arrived = true;
-                            }
-                            if (demand_arrived || moe_doorbell_prekick_host(spec_layer[0])->state != 2) break;
-                            char * dst = spec_stage + (size_t) selected * stride;
-                            const auto submit_started = std::chrono::steady_clock::now();
-                            int n_sqe = 0;
-                            if (ctx->pager.pack_mode()) {
-                                const auto location = ctx->pager.pack_loc(spec_layer[0], expert);
-                                const int spec_fd = ctx->pager.pack_fd() >= 0 ? ctx->pager.pack_fd() : location.fd;
-                                if (spec_fd < 0 || location.len > stride) continue;
-                                struct io_uring_sqe * read = io_uring_get_sqe(&spec_ring);
-                                if (!read) break;
-                                // O_DIRECT: mispredicted spec reads must not pollute the page cache
-                                io_uring_prep_read(read, spec_fd, dst,
-                                        location.len, (moe_off_t) location.off);
-                                read->ioprio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
-                                if (spec_async) read->flags |= IOSQE_ASYNC;
-                                read->user_data = (uint64_t) selected * 4 + 1;
-                                n_sqe = 1;
-                                spec_lengths[selected] = location.len;
-                            } else {
-                                const moe_expert_slice * s = ctx->pager.slices(spec_layer[0], expert);
-                                const size_t gb = ctx->moe.host_gate[spec_layer[0]];
-                                const size_t ub = ctx->moe.host_up[spec_layer[0]];
-                                const size_t db = ctx->moe.host_down[spec_layer[0]];
-                                if (gb + ub + db > stride) continue;
-                                const size_t want[3] = { gb, ub, db };
-                                struct SpecSqeItem { int fd; uint64_t off; uint32_t len; char * dst; };
-                                SpecSqeItem items[3];
-                                size_t pos = 0;
-                                for (int r = 0; r < 3; ++r) {
-                                    items[r].fd = s[r].fd >= 0 ? s[r].fd : fd_gguf;
-                                    items[r].off = (uint64_t) (s[r].off + s[r].pre);
-                                    items[r].len = (uint32_t) want[r];
-                                    items[r].dst = dst + pos;
-                                    pos += want[r];
-                                }
-                                // monotonically increasing offsets within the selected fd(s)
-                                int order[3] = { 0, 1, 2 };
-                                std::sort(order, order + 3, [&](int a, int b) {
-                                    if (items[a].fd != items[b].fd) return items[a].fd < items[b].fd;
-                                    return items[a].off < items[b].off;
-                                });
-                                bool ok = true;
-                                for (int oi = 0; oi < 3 && ok; oi++) {
-                                    const int r = order[oi];
-                                    struct io_uring_sqe * read = io_uring_get_sqe(&spec_ring);
-                                    if (!read) { ok = false; break; }
-                                    io_uring_prep_read(read, items[r].fd, items[r].dst, items[r].len,
-                                            (moe_off_t) items[r].off);
-                                    read->ioprio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
-                                    if (spec_async) read->flags |= IOSQE_ASYNC;
-                                    read->user_data = (uint64_t) selected * 4 + r + 1;
-                                    n_sqe++;
-                                }
-                                if (!ok) break;
-                                spec_lengths[selected] = (uint32_t) (gb + ub + db);
-                            }
-                            if (n_sqe > 0 && io_uring_submit(&spec_ring) == n_sqe) {
-                                spec_pending[selected] = selected;
-                                spec_ring_inflight += n_sqe;
-                                spec_submitted++;
-                                if (moe_prof_enabled()) g_moe_prof.pk_submitted++;
-                                if (io_diag) {
-                                    spec_bytes += spec_lengths[selected];
-                                    spec_started = submit_started;
-                                    spec_submit_ms += std::chrono::duration<double, std::milli>(
-                                            std::chrono::steady_clock::now() - submit_started).count();
-                                }
-                            } else {
-                                break;
-                            }
-                        }
-                        if (moe_prof_enabled()) g_moe_prof.prekick_us += (uint64_t) moe_prof_now() - (uint64_t) t_pk0;
-                    }
-                }
-            }
-            // Mission 60: same-layer PREKICK(il) publish via dbs[il].pred_state;
-            // the doorbell the host already uses is guaranteed visible. Claim here
-            // and feed the spec ring with one true cold miss per prediction window.
-            // Mission 68: submit one conveyor candidate (cold expert) into a free slot.
-            auto submit_conveyor_read = [&](int sl, int expert) -> bool {
-                if (!ctx->pager.pack_mode()) return false; // pack mode only (same as PREKICK path)
-                if (sl < 0 || sl >= n_layer || expert < 0 || expert >= n_exp || spec_ring_inflight >= 2) return false;
-                for (int s = 0; s < 8; s++) {
-                    if (spec_pending[s] >= 0 && spec_layer[s] == sl && spec_experts[s] == expert) return false;
-                }
-                const int slot = find_free_spec_slot();
-                if (slot < 0) return false;
-                const auto location = ctx->pager.pack_loc(sl, expert);
-                const int spec_fd = ctx->pager.pack_fd() >= 0 ? ctx->pager.pack_fd() : location.fd;
-                if (spec_fd < 0 || location.len > stride) return false;
-                spec_experts[slot] = expert;
-                spec_lengths[slot] = (uint32_t) location.len;
-                spec_layer[slot] = sl;
-                spec_generation[slot] = 0;
-                spec_ready[slot] = false;
-                spec_got_bytes[slot] = 0;
-                spec_got_roles[slot] = 0;
-                spec_got_cancel[slot] = 0;
-                struct io_uring_sqe * read = io_uring_get_sqe(&spec_ring);
-                if (!read) return false;
-                io_uring_prep_read(read, spec_fd,
-                        spec_stage + (size_t) slot * stride,
-                        (uint32_t) location.len, (moe_off_t) location.off);
-                read->ioprio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
-                if (spec_async) read->flags |= IOSQE_ASYNC;
-                read->user_data = (uint64_t) slot * 4 + 1;
-                if (io_uring_submit(&spec_ring) != 1) { spec_pending[slot] = -1; return false; }
-                spec_pending[slot] = slot;
-                spec_ring_inflight += 1;
-                spec_submitted++;
-                if (moe_prof_enabled()) g_moe_prof.pk_submitted++;
-                if (io_diag) {
-                    spec_bytes += spec_lengths[slot];
-                    spec_started = std::chrono::steady_clock::now();
-                    spec_submit_ms += 0.0;
-                }
-                return true;
-            };
-
-            auto claim_conveyor = [&]() {
-                if (conveyor_on && spec_ok && !spec_cancel_pending && spec_ring_inflight < 2) {
-                    for (int layer = 0; layer < n_layer; ++layer) {
-                        if (dbs[layer].pred_state == 1) {
-                            uint32_t expected_pred = 1;
-                            if (moe_atomic_compare_exchange_u32(&dbs[layer].pred_state, &expected_pred, 2)) {
-                                std::atomic_thread_fence(std::memory_order_seq_cst);
-                                const int target = (int) dbs[layer].pred_layer;
-                                if (target != layer + 1 || target >= n_layer) continue;
-                                const uint32_t npred = dbs[layer].pred_count > 0 ? 1u : 0u;
-                                for (uint32_t pi = 0; pi < npred && spec_ring_inflight < 2; pi++) {
-                                    const int32_t e = (int32_t) dbs[layer].pred_next[pi];
-                                    if (e < 0 || e >= n_exp) continue;
-                                    if (ctx->moe.slot_of[(size_t) target * n_exp + e] >= 0) {
-                                        if (moe_prof_enabled()) g_moe_prof.pk_skip_vram++;
-                                        continue;
-                                    }
-                                    if (ctx->pager.cache_has(target, e)) {
-                                        if (moe_prof_enabled()) g_moe_prof.pk_skip_cache++;
-                                        spec_cache_hits++;
-                                        continue;
-                                    }
-                                    submit_conveyor_read(target, e);
-                                }
-                            }
-                        }
-                    }
-                }
-            };
-            claim_conveyor();
-            bool handled = false;
-            for (int il = 0; il < n_layer; ++il) {
-                if (dbs[il].state != 1) continue;
-                claim_conveyor();
-                if (destructor_trace()) fprintf(stderr, "[~llama_context] doorbell_worker: taking layer %d\n", il);
-                const int64_t t_plan0 = moe_prof_enabled() ? (int64_t) moe_prof_now() : 0;
-                if (moe_prof_enabled() && g_moe_prof.doorbell_t0_us.load(std::memory_order_relaxed) == 0) {
-                    g_moe_prof.doorbell_t0_us.store((uint64_t) moe_prof_now(), std::memory_order_relaxed);
-                }
-                std::atomic_thread_fence(std::memory_order_seq_cst);
-                dbs[il].state = 2;
-
-                DoorbellPlan * pl = (DoorbellPlan *) moe_doorbell_plan_host(il);
-                if (!pl) continue;
-
-                const int s_pl = moe_get_layer_slots(il, n_layer);
-                const int base = moe_get_layer_base_slot(il, n_layer);
-                int n = (int) pl->n;
-                if (n < 0) n = 0;
-                if (n > MOE_DOORBELL_PLAN_MAX) n = MOE_DOORBELL_PLAN_MAX;
-
-                const bool draft_verify = n_used > 0 && n > n_used && n <= 4 * n_used &&
-                    n % n_used == 0 && ctx->moe.draft_verify.load(std::memory_order_relaxed);
-                const bool trace_decode = dma_trace.enabled && n == n_used && moe_phase_tg(ctx);
-                moe_dma_trace::activity_scope activity(trace_decode ? dma_trace.activity_phase : nullptr);
-                bool trace_sample = false;
-                if (dma_trace.enabled) {
-                    const uint64_t observed = moe_prof_now();
-                    if (trace_decode && dma_trace.previous_layer + 1 == il && dma_trace.published_us) {
-                        ++dma_trace.adjacent;
-                        dma_trace.adjacent_us += observed - dma_trace.published_us;
-                    }
-                    dma_trace.previous_layer = trace_decode ? il : -2;
-                    dma_trace.published_us = 0;
-                    dma_trace.collect();
-                    trace_sample = trace_decode && ((dma_trace.plans++ & 15) == 0) && dma_trace.timed;
-                }
-
-                // real LRU: the tick was frozen in doorbell mode before
-                if (++ctx->moe.lru.tick == 0) {
-                    ctx->moe.lru.init(ctx->moe.lru.last.size(), 1);
-                    ctx->moe.lru.tick = 2;
-                }
-
-                pinned.assign((size_t) s_pl, 0);
-                old_keys.resize((size_t) s_pl);
-                for (int s = 0; s < s_pl; ++s) {
-                    old_keys[(size_t) s] = ctx->moe.slot_key[(size_t) base + s];
-                }
-                if (const uint64_t * touch = moe_doorbell_lru_host(il)) {
-                    for (int slot = 0; slot < s_pl; ++slot) {
-                        const int expert = old_keys[(size_t) slot] - il * n_exp;
-                        if (expert < 0 || expert >= n_exp) {
-                            ctx->moe.lru.last[(size_t) base + slot] = 0;
-                        } else if (touch[expert] != 0) {
-                            ctx->moe.lru.last[(size_t) base + slot] = touch[expert] + (uint64_t) n_exp;
-                        }
-                    }
-                }
-
-                const int64_t t_sel0 = moe_prof_enabled() ? (int64_t) moe_prof_now() : 0;
-                sel.resize((size_t) n);
-                misses.clear();
-                misses.reserve((size_t) n);
-                for (int j = 0; j < n; ++j) {
-                    const int32_t e = pl->sel[j];
-                    sel[(size_t) j] = e;
-                    if (e < 0 || e >= n_exp) continue;
-                    n_sel++;
-                    const int cur = ctx->moe.slot_of[(size_t) il * n_exp + e];
-                    if (cur >= base && cur < base + s_pl) {
-                        pinned[(size_t) cur - (size_t) base] = 1;
-                        ctx->moe.lru.hit((size_t) cur);
-                        n_hit++;
-                    } else {
-                        misses.push_back(e);
-                    }
-                }
-                if (victim_cache) {
-                    ctx->pager.cache_observe(il, sel.data(), sel.size(), ctx->moe.last_ntok);
-                }
-                std::sort(misses.begin(), misses.end());
-                misses.erase(std::unique(misses.begin(), misses.end()), misses.end());
-                const int64_t t_sel1 = moe_prof_enabled() ? (int64_t) moe_prof_now() : 0;
-                const DoorbellPrekick * pre_plan = moe_doorbell_prekick_host(il);
-                // Mission 68: join an in-flight spec read for this exact miss by
-                // (layer, expert) match across the multi-slot table; prekick matches
-                // additionally require the prediction generation.
-                int join_slot = -1;
-                for (int s = 0; s < 8; s++) {
-                    if (spec_pending[s] < 0 && !spec_ready[s]) continue;
-                    if (spec_layer[s] != il) continue;
-                    if (!conveyor_on && pre_plan && pre_plan->generation != spec_generation[s]) continue;
-                    if (std::find(misses.begin(), misses.end(), spec_experts[s]) != misses.end()) {
-                        join_slot = s;
-                        break;
-                    }
-                }
-                const bool join_spec = (join_slot >= 0);
-                const int pending_on_demand = join_slot;
-                if (io_diag && join_spec) {
-                    inflight_eligible++;
-                    join_lead_ms += std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - spec_started).count();
-                }
-                if (!conveyor_on && !join_spec) cancel_spec();
-
-                const size_t gb = ctx->moe.host_gate[il];
-                const size_t ub = ctx->moe.host_up[il];
-                const size_t db = ctx->moe.host_down[il];
-                pl->stage        = (uint64_t) (uintptr_t) moe_doorbell_stage_dev();
-                pl->stage_stride = (uint32_t) stride;
-                pl->gate_bytes   = (uint32_t) gb;
-                pl->up_bytes     = (uint32_t) ub;
-                pl->down_bytes   = (uint32_t) db;
-                pl->s_pl         = (uint32_t) s_pl;
-                pl->dst_gate     = (uint64_t) (uintptr_t) ctx->moe.pool_gate[il]->data;
-                pl->dst_up       = (uint64_t) (uintptr_t) ctx->moe.pool_up[il]->data;
-                pl->dst_down     = (uint64_t) (uintptr_t) ctx->moe.pool_down[il]->data;
-
-                // pick victims and publish the read plan before the reads start,
-                // so the kernel can copy each expert as soon as its read lands
-                if (moe_prof_enabled()) {
-                    const uint64_t v = (uint64_t) t_sel1 - (uint64_t) t_sel0;
-                    g_moe_prof.plan_sel_us += v;
-                }
-                const int64_t t_vic2 = moe_prof_enabled() ? (int64_t) moe_prof_now() : 0;
-                locs.clear();
-                cached_sources.assign(misses.size(), nullptr);
-                int ncopy = 0;
-                const int warm_pad = ctx->hot_k;
-                const bool rank_ok = warm_pad > 0 &&
-                    ctx->moe.exp_rank.size() == (size_t) n_layer * n_exp &&
-                    g_hot_rank_valid.load(std::memory_order_relaxed);
-                std::vector<char> is_cold;
-                std::vector<int>  rfd;
-                is_cold.reserve(32);
-                rfd.reserve(32);
-                for (size_t mi = 0; mi < misses.size() && ncopy < stage_cap; ++mi) {
-                    const int e = misses[mi];
-                    const size_t v = ctx->moe.lru.victim(pinned.data(), (size_t) base, (size_t) s_pl);
-                    if (v == (size_t) -1) break;
-                    pinned[v - (size_t) base] = 1;
-                    const int old_key = ctx->moe.slot_key[v];
-                    if (old_key >= 0) {
-                        ctx->moe.slot_of[(size_t) old_key] = -1;
-                        // Exclusive DtoH admission: copy the evicted expert's bytes
-                        // out of VRAM before the H2D overwrite. Non-blocking: 3 role
-                        // cudaMemcpyAsync on the d2h stream + recorded event; the H2D
-                        // side waits via stream_wait_event at DMA-submit time.
-                        if (victim_cache && moe_doorbell_dma_enabled() && ctx->pager.pack_mode()) {
-                            const int old_e = (int) (old_key % n_exp);
-                            const size_t slot_off = (size_t) (v - (size_t) base);
-                            const void * sg = (const void *) ((uintptr_t) ctx->moe.pool_gate[il]->data + slot_off * gb);
-                            const void * su = (const void *) ((uintptr_t) ctx->moe.pool_up[il]->data   + slot_off * ub);
-                            const void * sd = (const void *) ((uintptr_t) ctx->moe.pool_down[il]->data + slot_off * db);
-                            const bool anchor_needed = !draft_verify ||
-                                std::find(sel.begin(), sel.begin() + n_used, e) != sel.begin() + n_used;
-                            if (!anchor_needed) {
-                                ++draft_saved_skipped;
-                            } else if (ctx->moe.d2h_stream) {
-                                auto * slot_trace = trace_sample && ncopy < 10 ? &dma_trace.slots[ncopy] : nullptr;
-                                auto d2h = static_cast<cudaStream_t>(ctx->moe.d2h_stream);
-                                const bool started = slot_trace && dma_trace.record(slot_trace->d0, d2h);
-                                cudaEvent_t admev = ctx->pager.cache_admit_d2h(il, old_e, sel.data(), (size_t) n,
-                                        sg, su, sd, gb, ub, db,
-                                        (cudaStream_t) ctx->moe.d2h_stream);
-                                if (started && admev) slot_trace->download = dma_trace.record(slot_trace->d1, d2h);
-                                if (admev) {
-                                    if (draft_verify && !pl->pad0) {
-                                        // The device-copy path does not wait on the H2D stream's event.
-                                        if (cudaEventSynchronize(admev) != cudaSuccess) {
-                                            GGML_ABORT("anchor victim DtoH failed: layer=%d expert=%d", il, old_e);
-                                        }
-                                        ++draft_sync_saved;
-                                        ++victim_saved;
-                                    } else if ((size_t) v < ctx->moe.d2h_ev_of_v.size()) {
-                                        ctx->moe.d2h_ev_of_v[(size_t) v] = (void *) admev;
-                                        victim_saved++;
-                                    }
-                                    if (draft_verify) ++draft_anchor_saved;
-                                }
-                            }
-                        }
-                    }
-                    ctx->moe.slot_of[(size_t) il * n_exp + e] = (int) v;
-                    ctx->moe.slot_key[v] = il * n_exp + e;
-                    ctx->moe.lru.miss(v);
-                    pl->copy_slot[ncopy] = (int32_t) (v - (size_t) base);
-                    pl->copy_ready[ncopy] = 0;
-                    // twin-FD split: warm misses (rank in [S_L, S_L+W)) go through
-                    // the buffered fd so they ride in the page cache; cold-tail
-                    // misses go O_DIRECT so they never evict the warm tier.
-                    bool cold = false;
-                    if (rank_ok) {
-                        const uint16_t rk = ctx->moe.exp_rank[(size_t) il * n_exp + e];
-                        cold = rk >= (uint16_t)(s_pl + warm_pad);
-                    }
-                    is_cold.push_back((char) cold);
-                    if (ctx->pager.pack_mode()) {
-                        const moe_pager::moe_pack_loc loc = ctx->pager.pack_loc(il, e);
-                        locs.push_back(loc);
-                        pl->copy_pre[ncopy] = loc.pre;
-                        static int demand_buf = -1, demand_direct = -1;
-                    if (demand_buf < 0) { const char * e = getenv("MOE_DEMAND_BUF"); demand_buf = (e && atoi(e) != 0) ? 1 : 0; }
-                    if (demand_direct < 0) { const char * e = getenv("MOE_DEMAND_DIRECT"); demand_direct = (e && atoi(e) != 0) ? 1 : 0; }
-                    int demand_fd;
-                    if (demand_direct == 1 && ctx->pager.pack_fd() >= 0) {
-                        // O_DIRECT fd_pack_: skip io-wq congestion entirely
-                        demand_fd = ctx->pager.pack_fd();
-                    } else if (demand_buf == 1 && ctx->pager.pack_fd_buf() >= 0) {
-                        demand_fd = ctx->pager.pack_fd_buf();
-                    } else {
-                        demand_fd = cold && ctx->pager.pack_fd() >= 0 ? ctx->pager.pack_fd() : loc.fd;
-                    }
-                    rfd.push_back(demand_fd);
-                    if (moe_prof_enabled()) {
-                        if (demand_fd == ctx->pager.pack_fd()) {
-                            g_moe_prof.rfd_direct_count++;
-                            if (moe_phase_tg(ctx)) g_moe_prof.tg_rfd_direct_count++; else g_moe_prof.pp_rfd_direct_count++;
-                        }
-                        else g_moe_prof.rfd_buf_count++;
-                    }
-                    } else {
-                        locs.push_back(moe_pager::moe_pack_loc{-1, 0, 0, 0});
-                        pl->copy_pre[ncopy] = 0;
-                        rfd.push_back(fd_gguf);
-                    }
-                    if (victim_cache) {
-                        cached_sources[(size_t) ncopy] = ctx->pager.cache_find(il, e);
-                        if (cached_sources[(size_t) ncopy]) pl->copy_pre[ncopy] = 0;
-                    }
-                    ncopy++;
-                }
-                if (moe_prof_enabled()) {
-                    const uint64_t v = (uint64_t) moe_prof_now() - (uint64_t) t_vic2;
-                    g_moe_prof.plan_victim_us += v;
-                    if (moe_phase_tg(ctx)) g_moe_prof.tg_plan_victim_us += v; else g_moe_prof.pp_plan_victim_us += v;
-                }
-                const int64_t t_as2 = moe_prof_enabled() ? (int64_t) moe_prof_now() : 0;
-                pl->n_copy = (uint32_t) ncopy;
-
-                for (int j = 0; j < n; ++j) {
-                    const int32_t e = sel[(size_t) j];
-                    const int key = il * n_exp + e;
-                    int cur = -1;
-                    if (e >= 0 && e < n_exp) {
-                        cur = ctx->moe.slot_of[(size_t) key];
-                    }
-                    const int local = (cur >= base && cur < base + s_pl) ? cur - base : s_pl;
-                    if (draft_verify && (local == s_pl || ctx->moe.slot_key[(size_t) cur] != key)) {
-                        GGML_ABORT("draft verification expert is unresolved: layer=%d expert=%d", il, e);
-                    }
-                    pl->assigned[j] = local;
-                    const int old = (local >= 0 && local < s_pl) ? old_keys[(size_t) local] : -1;
-                    pl->evicted[j] = (old >= 0 && old != key) ? old - il * n_exp : -1;
-                }
-
-                if (n == n_used) {
-                    for (int j = 0; j < n; ++j) {
-                        const int32_t e = sel[(size_t) j];
-                        if (e < 0 || e >= n_exp) continue;
-                        ctx->moe.step_sel[(size_t) il * n_used + j] = e;
-                        ctx->moe.dec_freq[(size_t) il * n_exp + e]++;
-                    }
-                }
-
-                if (moe_prof_enabled()) {
-                    {
-                        const uint64_t v = (uint64_t) moe_prof_now() - (uint64_t) t_as2;
-                        g_moe_prof.plan_assign_us += v;
-                    }
-                    {
-                        const uint64_t v = (uint64_t) moe_prof_now() - (uint64_t) t_plan0;
-                        g_moe_prof.plan_us += v;
-                        if (moe_phase_tg(ctx)) g_moe_prof.tg_plan_us += v; else g_moe_prof.pp_plan_us += v;
-                    }
-                    if (misses.size() <= (size_t) n) {
-                        const uint64_t hv = (uint64_t) ((size_t) n - misses.size());
-                        const uint64_t mv = (uint64_t) misses.size();
-                        g_moe_prof.hits[il] += hv;
-                        g_moe_prof.misses[il] += mv;
-                        if (moe_phase_tg(ctx)) {
-                            g_moe_prof.tg_hits[il] += hv;
-                            g_moe_prof.tg_misses[il] += mv;
-                        } else {
-                            g_moe_prof.pp_hits[il] += hv;
-                            g_moe_prof.pp_misses[il] += mv;
-                        }
-                    }
-                }
-                // publish the plan and ring the doorbell
-                std::atomic_thread_fence(std::memory_order_seq_cst);
-                moe_doorbell_signal_unblock(il, nullptr);
-                if (trace_decode) dma_trace.published_us = moe_prof_now();
-                if (destructor_trace()) fprintf(stderr, "[~llama_context] doorbell_worker: layer %d plan published, ncopy=%d\n", il, ncopy);
-
-                left.assign((size_t) ncopy, 0);
-                exp_len.assign((size_t) ncopy * 3, 0);
-                read_fail.assign((size_t) ncopy, 0);
-                done.assign((size_t) ncopy, 0);
-
-                auto publish_ready = [&](int ci, const char * cached = nullptr) {
-                    const int64_t t_pub0 = moe_prof_enabled() ? (int64_t) moe_prof_now() : 0;
-                    std::atomic_thread_fence(std::memory_order_seq_cst);
-                    if (moe_doorbell_dma_enabled() && pl->pad0 && pl->copy_slot[ci] >= 0) {
-                        // guard #1: never overwrite the VRAM slot while the
-                        // victim-cache DtoH is still reading it
-                        const size_t gv = (size_t) base + (size_t) pl->copy_slot[ci];
-                        const auto stream = static_cast<cudaStream_t>(moe_doorbell_dma_h2d_stream());
-                        const auto victim_event = gv < ctx->moe.d2h_ev_of_v.size() ?
-                            static_cast<cudaEvent_t>(ctx->moe.d2h_ev_of_v[gv]) : nullptr;
-                        auto * slot_trace = trace_sample && ci < 10 && stream ? &dma_trace.slots[ci] : nullptr;
-                        if (slot_trace && victim_event) slot_trace->waited = dma_trace.record(slot_trace->h0, stream);
-                        if (victim_event) {
-                            if (trace_decode && stream) {
-                                ++dma_trace.waits;
-                                const auto state = cudaEventQuery(victim_event);
-                                if (state == cudaErrorNotReady) ++dma_trace.not_ready;
-                                else if (state != cudaSuccess) ++dma_trace.query_errors;
-                            }
-                            if (stream) cudaStreamWaitEvent(stream, victim_event, 0);
-                            ctx->moe.d2h_ev_of_v[gv] = nullptr;
-                        }
-                        const bool started = slot_trace && dma_trace.record(slot_trace->h1, stream);
-                        const bool submitted = cached ? moe_doorbell_dma_submit_from(il, ci, cached)
-                                                      : moe_doorbell_dma_submit(il, ci);
-                        if (started && submitted) slot_trace->upload = dma_trace.record(slot_trace->h2, stream);
-                        if (!submitted) GGML_ABORT("demand DMA submission failed");
-                        if (io_diag) {
-                            dma_copies++;
-                            dma_bytes += gb + ub + db;
-                        }
-                    }
-                    pl->copy_ready[ci] = 1;
-#if defined(__x86_64__) || defined(_M_X64)
-                    _mm_sfence(); // push the store out for the UVA/PCIe readers (KICK kernel polls copy_ready)
-#endif
-                    done[(size_t) ci] = 1;
-                    if (moe_prof_enabled()) {
-                        const uint64_t v = (uint64_t) moe_prof_now() - (uint64_t) t_pub0;
-                        g_moe_prof.nvme_publish_h2d_us += v;
-                        if (moe_phase_tg(ctx)) g_moe_prof.tg_nvme_publish_h2d_us += v; else g_moe_prof.pp_nvme_publish_h2d_us += v;
-                    }
-                    // The expert now lives in the VRAM pool, so its page-cache
-                    // copy is a duplicate. Drop it to keep the two tiers
-                    // exclusive and leave the RAM for the warm tail.
-                    if (moe_drop_pages() && ctx->pager.pack_mode() && (ctx->hot_k > 0 || (victim_cache && pl->pad0 && moe_doorbell_dma_enabled()))) {
-                        const moe_pager::moe_pack_loc & l = locs[(size_t) ci];
-                        if (l.fd >= 0) {
-                            moe_file_advise(l.fd, (moe_off_t) l.off, (moe_off_t) l.len, POSIX_FADV_DONTNEED);
-                        }
-                    }
-                };
-                auto fail_ci = [&](int ci) {
-                    if (done[(size_t) ci]) return;
-                    failed++;
-                    GGML_ABORT("demand expert read failed: layer=%d expert=%d; refusing incomplete weights", il, misses[(size_t) ci]);
-                };
-
-                // validate and fill the per-expert geometry first, so a bad
-                // entry never leaves a hole the kernel would spin on
-                for (int ci = 0; ci < ncopy; ++ci) {
-                    if (ctx->pager.pack_mode()) {
-                        const moe_pager::moe_pack_loc & loc = locs[(size_t) ci];
-                        const int rfd_ci = rfd[(size_t) ci];
-                        if (rfd_ci < 0 || loc.len > stride) { read_fail[(size_t) ci] = 1; continue; }
-                        exp_len[(size_t) ci * 3] = loc.len;
-                        left[(size_t) ci] = 1;
-                        if (io_diag) logical_bytes += loc.len;
-                    } else if (fd_gguf >= 0) {
-                        exp_len[(size_t) ci * 3 + 0] = (uint32_t) gb;
-                        exp_len[(size_t) ci * 3 + 1] = (uint32_t) ub;
-                        exp_len[(size_t) ci * 3 + 2] = (uint32_t) db;
-                        left[(size_t) ci] = 3;
-                    } else {
-                        read_fail[(size_t) ci] = 1;
-                    }
-                }
-
-                const int64_t t_vic0 = moe_prof_enabled() ? (int64_t) moe_prof_now() : 0;
-                const auto t_read0 = std::chrono::high_resolution_clock::now();
-                dma_source_layer = il;
-                if (victim_cache) {
-                    for (int ci = 0; ci < ncopy; ++ci) {
-                        if (read_fail[(size_t) ci] || left[(size_t) ci] == 0) continue;
-                        const char * cached = cached_sources[(size_t) ci];
-                        if (!cached) continue;
-                        if (pl->pad0 && moe_doorbell_dma_enabled()) {
-                            publish_ready(ci, cached);
-                        } else {
-                            memcpy(stage_host + (size_t) ci * stride, cached, gb + ub + db);
-                            publish_ready(ci);
-                        }
-                        left[(size_t) ci] = 0;
-                        victim_hits++;
-                        victim_bytes += gb + ub + db;
-                    }
-                }
-                if (moe_prof_enabled()) {
-                    const uint64_t v = (uint64_t) moe_prof_now() - (uint64_t) t_vic0;
-                    g_moe_prof.victim_us += v;
-                    if (moe_phase_tg(ctx)) g_moe_prof.tg_victim_us += v; else g_moe_prof.pp_victim_us += v;
-                }
-                drain_spec();
-                int spec_copy = -1, spec_read = -1;
-                if (spec_ok && join_slot >= 0) {
-                    for (int ci = 0; ci < ncopy; ++ci) {
-                        if (read_fail[(size_t) ci] || done[(size_t) ci]) continue;
-                        // pack: loc.len is the aligned blob; direct-GGUF: compact role sum
-                        const size_t demand_blob = ctx->pager.pack_mode()
-                                ? (size_t) locs[(size_t) ci].len
-                                : (size_t) gb + (size_t) ub + (size_t) db;
-                        for (int selected = 0; selected < 8; ++selected) {
-                            if (spec_layer[selected] != il ||
-                                spec_experts[selected] != misses[(size_t) ci] ||
-                                spec_lengths[selected] != demand_blob) continue;
-                            if (!conveyor_on && pre_plan && pre_plan->generation != spec_generation[selected]) continue;
-                            if (!spec_ready[selected]) {
-                                if (join_spec && join_slot == selected) {
-                                    spec_copy = ci;
-                                    spec_read = selected;
-                                    left[(size_t) ci] = 0;
-                                    inflight_joined++;
-                                }
-                                continue;
-                            }
-                            memcpy(stage_host + (size_t) ci * stride,
-                                    spec_stage + (size_t) selected * stride, spec_lengths[selected]);
-                            left[(size_t) ci] = 0;
-                            publish_ready(ci);
-                            spec_ready[selected] = false;
-                            spec_reused++;
-                            ready_reused++;
-                            if (selected == pending_on_demand) inflight_joined++;
-                            break;
-                        }
-                    }
-                }
-                if (!ring_ok) {
-                    // no io_uring: serve the layer with synchronous reads
-                    for (int ci = 0; ci < ncopy; ++ci) {
-                        if (done[(size_t) ci]) continue;
-                        if (left[(size_t) ci] == 0) { fail_ci(ci); continue; }
-                        char * dst = stage_host + (size_t) ci * stride;
-                        bool ok = true;
-                        if (ctx->pager.pack_mode()) {
-                            const moe_pager::moe_pack_loc & loc = locs[(size_t) ci];
-                            size_t got = 0;
-                            while (got < loc.len) {
-                                const moe_ssize_t r = moe_pread(rfd[(size_t) ci], dst + got, loc.len - got,
-                                        (moe_off_t) (loc.off + got));
-                                if (r <= 0) break;
-                                got += (size_t) r;
-                            }
-                            ok = got == loc.len;
-                        } else {
-                            const moe_expert_slice * s = ctx->pager.slices(il, misses[(size_t) ci]);
-                            const size_t want[3] = { gb, ub, db };
-                            const size_t off[3] = { 0, gb, gb + ub };
-                            for (int r = 0; r < 3 && ok; ++r) {
-                                size_t got = 0;
-                                while (got < want[r]) {
-                                    const moe_ssize_t rr = moe_pread(s[r].fd >= 0 ? s[r].fd : fd_gguf, dst + off[r] + got,
-                                            want[r] - got, (moe_off_t) (s[r].off + s[r].pre + got));
-                                    if (rr <= 0) break;
-                                    got += (size_t) rr;
-                                }
-                                ok = got == want[r];
-                            }
-                        }
-                        if (ok) publish_ready(ci);
-                        else { read_fail[(size_t) ci] = 1; fail_ci(ci); }
-                    }
-                } else {
-                    const int64_t t_prep0 = moe_prof_enabled() ? (int64_t) moe_prof_now() : 0;
-                    // role-grouped extent coalescing: sweep (1) gate, (2) up,
-                    // (3) down, each sorted by file offset; adjacent items with a
-                    // small gap merge into one multi-MiB O_DIRECT read into a
-                    // bounce span, then get sliced out at CQE time. pack keeps
-                    // one SQE per expert (contiguous blob already).
-                    const uint64_t SPAN_TAG = (uint64_t)1 << 63;
-                    const uint64_t COALESCE_GAP = (uint64_t)(2ull << 20);
-                    const uint64_t COALESCE_MAX = (uint64_t)(4ull << 20);
-                    struct RoleItem { int fd; uint64_t off; uint32_t len; char * dst; uint64_t tag; };
-                    struct SpanItem { uint64_t foff; uint32_t len; char * dst; int ci; int r; };
-                    struct SpanRec { int fd; uint64_t fbeg, fend; char * bounce; std::vector<SpanItem> items; };
-                    struct SqeWork { int fd; uint64_t off; char * dst; uint64_t len; uint64_t tag; };
-                    // reused across batches to avoid heap growth (peak budget matters)
-                    static std::vector<SpanRec> spans;
-                    static std::vector<SqeWork> works;
-                    spans.clear();
-                    works.clear();
-                    works.reserve((size_t) ncopy * 3 + 8);
-                    if (io_diag) {
-                        const long reads_before = demand_queued;
-                        const uint64_t bytes_before = demand_bytes;
-                        if (ctx->pager.pack_mode()) {
-                            for (int ci = 0; ci < ncopy; ++ci) {
-                                if (left[(size_t) ci] == 0) continue;
-                                demand_queued++;
-                                demand_bytes += locs[(size_t) ci].len;
-                                for (int s = 0; s < 8; s++) {
-                                    if (spec_pending[s] >= 0 && spec_layer[s] == il &&
-                                        spec_experts[s] == misses[(size_t) ci]) { duplicate_submissions++; break; }
-                                }
-                            }
-                        } else {
-                            for (int ci = 0; ci < ncopy; ++ci) {
-                                if (left[(size_t) ci] == 0) continue;
-                                demand_queued += 3;
-                                demand_bytes += gb + ub + db;
-                            }
-                        }
-                        if (moe_phase_tg(ctx)) {
-                            tg_demand_reads += demand_queued - reads_before;
-                            tg_demand_bytes += demand_bytes - bytes_before;
-                        }
-                    }
-                    if (ctx->pager.pack_mode()) {
-                        for (int ci = 0; ci < ncopy; ++ci) {
-                            if (left[(size_t) ci] == 0) continue;
-                            const moe_pager::moe_pack_loc & loc = locs[(size_t) ci];
-                            if (loc.len > stride) { read_fail[(size_t) ci] = 1; left[(size_t) ci] = 0; continue; }
-                            works.push_back({ rfd[(size_t) ci], (uint64_t) loc.off,
-                                stage_host + (size_t) ci * stride, loc.len, (uint64_t) (size_t) ci * 3 });
-                        }
-                    } else {
-                        static std::vector<RoleItem> role_items[3];
-                        for (auto & v : role_items) v.clear();
-                        for (int ci = 0; ci < ncopy; ++ci) {
-                            if (left[(size_t) ci] == 0) continue;
-                            const moe_expert_slice * s = ctx->pager.slices(il, misses[(size_t) ci]);
-                            const size_t want3[3] = { gb, ub, db };
-                            const size_t off3[3] = { 0, gb, gb + ub };
-                            char * dst = stage_host + (size_t) ci * stride;
-                            for (int r = 0; r < 3; ++r) {
-                                role_items[r].push_back({ s[r].fd >= 0 ? s[r].fd : fd_gguf,
-                                    (uint64_t) (s[r].off + s[r].pre), (uint32_t) want3[r], dst + off3[r],
-                                    (uint64_t) (size_t) ci * 3 + (uint64_t) r });
-                            }
-                        }
-                        if (!stage_bounce_) {
-                            // CPU-only backstop; 24 MiB keeps memory.peak under MemoryHigh
-                            const size_t bounce_bytes = (size_t)(24ull << 20);
-                            void * bp = nullptr;
-                            if (moe_aligned_alloc(&bp, 512, bounce_bytes) != 0) {
-                                GGML_ABORT("coalesce bounce alloc failed");
-                            }
-                            memset(bp, 0, bounce_bytes);
-                            stage_bounce_orig_ = bp;
-                            stage_bounce_ = (char *) bp;
-                            stage_bounce_bytes_ = bounce_bytes;
-                        }
-                        size_t bounce_used = 0;
-                        long coalesce_items = 0;
-                        for (int r = 0; r < 3; ++r) {
-                            auto & v = role_items[r];
-                            std::stable_sort(v.begin(), v.end(),
-                                    [](const RoleItem & a, const RoleItem & b) {
-                                        if (a.fd != b.fd) return a.fd < b.fd;
-                                        return a.off < b.off;
-                                    });
-                            size_t i = 0;
-                            while (i < v.size()) {
-                                size_t j = i;
-                                uint64_t fbeg = v[i].off, fend = v[i].off + v[i].len;
-                                while (j + 1 < v.size() && v[j + 1].fd == v[i].fd) {
-                                    const uint64_t gap = v[j + 1].off - fend;
-                                    const uint64_t merged = v[j + 1].off + v[j + 1].len - fbeg;
-                                    if (gap <= COALESCE_GAP && merged <= COALESCE_MAX) {
-                                        fend = v[j + 1].off + v[j + 1].len;
-                                        j++;
-                                    } else break;
-                                }
-                                coalesce_items += (long) (j - i + 1);
-                                // align the span to 512 on both ends: legal on any O_DIRECT
-                                // block device; costs < 1 KiB of extra gap bytes
-                                const uint64_t abeg = fbeg & ~511ULL;
-                                const uint64_t aend = (fend + 511) & ~511ULL;
-                                const uint64_t span_bytes = aend - abeg;
-                                if (j > i &&
-                                        bounce_used + span_bytes <= stage_bounce_bytes_) {
-                                    SpanRec sp;
-                                    sp.fd = v[i].fd;
-                                    sp.fbeg = abeg; sp.fend = aend;
-                                    sp.bounce = stage_bounce_ + bounce_used;
-                                    bounce_used += span_bytes;
-                                    for (size_t k = i; k <= j; ++k) {
-                                        sp.items.push_back({ v[k].off, v[k].len, v[k].dst,
-                                            (int)(v[k].tag / 3), (int)(v[k].tag % 3) });
-                                    }
-                                    works.push_back({ sp.fd, sp.fbeg, sp.bounce, span_bytes,
-                                        SPAN_TAG + (uint64_t) spans.size() });
-                                    spans.push_back(std::move(sp));
-                                } else {
-                                    for (size_t k = i; k <= j; ++k) {
-                                        works.push_back({ v[k].fd, v[k].off, v[k].dst, v[k].len, v[k].tag });
-                                    }
-                                }
-                                i = j + 1;
-                            }
-                        }
-                                if (io_diag && !spans.empty()) {
-                            size_t n_single = 0;
-                            for (const auto & w : works) if (!(w.tag & SPAN_TAG)) n_single++;
-                            fprintf(stderr, "[coalesce] items=%ld spans=%zu singles=%zu sqes_out=%zu\n",
-                                    coalesce_items, spans.size(), n_single, works.size());
-                        }
-                    }
-                    std::stable_sort(works.begin(), works.end(),
-                            [](const SqeWork & a, const SqeWork & b) {
-                                if (a.fd != b.fd) return a.fd < b.fd;
-                                return a.off < b.off;
-                            });
-                    int n_sqe = 0;
-                    bool submit_ok = true;
-                    for (const SqeWork & w : works) {
-                        struct io_uring_sqe * sqe = io_uring_get_sqe(&ring);
-                        if (!sqe) { submit_ok = false; break; }
-                        io_uring_prep_read(sqe, w.fd, w.dst, (uint32_t) w.len, (moe_off_t) w.off);
-                        io_uring_sqe_set_data(sqe, (void *) (uintptr_t) w.tag);
-                        n_sqe++;
-                    }
-                    const bool trace_direct = trace_decode && !works.empty() &&
-                        std::all_of(works.begin(), works.end(), [&](const SqeWork & work) { return work.fd == ctx->pager.pack_fd(); });
-                    int traced_qd = 0;
-                    uint64_t traced_submit_us = 0;
-                    const int64_t t_submit0 = moe_prof_enabled() ? (int64_t) moe_prof_now() : 0;
-                    bool submit_fail = !submit_ok;
-                    if (moe_prof_enabled()) {
-                        const uint64_t t0 = (uint64_t) t_prep0, t1 = (uint64_t) t_submit0;
-                        g_moe_prof.nvme_prep_cpu_us += t1 > t0 ? t1 - t0 : 0;
-                    }
-                    if (!submit_fail && n_sqe > 0) {
-                        int submitted = 0;
-                        while (submitted < n_sqe) {
-                            const int r = io_uring_submit(&ring);
-                            if (r <= 0) { submit_fail = true; break; }
-                            if (trace_direct && r <= 10) {
-                                ++dma_trace.depths[r].submits;
-                                traced_qd = submitted == 0 && r == n_sqe ? r : 0;
-                                traced_submit_us = (uint64_t) t_submit0;
-                                if (!traced_submit_us) traced_submit_us = moe_prof_now();
-                            }
-                            submitted += r;
-                        }
-                        if (submitted < n_sqe) submit_fail = true;
-                    }
-                    if (trace_direct && !traced_qd) ++dma_trace.qd_split;
-                    if (moe_prof_enabled()) g_moe_prof.nvme_submit_syscall_us += (uint64_t) moe_prof_now() - (uint64_t) t_submit0;
-                    if (moe_prof_enabled()) g_moe_prof.nvme_prep_submit_us += (uint64_t) moe_prof_now() - (uint64_t) t_prep0;
-                    if (submit_fail) {
-                        for (int ci = 0; ci < ncopy; ++ci) {
-                            if (left[(size_t) ci] > 0) { read_fail[(size_t) ci] = 1; left[(size_t) ci] = 0; }
-                        }
-                        io_uring_queue_exit(&ring);
-                        ring_ok = false;
-                        fprintf(stderr, "[doorbell_worker] io_uring submit failed, falling back to pread\n");
-                    }
-
-                    // Mission 57 (MOE_ORACLE_DBS=1): honor il -> il+1 cross-layer
-                    // predictions published by KICK(il) on the demand doorbell.
-                    if (!conveyor_on && dbs[il].pred_count > 0 && dbs[il].pred_layer == (uint32_t) il + 1) {
-                        const int tgt = il + 1;
-                        if (tgt < n_layer && spec_ok && spec_inflight_count() < 4 && !spec_cancel_pending) {
-                            const uint32_t npred = dbs[il].pred_count > 2u ? 2u : dbs[il].pred_count;
-                            for (uint32_t pi = 0; pi < npred; pi++) {
-                                const int32_t e = (int32_t) dbs[il].pred_next[pi];
-                                if (e < 0 || e >= n_exp) continue;
-                                if (ctx->moe.slot_of[(size_t) tgt * n_exp + e] >= 0) {
-                                    if (moe_prof_enabled()) g_moe_prof.pk_skip_vram++;
-                                    continue;
-                                }
-                                if (ctx->pager.cache_has(tgt, e)) {
-                                    if (moe_prof_enabled()) g_moe_prof.pk_skip_cache++;
-                                    continue;
-                                }
-                                const int selected = pi + 1;
-                                for (int z = 0; z < 8; z++) {
-                                    spec_ready[z] = false;
-                                    spec_lengths[z] = 0;
-                                    spec_got_bytes[z] = 0;
-                                    spec_got_roles[z] = 0;
-                                    spec_got_cancel[z] = 0;
-                                }
-                                spec_experts[selected] = e;
-                                const auto submit_started = std::chrono::steady_clock::now();
-                                int n_sqe = 0;
-                                if (ctx->pager.pack_mode()) {
-                                    const auto location = ctx->pager.pack_loc(tgt, e);
-                                    const int spec_fd = ctx->pager.pack_fd() >= 0 ? ctx->pager.pack_fd() : location.fd;
-                                    if (spec_fd < 0 || location.len > stride) break;
-                                    spec_lengths[selected] = (uint32_t) location.len;
-                                    struct io_uring_sqe * read = io_uring_get_sqe(&spec_ring);
-                                    if (!read) break;
-                                    io_uring_prep_read(read, spec_fd,
-                                            spec_stage + (size_t) selected * stride,
-                                            (uint32_t) location.len, (moe_off_t) location.off);
-                                    read->ioprio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
-                                    if (spec_async) read->flags |= IOSQE_ASYNC;
-                                    read->user_data = (uint64_t) selected * 4 + 1;
-                                    n_sqe = 1;
-                                } else {
-                                    const moe_expert_slice * s = ctx->pager.slices(tgt, e);
-                                    const size_t vg = ctx->moe.host_gate[tgt];
-                                    const size_t vu = ctx->moe.host_up[tgt];
-                                    const size_t vd = ctx->moe.host_down[tgt];
-                                    if (vg + vu + vd > stride) break;
-                                    spec_lengths[selected] = (uint32_t) (vg + vu + vd);
-                                    const size_t off[3] = { 0, vg, vg + vu };
-                                    const size_t want[3] = { vg, vu, vd };
-                                    bool ok = true;
-                                    for (int r = 0; r < 3 && ok; r++) {
-                                        const int kfd = s[r].fd >= 0 ? s[r].fd : fd_gguf;
-                                        struct io_uring_sqe * read = io_uring_get_sqe(&spec_ring);
-                                        if (!read) { ok = false; break; }
-                                        io_uring_prep_read(read, kfd,
-                                                spec_stage + (size_t) selected * stride + off[r],
-                                                (uint32_t) want[r],
-                                                (moe_off_t) (s[r].off + s[r].pre));
-                                        read->ioprio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
-                                        if (spec_async) read->flags |= IOSQE_ASYNC;
-                                        read->user_data = (uint64_t) selected * 4 + r + 1;
-                                        n_sqe++;
-                                    }
-                                    if (!ok) break;
-                                }
-                                if (n_sqe > 0 && io_uring_submit(&spec_ring) == n_sqe) {
-                                    spec_pending[selected] = selected;
-                                    spec_layer[selected] = tgt;
-                                    spec_ring_inflight += n_sqe;
-                                    spec_next = selected;
-                                    spec_count = selected; // only one candidate per layer-pass
-                                    spec_generation[selected] = dbs[il].pred_generation;
-                                    spec_submitted++;
-                                    if (moe_prof_enabled()) g_moe_prof.pk_submitted++;
-                                    if (io_diag) {
-                                        spec_bytes += spec_lengths[selected];
-                                        spec_started = submit_started;
-                                        spec_submit_ms += std::chrono::duration<double, std::milli>(
-                                                std::chrono::steady_clock::now() - submit_started).count();
-                                    }
-                                }
-                                // only one candidate in flight per layer-pass
-                                break;
-                            }
-                        }
-                    }
-
-                    // pre-failed experts must release the kernel now
-                    for (int ci = 0; ci < ncopy; ++ci) {
-                        if (left[(size_t) ci] == 0 && ci != spec_copy) fail_ci(ci);
-                    }
-
-                    // reap completions and publish each expert as it lands; the kernel copies it while the later reads are still in flight
-                    int remaining = n_sqe;
-                    while ((remaining > 0 || spec_copy >= 0) && ring_ok) {
-                        drain_spec();
-                        if (spec_copy >= 0) {
-                            if (spec_pending[spec_read] < 0) {
-                                if (spec_ready[spec_read]) {
-                                    memcpy(stage_host + (size_t) spec_copy * stride,
-                                            spec_stage + (size_t) spec_read * stride, spec_lengths[spec_read]);
-                                    publish_ready(spec_copy);
-                                    spec_ready[spec_read] = false;
-                                    spec_reused++;
-                                } else {
-                                    join_retries++;
-                                    bool ok = false;
-                                    if (ctx->pager.pack_mode()) {
-                                        const auto location = locs[(size_t) spec_copy];
-                                        size_t got = 0;
-                                        while (got < location.len) {
-                                            const moe_ssize_t result = moe_pread(rfd[(size_t) spec_copy],
-                                                    stage_host + (size_t) spec_copy * stride + got,
-                                                    location.len - got, (moe_off_t) (location.off + got));
-                                            if (result < 0 && errno == EINTR) continue;
-                                            if (result <= 0) break;
-                                            got += (size_t) result;
-                                        }
-                                        ok = got == location.len;
-                                    } else {
-                                        // fall back to a synchronous shard read for the predicted expert
-                                        const moe_expert_slice * s = ctx->pager.slices(il, misses[(size_t) spec_copy]);
-                                        const size_t want[3] = { gb, ub, db };
-                                        const size_t off[3] = { 0, gb, gb + ub };
-                                        ok = true;
-                                        for (int r = 0; r < 3 && ok; r++) {
-                                            const int kfd = s[r].fd >= 0 ? s[r].fd : fd_gguf;
-                                            size_t got = 0;
-                                            while (got < want[r]) {
-                                                const moe_ssize_t result = moe_pread(kfd,
-                                                        stage_host + (size_t) spec_copy * stride + off[r] + got,
-                                                        want[r] - got, (moe_off_t) (s[r].off + s[r].pre + got));
-                                                if (result < 0 && errno == EINTR) continue;
-                                                if (result <= 0) break;
-                                                got += (size_t) result;
-                                            }
-                                            ok = got == want[r];
-                                        }
-                                    }
-                                    if (ok) publish_ready(spec_copy);
-                                    else fail_ci(spec_copy);
-                                }
-                                spec_copy = -1;
-                                continue;
-                            }
-                            if (spec_ring_inflight > 0) {
-                                // spec read was submitted but CQ not yet reaped:
-                                // block on spec ring for at least one CQE
-                                struct io_uring_cqe * scqe = nullptr;
-                                const int64_t t_cq0 = moe_prof_enabled() ? (int64_t) moe_prof_now() : 0;
-                                const int sr = io_uring_wait_cqe(&spec_ring, &scqe);
-                                if (moe_prof_enabled()) {
-                                    const uint64_t v = (uint64_t) moe_prof_now() - (uint64_t) t_cq0;
-                                    g_moe_prof.nvme_cqe_wait_us += v;
-                                    if (moe_phase_tg(ctx)) g_moe_prof.tg_nvme_cqe_wait_us += v; else g_moe_prof.pp_nvme_cqe_wait_us += v;
-                                }
-                                if (moe_prof_enabled()) {
-                                    const uint64_t d = (uint64_t) moe_prof_now() - (uint64_t) t_cq0;
-                                    int bucket = 4;
-                                    if (d < 50) bucket = 0;
-                                    else if (d < 150) bucket = 1;
-                                    else if (d < 500) bucket = 2;
-                                    else if (d < 1500) bucket = 3;
-                                    g_moe_prof.cqe_us[bucket] += d;
-                                    g_moe_prof.cqe_n[bucket]++;
-                                }
-                                if (sr >= 0) {
-                                    io_uring_cqe_seen(&spec_ring, scqe);
-                                    if (spec_ring_inflight > 0) spec_ring_inflight--;
-                                }
-                                continue;
-                            }
-                            // spec_pending >= 0 but no SQE in flight: recover via fallback pread
-                            if (moe_prof_enabled()) g_moe_prof.spec_fallback++;
-                            bool ok = false;
-                            if (ctx->pager.pack_mode()) {
-                                const auto location = locs[(size_t) spec_copy];
-                                size_t got = 0;
-                                while (got < location.len) {
-                                    const moe_ssize_t result = moe_pread(rfd[(size_t) spec_copy],
-                                            stage_host + (size_t) spec_copy * stride + got,
-                                            location.len - got, (moe_off_t) (location.off + got));
-                                    if (result < 0 && errno == EINTR) continue;
-                                    if (result <= 0) break;
-                                    got += (size_t) result;
-                                }
-                                ok = got == location.len;
-                            } else {
-                                const moe_expert_slice * s = ctx->pager.slices(il, misses[(size_t) spec_copy]);
-                                const size_t want[3] = { gb, ub, db };
-                                const size_t off[3] = { 0, gb, gb + ub };
-                                ok = true;
-                                for (int r = 0; r < 3 && ok; r++) {
-                                    const int kfd = s[r].fd >= 0 ? s[r].fd : fd_gguf;
-                                    size_t got = 0;
-                                    while (got < want[r]) {
-                                        const moe_ssize_t result = moe_pread(kfd,
-                                                stage_host + (size_t) spec_copy * stride + off[r] + got,
-                                                want[r] - got, (moe_off_t) (s[r].off + s[r].pre + got));
-                                        if (result < 0 && errno == EINTR) continue;
-                                        if (result <= 0) break;
-                                        got += (size_t) result;
-                                    }
-                                    ok = got == want[r];
-                                }
-                            }
-                            if (ok) publish_ready(spec_copy);
-                            else fail_ci(spec_copy);
-                            spec_copy = -1;
-                            continue;
-                        }
-                        // remaining > 0 guaranteed here
-                        struct io_uring_cqe * cqe = nullptr;
-                        const int64_t t_cq0 = moe_prof_enabled() ? (int64_t) moe_prof_now() : 0;
-                        const int ready = io_uring_wait_cqe(&ring, &cqe);
-                        if (traced_qd && ready == 0) {
-                            auto & bucket = dma_trace.depths[traced_qd];
-                            const uint64_t done_us = moe_prof_now();
-                            ++bucket.reads;
-                            if (t_cq0) bucket.cqe_us += done_us - (uint64_t) t_cq0;
-                            bucket.submit_to_reap_us += done_us - traced_submit_us;
-                        }
-                        if (moe_prof_enabled()) {
-                            const uint64_t v = (uint64_t) moe_prof_now() - (uint64_t) t_cq0;
-                            g_moe_prof.nvme_cqe_wait_us += v;
-                            if (moe_phase_tg(ctx)) g_moe_prof.tg_nvme_cqe_wait_us += v; else g_moe_prof.pp_nvme_cqe_wait_us += v;
-                        }
-                        if (moe_prof_enabled()) {
-                            const uint64_t d = (uint64_t) moe_prof_now() - (uint64_t) t_cq0;
-                            int bucket = 4;
-                            if (d < 50) bucket = 0;
-                            else if (d < 150) bucket = 1;
-                            else if (d < 500) bucket = 2;
-                            else if (d < 1500) bucket = 3;
-                            g_moe_prof.cqe_us[bucket] += d;
-                            g_moe_prof.cqe_n[bucket]++;
-                        }
-                        if (ready < 0) break;
-                        const uint64_t ud = (uint64_t) (uintptr_t) io_uring_cqe_get_data(cqe);
-                        const int res = cqe->res;
-                        io_uring_cqe_seen(&ring, cqe);
-                        remaining--;
-                        if ((ud & SPAN_TAG) != 0) {
-                            // coalesced span: slice the member experts out of the bounce
-                            const size_t sp_idx = (size_t) (ud & ~SPAN_TAG);
-                            if (sp_idx >= spans.size()) continue;
-                            SpanRec & sp = spans[sp_idx];
-                            const bool span_ok = (res == (int) (sp.fend - sp.fbeg));
-                            for (const SpanItem & it : sp.items) {
-                                if (left[(size_t) it.ci] == 0) continue;
-                                bool ok = span_ok;
-                                if (span_ok) {
-                                    // kernel-copy mode requires stage_host to hold every item;
-                                    // DMA mode ignores it. memcpy keeps both correct.
-                                    memcpy(it.dst, sp.bounce + (it.foff - sp.fbeg), it.len);
-                                } else {
-                                    // failed/short span read: retry this item synchronously
-                                    const moe_expert_slice * s = ctx->pager.slices(il, misses[(size_t) it.ci]);
-                                    const int kfd = s[it.r].fd >= 0 ? s[it.r].fd : fd_gguf;
-                                    const size_t want = exp_len[(size_t) it.ci * 3 + (size_t) it.r];
-                                    size_t got = 0;
-                                    while (got < want) {
-                                        const moe_ssize_t rr = moe_pread(kfd, it.dst + got, want - got,
-                                                (moe_off_t) (s[it.r].off + s[it.r].pre + got));
-                                        if (rr <= 0) break;
-                                        got += (size_t) rr;
-                                    }
-                                    ok = got == want;
-                                }
-                                if (!ok) {
-                                    fprintf(stderr, "[doorbell] span item retry failed layer=%d expert=%d role=%d\n",
-                                            il, misses[(size_t) it.ci], it.r);
-                                    read_fail[(size_t) it.ci] = 1;
-                                }
-                                if (--left[(size_t) it.ci] == 0) {
-                                    if (read_fail[(size_t) it.ci]) fail_ci(it.ci);
-                                    else publish_ready(it.ci);
-                                }
-                            }
-                            continue;
-                        }
-                        const int ci = (int) (ud / 3);
-                        const int r  = (int) (ud % 3);
-                        if (ci < 0 || ci >= ncopy) continue;
-                        if (left[(size_t) ci] == 0) continue;
-                        if (res != (int) exp_len[(size_t) ci * 3 + (size_t) r]) {
-                            bool ok = false;
-                            const size_t want = exp_len[(size_t) ci * 3 + (size_t) r];
-                            char * dst = stage_host + (size_t) ci * stride;
-                            if (ctx->pager.pack_mode()) {
-                                const moe_pager::moe_pack_loc & loc = locs[(size_t) ci];
-                                size_t got = 0;
-                                while (got < want) {
-                                    const moe_ssize_t rr = moe_pread(rfd[(size_t) ci], dst + got, want - got,
-                                            (moe_off_t) (loc.off + got));
-                                    if (rr <= 0) break;
-                                    got += (size_t) rr;
-                                }
-                                ok = got == want;
-                            } else {
-                                const moe_expert_slice * s = ctx->pager.slices(il, misses[(size_t) ci]);
-                                const size_t off[3] = { 0, gb, gb + ub };
-                                size_t got = 0;
-                                while (got < want) {
-                                    const moe_ssize_t rr = moe_pread(s[r].fd >= 0 ? s[r].fd : fd_gguf, dst + off[r] + got, want - got,
-                                            (moe_off_t) (s[r].off + s[r].pre + got));
-                                    if (rr <= 0) break;
-                                    got += (size_t) rr;
-                                }
-                                ok = got == want;
-                            }
-                            if (!ok) {
-                                fprintf(stderr, "[doorbell] short read layer=%d expert=%d role=%d res=%d want=%zu\n",
-                                        il, misses[(size_t) ci], r, res, want);
-                                read_fail[(size_t) ci] = 1;
-                            }
-                        }
-                        if (--left[(size_t) ci] == 0) {
-                            if (read_fail[(size_t) ci]) fail_ci(ci);
-                            else publish_ready(ci);
-                        }
-                    }
-                }
-                // a failed wait must still release the kernel
-                for (int ci = 0; ci < ncopy; ++ci) {
-                    if (!done[(size_t) ci]) fail_ci(ci);
-                }
-                const auto t_read1 = std::chrono::high_resolution_clock::now();
-                if (moe_prof_enabled()) {
-                    {
-                        const uint64_t v = (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(t_read1 - t_read0).count();
-                        g_moe_prof.nvme_us += v;
-                        if (moe_phase_tg(ctx)) { g_moe_prof.tg_nvme_us += v; g_moe_prof.tg_bytes_read += (uint64_t) ncopy * (gb + ub + db); g_moe_prof.tg_served++; }
-                        else { g_moe_prof.pp_nvme_us += v; g_moe_prof.pp_bytes_read += (uint64_t) ncopy * (gb + ub + db); g_moe_prof.pp_served++; }
-                        g_moe_prof.bytes_read += (uint64_t) ncopy * (gb + ub + db);
-                        g_moe_prof.served++;
-                    }
-                }
-                t_read += std::chrono::duration<double, std::milli>(t_read1 - t_read0).count();
-                n_read += ncopy;
-
-                handled = true;
-                served++;
-
-                // refresh the page-cache ranking from the live decode counters;
-                // overlaps with the kernel copy below
-                if ((served % 6144) == 0) {
-                    moe_rank_refresh(ctx);
-                    if ((served % 24576) == 0) {
-                        moe_cache_scan(ctx, "run", true);
-                    }
-                }
-
-                // The kernel copies from the stage buffer. Wait until it is done
-                // before the next layer reuses those slots.
-                while (dbs[il].state != 0) {
-#if defined(__x86_64__) || defined(_M_X64)
-                    _mm_pause();
-#else
-                    std::this_thread::yield();
-#endif
-                }
-                // The GPU clears state only after all H2D sources have been consumed.
-                if (pl->pad0 && moe_doorbell_dma_enabled()) {
-                    for (int ci = 0; ci < ncopy; ++ci) {
-                        if (cached_sources[(size_t) ci]) ctx->pager.cache_remove(il, misses[(size_t) ci]);
-                    }
-                }
-                dma_source_layer = -1;
-                if (moe_prof_enabled()) {
-                    {
-                        const uint64_t v = (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::high_resolution_clock::now() - t_read1).count();
-                        g_moe_prof.kernel_us += v;
-                        if (moe_phase_tg(ctx)) g_moe_prof.tg_kernel_us += v; else g_moe_prof.pp_kernel_us += v;
-                    }
-                }
-                t_wait += std::chrono::duration<double, std::milli>(
-                        std::chrono::high_resolution_clock::now() - t_read1).count();
-
-                if ((served % 512) == 0) {
-                    log_io();
-                    fprintf(stderr, "[doorbell] served=%ld layer=%d n=%d miss=%zu copy=%d failed=%ld "
-                            "hit=%.1f%% read=%.2f ms/expert wait=%.2f ms/expert\n",
-                            served, il, n, misses.size(), ncopy, failed,
-                            n_sel ? 100.0 * (double) n_hit / (double) n_sel : 0.0,
-                            n_read ? t_read / n_read : 0.0,
-                            n_read ? t_wait / n_read : 0.0);
-                    t_read = t_wait = 0.0;
-                    n_read = 0;
-                    if (spec_ok) {
-                        uint64_t compared = 0, overlap = 0;
-                        for (int layer = 0; layer < n_layer; ++layer) {
-                            const DoorbellPrekick * prediction = moe_doorbell_prekick_host(layer);
-                            compared += prediction->compared;
-                            overlap += prediction->overlap;
-                        }
-                        fprintf(stderr, "[prekick] pre_attn_topk/post_attn_topk overlap=%.2f%% matched=%llu compared=%llu submitted=%ld reused=%ld spec_cache_hits=%ld\n",
-                                compared ? 100.0 * (double) overlap / compared : 0.0,
-                                (unsigned long long) overlap, (unsigned long long) compared, spec_submitted, spec_reused, spec_cache_hits);
-                    }
-                }
-            }
-            if (handled) {
-                idle_iters = 0;
-            } else {
-                // spin fast - PLE-resident prediction state flips in microseconds;
-                // sleeping past state=1 loses the window and locks PREKICK out
-                (void) idle_iters;
-#if defined(__x86_64__) || defined(_M_X64)
-                _mm_pause();
-#else
-                std::this_thread::yield();
-#endif
-            }
-        }
-        if (destructor_trace()) fprintf(stderr, "[~llama_context] doorbell_worker: main loop exited, ring_ok=%d spec_ok=%d inflight=%d\n", ring_ok ? 1 : 0, spec_ok ? 1 : 0, spec_inflight_count());
-        if (ring_ok) {
-            io_uring_queue_exit(&ring);
-        }
-        if (spec_ok) {
-            cancel_spec();
-            if (destructor_trace()) fprintf(stderr, "[~llama_context] doorbell_worker: cancel_spec done, drain loop enter\n");
-            // bound the spec drain: NVMe reads take ~1 ms; a cancelled SQE that
-            // never produces a CQE must not hang the teardown forever
-            const int64_t drain_deadline_us = moe_prof_now() + 2000 * 1000;
-            while ((spec_inflight_count() > 0 || spec_cancel_pending) &&
-                   moe_prof_now() < drain_deadline_us) {
-                drain_spec();
-                std::this_thread::sleep_for(std::chrono::microseconds(100));
-            }
-            if (spec_inflight_count() > 0 || spec_cancel_pending) {
-                fprintf(stderr, "[~llama_context] spec drain timed out (inflight=%d cancel=%d); dropping\n",
-                        spec_inflight_count(), (int) spec_cancel_pending);
-                for (int s = 0; s < 8; s++) spec_pending[s] = -1;
-                spec_cancel_pending = false;
-            }
-            if (destructor_trace()) fprintf(stderr, "[~llama_context] doorbell_worker: drain loop exited, inflight=%d cancel=%d\n", spec_inflight_count(), (int) spec_cancel_pending);
-            io_uring_queue_exit(&spec_ring);
-            moe_aligned_free(spec_stage);
-        }
-        moe_aligned_free(stage_bounce_orig_);
-        log_io();
-        if (fd_gguf >= 0) {
-            moe_close(fd_gguf);
-        }
-        if (destructor_trace()) fprintf(stderr, "[~llama_context] doorbell_worker: lambda returning\n");
-    });
-}
-
-static void stop_doorbell_worker() {
-    if (destructor_trace()) fprintf(stderr, "[~llama_context] stop_doorbell_worker: setting running=false\n");
-    g_doorbell_running.store(false);
-    if (g_doorbell_thread.joinable()) {
-        g_doorbell_thread.join();
-    }
-    if (destructor_trace()) fprintf(stderr, "[~llama_context] doorbell worker joined\n");
-}
-
-static void moe_slot_resolve_sync(
-    void * stream,
-    const int32_t * topk,
-    const int32_t * table,
-    int32_t * out,
-    int64_t nk,
-    int64_t nt,
-    size_t topk_nb0,
-    size_t topk_nb1,
-    size_t table_nb0,
-    size_t out_nb0,
-    size_t out_nb1,
-    const int32_t * full,
-    int64_t fnk,
-    int64_t fnt,
-    size_t full_nb1,
-    const int32_t * look,
-    int64_t lnk,
-    const float * weights,
-    size_t weights_nb0,
-    size_t weights_nb1,
-    const float * cur,
-    size_t cur_nb0,
-    size_t cur_nb1,
-    int32_t il,
-    int32_t n_exp,
-    int32_t sentinel,
-    int32_t op,
-    int32_t count);
-
-static bool moe_expert_pp_fetch(void * stream, int il, const int32_t * experts, int count,
-        void * gate, size_t gb, void * up, size_t ub, void * down, size_t db) {
-    auto * ctx = g_moe_resolve_ctx;
-    if (!ctx || !ctx->pager.pack_mode() || count < 1 || count > 32) return false;
-    moe_batch_target targets[32];
-    for (int i = 0; i < count; ++i) {
-        targets[i] = {experts[i], (char *) gate + i * gb, gb, (char *) up + i * ub, ub,
-                      (char *) down + i * db, db};
-    }
-    uint64_t wait_us = 0;
-    const bool profile = moe_prof_enabled();
-    const int64_t start = profile ? moe_prof_now() : 0;
-    const long reads_before = ctx->pager.stats_io_ops();
-    const long bytes_before = ctx->pager.stats_io_bytes();
-    const long hits_before = ctx->pager.stats_cache_hit();
-    if (!ctx->pager.fetch_prefill(il, targets, count, stream, wait_us)) return false;
-    if (profile) {
-        const uint64_t elapsed = (uint64_t) (moe_prof_now() - start);
-        const long reads = ctx->pager.stats_io_ops() - reads_before;
-        const long bytes = ctx->pager.stats_io_bytes() - bytes_before;
-        g_moe_prof.pp_nvme_cqe_wait_us += wait_us;
-        g_moe_prof.nvme_cqe_wait_us += wait_us;
-        g_moe_prof.pp_nvme_us += elapsed;
-        g_moe_prof.nvme_us += elapsed;
-        fprintf(stderr, "[moe_expert_pp_fetch] layer=%d count=%d host_hits=%ld reads=%ld bytes=%ld nvme_cqe_wait_us=%llu\n",
-                il, count, ctx->pager.stats_cache_hit() - hits_before, reads, bytes, (unsigned long long) wait_us);
-    }
-    return true;
-}
-
-static void moe_slot_resolve_register_ctx(llama_context * ctx) {
-    g_moe_resolve_ctx = ctx;
-    ggml_cuda_moe_slot_resolve_register(moe_slot_resolve_sync);
-    ggml_cuda_moe_expert_pp_register(moe_expert_pp_fetch);
-}
-
-static void moe_slot_resolve_sync(
-    void * stream,
-    const int32_t * topk,
-    const int32_t * table,
-    int32_t * out,
-    int64_t nk,
-    int64_t nt,
-    size_t topk_nb0,
-    size_t topk_nb1,
-    size_t table_nb0,
-    size_t out_nb0,
-    size_t out_nb1,
-    const int32_t * full,
-    int64_t fnk,
-    int64_t fnt,
-    size_t full_nb1,
-    const int32_t * look,
-    int64_t lnk,
-    const float * weights,
-    size_t weights_nb0,
-    size_t weights_nb1,
-    const float * cur,
-    size_t cur_nb0,
-    size_t cur_nb1,
-    int32_t il,
-    int32_t n_exp,
-    int32_t sentinel,
-    int32_t op,
-    int32_t count) {
-    (void) op;
-    (void) table;
-    (void) table_nb0;
-    (void) out_nb0;
-    (void) out_nb1;
-    (void) count;
-    (void) weights; (void) weights_nb0; (void) weights_nb1;
-    (void) cur; (void) cur_nb0; (void) cur_nb1;
-    if (op == GGML_OP_MOE_SLOT_PREKICK) {
-        // the CUDA doorbell path runs PREKICK on device; when this fallback is
-        // active no PREKICK nodes are emitted, so there is nothing to do
-        return;
-    }
-    llama_context * ctx = g_moe_resolve_ctx;
-    const int64_t total = nk * nt;
-    if (!ctx || !ctx->moe_enabled() || il < 0 || il >= ctx->moe.n_layer || total <= 0 || total > 80) {
-        return;
-    }
-    (void) full; (void) fnk; (void) fnt; (void) full_nb1;
-    static long moe_n_resolves = 0, moe_n_misses = 0, moe_n_tokens = 0, moe_n_host = 0;
-    static double s_tres = 0.0, s_ta = 0.0, s_tio = 0.0;
-    cudaStream_t st = (cudaStream_t) stream;
-    auto t_a = std::chrono::high_resolution_clock::now();
-    cudaStreamSynchronize(st);
-    std::vector<int32_t> ids((size_t) total);
-    if (topk_nb0 == sizeof(int32_t) && topk_nb1 == (size_t) nk * sizeof(int32_t)) {
-        cudaMemcpy(ids.data(), topk, (size_t) total * sizeof(int32_t), cudaMemcpyDeviceToHost);
+static void bel_op_prof_begin(const llama_context * ctx, bool is_mtp, int32_t n_tokens) {
+    std::lock_guard<std::mutex> lk(g_bel_prof_mu);
+    auto & st = g_bel_prof_states[ctx];
+    if (is_mtp) {
+        st.cur_phase = BEL_PHASE_MTP;
+    } else if (n_tokens <= 1) {
+        st.cur_phase = BEL_PHASE_DECODE;
+    } else if (n_tokens <= 8) {
+        st.cur_phase = BEL_PHASE_VERIFY;
     } else {
-        for (int64_t t = 0; t < nt; t++) {
-            cudaMemcpy(ids.data() + (size_t) t * nk,
-                       (const char *) topk + (size_t) t * topk_nb1,
-                       (size_t) nk * sizeof(int32_t), cudaMemcpyDeviceToHost);
-        }
+        st.cur_phase = BEL_PHASE_PREFILL;
     }
-    const int n_layer = ctx->moe.n_layer;
-    const int s_pl = moe_get_layer_slots(il, n_layer);
-    const int base = moe_get_layer_base_slot(il, n_layer);
-    if (look && lnk > 0 && nt == 1 && il + 1 < n_layer) {
-        static int look_pf = -1;
-        if (look_pf < 0) { const char * e = getenv("MOE_LOOK_PF"); look_pf = (e && atoi(e) != 0) ? 1 : 0; }
-        std::vector<int32_t> pred((size_t) std::min<int64_t>(lnk, 6));
-        cudaMemcpy(pred.data(), look, pred.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
-        for (int c = 0; c < 6; c++) {
-            ctx->look_pred[(size_t) (il + 1) * 6 + c] = c < (int) pred.size() ? pred[(size_t) c] : -1;
-        }
-        ctx->look_fresh[(il + 1)]++;
-        if (look_pf && ctx->or_run.load(std::memory_order_relaxed)) {
-            std::lock_guard<std::mutex> lock(ctx->or_mtx);
-            for (size_t i = 0; i < pred.size() && ctx->or_q.size() < 4096; i++) {
-                const int32_t f = pred[i];
-                if (f < 0 || f >= n_exp) continue;
-                if (ctx->moe.slot_of[(size_t) (il + 1) * n_exp + f] >= 0) continue;
-                ctx->or_q.push_back(((uint32_t) (il + 1) << 16) | (uint32_t) f);
-                ctx->look_push++;
-            }
-        }
-    }
-    if (nt == 1 && ctx->look_fresh[il]) {
-        for (int64_t i = 0; i < nk; i++) {
-            ctx->look_need++;
-            for (int c = 0; c < 6; c++) {
-                if (ctx->look_pred[(size_t) il * 6 + c] == ids[(size_t) i]) { ctx->look_hit++; break; }
-            }
-        }
-        if ((ctx->look_need % 20000) < (long) nk) {
-            fprintf(stderr, "[moe_look] need=%ld acc=%.1f%% pushed=%ld\n",
-                ctx->look_need, 100.0 * ctx->look_hit / std::max(1L, ctx->look_need), ctx->look_push);
-        }
-    }
-    auto t_b = std::chrono::high_resolution_clock::now();
-    s_ta += std::chrono::duration<double, std::milli>(t_b - t_a).count();
+    st.phases[st.cur_phase].steps += 1;
+    st.phases[st.cur_phase].tokens += n_tokens;
+    st.step_t0 = ggml_time_us();
+    st.active = true;
+}
 
-    std::vector<int32_t> slot_of((size_t) total, sentinel);
-    std::vector<char> pinned((size_t) s_pl, 0);
-    std::vector<int32_t> uniq;
-    uniq.reserve((size_t) total);
-    std::vector<char> seen((size_t) n_exp > 0 ? (size_t) n_exp : 1, 0);
-    const bool is_decode = (nt == 1);
-    if (is_decode) {
-        if (++ctx->moe.lru.tick == 0) {
-            ctx->moe.lru.init(ctx->moe.lru.last.size(), 1);
-            ctx->moe.lru.tick = 2;
-        }
+static void bel_op_prof_end(const llama_context * ctx) {
+    const int64_t dt = ggml_time_us();
+    std::lock_guard<std::mutex> lk(g_bel_prof_mu);
+    auto it = g_bel_prof_states.find(ctx);
+    if (it != g_bel_prof_states.end() && it->second.active) {
+        it->second.phases[it->second.cur_phase].wall_us += dt - it->second.step_t0;
+        it->second.active = false;
     }
-    for (int64_t i = 0; i < total; i++) {
-        const int32_t e = ids[(size_t) i];
-        if (e < 0 || e >= n_exp) continue;
-        const int cur = ctx->moe.slot_of[(size_t) il * n_exp + e];
-        if (cur >= base && cur < base + s_pl) {
-            slot_of[(size_t) i] = cur - base;
-            pinned[(size_t) cur - (size_t) base] = 1;
-            ctx->moe.n_hit++;
-            if (is_decode) ctx->moe.lru.hit((size_t) cur);
-        } else if (!seen[(size_t) e]) {
-            seen[(size_t) e] = 1;
-            uniq.push_back(e);
-        }
+}
+
+static void bel_op_prof_add_copy(const llama_context * ctx, int64_t dt_us) {
+    std::lock_guard<std::mutex> lk(g_bel_prof_mu);
+    auto it = g_bel_prof_states.find(ctx);
+    if (it != g_bel_prof_states.end() && it->second.active) {
+        auto & b = it->second.phases[it->second.cur_phase];
+        b.copy_us += dt_us;
+        b.copy_n  += 1;
     }
-    if (nt == 1 && nk == ctx->moe.n_used) {
-        for (int64_t i = 0; i < nk; i++) {
-            const int32_t e = ids[(size_t) i];
-            if (e < 0 || e >= n_exp) continue;
-            ctx->moe.step_sel[(size_t) il * ctx->moe.n_used + i] = e;
-            ctx->moe.dec_freq[(size_t) il * n_exp + e]++;
-        }
-        if (il == 0) {
-            static long s_dec_steps = 0;
-            if (++s_dec_steps % 128 == 0) {
-                ctx->moe_hot_save();
-            }
-        }
-        if (!ctx->moe.pred16.empty()) {
-            ctx->moe.pred_fresh++;
-            const uint16_t * p = ctx->moe.pred16.data() + (size_t) il * 16;
-            for (int64_t i = 0; i < nk; i++) {
-                const int32_t e = ids[(size_t) i];
-                for (int c = 0; c < 16; c++) {
-                    if (p[c] == (uint16_t) e) { ctx->moe.pred_hit++; break; }
-                }
-            }
-        }
+}
+
+static bool bel_op_prof_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    auto * st = static_cast<bel_prof_state *>(user_data);
+    if (ask) {
+        st->op_t0 = ggml_time_us();
+        return true;
     }
-    std::sort(uniq.begin(), uniq.end());
-    ctx->moe.count_freq = (nt == 1);
-    if (is_decode && nk == ctx->moe.n_used) {
-        if (il == 0) {
-            if (++ctx->co_tok == 0) {
-                std::fill(ctx->co_hint.begin(), ctx->co_hint.end(), 0);
-                ctx->co_tok = 1;
-            }
-        }
-        if (il > 0 && !ctx->coact.empty()) {
-            for (size_t i = 0; i < uniq.size(); i++) {
-                const int32_t f = uniq[i];
-                for (int64_t k = 0; k < nk; k++) {
-                    const int32_t e = ctx->moe.step_sel[(size_t) (il - 1) * ctx->moe.n_used + k];
-                    if (e < 0 || e >= n_exp) continue;
-                    const size_t b = ((size_t) (il - 1) * n_exp + (size_t) e) * 4;
-                    int slot = -1;
-                    uint16_t minc = 0xffff;
-                    for (int c = 0; c < 4; c++) {
-                        if (ctx->coact[b + c] == (uint16_t) f) { slot = c; break; }
-                        if (ctx->coact_cnt[b + c] < minc) { minc = ctx->coact_cnt[b + c]; slot = c; }
-                    }
-                    if (ctx->coact[b + slot] != (uint16_t) f) {
-                        ctx->coact[b + slot] = (uint16_t) f;
-                        ctx->coact_cnt[b + slot] = 0;
-                    }
-                    if (ctx->coact_cnt[b + slot] < 60000) ctx->coact_cnt[b + slot]++;
-                    else {
-                        for (int c = 0; c < 4; c++) ctx->coact_cnt[b + c] /= 2;
-                    }
-                }
-            }
-        }
-        if (il + 1 < ctx->moe.n_layer && !ctx->coact.empty()) {
-            static int co_on = -1;
-            if (co_on < 0) { const char * e = getenv("MOE_COACT"); co_on = (e && atoi(e) != 0) ? 1 : 0; }
-            for (size_t i = 0; i < uniq.size(); i++) {
-                ctx->co_need++;
-                if (ctx->co_hint[(size_t) il * n_exp + uniq[i]] == ctx->co_tok) ctx->co_cover++;
-            }
-            if (co_on && ctx->or_run.load(std::memory_order_relaxed)) {
-                std::lock_guard<std::mutex> lock(ctx->or_mtx);
-                for (int64_t k = 0; k < nk && ctx->or_q.size() < 4096; k++) {
-                    const int32_t e = ids[(size_t) k];
-                    if (e < 0 || e >= n_exp) continue;
-                    const size_t b = ((size_t) il * n_exp + (size_t) e) * 4;
-                    for (int c = 0; c < 4 && ctx->or_q.size() < 4096; c++) {
-                        const int32_t f = ctx->coact[b + c];
-                        if (f < 0 || f >= n_exp) continue;
-                        uint32_t & st = ctx->co_hint[(size_t) (il + 1) * n_exp + f];
-                        if (st == ctx->co_tok) continue;
-                        st = ctx->co_tok;
-                        if (ctx->moe.slot_of[(size_t) (il + 1) * n_exp + f] >= 0) continue;
-                        ctx->or_q.push_back(((uint32_t) (il + 1) << 16) | (uint32_t) f);
-                        ctx->co_push++;
-                    }
-                }
-            }
-        }
-        {
-            static long xl_n = 0;
-            xl_n += (long) uniq.size();
-            if (xl_n >= 20000) {
-                xl_n = 0;
-                fprintf(stderr, "[moe_co] need=%ld cover=%.1f%% pushed=%ld ra_done=%ld\n",
-                    ctx->co_need, ctx->co_need ? 100.0 * ctx->co_cover / ctx->co_need : 0.0,
-                    ctx->co_push, ctx->moe.ra_done.load());
-            }
-        }
+    const int64_t dt = ggml_time_us() - st->op_t0;
+    const bel_prof_cat cat = bel_classify_op(t);
+    auto & b = st->phases[st->cur_phase];
+    b.cat_us[cat] += dt;
+    b.cat_n[cat]  += 1;
+    if (cat == BEL_CAT_OTHER && b.other_us.size() < 256) {
+        std::string key = std::string(ggml_op_name(t->op)) + ":" + t->name;
+        b.other_us[key] += dt;
     }
-    auto t_res0 = std::chrono::high_resolution_clock::now();
-    bool host_ok = ctx->moe_page_host_batch(il, uniq.data(), uniq.size(), pinned, base, s_pl, st);
-    moe_n_host += host_ok ? 1 : 0;
-    s_tio += std::chrono::duration<double, std::milli>(
-        std::chrono::high_resolution_clock::now() - t_res0).count();
-    if (!host_ok) {
-        std::vector<moe_batch_target> batch_targets;
-        std::vector<int> target_slots;
-        batch_targets.reserve(uniq.size());
-        target_slots.reserve(uniq.size());
+    return true;
+}
 
-        const size_t g_slot = ggml_nbytes(ctx->moe.pool_gate[il]) / (size_t) (s_pl + 1);
-        const size_t u_slot = ggml_nbytes(ctx->moe.pool_up[il])   / (size_t) (s_pl + 1);
-        const size_t d_slot = ggml_nbytes(ctx->moe.pool_down[il]) / (size_t) (s_pl + 1);
+static bel_prof_state * bel_op_prof_state_ptr(const llama_context * ctx) {
+    std::lock_guard<std::mutex> lk(g_bel_prof_mu);
+    return &g_bel_prof_states[ctx];
+}
 
-        for (size_t i = 0; i < uniq.size(); ++i) {
-            const int32_t e = uniq[i];
-            const size_t v = ctx->moe.lru.victim((const char *) pinned.data(), (size_t) base, (size_t) s_pl);
-            if (v == (size_t) -1) continue;
-            int slot = (int) v;
-            pinned[(size_t) slot - (size_t) base] = 1;
-
-            const int local = slot - base;
-            moe_batch_target tgt;
-            tgt.expert = e;
-            tgt.dst_gate = (char *) ctx->moe.pool_gate[il]->data + (size_t) local * g_slot;
-            tgt.gate_bytes = g_slot;
-            tgt.dst_up   = (char *) ctx->moe.pool_up[il]->data   + (size_t) local * u_slot;
-            tgt.up_bytes = u_slot;
-            tgt.dst_down = (char *) ctx->moe.pool_down[il]->data + (size_t) local * d_slot;
-            tgt.down_bytes = d_slot;
-            batch_targets.push_back(tgt);
-            target_slots.push_back(slot);
+static void bel_op_prof_dump(const llama_context * ctx) {
+    bel_prof_state st;
+    {
+        std::lock_guard<std::mutex> lk(g_bel_prof_mu);
+        auto it = g_bel_prof_states.find(ctx);
+        if (it == g_bel_prof_states.end()) {
+            return;
         }
+        st = std::move(it->second);
+        g_bel_prof_states.erase(it);
+    }
 
-        if (!batch_targets.empty()) {
-            for (size_t i = 0; i < batch_targets.size(); ++i) {
-                int slot = target_slots[i];
-                int e = batch_targets[i].expert;
-                if (!ctx->pager.fetch_direct_io(il, e,
-                    (char *) ctx->moe.pool_gate[il]->data + (size_t) slot * g_slot, g_slot,
-                    (char *) ctx->moe.pool_up[il]->data   + (size_t) slot * u_slot, u_slot,
-                    (char *) ctx->moe.pool_down[il]->data + (size_t) slot * d_slot, d_slot,
-                    nullptr, slot)) {
-                    ctx->moe.prefill_miss++;
+    const int level = bel_op_prof_level();
+    for (int p = 0; p < BEL_PHASE_COUNT; ++p) {
+        const auto & b = st.phases[p];
+        if (b.steps == 0) {
+            continue;
+        }
+        int64_t sum_ops_us = 0;
+        for (int c = 0; c < BEL_CAT_COUNT; ++c) {
+            sum_ops_us += b.cat_us[c];
+        }
+        LLAMA_LOG_INFO("BEL_OP_PROF[level=%d phase=%s]: steps=%" PRId64 " tokens=%" PRId64 " wall=%.2f ms/step copy=%.2f ms/step (%" PRId64 " calls) op_sum=%.2f ms/step\n",
+                level, BEL_PHASE_NAMES[p], b.steps, b.tokens,
+                (double) b.wall_us / (1000.0 * b.steps),
+                (double) b.copy_us / (1000.0 * b.steps),
+                b.copy_n,
+                (double) sum_ops_us / (1000.0 * b.steps));
+        if (level >= 2) {
+            for (int c = 0; c < BEL_CAT_COUNT; ++c) {
+                if (b.cat_n[c] == 0) {
                     continue;
                 }
-                ctx->moe.prefill_miss++;
-                if (ctx->moe.count_freq) {
-                    ctx->moe.slot_freq[(size_t) slot]++;
-                    ctx->moe.lru.miss((size_t) slot);
-                } else {
-                    ctx->moe.lru.prefill_miss((size_t) slot);
+                LLAMA_LOG_INFO("  cat %-16s : %7.3f ms/step (%7.1f ms total, %7" PRId64 " ops, %5.1f us/op)\n",
+                        BEL_CAT_NAMES[c],
+                        (double) b.cat_us[c] / (1000.0 * b.steps),
+                        (double) b.cat_us[c] / 1000.0,
+                        b.cat_n[c],
+                        (double) b.cat_us[c] / (double) b.cat_n[c]);
+            }
+            if (!b.other_us.empty()) {
+                std::vector<std::pair<int64_t, std::string>> top;
+                top.reserve(b.other_us.size());
+                for (const auto & kv : b.other_us) {
+                    top.emplace_back(kv.second, kv.first);
                 }
-                ctx->moe_publish(il, e, slot);
-                ctx->moe.n_miss++;
-            }
-        }
-    }
-    s_tres += std::chrono::duration<double, std::milli>(
-        std::chrono::high_resolution_clock::now() - t_res0).count();
-    moe_n_resolves++;
-    moe_n_tokens += nt;
-    moe_n_misses += (long) uniq.size();
-    if (moe_n_resolves % 1024 == 0) {
-        static long p_warm = 0, p_pack = 0;
-        const long d_warm = ctx->moe.n_warm_hit - p_warm;
-        const long d_pack = ctx->moe.n_pack_hit - p_pack;
-        p_warm = ctx->moe.n_warm_hit; p_pack = ctx->moe.n_pack_hit;
-        const long wus = ctx->io_warm_us.load(), wn = ctx->io_warm_n.load();
-        const long cus = ctx->io_cold_us.load(), cn = ctx->io_cold_n.load();
-        fprintf(stderr,
-                "[moe_res] n=%ld tok=%ld nt=%ld sync_ms=%.1f io_ms=%.1f tot_ms=%.1f miss=%ld host=%ld warm=%ld/%ld warm_ms=%.2f cold_ms=%.2f\n",
-                moe_n_resolves, moe_n_tokens, nt, s_ta, s_tio, s_tres, moe_n_misses, moe_n_host, d_warm, d_warm + d_pack,
-                wn ? (double) wus / wn / 1000.0 : 0.0, cn ? (double) cus / cn / 1000.0 : 0.0);
-        s_tres = 0.0; s_ta = 0.0; s_tio = 0.0; moe_n_resolves = 0; moe_n_tokens = 0; moe_n_misses = 0; moe_n_host = 0;
-    }
-    if (!uniq.empty()) {
-        cudaStream_t ws = (cudaStream_t) moe_pager::worker_stream();
-        if (ws && ws != st) {
-            static thread_local cudaEvent_t s_ev = nullptr;
-            if (!s_ev) s_ev = (cudaEvent_t) moe_pager::worker_event();
-            if (s_ev) cudaEventRecord(s_ev, ws);
-            if (s_ev) cudaStreamWaitEvent(st, s_ev, 0);
-        }
-    }
-    for (int64_t i = 0; i < total; i++) {
-        const int32_t e = ids[(size_t) i];
-        if (e < 0 || e >= n_exp) continue;
-        const int cur = ctx->moe.slot_of[(size_t) il * n_exp + e];
-        if (cur >= base && cur < base + s_pl) slot_of[(size_t) i] = cur - base;
-    }
-    cudaMemcpyAsync(out, slot_of.data(), (size_t) total * sizeof(int32_t), cudaMemcpyHostToDevice, st);
-
-}
-
-
-// Page-cache read-ahead pool. The NVMe needs 4+ concurrent 1.4 MiB requests to
-// reach full bandwidth, but one MoE layer only offers ~2 misses, so the queue
-// must be filled from the predictor's cross-layer candidates instead. These
-// threads issue moe_readahead() only: no CUDA, no VRAM, no slot tables.
-static void moe_ra_worker(llama_context * ctx) {
-    const int fd = ctx->pager.pack_fd_buf();
-    if (fd < 0) return;
-    std::vector<uint32_t> batch;
-    batch.reserve(256);
-    while (ctx->or_run.load(std::memory_order_relaxed)) {
-        batch.clear();
-        {
-            std::lock_guard<std::mutex> lock(ctx->or_mtx);
-            const size_t n = ctx->or_q.size();
-            if (n > 0) {
-                const size_t take = std::min(n, (size_t) 256);
-                batch.assign(ctx->or_q.end() - take, ctx->or_q.end());
-                ctx->or_q.erase(ctx->or_q.end() - take, ctx->or_q.end());
-            }
-        }
-        if (batch.empty()) {
-            // idle: walk the frequency-ranked overflow set so the experts the
-            // decode path keeps missing stay in the page cache
-            if (ctx->hot_cycles) ctx->moe_hot_cycle(fd);
-            else std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            continue;
-        }
-        for (size_t i = 0; i < batch.size(); i++) {
-            const int il = (int) (batch[i] >> 16);
-            const int e = (int) (batch[i] & 0xffff);
-            if (il < 0 || il >= ctx->moe.n_layer || e < 0 || e >= ctx->moe.n_expert) continue;
-            const moe_expert_slice * s = ctx->pager.slices(il, e);
-            moe_readahead(fd, (moe_off_t) s->off, (size_t) s->len);
-            ctx->moe.ra_done++;
-        }
-    }
-}
-
-static void moe_oracle_start(llama_context * ctx) {
-    static int nth = [] {
-        const char * e = getenv("MOE_RA_THREADS");
-        if (e && atoi(e) == 0) return 0;
-        int v = e && atoi(e) > 0 ? atoi(e) : 1;
-        return std::min(v, 32);
-    }();
-    if (ctx->or_run.load() || nth <= 0) {
-        LLAMA_LOG_WARN("%s: page-cache read-ahead DISABLED\n", __func__);
-        return;
-    }
-    // The page-cache warmer is opt-in (MOE_HOT_K = warm experts per layer).
-    // Measured net loss on this box: the demand stream already keeps the device
-    // busy, so a warmer can only steal bandwidth from it.
-    const char * hk = getenv("MOE_HOT_K");
-    ctx->hot_k = hk ? atoi(hk) : 0;
-    ctx->hot_cycles = ctx->hot_k > 0;
-    LLAMA_LOG_INFO("%s: page-cache read-ahead on, %d threads, hot-cycle K=%d\n",
-                   __func__, nth, ctx->hot_k);
-    ctx->or_run.store(true);
-    for (int i = 0; i < nth; i++) ctx->or_thr.emplace_back(moe_ra_worker, ctx);
-}
-
-static void moe_oracle_stop(llama_context * ctx) {
-    if (!ctx->or_run.load()) return;
-    ctx->or_run.store(false);
-    for (auto & th : ctx->or_thr) if (th.joinable()) th.join();
-    ctx->or_thr.clear();
-}
-
-// Worker for the staging-ring preads. Creating threads per resolve put thread
-// spawn cost on the decode critical path, so the pool is persistent.
-static void moe_io_worker(llama_context * ctx) {
-    unsigned long long seen = 0;
-    while (ctx->io_run.load(std::memory_order_relaxed)) {
-        {
-            std::unique_lock<std::mutex> lock(ctx->io_mtx);
-            ctx->io_cv.wait(lock, [&]() { return ctx->io_gen != seen || !ctx->io_run.load(); });
-            if (!ctx->io_run.load()) return;
-            seen = ctx->io_gen;
-        }
-        const size_t stride = ctx->io_stride;
-        const size_t per = ctx->io_per;
-        const size_t nth = ctx->io_nth;
-        const size_t total = std::min(ctx->io_jobs.size(), per * nth);
-        long local_fail = 0;
-        for (;;) {
-            const size_t i = ctx->io_next.fetch_add(1);
-            if (i >= total) break;
-            const int fd = ctx->io_jobs[i].fd;
-            const uint64_t off = ctx->io_jobs[i].off;
-            const uint32_t len = ctx->io_jobs[i].len;
-            const int rslot = ctx->io_jobs[i].rslot;
-            char * dst = ctx->moe.host_pool + (size_t) rslot * stride;
-            if (fd < 0) { local_fail++; continue; }
-            size_t left = len, done = 0;
-            const auto t_io0 = std::chrono::high_resolution_clock::now();
-            while (left > 0) {
-                moe_ssize_t r = moe_pread(fd, dst + done, left, (moe_off_t) (off + done));
-                if (r <= 0) break;
-                done += (size_t) r;
-                left -= (size_t) r;
-            }
-            const long dus = std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::high_resolution_clock::now() - t_io0).count();
-            if (ctx->io_jobs[i].warm) { ctx->io_warm_us.fetch_add(dus); ctx->io_warm_n.fetch_add(1); }
-            else { ctx->io_cold_us.fetch_add(dus); ctx->io_cold_n.fetch_add(1); }
-            if (done != len) local_fail++;
-        }
-        if (local_fail) ctx->io_fail.fetch_add(local_fail);
-        // Only the last worker out publishes completion: workers with no work
-        // must not release the batch while others are still filling the ring.
-        if (ctx->io_finished.fetch_add(1) + 1 == (long) ctx->io_thr_active) {
-            ctx->io_gen_done.store(seen);
-            ctx->io_done_cv.notify_all();
-        }
-    }
-}
-
-// Page-cache warmer budget per thread. The demand stream already keeps the
-// device busy, so the warmer must stay well under the device rate.
-static constexpr double MOE_WARM_RATE_MB = 200.0;
-
-// 1 when the whole expert range is already in the page cache. Used to keep the
-// background warmer from re-issuing reads for data that is already there.
-#ifdef _WIN32
-static bool moe_ra_resident(int, moe_off_t, size_t) {
-    return false;
-}
-#else
-static bool moe_ra_resident(int fd, moe_off_t off, size_t len) {
-    static std::mutex mtx;
-    static int     cfd = -1;
-    static char *  map = nullptr;
-    static size_t  map_len = 0;
-    std::lock_guard<std::mutex> lock(mtx);
-    if (fd != cfd) {
-        if (map) { moe_munmap(map, map_len); map = nullptr; map_len = 0; }
-        uint64_t file_size = 0;
-        if (!moe_file_size(fd, file_size) || file_size == 0) return false;
-        map = (char *) moe_mmap(nullptr, (size_t) file_size, false, fd, 0);
-        if (map == MOE_MAP_FAILED) { map = nullptr; return false; }
-        map_len = (size_t) file_size;
-        cfd = fd;
-    }
-    if (!map || (size_t) off + len > map_len) return false;
-    const size_t page = 4096;
-    const moe_off_t  a = off & ~(moe_off_t) (page - 1);
-    const size_t n = (size_t) ((off + (moe_off_t) len - a + (moe_off_t) page - 1) / (moe_off_t) page);
-    unsigned char vec[512];
-    if (n > sizeof(vec)) return false;
-    if (mincore(map + a, n * page, vec) != 0) return false;
-    for (size_t i = 0; i < n; i++) {
-        if (!(vec[i] & 1)) return false;
-    }
-    return true;
-}
-#endif
-
-// Residency census over the pack file: how much of the VRAM pool is duplicated
-// in the page cache, and how much of the warm tail the page cache actually
-// holds. `drop_dup` frees the duplicates so the RAM tier can use that space.
-static void moe_cache_scan(llama_context * ctx, const char * tag, bool drop_dup) {
-    const int n_layer = ctx->moe.n_layer;
-    const int n_exp   = ctx->moe.n_expert;
-    if (!ctx->pager.pack_mode()) return;
-    long n_vram = 0, n_ram = 0, n_both = 0, n_warm = 0, n_warm_ram = 0;
-    double dropped = 0.0;
-    const int pad = ctx->hot_k;
-    for (int il = 0; il < n_layer; il++) {
-        const int s_l = moe_get_layer_slots(il, n_layer);
-        for (int e = 0; e < n_exp; e++) {
-            const moe_pager::moe_pack_loc loc = ctx->pager.pack_loc(il, e);
-            if (loc.fd < 0) continue;
-            const bool vram = ctx->moe.slot_of[(size_t) il * n_exp + e] >= 0;
-            const bool ram  = moe_ra_resident(loc.fd, (moe_off_t) loc.off, (size_t) loc.len);
-            const bool warm = !vram && pad > 0 && g_hot_rank_valid.load(std::memory_order_relaxed) &&
-                ctx->moe.exp_rank.size() == (size_t) n_layer * n_exp &&
-                ctx->moe.exp_rank[(size_t) il * n_exp + e] < (uint16_t) (s_l + pad);
-            if (vram) n_vram++;
-            if (ram)  n_ram++;
-            if (vram && ram) n_both++;
-            if (warm) { n_warm++; if (ram) n_warm_ram++; }
-            if (drop_dup && moe_drop_pages() && vram && ram) {
-                if (moe_file_advise(loc.fd, (moe_off_t) loc.off, (moe_off_t) loc.len, POSIX_FADV_DONTNEED) == 0) {
-                    dropped += (double) loc.len;
+                std::sort(top.begin(), top.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+                const size_t limit = std::min<size_t>(6, top.size());
+                for (size_t i = 0; i < limit; ++i) {
+                    LLAMA_LOG_INFO("    other[%zu] %-28s : %7.3f ms/step\n",
+                            i, top[i].second.c_str(), (double) top[i].first / (1000.0 * b.steps));
                 }
             }
         }
     }
-    fprintf(stderr, "[moe_cache] %s vram=%ld ram=%ld dup=%ld warm=%ld warm_ram=%ld (%.1f%%) dropped=%.2f GiB\n",
-            tag, n_vram, n_ram, n_both, n_warm, n_warm_ram,
-            n_warm ? 100.0 * (double) n_warm_ram / (double) n_warm : 0.0,
-            dropped / 1073741824.0);
 }
 
-// Walk the frequency-ranked experts that overflow the VRAM slots so the page
-// cache keeps them resident. Ranking (exp_rank) is refreshed by moe_hot_save()
-// every 128 decode tokens; resident experts are skipped.
-void llama_context::moe_hot_cycle(int fd) {
-    const int k_hot = hot_k;
-    if (k_hot <= 0 || moe.exp_rank.empty() || !g_hot_rank_valid.load(std::memory_order_relaxed)) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        return;
-    }
-    const int n_layer = moe.n_layer;
-    const int n_exp = moe.n_expert;
-    size_t issued = 0;
-    for (int t = 0; t < k_hot; t++) {
-        const int e = hot_pos % n_exp;
-        const int il = (hot_pos / n_exp) % n_layer;
-        hot_pos++;
-        if (moe.slot_of[(size_t) il * n_exp + e] >= 0) continue;
-        // k_hot is a per-layer pad on top of the VRAM slots, so layers with a
-        // larger pool warm a proportionally smaller tail
-        const int s_l = moe_get_layer_slots(il, n_layer);
-        const uint16_t * rk = moe.exp_rank.data() + (size_t) il * n_exp;
-        if (rk[e] >= (uint16_t) (s_l + k_hot)) continue;
-        int rfd = fd;
-        moe_off_t roff = 0;
-        size_t rlen = 0;
-        if (pager.pack_mode()) {
-            // the doorbell reads the pack blob, not the GGUF
-            const moe_pager::moe_pack_loc loc = pager.pack_loc(il, e);
-            if (loc.fd < 0) continue;
-            rfd = loc.fd; roff = (moe_off_t) loc.off; rlen = (size_t) loc.len;
-        } else {
-            const moe_expert_slice * s = pager.slices(il, e);
-            roff = (moe_off_t) s->off; rlen = (size_t) s->len;
-            rfd = s->fd >= 0 ? s->fd : fd;
+struct bel_copy_scope {
+    const llama_context * ctx;
+    int64_t t0;
+    bool active;
+
+    explicit bel_copy_scope(const llama_context * c) : ctx(c), t0(0), active(bel_op_prof_level() > 0) {
+        if (active) {
+            t0 = ggml_time_us();
         }
-        // skip experts that are already in the page cache: re-issuing
-        // readahead for resident data only churns the cache
-        if (moe_ra_resident(rfd, roff, rlen)) continue;
-        moe_readahead(rfd, roff, rlen);
-        moe.ra_done++;
-        issued += rlen;
     }
-    // The warmer is a background filler, not a second demand stream. Pace it
-    // well below the device rate so it never starves the doorbell reads.
-    if (issued == 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    } else {
-        const double us = (double) issued / (MOE_WARM_RATE_MB * 1048576.0) * 1e6;
-        std::this_thread::sleep_for(std::chrono::microseconds((long long) us));
+    ~bel_copy_scope() {
+        if (active) {
+            bel_op_prof_add_copy(ctx, ggml_time_us() - t0);
+        }
     }
-}
-
-// Mission 55 (MOE_VRAM_FATE=1, default on for 48-layer qwen4exp): residual-miss
-// VRAM slot rebalancing, relative to the profiled table, using M47's measured
-// miss distribution (sum 75,485, avg 1,573). Excess slots are harvested from
-// low-miss large-byte layers blk.03/04/31/15/32/16/39/40 and redistributed to
-// high-miss layers blk.07/10/22/00/13/21/46/38/05/06, sent max 220/min 36 per
-// layer at table scale; big-byte->small-byte moves grow total slots at constant
-// pool bytes.
-static const int fate_miss[48] = {
-    2060, 1507, 1475,  657,  817, 1922, 1886, 2217,
-    1722, 1314, 2193, 1644, 1804, 2058, 1632,  639,
-     876, 1751, 1870, 1817, 1734, 2054, 2169, 1212,
-    1586, 1343, 1811, 1641, 1882, 1936, 1553,  518,
-     712, 1700, 1926, 1441, 1311, 1616, 1956,  921,
-     984, 1409, 1904, 1205, 1759, 1570, 2002, 1769,
 };
-static bool moe_vram_fate_enabled(int n_layer) {
-    if (n_layer != 48) return false;
-    static int flag = -1;
-    if (flag < 0) { const char * e = getenv("MOE_VRAM_FATE"); flag = (e && atoi(e) != 0) ? 1 : 0; }
-    return flag == 1;
-}
-static const int * moe_fate_table(void) {
-    static const int donors[8] = { 3, 4, 31, 15, 32, 16, 39, 40 };
-    static const int recips[10] = { 7, 10, 22, 0, 13, 21, 46, 38, 5, 6 };
-    static int table[48] = { 0 };
-    static bool done = false;
-    if (done) return table;
-    static const int profiled[48] = {
-        220, 220, 220, 220, 220, 120, 136, 120, 80, 80, 80, 80,
-        128, 80, 80, 80, 80, 88, 120, 80, 80, 96, 136, 80,
-        80, 80, 96, 80, 112, 80, 80, 80, 80, 80, 112, 80,
-        80, 88, 128, 80, 80, 80, 88, 80, 80, 80, 80, 88,
-    };
-    for (int i = 0; i < 48; i++) table[i] = profiled[i];
-    int resid[48];
-    for (int i = 0; i < 48; i++) resid[i] = fate_miss[i] - 1573;
-    int d_rem[8];
-    for (int j = 0; j < 8; j++) d_rem[j] = -resid[donors[j]];
-    for (;;) {
-        int best_j = -1, best_v = 0;
-        for (int j = 0; j < 8; j++) {
-            if (d_rem[j] > best_v) { best_v = d_rem[j]; best_j = j; }
-        }
-        int best_r = -1, best_rv = 0;
-        for (int k = 0; k < 10; k++) {
-            const int r = recips[k];
-            if (table[r] < 220 && resid[r] > best_rv) { best_rv = resid[r]; best_r = r; }
-        }
-        if (best_j < 0 || best_r < 0) break;
-        if (best_v <= 0 || best_rv <= 0) break;
-        const int d = donors[best_j];
-        if (table[d] <= 36) { d_rem[best_j] = 0; continue; }
-        table[d]--;
-        table[best_r]++;
-        d_rem[best_j]--;
-        resid[best_r]--;
-    }
-    done = true;
-    return table;
-}
 
-// sparse MoE paging callback (defined near the moe_page helpers below)
-static bool llama_moe_page_cb(struct ggml_tensor * t, bool ask, void * ud);
-
-
-// Non-uniform "Arrival Slack" slot allocation: early layers need the most
-// over-booking (no prior slack at t=0), tail layers need the least.
-// UD-IQ2_XS profile (48 layers): 960 + 2812 + 230 = 4,002 slots.
-// Opt-in via MOE_ARRIVAL_SLACK=1; default restores the parity-preserving profile.
-static int g_moe_slots_total = 0; // 0 = fixed table; else scaled total
-static inline int moe_fixed_slots(int il, int n_layer) {
-    static const bool arrival = [] {
-        const char * env = getenv("MOE_ARRIVAL_SLACK");
-        return env && atoi(env) != 0;
-    }();
-    if (arrival && n_layer == 48) {
-        if (il >= 0 && il < 5)  return 192;  // 960
-        if (il >= 5 && il < 43) return 74;   // 2812
-        if (il >= 43 && il < n_layer) return 46; // 230
-        return 74;
-    }
-    if (moe_vram_fate_enabled(n_layer)) {
-        return moe_fate_table()[il];
-    }
-    if (n_layer == 48 && il >= 0 && il < n_layer) {
-        static const int profiled_slots[48] = {
-            220, 220, 220, 220, 220, 120, 136, 120, 80, 80, 80, 80,
-            128, 80, 80, 80, 80, 88, 120, 80, 80, 96, 136, 80,
-            80, 80, 96, 80, 112, 80, 80, 80, 80, 80, 112, 80,
-            80, 88, 128, 80, 80, 80, 88, 80, 80, 80, 80, 88,
-        };
-        return profiled_slots[il];
-    }
-    if (il >= 0 && il < 5) return 220;
-    if (il >= 5 && il < 43) return 92;
-    if (il >= 43 && il < n_layer) return 80;
-    return 104;
-}
-static inline int moe_get_layer_slots(int il, int n_layer) {
-    const int base = moe_fixed_slots(il, n_layer);
-    if (g_moe_slots_total <= 0) return base;
-    int total_fixed = 0;
-    for (int l = 0; l < n_layer; l++) total_fixed += moe_fixed_slots(l, n_layer);
-    if (total_fixed <= 0) return base;
-    int scaled = (base * g_moe_slots_total + total_fixed / 2) / total_fixed;
-    return std::max(16, scaled);
-}
-
-static inline int moe_get_layer_base_slot(int il, int n_layer) {
-    int base = 0;
-    for (int l = 0; l < il && l < n_layer; l++) {
-        base += moe_get_layer_slots(l, n_layer);
-    }
-    return base;
-}
-
-static inline int moe_get_total_slots(int n_layer) {
-    int total = 0;
-    for (int l = 0; l < n_layer; l++) {
-        total += moe_get_layer_slots(l, n_layer);
-    }
-    return total;
-}
+} // namespace
 
 //
 // llama_context
@@ -2899,12 +429,6 @@ static const llm_fused_op_probe llm_fused_op_flash_attn_kv_rows_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
-static const llm_fused_op_probe llm_fused_op_lid_probe = {
-    /*.op               =*/ LLM_FUSED_OP_LIGHTNING_INDEXER,
-    /*.name             =*/ "Lightning Indexer",
-    /*.n_tokens_per_seq =*/ 1,
-};
-
 static const llm_fused_op_probe llm_fused_op_dsv4_hc_pre_probe = {
     /*.op               =*/ LLM_FUSED_OP_DSV4_HC_PRE,
     /*.name             =*/ "fused DeepSeek V4 HC pre",
@@ -2938,13 +462,6 @@ llama_context::llama_context(
     // MTP uses the embd input for the hidden state
     balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd(),
                 llm_arch_supports_mixed_batch(model.arch) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)) {
-    moe_crash_trace_init();
-    // Mission 67: allocate the mapped KICK-capture step before any ubatch runs
-    {
-        const char * e = getenv("MOE_ORACLE_TRACE");
-        const char * c = getenv("MOE_CONVEYOR_ORACLE");
-        moe_doorbell_trace_init((e && e[0]) || (c && c[0]));
-    }
     // TODO warning when creating llama_context with awkward ctx size that is not a power of 2,
     //     may need to be backend-dependent
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
@@ -2953,24 +470,6 @@ llama_context::llama_context(
     t_load_us  = model.t_load_us;
 
     const auto & hparams = model.hparams;
-
-    cparams.moe_direct_io = params.moe_direct_io;
-    cparams.moe_slots     = params.moe_slots;
-    const char * expert_pp = getenv("MOE_EXPERT_PP");
-    cparams.moe_expert_pp = params.moe_direct_io && params.moe_pack_dir &&
-        model.arch == LLM_ARCH_QWEN4EXP && hparams.n_expert == 512 && hparams.n_expert_used() == 10 &&
-        model.n_gpu_layers() >= hparams.n_layer() && expert_pp && atoi(expert_pp) != 0;
-    cparams.moe_pack_dir  = params.moe_pack_dir;
-    cparams.moe_chunk_max = params.moe_chunk_max;
-    cparams.moe_gguf_path = params.moe_gguf_path;
-    cparams.moe_profile_path = params.moe_profile_path;
-    if (params.moe_direct_io) {
-        if (params.moe_slots > 0 && params.moe_slots != 4096) {
-            g_moe_slots_total = params.moe_slots;
-        } else {
-            g_moe_slots_total = 0;
-        }
-    }
 
     cparams.n_seq_max = std::max(1u, params.n_seq_max);
     if (cparams.n_seq_max > LLAMA_MAX_SEQ) {
@@ -2983,6 +482,14 @@ llama_context::llama_context(
                         __func__, cparams.n_rs_seq);
         cparams.n_rs_seq = 0;
     }
+
+    // delta-net rollback keeps one state and the inputs of the last ubatch; the gdn op replays the kept tokens before the new ones
+    cparams.rs_replay = cparams.n_rs_seq > 0 && (
+            model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP ||
+            model.arch == LLM_ARCH_CLOVER_MOE ||
+            // KDA
+            model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
+            model.arch == LLM_ARCH_BAILINGMOE3 || model.arch == LLM_ARCH_RAON1_MINI);
 
     cparams.n_threads               = params.n_threads;
     cparams.n_threads_batch         = params.n_threads_batch;
@@ -2998,17 +505,6 @@ llama_context::llama_context(
 
     // +1: id n_layer() taps the output of the last layer ("input" of the head)
     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
-    if (getenv("MOE_ORACLE_TRACE") && getenv("MOE_ORACLE_TRACE")[0]) {
-        const int ck[7] = {0, 7, 15, 23, 31, 39, 47};
-        for (int i = 0; i < 7; i++) {
-            if (ck[i] <= (int) hparams.n_layer()) {
-                cparams.embeddings_layer_inp[(size_t) ck[i]] = true;
-            }
-        }
-        fprintf(stderr, "[moe_oracle_trace] checkpoint layers {%d,%d,%d,%d,%d,%d,%d} enabled at load\n",
-                ck[0], ck[1], ck[2], ck[3], ck[4], ck[5], ck[6]);
-        sched_need_reserve = true;
-    }
     cparams.embeddings_layer_inp_dev = false;
     cparams.embeddings_nextn_dev     = false;
     cparams.ctx_state_src            = nullptr;
@@ -3065,43 +561,13 @@ llama_context::llama_context(
         cparams.yarn_ext_factor = cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_YARN ? 1.0f : 0.0f;
     }
 
+    cparams.yarn_attn_factor = model.get_yarn_attn_factor(cparams);
     if (cparams.yarn_ext_factor != 0) {
-        static auto get_mscale = [](float scale, float mscale) {
-            return scale <= 1.0f ? 1.0f : (0.1f * mscale * logf(scale) + 1.0f);
-        };
-
         const float factor = 1.0f / cparams.rope_freq_scale;
-
-        // ref: https://github.com/huggingface/transformers/blob/6d00f6b0a5679c36510f203e4226e36f517c3032/src/transformers/modeling_rope_utils.py#L336-L348
-        if (hparams.rope_yarn_log_mul != 0.0f) {
-            // note: here we assume `mscale == 1.0f`
-            // TODO: start reading the actual value of mscale and handle the case where it is not 1.0f
-                  float mscale          = 1.0f;
-            const float mscale_all_dims = hparams.rope_yarn_log_mul;
-
-            // [TAG_DEEPSEEK2_YARN_LOG_MUL_FIX]
-            // special-case DEEPSEEK v2:
-            // https://huggingface.co/deepseek-ai/DeepSeek-V2-Lite-Chat/blob/main/config.json#L42-L43
-            if (model.arch == LLM_ARCH_DEEPSEEK2 && mscale_all_dims != 1.0f) {
-                mscale = mscale_all_dims;
-            }
-
-            cparams.yarn_attn_factor = get_mscale(factor, mscale) / get_mscale(factor, mscale_all_dims);
-
-            LLAMA_LOG_WARN("%s: setting new yarn_attn_factor = %.4f (mscale == %.1f, mscale_all_dim = %.1f)\n",
-                    __func__, cparams.yarn_attn_factor, mscale, mscale_all_dims);
-        } else {
-            cparams.yarn_attn_factor = get_mscale(factor, 1.0f);
-        }
-
-        // when YARN is applied with yarn_ext_factor != 0.0f, we need to cancel this factor:
-        // https://github.com/ggml-org/llama.cpp/blob/a81a569577cc38b32558958b048228150be63eae/ggml/src/ggml-cpu/ops.cpp#L5541-L5544
-        //
+        // ggml re-applies mscale * (1 + 0.1f * logf(1.0f / freq_scale)) when ext_factor != 0, so cancel it here
         // ref: https://github.com/ggml-org/llama.cpp/discussions/7416
-        //      https://github.com/ggml-org/llama.cpp/pull/17945
         cparams.yarn_attn_factor *= 1.0f / (1.0f + 0.1f * logf(factor));
     }
-
     cparams.yarn_attn_factor *= hparams.rope_attn_factor;
 
     if (cparams.pooling_type == LLAMA_POOLING_TYPE_UNSPECIFIED) {
@@ -3133,9 +599,6 @@ llama_context::llama_context(
         cparams.auto_fa    = false;
     }
 
-    cparams.fused_lid = true;
-    cparams.auto_flid = false;
-
     cparams.fused_dsv4_hc_pre  = true;
     cparams.fused_dsv4_hc_comb = true;
     cparams.fused_dsv4_hc_post = true;
@@ -3149,24 +612,6 @@ llama_context::llama_context(
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
-    if (params.moe_direct_io) {
-        cparams.n_ubatch = std::min(cparams.n_ubatch, 64u);
-        // The slot table is static for the whole ubatch, so the widest batch
-        // must fit the smallest layer pool: min_slots >= n_tokens * top-k.
-        // Larger user ubatches are split into these safe chunks internally.
-        const int n_layer = (int) hparams.n_layer();
-        const int n_used  = std::max(1, (int) hparams.n_expert_used());
-        int min_slots = INT_MAX;
-        for (int il = 0; il < n_layer; ++il) {
-            min_slots = std::min(min_slots, moe_get_layer_slots(il, n_layer));
-        }
-        const uint32_t safe = (uint32_t) std::max(1, min_slots / n_used);
-        if (!cparams.moe_expert_pp && cparams.n_ubatch > safe) {
-            LLAMA_LOG_INFO("%s: moe slot pool caps n_ubatch at %u (requested %u, min slots %d, top-k %d)\n",
-                    __func__, safe, cparams.n_ubatch, min_slots, n_used);
-            cparams.n_ubatch = safe;
-        }
-    }
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
@@ -3193,6 +638,14 @@ llama_context::llama_context(
 
     cparams.op_offload     = params.op_offload;
     cparams.kv_unified     = params.kv_unified;
+    cparams.kv_quantized   = ggml_is_quantized(params.type_k) || ggml_is_quantized(params.type_v);
+
+    // the Hy4 flash pools gather their members from a single KV stream
+    if (model.arch == LLM_ARCH_HY_V4_FLASH && !cparams.kv_unified && cparams.n_seq_max > 1) {
+        LLAMA_LOG_WARN("%s: %s needs a unified KV cache, the sequences share n_ctx\n", __func__, llm_arch_name(model.arch));
+        cparams.kv_unified = true;
+    }
+
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
@@ -3219,6 +672,15 @@ llama_context::llama_context(
 
         if (graph_reuse_disable) {
             LLAMA_LOG_WARN("%s: graph reuse disabled\n", __func__);
+        }
+    }
+
+    {
+        const char * LLAMA_MOE_RANDOM_ROUTING = getenv("LLAMA_MOE_RANDOM_ROUTING");
+        cparams.moe_random_routing = LLAMA_MOE_RANDOM_ROUTING ? (atoi(LLAMA_MOE_RANDOM_ROUTING) != 0) : false;
+
+        if (cparams.moe_random_routing && hparams.n_expert > 0) {
+            LLAMA_LOG_WARN("%s: MoE random routing enabled - the output is not valid, use for benchmarks only\n", __func__);
         }
     }
 
@@ -3252,6 +714,7 @@ llama_context::llama_context(
     LLAMA_LOG_INFO("%s: freq_base             = %.1f\n", __func__, cparams.rope_freq_base);
     LLAMA_LOG_INFO("%s: freq_scale            = %g\n",   __func__, cparams.rope_freq_scale);
     LLAMA_LOG_INFO("%s: n_rs_seq              = %u\n",   __func__, cparams.n_rs_seq);
+    LLAMA_LOG_INFO("%s: rs_replay             = %s\n",   __func__, cparams.rs_replay ? "true" : "false");
     LLAMA_LOG_INFO("%s: n_outputs_max         = %u\n",   __func__, cparams.n_outputs_max);
     LLAMA_LOG_INFO("%s: n_outputs_max_per_seq = %u\n",   __func__, cparams.n_outputs_max_per_seq);
 
@@ -3319,309 +782,6 @@ llama_context::llama_context(
         }
         backends.emplace_back(backend_cpu);
 
-        // ---- sparse MoE direct-IO slot pool (3.2A) -----------------------
-        // Metadata-only ggml_new_tensor calls create nothing; physical VRAM is
-        // claimed below on the GPU backend and its size is verified.
-        if (cparams.moe_direct_io && cparams.moe_gguf_path) {
-            if (g_moe_resolve_ctx && g_moe_resolve_ctx != this) {
-                throw std::runtime_error("only one paged MoE context is supported per process");
-            }
-            const int n_layer = (int) model.hparams.n_layer();
-            const int n_exp   = (int) model.hparams.n_expert;
-            const int n_used  = (int) model.hparams.n_expert_used();
-
-            std::string perr;
-            if (!pager.init(cparams.moe_gguf_path, n_layer, n_exp, n_used, perr)) {
-                LLAMA_LOG_WARN("%s: moe_direct_io OFF: %s\n", __func__, perr.c_str());
-            } else {
-                // optional single-blob pack: one contiguous read per expert.
-                // verified byte-identical to the GGUF's gate|up|down, so this
-                // only changes IO, not the weights.
-                if (cparams.moe_pack_dir) {
-                    std::string dir(cparams.moe_pack_dir);
-                    std::string bin = dir + "/experts.bin";
-                    std::string idx = dir + "/native_experts.txt";
-                    std::string e2;
-                    if (!pager.use_pack(bin.c_str(), idx.c_str(), e2)) {
-                        if (cparams.moe_expert_pp) throw std::runtime_error(e2);
-                        LLAMA_LOG_WARN("%s: moe pack OFF: %s\n", __func__, e2.c_str());
-                    } else {
-                        LLAMA_LOG_INFO("%s: moe pack ON: one blob read per expert (%d layers x %d experts)\n",
-                                       __func__, n_layer, n_exp);
-                        const char * wp = getenv("MOE_WARM_PACK");
-                        const char * wi = getenv("MOE_WARM_INDEX");
-                        if (wp && wp[0] && wi && wi[0]) {
-                            std::string e3;
-                            if (pager.use_warm_pack(wp, wi, e3)) {
-                                LLAMA_LOG_INFO("%s: moe warm pack ON: %s\n", __func__, wp);
-                            } else {
-                                LLAMA_LOG_WARN("%s: moe warm pack OFF: %s\n", __func__, e3.c_str());
-                            }
-                        }
-                    }
-                }
-                ggml_init_params ip = {
-                    ggml_tensor_overhead()*(size_t)(n_layer*4 + 8) + ggml_graph_overhead(),
-                    nullptr, /*no_alloc=*/true };
-                moe.ctx = ggml_init(ip);
-                moe.pool_gate.resize(n_layer); moe.pool_up.resize(n_layer);
-                moe.pool_gate_up.resize(n_layer);
-                moe.pool_down.resize(n_layer); moe.slot_table.resize(n_layer);
-
-                const ggml_tensor * gt0 = model.get_tensor("blk.0.ffn_gate_exps.weight");
-                const ggml_tensor * dt0 = model.get_tensor("blk.0.ffn_down_exps.weight");
-                if (!gt0 || !dt0) {
-                    LLAMA_LOG_ERROR("%s: expert tensors not found -> moe_direct_io OFF\n", __func__);
-                } else {
-                // Mixed quants across layers: each layer's pool takes its type
-                // (and ne) from its OWN blk.{il} tensors, not blk.0.
-
-                size_t expect = 0;
-                bool pool_ok = true;
-                // One extra all-zero slot per layer, always armed: any expert
-                // without a resident slot must remap here. Mapping it to -1
-                // instead makes get_rows read out of bounds and silently
-                // corrupts the whole layer.
-                moe.sentinel_slot = true;
-                for (int il = 0; il < n_layer; il++) {
-                    const int s_pl_il = moe_get_layer_slots(il, n_layer);
-                    const int64_t n_slots = s_pl_il + 1;
-                    char nb_g[128], nb_u[128], nb_d[128];
-                    snprintf(nb_g, sizeof nb_g, "blk.%d.ffn_gate_exps.weight", il);
-                    snprintf(nb_u, sizeof nb_u, "blk.%d.ffn_up_exps.weight", il);
-                    snprintf(nb_d, sizeof nb_d, "blk.%d.ffn_down_exps.weight", il);
-                    const ggml_tensor * gl = model.get_tensor(nb_g);
-                    const ggml_tensor * ul = model.get_tensor(nb_u);
-                    const ggml_tensor * dl = model.get_tensor(nb_d);
-                    if (!gl || !ul || !dl) {
-                        pool_ok = false;
-                        moe_ready = false;
-                        break;
-                    }
-                    moe.pool_gate[il] = ggml_new_tensor_3d(moe.ctx, gl->type,
-                            (int64_t) gl->ne[0], (int64_t) gl->ne[1], n_slots);
-                    moe.pool_up[il]   = ggml_new_tensor_3d(moe.ctx, ul->type,
-                            (int64_t) ul->ne[0], (int64_t) ul->ne[1], n_slots);
-                    moe.pool_down[il] = ggml_new_tensor_3d(moe.ctx, dl->type,
-                            (int64_t) dl->ne[0], (int64_t) dl->ne[1], n_slots);
-                    moe.slot_table[il] = ggml_new_tensor_2d(moe.ctx, GGML_TYPE_I32, 1, n_exp);
-                    expect += ggml_nbytes(moe.pool_gate[il]) + ggml_nbytes(moe.pool_up[il])
-                            + ggml_nbytes(moe.pool_down[il]) + ggml_nbytes(moe.slot_table[il]);
-                }
-                {
-                    int tot = 0, mn = INT32_MAX, mx = 0;
-                    for (int il = 0; il < n_layer; il++) {
-                        const int s = moe_get_layer_slots(il, n_layer);
-                        tot += s; mn = std::min(mn, s); mx = std::max(mx, s);
-                    }
-                    fprintf(stderr, "[vram_fate] slots min=%d max=%d total=%d pool_bytes=%zu TRUE-VRAM=%.0f MiB (fate=%d)\n",
-                            mn, mx, tot, expect, (double) expect / 1048576.0,
-                            moe_vram_fate_enabled(n_layer) ? 1 : 0);
-                }
-                if (!pool_ok) {
-                    LLAMA_LOG_ERROR("%s: pool incomplete -> moe_direct_io OFF\n", __func__);
-                } else {
-                ggml_backend_t pool_be = nullptr;
-                for (auto & b : backends) {
-                    if (b && ggml_backend_get_device(b.get()) &&
-                        ggml_backend_dev_type(ggml_backend_get_device(b.get())) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-                        pool_be = b.get(); break;
-                    }
-                }
-                if (!pool_be) pool_be = backends.empty() ? nullptr : backends[0].get();
-
-                if (pool_be) {
-                    moe.buf = ggml_backend_alloc_ctx_tensors(moe.ctx, pool_be);
-                }
-                if (moe.buf) {
-                    moe.buf_bytes = ggml_backend_buffer_get_size(moe.buf);
-                    const size_t tol = expect / 20;
-                    if (moe.buf_bytes + tol < expect) {
-                        LLAMA_LOG_ERROR("%s: moe pool short: got %zu, need %zu -> OFF\n",
-                                        __func__, moe.buf_bytes, expect);
-                        ggml_backend_buffer_free(moe.buf); moe.buf = nullptr;
-                    } else {
-                        moe.n_layer = n_layer; moe.n_expert = n_exp;
-                        const int total_slots = moe_get_total_slots(n_layer);
-                        moe.n_layer = n_layer; moe.n_expert = n_exp;
-                        moe.n_used = n_used;  moe.s_per_layer = 104;
-                        moe.n_slots = total_slots;
-                        if (!moe.d2h_stream) {
-                            cudaStreamCreateWithFlags((cudaStream_t *) &moe.d2h_stream, cudaStreamNonBlocking);
-                            LLAMA_LOG_INFO("%s: d2h_stream created for VRAM->RAM victim cache\n", __func__);
-                        }
-                        moe.d2h_ev_of_v.assign((size_t) total_slots, nullptr);
-                        moe.slot_of.assign((size_t) n_layer*n_exp, -1);
-                        moe.slot_key.assign((size_t) total_slots, -1);
-                        moe.slot_freq.assign((size_t) total_slots, 0);
-                        moe.lru.init((size_t) total_slots, 1);
-                        moe.dec_freq.assign((size_t) n_layer * n_exp, 0);
-                        coact.assign((size_t) (n_layer - 1) * n_exp * 4, 0);
-                        coact_cnt.assign((size_t) (n_layer - 1) * n_exp * 4, 0);
-                        co_hint.assign((size_t) n_layer * n_exp, 0);
-                        look_pred.assign((size_t) n_layer * 6, -1);
-                        look_fresh.assign((size_t) n_layer, 0);
-                        moe.exp_rank.assign((size_t) n_layer * n_exp, 0);
-                        moe.step_sel.assign((size_t) n_layer * n_used, -1);
-                        moe.step_topk.assign((size_t) n_layer, nullptr);
-                        moe.step_weights.assign((size_t) n_layer, nullptr);
-                        const char * doorbell_env = getenv("MOE_DOORBELL");
-                        const char * predictor_env = getenv("MOE_PRED");
-                        const bool demand_only = pager.pack_mode() && (!doorbell_env || atoi(doorbell_env) != 0) && (!predictor_env || atoi(predictor_env) == 0);
-                        const char * victim_env = getenv("MOE_VICTIM_CACHE");
-                        const char * dma_env = getenv("MOE_DMA");
-                        const bool victim_cache = (!victim_env || atoi(victim_env) != 0) && (!dma_env || atoi(dma_env) != 0) && !getenv("GGML_CUDA_DISABLE_GRAPHS");
-                        const char * cm = getenv("MOE_CACHE_MIB");
-                        const int cache_mib = cm ? std::max(0, atoi(cm)) : (victim_cache ? 8192 : 0);
-                        const size_t cache_bytes = (size_t) cache_mib * 1048576u;
-                        const char * stage_env = getenv("MOE_PAGER_STAGES");
-                        const int pager_stages = stage_env && atoi(stage_env) > 0 ? std::max(64, std::min(384, atoi(stage_env))) : (demand_only ? 64 : 384);
-                        LLAMA_LOG_INFO("%s: moe pager staging %d slots (64 demand)\n", __func__, pager_stages);
-                        moe_startup_memory("before_model_page_release");
-                        model.audit_residency();
-                        model.advise_mmap_random();
-                        const char * drop_env = getenv("MOE_DROP_MMAP");
-                        const char * direct_env = getenv("MOE_DEMAND_DIRECT");
-                        const bool drop_mmap = drop_env ? atoi(drop_env) != 0 :
-                            demand_only && direct_env && atoi(direct_env) != 0;
-                        const size_t dropped = drop_mmap ? model.drop_mmap_cache() :
-                            model.drop_mmap_cache_tensor(model.per_layer_tok_embd);
-                        const bool dropped_backing = drop_mmap && pager.pack_mode() && pager.drop_gguf_pages();
-                        fprintf(stderr, "[moe_cache] %s mmap advice issued (%.2f MiB mapped), backing cache drop=%d\n",
-                                drop_mmap ? "GGUF" : "PLE", (double) dropped / 1048576.0, dropped_backing ? 1 : 0);
-                        moe_startup_memory("after_model_page_release");
-                        if (!pager.reserve_staging_split(pager_stages, 64)) {
-                            LLAMA_LOG_ERROR("%s: staging reserve failed -> moe_direct_io OFF\n", __func__);
-                        } else if (cache_bytes && !pager.init_cache(cache_bytes)) {
-                            LLAMA_LOG_WARN("%s: Tier 1 host cache unavailable (%zu MiB asked)\n",
-                                           __func__, cache_bytes / 1048576);
-                        } else {
-                            moe_startup_memory("after_fate_registration");
-                            for (int il = 0; il < n_layer; il++) {
-                                const int s_pl_il = moe_get_layer_slots(il, n_layer);
-                                std::vector<int32_t> tab((size_t) n_exp, s_pl_il);
-                                ggml_backend_tensor_set(moe.slot_table[il], tab.data(), 0,
-                                                        n_exp*sizeof(int32_t));
-                            }
-                            if (moe.sentinel_slot) {
-                                for (int il = 0; il < moe.n_layer; il++) {
-                                    const int s_pl_now = moe_get_layer_slots(il, moe.n_layer);
-                                    const size_t gb = ggml_nbytes(moe.pool_gate[il]) / (s_pl_now + 1);
-                                    const size_t ub = ggml_nbytes(moe.pool_up[il])   / (s_pl_now + 1);
-                                    const size_t db = ggml_nbytes(moe.pool_down[il]) / (s_pl_now + 1);
-                                    const size_t sent = std::max(std::max(gb, ub), db);
-                                    std::vector<uint8_t> zero(sent, 0);
-                                    ggml_backend_tensor_set(moe.pool_gate[il], zero.data(), (size_t) s_pl_now * gb, gb);
-                                    ggml_backend_tensor_set(moe.pool_up[il],   zero.data(), (size_t) s_pl_now * ub, ub);
-                                    ggml_backend_tensor_set(moe.pool_down[il], zero.data(), (size_t) s_pl_now * db, db);
-                                }
-                                LLAMA_LOG_INFO("%s: sentinel slots armed per layer (L0-4: %d, L5-42: %d, L43-47: %d)\n",
-                                               __func__, moe_get_layer_slots(0, moe.n_layer),
-                                               moe_get_layer_slots(5, moe.n_layer),
-                                               moe_get_layer_slots(43, moe.n_layer));
-                            }
-                            moe_ready = true;
-                            LLAMA_LOG_INFO("%s: moe pool %zu bytes (%.2f MiB) for %d layers, %d total slots\n",
-                                           __func__, moe.buf_bytes, moe.buf_bytes/1048576.0,
-                                           n_layer, total_slots);
-                            {
-                                size_t per = 0;
-                                moe.host_gate.assign(n_layer, 0);
-                                moe.host_up.assign(n_layer, 0);
-                                moe.host_down.assign(n_layer, 0);
-                                for (int il = 0; il < n_layer; il++) {
-                                    const int s_pl_il = moe_get_layer_slots(il, n_layer);
-                                    const size_t gb = ggml_nbytes(moe.pool_gate[il]) / (size_t) (s_pl_il + 1);
-                                    const size_t ub = ggml_nbytes(moe.pool_up[il])   / (size_t) (s_pl_il + 1);
-                                    const size_t db = ggml_nbytes(moe.pool_down[il]) / (size_t) (s_pl_il + 1);
-                                    moe.host_gate[il] = gb; moe.host_up[il] = ub; moe.host_down[il] = db;
-                                    per = std::max(per, gb + ub + db);
-                                }
-                                size_t blobmax = 0;
-                                for (int il = 0; il < n_layer; il++) {
-                                    for (int e = 0; e < n_exp; e++) {
-                                        blobmax = std::max(blobmax, (size_t) pager.slices(il, e)->len);
-                                    }
-                                }
-                                per = std::max(per, blobmax);
-                                per = (per + 4095) & ~(size_t) 4095;
-                                const char * he = getenv("MOE_HOST_SLOTS");
-                                int hslots = (he && atoi(he) > 0) ? atoi(he) : (demand_only ? 8 : 80);
-                                moe.host_slot_bytes = per;
-                                moe.host_odirect = false;
-                                if (cudaHostAlloc((void **) &moe.host_pool,
-                                        (size_t) hslots * per, cudaHostAllocPortable) == cudaSuccess) {
-                                    moe.host_nslots = hslots;
-                                    moe.host_odirect = (((uintptr_t) moe.host_pool & 4095) == 0);
-                                    moe.host_rr = 0;
-                                    moe.host_ev.assign((size_t) hslots, nullptr);
-                                    for (int i = 0; i < hslots; i++) {
-                                        cudaEvent_t ev = nullptr;
-                                        cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
-                                        moe.host_ev[(size_t) i] = (void *) ev;
-                                    }
-                                    LLAMA_LOG_INFO("%s: moe host staging %d slots x %zu bytes (%.2f MiB)\n",
-                                                   __func__, hslots, per, (double) hslots * per / 1048576.0);
-                                } else {
-                                    moe.host_pool = nullptr;
-                                    LLAMA_LOG_WARN("%s: moe host pool unavailable, NVMe direct only\n", __func__);
-                                }
-                                if (moe_doorbell_on(this)) {
-                                    int min_slots = INT_MAX;
-                                    for (int il = 0; il < n_layer; ++il) {
-                                        min_slots = std::min(min_slots, moe_get_layer_slots(il, n_layer));
-                                    }
-                                    const int stage_slots = std::max(min_slots, n_used) + n_used;
-                                    if (!moe_doorbell_stage_init(per, stage_slots)) {
-                                        LLAMA_LOG_WARN("%s: doorbell pinned stage unavailable\n", __func__);
-                                    }
-                                }
-                            }
-                            moe_seed_hot();
-                            if (moe_doorbell_on(this) && pager.pack_mode()) {
-                                // tiers are exclusive: free the page-cache copies
-                                // of the VRAM set before the warmer runs
-                                moe_cache_scan(this, "init", true);
-                            }
-                            // RouterPredictorV2 measured 1.2% top-16 hit rate on this
-                            // model, so it is off by default: it costs 120 MiB of VRAM
-                            // that the slot pool can use instead. MOE_PRED=1 re-arms it.
-                            const char * pred_on = getenv("MOE_PRED");
-                            if (pred_on && atoi(pred_on)) {
-                                const char * p_bin = getenv("MOE_PREDICTOR_BIN");
-                                std::string pred_bin = p_bin ? p_bin : "data/router_predictor_v2.bin";
-                                if (moe_predictor_init(pred_bin.c_str(), moe.n_layer, 2048, 512, 512)) {
-                                    LLAMA_LOG_INFO("%s: RouterPredictorV2 (60M) armed from %s\n", __func__, pred_bin.c_str());
-                                }
-                            } else {
-                                LLAMA_LOG_WARN("%s: RouterPredictorV2 skipped (MOE_PRED=0), +120 MiB for slots\n", __func__);
-                            }
-                            moe_slot_resolve_register_ctx(this);
-                            // pre-create pager worker stream/event on the main thread so the
-                            // doorbell worker never has to acquire the CUDA context lock on first call
-                            (void) moe_pager::worker_stream();
-                            (void) moe_pager::worker_event();
-                            if (moe_doorbell_on(this)) {
-                                if (moe_doorbell_init(moe.n_layer, moe.n_expert, moe.s_per_layer)) {
-                                    LLAMA_LOG_INFO("%s: Zero-Split Stream-Ordered Doorbell armed (%d layers, n_splits = 1)\n",
-                                                   __func__, moe.n_layer);
-                                    if (!model.no_alloc() && !moe_conveyor_init(this)) throw std::runtime_error("conveyor initialization failed");
-                                    start_doorbell_worker(this);
-                                }
-                            }
-                            moe_oracle_start(this);
-                            io_run.store(true);
-                            for (int i = 0; i < 16; i++) io_thr.emplace_back(moe_io_worker, this);
-                        } // staging reserved
-                    } // buf ok
-                } else {
-                    LLAMA_LOG_ERROR("%s: moe pool alloc failed -> moe_direct_io OFF\n", __func__);
-                } // pool_ok
-                } // outer else (pager ok)
-            } // pager init else
-        } // moe_direct_io if
-        } // moe_direct_io if
-
         // create a list of the set_n_threads functions in the backends
         for (auto & backend : backends) {
             ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
@@ -3632,12 +792,6 @@ llama_context::llama_context(
                     set_n_threads_fns.emplace_back(backend.get(), ggml_backend_set_n_threads_fn);
                 }
             }
-        }
-        if (getenv("MOE_IO_DIAG") && atoi(getenv("MOE_IO_DIAG")) != 0) {
-            size_t f, t;
-            ggml_backend_cuda_get_device_memory(0, &f, &t);
-            fprintf(stderr, "[cuda_vmem] after_moe_init: free=%.1f MiB used=%.1f MiB\n",
-                (double) f / 1048576.0, (double) (t - f) / 1048576.0);
         }
 
         llama_set_abort_callback(this, params.abort_callback, params.abort_callback_data);
@@ -3737,12 +891,6 @@ llama_context::llama_context(
         }
 
         sched_reserve();
-        if (getenv("MOE_IO_DIAG") && atoi(getenv("MOE_IO_DIAG")) != 0) {
-            size_t f, t;
-            ggml_backend_cuda_get_device_memory(0, &f, &t);
-            fprintf(stderr, "[cuda_vmem] after_sched_reserve: free=%.1f MiB used=%.1f MiB\n",
-                (double) f / 1048576.0, (double) (t - f) / 1048576.0);
-        }
 
         if (!cparams.flash_attn) {
             if (ggml_is_quantized(params.type_v)) {
@@ -3763,152 +911,10 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
-    oracle_trace_close();
-    if (moe_prof_enabled()) {
-        const uint64_t us = g_moe_prof.nvme_us + g_moe_prof.kernel_us + g_moe_prof.victim_us + g_moe_prof.victim_fill_us + g_moe_prof.plan_us + g_moe_prof.prekick_us + g_moe_prof.ple_us;
-        (void) us;
-        fprintf(stderr, "[moe_prof] plan_us=%llu plan_sel_us=%llu plan_victim_us=%llu plan_assign_us=%llu victim_us=%llu victim_fill_us=%llu victim_fill_reserve_us=%llu victim_fill_memcpy_us=%llu nvme_us=%llu nvme_prep_submit_us=%llu nvme_prep_cpu_us=%llu nvme_submit_syscall_us=%llu nvme_drain_spec_us=%llu nvme_publish_h2d_us=%llu nvme_cqe_wait_us=%llu rfd_direct_count=%llu rfd_buf_count=%llu pk_skip_demand=%llu pk_skip_vram=%llu pk_skip_cache=%llu pk_submitted=%llu pk_skip_pred_unset=%llu kernel_us=%llu ple_us=%llu prekick_us=%llu served=%llu bytes_read=%llu spec_fallback=%llu\n",
-                (unsigned long long) g_moe_prof.plan_us.load(),
-                (unsigned long long) g_moe_prof.plan_sel_us.load(),
-                (unsigned long long) g_moe_prof.plan_victim_us.load(),
-                (unsigned long long) g_moe_prof.plan_assign_us.load(),
-                (unsigned long long) g_moe_prof.victim_us.load(),
-                (unsigned long long) g_moe_prof.victim_fill_us.load(),
-                (unsigned long long) g_moe_prof.victim_fill_reserve_us.load(),
-                (unsigned long long) g_moe_prof.victim_fill_memcpy_us.load(),
-                (unsigned long long) g_moe_prof.nvme_us.load(),
-                (unsigned long long) g_moe_prof.nvme_prep_submit_us.load(),
-                (unsigned long long) g_moe_prof.nvme_prep_cpu_us.load(),
-                (unsigned long long) g_moe_prof.nvme_submit_syscall_us.load(),
-                (unsigned long long) g_moe_prof.nvme_drain_spec_us.load(),
-                (unsigned long long) g_moe_prof.nvme_publish_h2d_us.load(),
-                (unsigned long long) g_moe_prof.nvme_cqe_wait_us.load(),
-                (unsigned long long) g_moe_prof.rfd_direct_count.load(),
-                (unsigned long long) g_moe_prof.rfd_buf_count.load(),
-                (unsigned long long) g_moe_prof.pk_skip_demand.load(),
-                (unsigned long long) g_moe_prof.pk_skip_vram.load(),
-                (unsigned long long) g_moe_prof.pk_skip_cache.load(),
-                (unsigned long long) g_moe_prof.pk_submitted.load(),
-                (unsigned long long) g_moe_prof.pk_skip_pred_unset.load(),
-                (unsigned long long) g_moe_prof.kernel_us.load(),
-                (unsigned long long) g_moe_prof.ple_us.load(),
-                (unsigned long long) g_moe_prof.prekick_us.load(),
-                (unsigned long long) g_moe_prof.served.load(),
-                (unsigned long long) g_moe_prof.bytes_read.load(),
-                (unsigned long long) g_moe_prof.spec_fallback.load());
-        {
-            const uint64_t t_end = (uint64_t) moe_prof_now();
-            const uint64_t t_start = g_moe_prof.doorbell_t0_us.load(std::memory_order_relaxed);
-            const double wall_us_pp = (t_start != 0 && g_moe_prof.pp_served.load() > 0) ? (double) (t_end - t_start) : 0.0;
-            const double gpu_compute_ms_tg = (double) (t_end - t_start) / 1000.0 - (double) g_moe_prof.tg_nvme_cqe_wait_us.load() / 1000.0;
-            const double gpu_compute_ms_pp = (double) (t_end - t_start) / 1000.0 - (double) g_moe_prof.pp_nvme_cqe_wait_us.load() / 1000.0;
-            (void) wall_us_pp; (void) gpu_compute_ms_tg; (void) gpu_compute_ms_pp;
-            fprintf(stderr, "[moe_prof_tg] plan_us=%llu plan_victim_us=%llu victim_us=%llu nvme_us=%llu nvme_publish_h2d_us=%llu nvme_cqe_wait_us=%llu kernel_us=%llu served=%llu rfd_direct_count=%llu bytes_read=%llu gpu_compute_ms=%.3f\n",
-                    (unsigned long long) g_moe_prof.tg_plan_us.load(),
-                    (unsigned long long) g_moe_prof.tg_plan_victim_us.load(),
-                    (unsigned long long) g_moe_prof.tg_victim_us.load(),
-                    (unsigned long long) g_moe_prof.tg_nvme_us.load(),
-                    (unsigned long long) g_moe_prof.tg_nvme_publish_h2d_us.load(),
-                    (unsigned long long) g_moe_prof.tg_nvme_cqe_wait_us.load(),
-                    (unsigned long long) g_moe_prof.tg_kernel_us.load(),
-                    (unsigned long long) g_moe_prof.tg_served.load(),
-                    (unsigned long long) g_moe_prof.tg_rfd_direct_count.load(),
-                    (unsigned long long) g_moe_prof.tg_bytes_read.load(),
-                    gpu_compute_ms_tg);
-            fprintf(stderr, "[moe_prof_pp] plan_us=%llu plan_victim_us=%llu victim_us=%llu nvme_us=%llu nvme_publish_h2d_us=%llu nvme_cqe_wait_us=%llu kernel_us=%llu served=%llu rfd_direct_count=%llu bytes_read=%llu gpu_compute_ms=%.3f\n",
-                    (unsigned long long) g_moe_prof.pp_plan_us.load(),
-                    (unsigned long long) g_moe_prof.pp_plan_victim_us.load(),
-                    (unsigned long long) g_moe_prof.pp_victim_us.load(),
-                    (unsigned long long) g_moe_prof.pp_nvme_us.load(),
-                    (unsigned long long) g_moe_prof.pp_nvme_publish_h2d_us.load(),
-                    (unsigned long long) g_moe_prof.pp_nvme_cqe_wait_us.load(),
-                    (unsigned long long) g_moe_prof.pp_kernel_us.load(),
-                    (unsigned long long) g_moe_prof.pp_served.load(),
-                    (unsigned long long) g_moe_prof.pp_rfd_direct_count.load(),
-                    (unsigned long long) g_moe_prof.pp_bytes_read.load(),
-                    gpu_compute_ms_pp);
-            uint64_t tg_hit = 0, tg_miss = 0, pp_hit = 0, pp_miss = 0;
-            for (int il = 0; il < 48; ++il) {
-                tg_hit += g_moe_prof.tg_hits[il].load();
-                tg_miss += g_moe_prof.tg_misses[il].load();
-                pp_hit += g_moe_prof.pp_hits[il].load();
-                pp_miss += g_moe_prof.pp_misses[il].load();
-            }
-            fprintf(stderr, "[moe_prof_pp_hits] hit=%llu miss=%llu\n", (unsigned long long) pp_hit, (unsigned long long) pp_miss);
-            fprintf(stderr, "[moe_prof_tg_hits] hit=%llu miss=%llu\n", (unsigned long long) tg_hit, (unsigned long long) tg_miss);
-        }
-        {
-            uint64_t dt_sum = 0, kick_count = 0, cleared = 0, mn = ~0ull, mx = 0;
-            for (int il = 0; il < 48 && il < (int) model.hparams.n_layer(); ++il) {
-                DoorbellPrekick * pkp = moe_doorbell_prekick_host(il);
-                if (!pkp) break;
-                dt_sum += pkp->kick_dt_sum;
-                kick_count += pkp->kick_count;
-                cleared += pkp->kick_cas_cleared;
-                if (pkp->kick_count != 0) {
-                    mn = std::min(mn, pkp->kick_dt_cycles);
-                    mx = std::max(mx, pkp->kick_dt_cycles);
-                }
-            }
-            fprintf(stderr, "[moe_prekick_diag] kick_count=%llu dt_avg_cycles=%llu dt_min=%llu dt_max=%llu kick_cas_cleared=%llu pk_state1_seen=%llu\n",
-                    (unsigned long long) kick_count,
-                    kick_count ? (unsigned long long) (dt_sum / kick_count) : 0ull,
-                    kick_count ? (unsigned long long) mn : 0ull,
-                    (unsigned long long) mx,
-                    (unsigned long long) cleared,
-                    moe_prof_enabled() ? (unsigned long long) g_moe_prof.pk_state1_seen.load() : 0ull);
-        }
-        for (int i = 0; i < 5; i++) {
-            fprintf(stderr, "[moe_prof] cqe_bucket=%d n=%llu us=%llu\n", i,
-                    (unsigned long long) g_moe_prof.cqe_n[i].load(),
-                    (unsigned long long) g_moe_prof.cqe_us[i].load());
-        }
-        for (int il = 0; il < 48 && il < (int) model.hparams.n_layer(); ++il) {
-            fprintf(stderr, "[moe_prof] layer %02d hit=%llu miss=%llu\n", il,
-                    (unsigned long long) g_moe_prof.hits[il].load(),
-                    (unsigned long long) g_moe_prof.misses[il].load());
-        }
-    }
-    if (destructor_trace()) fprintf(stderr, "[~llama_context] flush done pid=%d, entering synchronize()\n", (int) moe_getpid());
+    // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
-    if (destructor_trace()) fprintf(stderr, "[~llama_context] synchronize() returned\n");
-    if (g_moe_resolve_ctx == this) {
-        stop_doorbell_worker();
-        if (moe_doorbell_is_active()) {
-            if (destructor_trace()) fprintf(stderr, "[~llama_context] entering moe_doorbell_free()\n");
-            moe_doorbell_free();
-            if (destructor_trace()) fprintf(stderr, "[~llama_context] moe_doorbell_free() done\n");
-        }
-    }
-    if (destructor_trace()) fprintf(stderr, "[~llama_context] entering moe_oracle_stop()\n");
-    moe_oracle_stop(this);
-    if (destructor_trace()) fprintf(stderr, "[~llama_context] moe_oracle_stop() done\n");
-    io_run.store(false);
-    io_cv.notify_all();
-    for (auto & th : io_thr) if (th.joinable()) th.join();
-    io_thr.clear();
-    if (destructor_trace()) fprintf(stderr, "[~llama_context] io workers joined\n");
-    if (g_moe_resolve_ctx == this) {
-        g_moe_resolve_ctx = nullptr;
-    }
-    if (moe.d2h_stream) { cudaStreamSynchronize((cudaStream_t) moe.d2h_stream); }
-    pager.cache_quiesce((cudaStream_t) moe.d2h_stream);
-    if (moe.d2h_stream) { cudaStreamDestroy((cudaStream_t) moe.d2h_stream); moe.d2h_stream = nullptr; }
-    moe.d2h_ev_of_v.clear();
-    moe.d2h_ev_of_v.shrink_to_fit();
-    if (destructor_trace()) fprintf(stderr, "[~llama_context] d2h stream synced, cache quiesced\n");
-    // release the sparse-MoE slot pool (fit-probe contexts must not leak VRAM)
-    if (moe.buf) { ggml_backend_buffer_free(moe.buf); moe.buf = nullptr; }
-    if (moe.host_pool) {
-        for (size_t i = 0; i < moe.host_ev.size(); i++) {
-            if (moe.host_ev[i]) cudaEventDestroy((cudaEvent_t) moe.host_ev[i]);
-        }
-        moe.host_ev.clear();
-        cudaFreeHost(moe.host_pool); moe.host_pool = nullptr; moe.host_nslots = 0;
-    }
-    if (moe.ctx) { ggml_free(moe.ctx); moe.ctx = nullptr; }
-    if (moe_predictor_is_ready()) {
-        moe_predictor_free();
+    if (bel_op_prof_level() > 0) {
+        bel_op_prof_dump(this);
     }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
@@ -3991,12 +997,6 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         cparams.fused_kv_rows = cparams.flash_attn;
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
         cparams.auto_fkvr = false;
-    }
-
-    if (cparams.auto_flid) {
-        LLAMA_LOG_INFO("%s: resolving fused Lightning Indexer support:\n", func);
-        resolve(llm_fused_op_lid_probe, cparams.fused_lid);
-        cparams.auto_flid = false;
     }
 
     if (cparams.auto_fhc) {
@@ -4235,7 +1235,6 @@ void llama_context::synchronize() {
     }
 
     ggml_backend_sched_synchronize(sched.get());
-    moe_doorbell_log_stats();
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -4463,6 +1462,30 @@ float * llama_context::get_embeddings_seq(llama_seq_id seq_id) {
     }
 
     return it->second.data();
+}
+
+float * llama_context::get_embeddings_span(int32_t span) {
+    auto it = embd_span.find(span);
+    if (it == embd_span.end()) {
+        return nullptr;
+    }
+
+    return it->second.data();
+}
+
+void llama_context::output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span) {
+    ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd_span);
+    GGML_ASSERT(backend_embd != nullptr);
+
+    const auto spans = llama_ubatch_get_spans(ubatch);
+    GGML_ASSERT((int64_t) spans.size() <= t_embd_span->ne[1]);
+
+    const size_t n_row = t_embd_span->ne[0];
+    for (size_t s = 0; s < spans.size(); ++s) {
+        auto & out = embd_span[spans[s].id];
+        out.resize(n_row);
+        ggml_backend_tensor_get_async(backend_embd, t_embd_span, out.data(), s*n_row*sizeof(float), n_row*sizeof(float));
+    }
 }
 
 float * llama_context::get_embeddings_nextn() {
@@ -5092,77 +2115,13 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
-void llama_context::oracle_trace_dump(const llama_ubatch & ubatch, llm_graph_result * res) {
-    if (!res) return;
-    const int64_t n_tokens = (int64_t) ubatch.n_tokens;
-    if (n_tokens != 1) {
-        // pos[0] == 0 marks the FIRST chunk of a prompt; later chunks/batches
-        // keep the count, so decode records can be split by prompt below
-        if (ubatch.pos && ubatch.pos[0] == 0) g_oracle_trace.prompt_id++;
-        return;
-    }
-    if (!oracle_trace_open((int) moe.n_layer, (int) model.hparams.n_expert, (int) moe.n_used, (int) model.hparams.n_embd)) return;
-    if (!g_oracle_trace.router_dumped) {
-        dump_router_gates(model);
-        g_oracle_trace.router_dumped = true;
-    }
-    // let this ubatch's KICK kernels finish writing g_trace_step before reading it
-    ggml_backend_sched_synchronize(sched.get());
-    MoeTraceStep * step = (MoeTraceStep *) moe_doorbell_trace_step_host();
-    if (!step) {
-        fprintf(stderr, "[moe_oracle_trace] trace step buffer not allocated; skipping\n");
-        return;
-    }
-    FILE * fp = g_oracle_trace.fp;
-    const int n_embd = (int) model.hparams.n_embd;
-    const int n_used = (int) moe.n_used;
-    const int n_layer = (int) moe.n_layer;
-    for (int64_t row = 0; row < n_tokens; row++) {
-        const int32_t token_id = ubatch.token[(size_t) row];
-        const int32_t prev_id = g_oracle_trace.prev_token_id;
-        oracle_trace_write_u8(fp, 1);
-        oracle_trace_write_int32(fp, (int32_t) g_oracle_trace.prompt_id);
-        oracle_trace_write_int32(fp, token_id);
-        oracle_trace_write_int32(fp, prev_id);
-        // all-48 fp16 pre-router vectors, captured in-stream at KICK(il)
-        for (int il = 0; il < n_layer; il++) {
-            std::fwrite(step->u[il], sizeof(uint16_t), (size_t) n_embd, fp);
-        }
-        for (int il = 0; il < n_layer; il++) {
-            std::fwrite(step->topk_ids[il], sizeof(uint16_t), (size_t) n_used, fp);
-        }
-        for (int il = 0; il < n_layer; il++) {
-            std::fwrite(step->topk_scores[il], sizeof(uint16_t), (size_t) n_used, fp);
-        }
-        g_oracle_trace.n_records++;
-        g_oracle_trace.decode_tokens++;
-        g_oracle_trace.prev_token_id = token_id;
-        std::fflush(fp);
-        if ((g_oracle_trace.decode_tokens % 32) == 0) {
-            // keep the trace out of the page cache so it never builds up cgroup memory
-            moe_file_advise(moe_fileno(fp), 0, 0, POSIX_FADV_DONTNEED);
-        }
-    }
-}
-
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
-    // prefill->decode edge: a long prefill churns the seeded slots, so
-    // restore the hot profile once before decode token 0 begins. pure
-    // decode streams (ubatch 1 -> 1) skip this entirely.
-    if (moe_ready && moe.last_ntok > 1 && ubatch.n_tokens == 1) {
-        // Direction 1's table is static by design: never refresh it mid-run
-        static int keep_static = -1;
-        if (keep_static < 0) keep_static = getenv("MOE_STATIC_HOT") ? atoi(getenv("MOE_STATIC_HOT")) : 0;
-        // the doorbell LRU already adapts to the prefill's routing, and the
-        // reseed would stall the first token for seconds; skip it there
-        if (!keep_static && !moe_doorbell_on(this)) moe_reseed_decode();
-    }
-    if (moe_ready) moe.last_ntok = ubatch.n_tokens;
+
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
@@ -5173,21 +2132,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
-        // with pipeline parallelism, the previous graph_compute_async may still be running
-        // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
-        // that the previous compute is still reading.
-        if (cparams.pipeline_parallel) {
-            ggml_backend_sched_synchronize(sched.get());
-        }
-
         n_reused++;
     } else {
         gf_res_prev_active = nullptr;
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
-        if (moe_ready) {
-            ggml_backend_sched_set_eval_callback(sched.get(), llama_moe_page_cb, this);
+        if (cparams.cb_eval == nullptr && bel_op_prof_level() >= 2) {
+            ggml_backend_sched_set_eval_callback(sched.get(), bel_op_prof_cb, bel_op_prof_state_ptr(this));
         } else {
             ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
         }
@@ -5223,151 +2175,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
-    // ---- diagnostic timers (MOE_DIAG=1) ------------------------------------
-    // T1 = inside graph_compute (the CUDA graph launch + any host wait)
-    // T2 = host-side table/copy work (moe_publish + tensor_set), measured in
-    //      moe_publish and accumulated into a thread-safe counter
-    const bool diag = [] {
-        static int v = -1;
-        if (v < 0) v = getenv("MOE_DIAG") ? atoi(getenv("MOE_DIAG")) : 0;
-        return v != 0;
-    }();
-    const auto t_gpu0 = std::chrono::high_resolution_clock::now();
-
+    const int prof_level = bel_op_prof_level();
+    if (prof_level > 0) {
+        bel_op_prof_begin(this, cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP, ubatch.n_tokens);
+    }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (prof_level > 0) {
+        if (prof_level == 1) {
+            synchronize();
+        }
+        bel_op_prof_end(this);
+    }
     if (status != GGML_STATUS_SUCCESS) {
-        LLAMA_LOG_ERROR("%s: failed to compute graph, compute status = %d\n", __func__, status);
+        LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
-    }
-    // Mission 64: oracle trace dump (free if MOE_ORACLE_TRACE unset)
-    if (getenv("MOE_ORACLE_TRACE") && getenv("MOE_ORACLE_TRACE")[0]) {
-        oracle_trace_dump(ubatch, res);
-    }
-
-    {
-        static bool seen_tg = false, seen_pp = false;
-        static double pf_ms = 0.0, dc_ms = 0.0;
-        static long pf_tok = 0, dc_tok = 0;
-        static int pf_splits = 0, dc_splits = 0;
-        const double ms = std::chrono::duration<double, std::milli>(
-            std::chrono::high_resolution_clock::now() - t_gpu0).count();
-        if (ubatch.n_tokens == 1 && !seen_tg) {
-            seen_tg = true;
-            fprintf(stderr, "%s: first decode splits=%d nodes=%d n_tokens=%u n_ubatch=%u compute=%.2f ms\n",
-                __func__, ggml_backend_sched_get_n_splits(sched.get()),
-                ggml_graph_n_nodes(res->get_gf()), ubatch.n_tokens, cparams.n_ubatch, ms);
-            const char * gt = getenv("MOE_GRAPH_TRACE");
-            if (gt && atoi(gt) != 0) {
-                struct ggml_cgraph * gfc = res->get_gf();
-                int pk[64], kick[64], wait[64];
-                int npk = 0, nkick = 0, nwait = 0;
-                for (int i = 0; i < ggml_graph_n_nodes(gfc); i++) {
-                    struct ggml_tensor * t = ggml_graph_node(gfc, i);
-                    if (!t) continue;
-                    if (t->op == GGML_OP_MOE_SLOT_PREKICK && npk < 64) pk[npk++] = i;
-                    else if (t->op == GGML_OP_MOE_SLOT_RESOLVE_KICK && nkick < 64) kick[nkick++] = i;
-                    else if (t->op == GGML_OP_MOE_SLOT_RESOLVE_WAIT && nwait < 64) wait[nwait++] = i;
-                }
-                fprintf(stderr, "[graph_trace] decode nodes=%d prekick=%d kick=%d resolve_wait=%d\n",
-                        ggml_graph_n_nodes(gfc), npk, nkick, nwait);
-                const int npair = std::min(npk, nkick);
-                if (npair > 0) {
-                    int64_t dmin = INT64_MAX, dmax = 0, dsum = 0;
-                    for (int i = 0; i < npair; i++) {
-                        const int64_t d = (int64_t) kick[i] - (int64_t) pk[i];
-                        dmin = std::min(dmin, d);
-                        dmax = std::max(dmax, d);
-                        dsum += d;
-                    }
-                    fprintf(stderr, "[graph_trace] dist PREKICK->KICK min=%lld max=%lld avg=%lld\n",
-                            (long long) dmin, (long long) dmax, (long long) (dsum / npair));
-                    for (int i = 0; i < npair; i++) {
-                        fprintf(stderr, "[graph_trace] layer=%02d prekick_idx=%d kick_idx=%d dist=%d\n",
-                                i, pk[i], kick[i], kick[i] - pk[i]);
-                    }
-                }
-            }
-        } else if (ubatch.n_tokens > 1 && !seen_pp) {
-            seen_pp = true;
-            fprintf(stderr, "%s: first prefill splits=%d nodes=%d n_tokens=%u n_ubatch=%u compute=%.2f ms\n",
-                __func__, ggml_backend_sched_get_n_splits(sched.get()),
-                ggml_graph_n_nodes(res->get_gf()), ubatch.n_tokens, cparams.n_ubatch, ms);
-            {
-                std::map<std::string, long> cpu_ops, cuda_ops;
-                struct ggml_cgraph * gf = res->get_gf();
-                for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
-                    struct ggml_tensor * t = ggml_graph_node(gf, i);
-                    if (!t || !t->op) continue;
-                    const char * op = ggml_op_name(t->op);
-                    ggml_backend_t be = ggml_backend_sched_get_tensor_backend(sched.get(), t);
-                    const char * bn = be ? ggml_backend_name(be) : "none";
-                    const bool is_cpu = bn && (strstr(bn, "CPU") != nullptr);
-                    (is_cpu ? cpu_ops : cuda_ops)[op ? op : "?"]++;
-                }
-                for (const auto & kv : cpu_ops) {
-                    fprintf(stderr, "[moe_be] prefill CPU op=%s n=%ld\n", kv.first.c_str(), kv.second);
-                }
-                fprintf(stderr, "[moe_be] prefill cuda ops=%zu cpu ops=%zu\n", cuda_ops.size(), cpu_ops.size());
-            }
-        }
-        if (ubatch.n_tokens > 1) {
-            pf_ms += ms; pf_tok += ubatch.n_tokens;
-            pf_splits = ggml_backend_sched_get_n_splits(sched.get());
-        } else {
-            dc_ms += ms; dc_tok += ubatch.n_tokens;
-            dc_splits = ggml_backend_sched_get_n_splits(sched.get());
-        }
-        if (pf_tok + dc_tok >= 2048) {
-            fprintf(stderr, "[moe_ub] prefill tok=%ld ms=%.0f (%.1f ms/tok) splits=%d | decode tok=%ld ms=%.0f (%.1f ms/tok) splits=%d\n",
-                pf_tok, pf_ms, pf_ms / std::max(1L, pf_tok), pf_splits,
-                dc_tok, dc_ms, dc_ms / std::max(1L, dc_tok), dc_splits);
-            pf_ms = 0.0; dc_ms = 0.0; pf_tok = 0; dc_tok = 0;
-        }
-    }
-
-    if (moe_ready && ubatch.n_tokens == 1) {
-        moe_predict_and_prefetch();
-        if (!moe_doorbell_on(this)) {
-            moe_post_refresh();
-        }
-    }
-
-    if (diag) {
-        const double t1 = std::chrono::duration<double, std::milli>(
-            std::chrono::high_resolution_clock::now() - t_gpu0).count();
-        static double s_t1 = 0.0, s_t2 = 0.0;
-        static long s_n = 0;
-        s_t1 += t1;
-        s_t2 += moe_diag_publish_ms;
-        moe_diag_publish_ms = 0.0;
-        if (++s_n == 20) {
-            LLAMA_LOG_INFO("%s: DIAG steps=%ld T1_compute=%.2f ms T2_publish=%.2f ms per step\n",
-                           __func__, s_n, s_t1 / s_n, s_t2 / s_n);
-            s_t1 = s_t2 = 0.0;
-            s_n = 0;
-        }
-    }
-
-    const char * verify_path = getenv("MOE_VERIFY_ROUTER");
-    if (verify_path && verify_path[0]) {
-        static FILE * verify_file = fopen(verify_path, "wb");
-        if (!verify_file) GGML_ABORT("router verification output unavailable");
-        ggml_backend_sched_synchronize(sched.get());
-        for (int index = 0; index < ggml_graph_n_nodes(gf); ++index) {
-            ggml_tensor * tensor = ggml_graph_node(gf, index);
-            const char * name = ggml_get_name(tensor);
-            if (strncmp(name, "ffn_moe_logits-", 15) != 0) continue;
-            GGML_ASSERT(tensor->type == GGML_TYPE_F32);
-            const int32_t header[3] = { atoi(name + 15), (int32_t) tensor->ne[0], (int32_t) tensor->ne[1] };
-            std::vector<float> logits((size_t) ggml_nelements(tensor));
-            ggml_backend_tensor_get(tensor, logits.data(), 0, logits.size() * sizeof(float));
-            if (fwrite(header, sizeof(header), 1, verify_file) != 1 ||
-                fwrite(logits.data(), sizeof(float), logits.size(), verify_file) != logits.size()) {
-                GGML_ABORT("router verification write failed");
-            }
-        }
-        if (fflush(verify_file) != 0) GGML_ABORT("router verification flush failed");
     }
 
     ret = GGML_STATUS_SUCCESS;
@@ -5404,6 +2226,11 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         return -1;
     }
 
+    if (llm_graph_pools_spans(cparams) && balloc->get_n_spans() > LLAMA_MAX_POOL_SPANS) {
+        LLAMA_LOG_ERROR("%s: too many spans to pool, n_spans = %u > %d\n", __func__, balloc->get_n_spans(), LLAMA_MAX_POOL_SPANS);
+        return -1;
+    }
+
     const uint32_t n_tokens = balloc->get_n_tokens();
 
     // [TAG_NO_CACHE_PAD]
@@ -5411,14 +2238,19 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     const llama_ubatch ubatch = balloc->split_simple(n_tokens);
 
     // micro-batching is not possible for non-causal encoding, so we process the batch in a single shot
-    GGML_ASSERT(cparams.n_ubatch >= n_tokens && "encoder requires n_ubatch >= n_tokens");
+    if (n_tokens > cparams.n_ubatch) {
+        LLAMA_LOG_ERROR("%s: the encoder reads the batch in one pass, n_tokens = %u > n_ubatch = %u, increase n_ubatch (-ub)\n",
+                __func__, n_tokens, cparams.n_ubatch);
+        return -1;
+    }
 
     // TODO: this clear of the buffer can easily be forgotten - need something better
     // sync first so any in-flight async copies into embd_seq complete before it is freed
-    if (!embd_seq.empty()) {
+    if (!embd_seq.empty() || !embd_span.empty()) {
         synchronize();
     }
     embd_seq.clear();
+    embd_span.clear();
 
     if (t_compute_start_us == 0) {
         t_compute_start_us = ggml_time_us();
@@ -5468,6 +2300,8 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     auto * t_embd    = res->get_embd_pooled() ? res->get_embd_pooled() : res->get_embd();
     auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn() : nullptr;
 
+    auto * t_embd_span = ubatch.span ? res->get_embd_span() : nullptr;
+
     // extract logits
     if (logits.data && t_logits) {
         ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
@@ -5478,7 +2312,9 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     }
 
     // extract embeddings
-    if (embd.data && t_embd) {
+    if (embd.data && t_embd_span) {
+        output_embd_spans(ubatch, t_embd_span);
+    } else if (embd.data && t_embd) {
         ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd);
         GGML_ASSERT(backend_embd != nullptr);
 
@@ -5712,14 +2548,27 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     GGML_ASSERT(n_tokens_all <= cparams.n_batch);
 
+    if (llm_graph_pools_spans(cparams) && balloc->get_n_spans() > LLAMA_MAX_POOL_SPANS) {
+        LLAMA_LOG_ERROR("%s: too many spans to pool, n_spans = %u > %d\n", __func__, balloc->get_n_spans(), LLAMA_MAX_POOL_SPANS);
+        return -1;
+    }
+
+    // a span cannot be split over two ubatches
+    if (output_all && balloc->has_spans() && n_tokens_all > cparams.n_ubatch) {
+        LLAMA_LOG_ERROR("%s: a batch with spans is read in one pass, n_tokens = %u > n_ubatch = %u, increase n_ubatch (-ub)\n",
+                __func__, n_tokens_all, cparams.n_ubatch);
+        return -1;
+    }
+
     GGML_ASSERT((cparams.causal_attn || cparams.n_ubatch >= n_tokens_all) && "non-causal attention requires n_ubatch >= n_tokens");
 
     // TODO: this clear of the buffer can easily be forgotten - need something better
     // sync first so any in-flight async copies into embd_seq complete before it is freed
-    if (!embd_seq.empty()) {
+    if (!embd_seq.empty() || !embd_span.empty()) {
         synchronize();
     }
     embd_seq.clear();
+    embd_span.clear();
 
     if (t_compute_start_us == 0) {
         t_compute_start_us = ggml_time_us();
@@ -5896,6 +2745,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             t_embd = res->get_embd_pooled();
         }
 
+        auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
+
         // extract logits
         if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
@@ -5912,7 +2763,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // extract embeddings
-        if (embd.data && t_embd && n_outputs > 0) {
+        if (embd.data && t_embd_span) {
+            output_embd_spans(ubatch, t_embd_span);
+        } else if (embd.data && t_embd && n_outputs > 0) {
             ggml_backend_t backend_embd = ggml_backend_sched_get_tensor_backend(sched.get(), t_embd);
             GGML_ASSERT(backend_embd != nullptr);
 
@@ -6293,7 +3146,6 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         GGML_ASSERT(backend != nullptr);
         // Tensor-split backends require a zero source offset.
         ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
-        ggml_backend_synchronize(backend);
         extracted = true;
     }
     return extracted;
@@ -6385,39 +3237,22 @@ void llama_context::output_reorder() {
 //
 
 uint32_t llama_context::graph_max_nodes() const {
-    uint32_t res;
-    if (model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
-        model.arch == LLM_ARCH_HRM_TEXT) {
-        res = std::max<uint32_t>(1024u, 64u * model.n_tensors());
-    } else if (model.arch == LLM_ARCH_INKLING2 ||
-        model.arch == LLM_ARCH_INKLING2_LOOP ||
-        model.arch == LLM_ARCH_QWEN3NEXT ||
-        model.arch == LLM_ARCH_KIMI_LINEAR ||
-        model.arch == LLM_ARCH_METIS16 ||
-        model.arch == LLM_ARCH_BAILINGMOE3 ||
-        model.arch == LLM_ARCH_QWEN35 ||
-        model.arch == LLM_ARCH_QWEN35MOE ||
-        model.arch == LLM_ARCH_CLEF ||
-        model.arch == LLM_ARCH_CLOVER_MOE ||
-        model.arch == LLM_ARCH_QWEN4EXP ||
-        model.arch == LLM_ARCH_DEEPSEEK4 ||
-        model.arch == LLM_ARCH_DEEPSEEK41 ||
-        model.arch == LLM_ARCH_XING4_0 ||
-        (model.arch == LLM_ARCH_DFLASH && model.hparams.dsv4_hc_mult > 0) ||
-        model.arch == LLM_ARCH_NANBEIGE ||
-        model.arch == LLM_ARCH_MINIMAX_01 ||
-        model.arch == LLM_ARCH_MINIMAX_M3 ||
-        model.arch == LLM_ARCH_HY_V4) {
-        res = std::max<uint32_t>(1024u, 32u * model.n_tensors());
-    } else if (model.arch == LLM_ARCH_DFLASH && model.hparams.dflash_selector_rank > 0) {
-        // DFlash2's convolutions and selector are shape work rather than matmuls,
-        // so they cost ~8.6 nodes per tensor against ~5.9 for a plain DFlash draft
-        res = std::max<uint32_t>(1024u, 12u*model.n_tensors());
-    } else {
-        res = std::max<uint32_t>(1024u, 8u*model.n_tensors());
-        for (const auto & lora : model.loras) {
-            res += lora->get_n_nodes();
-        }
+    uint32_t res = std::max<uint32_t>(1024u, model.graph_nodes_per_tensor()*model.n_tensors());
+    for (const auto & lora : model.loras) {
+        res += lora->get_n_nodes();
+    }
+
+    // the MoE cache adds a lookup to each MoE layer, and a second expert path with a CPU share (up to ~16 tensors per layer),
+    // which the per-tensor estimates above do not cover for models with few tensors per layer
+    if (cparams.moe_cache_size > 0) {
+        res += 32u*model.hparams.n_layer_all;
+    }
+
+    // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,
+    // 3 nodes per rotation plus the rotation matrices, which the per-tensor estimate above does not cover for
+    // models with few tensors per layer (e.g. fused QKV)
+    if (cparams.kv_quantized) {
+        res += 16u*model.hparams.n_layer_all;
     }
 
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
@@ -6543,6 +3378,16 @@ ggml_cgraph * llama_context::graph_reserve(
     this->n_input_tensors = llama_graph_n_input_tensors(gf);
     this->n_outputs = save_n_outputs;
 
+    // let devices preprocess the graph (e.g. remote devices prefetch supports_op results)
+    for (auto & backend : backends) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        auto * graph_preprocess_fn = reg ? (ggml_backend_dev_graph_preprocess_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_graph_preprocess") : nullptr;
+        if (graph_preprocess_fn) {
+            graph_preprocess_fn(dev, gf);
+        }
+    }
+
     // initialize scheduler with the specified graph
     if (split_only) {
         if (sizes) {
@@ -6566,7 +3411,6 @@ llm_graph_params llama_context::graph_params(
                           llm_graph_type   gtype) const {
     return {
         /*.model       =*/ &model,
-        /*.hparams     =*/ model.hparams,
         /*.cparams     =*/ cparams,
         /*.ubatch      =*/ ubatch,
         /*.gtype       =*/ gtype,
@@ -6577,22 +3421,15 @@ llm_graph_params llama_context::graph_params(
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.moe_cache   =*/ moe_cache.get(),
-        /*.prec_policy =*/ &model.prec_policy,
-        /*.hdmd        =*/ model.hdmd.rot.empty() ? nullptr : &model.hdmd,
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+        /*.w_scales    =*/ &model.w_scales,
         /*.samplers    =*/ sampling.samplers,
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
-        /*.moe_gate     =*/ moe_ready ? (const ggml_tensor * const *) moe.pool_gate.data()     : nullptr,
-        /*.moe_gate_up  =*/ moe_ready ? (const ggml_tensor * const *) moe.pool_gate_up.data() : nullptr,
-        /*.moe_up       =*/ moe_ready ? (const ggml_tensor * const *) moe.pool_up.data()     : nullptr,
-        /*.moe_down     =*/ moe_ready ? (const ggml_tensor * const *) moe.pool_down.data()  : nullptr,
-        /*.moe_table    =*/ moe_ready ? (const ggml_tensor * const *) moe.slot_table.data() : nullptr,
-        /*.moe_n_layer  =*/ moe_ready ? moe.n_layer : 0,
     };
 }
 
@@ -6621,12 +3458,15 @@ ggml_status llama_context::graph_compute(
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
 
+    decltype(ggml_threadpool_pause) * pause_fn = nullptr;
+
     if (backend_cpu != nullptr) {
         auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
         auto * set_threadpool_fn = (decltype(ggml_backend_cpu_set_threadpool) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool");
         if (set_threadpool_fn) {
             set_threadpool_fn(backend_cpu, tp);
         }
+        pause_fn = (decltype(ggml_threadpool_pause) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_pause");
     }
 
     // set the number of threads for all the backends
@@ -6641,6 +3481,11 @@ ggml_status llama_context::graph_compute(
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
 
+    // stop polling while the other backends wrap up
+    if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(sched.get()) > 1) {
+        pause_fn(tp);
+    }
+
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
 
     return status;
@@ -6648,6 +3493,7 @@ ggml_status llama_context::graph_compute(
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
+    bel_copy_scope copy_scope(lctx);
 
     // the slot maps of the MoE cache
     if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
@@ -6662,6 +3508,12 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     }
     const ggml_tensor * node = ggml_graph_node(graph, 0);
     if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
+        return false;
+    }
+
+    // Later loop passes can select different experts from the same device copy.
+    // TODO: copy only the experts needed by each pass (see #32807 and #32809).
+    if (lctx->model.arch == LLM_ARCH_INKLING2_LOOP) {
         return false;
     }
 
@@ -6736,18 +3588,6 @@ llm_graph_cb llama_context::graph_get_cb() const {
             ggml_format_name(cur, "%s-%d", name, il);
         } else {
             ggml_set_name(cur, name);
-        }
-        if (moe_ready && strcmp(name, "ffn_moe_topk") == 0 && il >= 0 && il < moe.n_layer) {
-            if (oracle_trace_enabled()) ggml_set_output(cur);
-            const_cast<llama_context*>(this)->moe.step_topk[(size_t) il] = cur;
-        }
-        if (oracle_trace_enabled() && moe_ready && strcmp(name, "ffn_moe_weights_norm") == 0 && il >= 0 && il < moe.n_layer) {
-            ggml_set_output(cur);
-            const_cast<llama_context*>(this)->moe.step_weights[(size_t) il] = cur;
-        }
-        const char * verify_path = getenv("MOE_VERIFY_ROUTER");
-        if (verify_path && verify_path[0] && strcmp(name, "ffn_moe_logits") == 0) {
-            ggml_set_output(cur);
         }
 
         // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
@@ -7378,28 +4218,28 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
 }
 
 size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
-    std::unique_ptr<llama_io_read_i> io;
-    if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
-        // create a temporary io to read the magic and the src seq_id
-        io = std::make_unique<llama_io_read_host>(src, size);
-
-        uint32_t magic_read;
-        io->read(&magic_read, sizeof(magic_read));
-        if (io_magic != magic_read) {
-            throw std::runtime_error("wrong sequence state magic");
-        }
-
-        llama_seq_id seq_id_read;
-        io->read(&seq_id_read, sizeof(seq_id_read));
-
-        GGML_ASSERT(mem_storage.find(seq_id_read) != mem_storage.end());
-
-        io = std::make_unique<llama_io_read_device>(src, size, mem_storage[seq_id_read]);
-    } else {
-        io = std::make_unique<llama_io_read_host>(src, size);
-    }
+    std::unique_ptr<llama_io_read_i> io = std::make_unique<llama_io_read_host>(src, size);
 
     try {
+        if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
+            // read the magic and the src seq_id with the host io, then switch to the device io
+            uint32_t magic_read;
+            io->read(&magic_read, sizeof(magic_read));
+            if (io_magic != magic_read) {
+                throw std::runtime_error("wrong sequence state magic");
+            }
+
+            llama_seq_id seq_id_read;
+            io->read(&seq_id_read, sizeof(seq_id_read));
+
+            const auto it = mem_storage.find(seq_id_read);
+            if (it == mem_storage.end()) {
+                throw std::runtime_error(format("no device state stored for seq_id %d", seq_id_read));
+            }
+
+            io = std::make_unique<llama_io_read_device>(src, size, it->second);
+        }
+
         uint32_t magic_read;
         io->read(&magic_read, sizeof(magic_read));
         if (io_magic != magic_read) {
@@ -7756,7 +4596,7 @@ void llama_context::opt_epoch_iter(
         ggml_opt_result_t                result,
         const std::vector<llama_token> & tokens,
         const std::vector<llama_token> & labels_sparse,
-        llama_batch                    & batch,
+        llama_batch_ext                & batch,
         ggml_opt_epoch_callback          callback,
         bool                             train,
         int64_t                          idata_in_loop,
@@ -7770,22 +4610,21 @@ void llama_context::opt_epoch_iter(
     memory->clear(true);
 
     for (uint32_t pos_ctx = 0; pos_ctx < n_ctx; pos_ctx += n_batch) {
-        batch.n_tokens = n_batch;
+        batch.clear();
         for (uint32_t pos_batch = 0; pos_batch < n_batch; ++pos_batch) {
-            batch.token   [pos_batch]    = tokens[pos_ctx + pos_batch];
-            batch.pos     [pos_batch]    = pos_ctx + pos_batch;
-            batch.n_seq_id[pos_batch]    = 1;
-            batch.seq_id  [pos_batch][0] = 0;
-            batch.logits  [pos_batch]    = true;
-        }
-
-        // TODO: use llama_batch_ext here
-        {
-            llama_batch_compat compat(this, batch);
-            if (!balloc->init(*compat.batch_ext, model.vocab, true)) {
+            const int32_t   idx = batch.add_token(0);
+            const llama_pos pos = pos_ctx + pos_batch;
+            if (idx < 0 || !batch.set_token_id(idx, tokens[pos_ctx + pos_batch])) {
                 LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
                 return;
             }
+            batch.set_token_pos(idx, &pos);
+            batch.set_output(idx, true);
+        }
+
+        if (!balloc->init(batch, model.vocab, true)) {
+            LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
+            return;
         }
 
         const uint32_t n_tokens_all = balloc->get_n_tokens();
@@ -7884,7 +4723,7 @@ void llama_context::opt_epoch(
 
     const uint32_t ubatch_per_ctx = n_ctx / n_ubatch;
 
-    struct llama_batch batch = llama_batch_init(n_batch, 0, 1);
+    llama_batch_ext batch(this);
     std::vector<llama_token>        tokens(n_ctx);
     std::vector<llama_token> labels_sparse(n_ctx);
 
@@ -7911,8 +4750,6 @@ void llama_context::opt_epoch(
         opt_epoch_iter(dataset, result_eval, tokens, labels_sparse, batch,
             callback_eval, train, idata_in_loop, ndata_in_loop, t_loop_start);
     }
-
-    llama_batch_free(batch);
 }
 
 //
@@ -7944,12 +4781,12 @@ llama_context_params llama_context_default_params() {
         /*.yarn_orig_ctx               =*/ 0,
         /*.cb_eval                     =*/ nullptr,
         /*.cb_eval_user_data           =*/ nullptr,
-        /*.moe_direct_io              =*/ false,
-        /*.moe_slots                  =*/ 4096,
-        /*.moe_gguf_path              =*/ nullptr,
-        /*.moe_pack_dir               =*/ nullptr,
-        /*.moe_chunk_max              =*/ 64,
-        /*.moe_profile_path           =*/ nullptr,
+        /*.moe_direct_io               =*/ false,
+        /*.moe_slots                   =*/ 0,
+        /*.moe_gguf_path               =*/ nullptr,
+        /*.moe_pack_dir                =*/ nullptr,
+        /*.moe_chunk_max               =*/ 0,
+        /*.moe_profile_path            =*/ nullptr,
         /*.type_k                      =*/ GGML_TYPE_F16,
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
@@ -8141,9 +4978,6 @@ uint32_t llama_n_seq_max(const llama_context * ctx) {
 }
 
 uint32_t llama_n_rs_seq(const llama_context * ctx) {
-    if (ctx && ctx->get_cparams().moe_direct_io) {
-        return 1;
-    }
     return ctx->get_cparams().n_rs_seq;
 }
 
@@ -8234,6 +5068,12 @@ float * llama_get_embeddings_seq(llama_context * ctx, llama_seq_id seq_id) {
     ctx->synchronize();
 
     return ctx->get_embeddings_seq(seq_id);
+}
+
+float * llama_get_embeddings_pool_span(llama_context * ctx, int32_t span) {
+    ctx->synchronize();
+
+    return ctx->get_embeddings_span(span);
 }
 
 void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
@@ -8706,952 +5546,4 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
-}
-
-// ----------------------------------------------------------------------------
-// Ensure expert `e` of layer `il` is resident in that layer's pool and publish
-// the mapping. `pinned[local]` marks slots that must not be evicted (experts
-// still needed by the current batch); may be nullptr. Returns the layer-local
-// slot, or -1 on failure.
-int llama_context::moe_page_pinned(int il, int e, const bool * pinned) {
-    if (!moe_ready || il < 0 || il >= moe.n_layer || e < 0 || e >= moe.n_expert) {
-        return -1;
-    }
-    const int n_exp = moe.n_expert;
-    const int key = il * n_exp + e;
-    const int cur = moe.slot_of[key];
-    moe_adapt_note(il, e);   // every demand feeds the decay histogram
-    if (cur >= 0) {
-        moe.n_hit++;
-        if (moe.count_freq) { moe.slot_freq[(size_t) cur]++; moe.lru.hit((size_t) cur); }
-        return cur;
-    }
-    const int s_pl = moe_get_layer_slots(il, moe.n_layer);
-    const int base = moe_get_layer_base_slot(il, moe.n_layer);
-    int slot = -1;
-    {
-        std::vector<char> lp;
-        const char * lpinned = nullptr;
-        if (pinned) {
-            lp.assign((size_t) s_pl, 0);
-            for (int t = 0; t < s_pl; t++) lp[(size_t) t] = pinned[t] ? 1 : 0;
-            lpinned = lp.data();
-        }
-        const size_t v = moe.lru.victim(lpinned, (size_t) base, (size_t) s_pl);
-        if (v != (size_t) -1) slot = (int) v;
-    }
-    if (slot < 0) {
-        moe.n_page_fail++;
-        return -1;
-    }
-
-    // DMA into the expert's OWN slot, not the pool base
-    const int local = slot - base;
-    const size_t g_slot = ggml_nbytes(moe.pool_gate[il]) / (size_t) (s_pl + 1);
-    const size_t u_slot = ggml_nbytes(moe.pool_up[il])   / (size_t) (s_pl + 1);
-    const size_t d_slot = ggml_nbytes(moe.pool_down[il]) / (size_t) (s_pl + 1);
-    if (!pager.fetch(il, e,
-                     (char *) moe.pool_gate[il]->data + (size_t) local * g_slot, g_slot,
-                     (char *) moe.pool_up[il]->data   + (size_t) local * u_slot, u_slot,
-                     (char *) moe.pool_down[il]->data + (size_t) local * d_slot, d_slot)) {
-        moe.n_page_fail++;
-        return -1;
-    }
-    if (moe.count_freq) { moe.slot_freq[(size_t) slot]++; moe.lru.miss((size_t) slot); }
-    else moe.lru.prefill_miss((size_t) slot);
-    moe_publish(il, e, slot);
-    moe.n_miss++;
-    return slot;
-}
-
-int llama_context::moe_page(int il, int e) {
-    return moe_page_pinned(il, e, nullptr);
-}
-
-// Page a whole top-k set for one layer, pinning residents first so a later
-// miss in the same batch can never evict an expert the batch still needs.
-// Corrupt ids (< 0 or >= n_expert) are skipped and left unmapped.
-void llama_context::moe_page_batch(int il, const int32_t * sel, int n) {
-    if (!moe_ready || il < 0 || il >= moe.n_layer) return;
-    const int n_exp = moe.n_expert;
-    const int s_pl = moe_get_layer_slots(il, moe.n_layer);
-    const int base = moe_get_layer_base_slot(il, moe.n_layer);
-    std::vector<char> pinned((size_t) s_pl, 0);
-    for (int k = 0; k < n; k++) {
-        const int32_t e = sel[k];
-        if (e < 0 || e >= n_exp) continue;
-        const int cur = moe.slot_of[(size_t) il * n_exp + e];
-        if (cur >= 0 && cur >= base && cur < base + s_pl) pinned[(size_t) cur - (size_t) base] = 1;
-    }
-    for (int k = 0; k < n; k++) {
-        const int32_t e = sel[k];
-        if (e < 0 || e >= n_exp) continue;
-        const int got = moe_page_pinned(il, e, (const bool *) pinned.data());
-        // a later miss in this same batch must not evict what an earlier miss
-        // just paged: pinned was built before any of them ran
-        if (got >= 0) {
-            const int local = got - base;
-            pinned[(size_t) local] = 1;
-        }
-    }
-}
-
-// Sorted variant for prefill micro-chunks and decode: dedup the batch, count
-// resident hits for the zero-I/O fast path, then page misses in ascending
-// expert order. Ascending order is monotonic in experts.bin, so the pager
-// issues sequential reads at full bandwidth instead of random seeks.
-bool llama_context::moe_page_host_batch(int il, const int32_t * uniq, size_t nunq,
-        std::vector<char> & pinned, int base, int s_pl, void * stream) {
-    if (!moe_ready || !moe.host_pool || moe.host_nslots <= 0) return false;
-    if (!pager.pack_mode() || pager.pack_fd_buf() < 0) return false;
-    if (nunq > (size_t) moe.host_nslots) return false;
-    const int n_exp = moe.n_expert;
-    cudaStream_t st = (cudaStream_t) stream;
-    const size_t gb = moe.host_gate[il], ub = moe.host_up[il], db = moe.host_down[il];
-    const size_t stride = moe.host_slot_bytes;
-    std::vector<moe_io_job> & jobs = io_jobs_scratch;
-    jobs.clear();
-    jobs.reserve(nunq);
-    for (size_t i = 0; i < nunq; i++) {
-        const int32_t e = uniq[i];
-        if (e < 0 || e >= n_exp) continue;
-        int vslot = -1;
-        {
-            const size_t v = moe.lru.victim(pinned.data(), (size_t) base, (size_t) s_pl);
-            if (v != (size_t) -1) vslot = (int) v;
-        }
-        if (vslot < 0) continue;
-        pinned[(size_t) vslot - (size_t) base] = 1;
-        const int rslot = moe.host_ring % moe.host_nslots;
-        moe.host_ring++;
-        const moe_pager::moe_pack_loc L = moe.host_odirect ? pager.pack_loc(il, e) : pager.pack_loc_buf(il, e);
-        if (L.fd < 0) {
-            pinned[(size_t) vslot - (size_t) base] = 0;
-            continue;
-        }
-        jobs.push_back({e, vslot, rslot, L.fd, L.off, L.len, L.pre, L.fd == pager.warm_fd()});
-        if (L.fd == pager.warm_fd()) moe.n_warm_hit++; else moe.n_pack_hit++;
-    }
-    if (io_thr.empty()) {
-        for (size_t i = 0; i < jobs.size(); i++) {
-            char * dst = moe.host_pool + (size_t) jobs[i].rslot * stride;
-            if (cudaEventSynchronize((cudaEvent_t) moe.host_ev[(size_t) jobs[i].rslot]) != cudaSuccess) {
-                for (size_t k = 0; k < jobs.size(); k++) pinned[(size_t) (jobs[k].vslot - base)] = 0;
-                return false;
-            }
-            size_t left = jobs[i].len, done = 0;
-            while (left > 0) {
-                moe_ssize_t r = moe_pread(jobs[i].fd, dst + done, left, (moe_off_t) (jobs[i].off + done));
-                if (r <= 0) break;
-                done += (size_t) r;
-                left -= (size_t) r;
-            }
-            if (done != jobs[i].len) {
-                for (size_t k = 0; k < jobs.size(); k++) pinned[(size_t) (jobs[k].vslot - base)] = 0;
-                return false;
-            }
-        }
-    } else {
-        for (size_t i = 0; i < jobs.size(); i++) {
-            if (cudaEventSynchronize((cudaEvent_t) moe.host_ev[(size_t) jobs[i].rslot]) != cudaSuccess) {
-                for (size_t k = 0; k < jobs.size(); k++) pinned[(size_t) (jobs[k].vslot - base)] = 0;
-                return false;
-            }
-        }
-        std::unique_lock<std::mutex> lock(io_mtx);
-        io_jobs   = jobs;
-        io_il     = il;
-        io_stride = stride;
-        io_fail.store(0);
-        io_per    = (jobs.size() + 15) / 16;
-        io_nth    = std::min<size_t>(16, jobs.size());
-        io_next.store(0);
-        io_thr_active = (long) io_thr.size();
-        io_finished.store(0);
-        io_gen++;
-        io_cv.notify_all();
-        io_done_cv.wait(lock, [&]() { return io_gen_done.load() >= io_gen; });
-        if (io_fail > 0) {
-            for (size_t i = 0; i < jobs.size(); i++) pinned[(size_t) (jobs[i].vslot - base)] = 0;
-            return false;
-        }
-    }
-    const size_t vg = ggml_nbytes(moe.pool_gate[il]) / (size_t) (s_pl + 1);
-    const size_t vu = ggml_nbytes(moe.pool_up[il])   / (size_t) (s_pl + 1);
-    const size_t vd = ggml_nbytes(moe.pool_down[il]) / (size_t) (s_pl + 1);
-    for (size_t i = 0; i < jobs.size(); i++) {
-        const int local = jobs[i].vslot - base;
-        const char * src = moe.host_pool + (size_t) jobs[i].rslot * stride;
-        const size_t pre = jobs[i].pre;
-        cudaMemcpyAsync((char *) moe.pool_gate[il]->data + (size_t) local * vg, src + pre,
-                        std::min(vg, gb), cudaMemcpyHostToDevice, st);
-        cudaMemcpyAsync((char *) moe.pool_up[il]->data + (size_t) local * vu, src + pre + gb,
-                        std::min(vu, ub), cudaMemcpyHostToDevice, st);
-        cudaMemcpyAsync((char *) moe.pool_down[il]->data + (size_t) local * vd, src + pre + gb + ub,
-                        std::min(vd, db), cudaMemcpyHostToDevice, st);
-        cudaEventRecord((cudaEvent_t) moe.host_ev[(size_t) jobs[i].rslot], st);
-        const int key = il * n_exp + jobs[i].e;
-        const int old = moe.slot_key[(size_t) jobs[i].vslot];
-        if (old >= 0 && old != key) moe.slot_of[(size_t) old] = -1;
-        const int prev = moe.slot_of[(size_t) key];
-        if (prev >= 0 && prev != jobs[i].vslot) moe.slot_key[(size_t) prev] = -1;
-        moe.slot_key[(size_t) jobs[i].vslot] = key;
-        moe.slot_of[(size_t) key] = jobs[i].vslot;
-        if (moe.count_freq) { moe.slot_freq[(size_t) jobs[i].vslot]++; moe.lru.miss((size_t) jobs[i].vslot); }
-        else moe.lru.prefill_miss((size_t) jobs[i].vslot);
-        moe.n_miss++;
-        moe_adapt_note(il, jobs[i].e);
-    }
-    return true;
-}
-
-void llama_context::moe_page_batch_sorted(int il, const int32_t * sel, int n) {
-    if (!moe_ready || il < 0 || il >= moe.n_layer) return;
-    const int n_exp = moe.n_expert;
-    const int s_pl = moe_get_layer_slots(il, moe.n_layer);
-    const int base = moe_get_layer_base_slot(il, moe.n_layer);
-    std::vector<char> seen((size_t) n_exp, 0);
-    std::vector<int32_t> uniq;
-    uniq.reserve((size_t) n > 64 ? 64 : (size_t) n);
-    for (int k = 0; k < n; k++) {
-        const int32_t e = sel[k];
-        if (e < 0 || e >= n_exp) continue;
-        if (seen[(size_t) e]) continue;
-        seen[(size_t) e] = 1;
-        uniq.push_back(e);
-    }
-    std::vector<char> pinned((size_t) s_pl, 0);
-    for (size_t k = 0; k < uniq.size(); k++) {
-        const int cur = moe.slot_of[(size_t) il * n_exp + uniq[k]];
-        if (cur >= 0 && cur >= base && cur < base + s_pl) {
-            pinned[(size_t) cur - (size_t) base] = 1;
-            moe.prefill_resident++;
-        }
-    }
-    std::sort(uniq.begin(), uniq.end());
-    std::vector<moe_batch_target> batch_targets;
-    std::vector<int> target_slots;
-    batch_targets.reserve(uniq.size());
-    target_slots.reserve(uniq.size());
-
-    const size_t g_slot = ggml_nbytes(moe.pool_gate[il]) / (size_t) (s_pl + 1);
-    const size_t u_slot = ggml_nbytes(moe.pool_up[il])   / (size_t) (s_pl + 1);
-    const size_t d_slot = ggml_nbytes(moe.pool_down[il]) / (size_t) (s_pl + 1);
-
-    for (size_t k = 0; k < uniq.size(); k++) {
-        const int32_t e = uniq[k];
-        if (moe.slot_of[(size_t) il * n_exp + e] >= 0) continue;
-        const size_t v = moe.lru.victim((const char *) pinned.data(), (size_t) base, (size_t) s_pl);
-        if (v == (size_t) -1) continue;
-        int slot = (int) v;
-        pinned[(size_t) slot - (size_t) base] = 1;
-
-        const int local = slot - base;
-        moe_batch_target tgt;
-        tgt.expert = e;
-        tgt.dst_gate = (char *) moe.pool_gate[il]->data + (size_t) local * g_slot;
-        tgt.gate_bytes = g_slot;
-        tgt.dst_up   = (char *) moe.pool_up[il]->data   + (size_t) local * u_slot;
-        tgt.up_bytes = u_slot;
-        tgt.dst_down = (char *) moe.pool_down[il]->data + (size_t) local * d_slot;
-        tgt.down_bytes = d_slot;
-        batch_targets.push_back(tgt);
-        target_slots.push_back(slot);
-    }
-
-    if (!batch_targets.empty()) {
-        for (size_t i = 0; i < batch_targets.size(); ++i) {
-            int slot = target_slots[i];
-            int e = batch_targets[i].expert;
-            if (!this->pager.fetch_direct_io(il, e,
-                (char *) moe.pool_gate[il]->data + (size_t) slot * g_slot, g_slot,
-                (char *) moe.pool_up[il]->data   + (size_t) slot * u_slot, u_slot,
-                (char *) moe.pool_down[il]->data + (size_t) slot * d_slot, d_slot,
-                nullptr, slot)) {
-                moe.prefill_miss++;
-                continue;
-            }
-            moe.prefill_miss++;
-            if (moe.count_freq) {
-                moe.slot_freq[(size_t) slot]++;
-                moe.lru.miss((size_t) slot);
-            } else {
-                moe.lru.prefill_miss((size_t) slot);
-            }
-            moe_publish(il, e, slot);
-            moe.n_miss++;
-        }
-        std::vector<int32_t> tab((size_t) n_exp, s_pl);
-        for (int e = 0; e < n_exp; ++e) {
-            int s = moe.slot_of[(size_t) il * n_exp + e];
-            if (s >= base && s < base + s_pl) {
-                tab[e] = s - base;
-            }
-        }
-        ggml_backend_tensor_set(moe.slot_table[il], tab.data(), 0, n_exp * sizeof(int32_t));
-    }
-}
-
-// Seed every layer's slots with the offline hot profile so the first decode
-// step starts warm. Runs synchronously inside pool setup; each page is a
-// normal demand fetch through the pager, failures tolerated (slot stays -1).
-// Round-robin over layers (top-1 of every layer, then top-2, ...) so a tight
-// budget still covers all layers uniformly: ~2000 pages in 4s give top-40
-// per layer ≈ 70% cold-hit coverage (trace-measured).
-void llama_context::moe_hot_save() {
-    if (!moe_ready) return;
-    const char * learned = getenv("MOE_HOT_PROFILE");
-    const char * lpath = (learned && learned[0]) ? learned : "data/moe_hot_profile.bin";
-    const int n_exp = moe.n_expert;
-    const int per = 240;
-    FILE * f = fopen(lpath, "wb");
-    if (!f) return;
-    uint32_t nl = (uint32_t) moe.n_layer, nt = (uint32_t) per;
-    fwrite(&nl, 4, 1, f);
-    fwrite(&nt, 4, 1, f);
-    std::vector<int> order((size_t) n_exp);
-    for (int il = 0; il < moe.n_layer; il++) {
-        for (int e = 0; e < n_exp; e++) order[(size_t) e] = e;
-        const uint32_t * d = moe.dec_freq.data() + (size_t) il * n_exp;
-        std::sort(order.begin(), order.end(), [&](int a, int b) {
-            return d[a] > d[b];
-        });
-        if (moe.exp_rank.size() != (size_t) moe.n_layer * n_exp) {
-            moe.exp_rank.assign((size_t) moe.n_layer * n_exp, 0);
-        }
-        uint16_t * rk = moe.exp_rank.data() + (size_t) il * n_exp;
-        for (int k = 0; k < n_exp; k++) rk[order[(size_t) k]] = (uint16_t) k;
-        for (int k = 0; k < per; k++) {
-            uint16_t v = (uint16_t) order[(size_t) k];
-            fwrite(&v, 2, 1, f);
-        }
-    }
-    fclose(f);
-}
-
-void llama_context::moe_seed_hot() {
-    if (!moe_ready) return;
-    // file profile (--moe-profile) wins; else learned profile; else built-in.
-    // format: u32 n_layer, u32 per_layer, then u16 expert ids in rank order.
-    std::vector<uint16_t> file_hot;
-    int file_nt = 0;
-    const char * learned = getenv("MOE_HOT_PROFILE");
-    const char * lpath = (learned && learned[0]) ? learned : "data/moe_hot_profile.bin";
-    if ((!cparams.moe_profile_path || !cparams.moe_profile_path[0])) {
-        FILE * lf = fopen(lpath, "rb");
-        if (lf) {
-            uint32_t nl = 0, nt = 0;
-            bool ok = fread(&nl, 4, 1, lf) == 1 && fread(&nt, 4, 1, lf) == 1 &&
-                      nl == (uint32_t) moe.n_layer && nt > 0 && nt <= (uint32_t) moe.n_expert;
-            if (ok) {
-                file_hot.resize((size_t) nl * nt);
-                ok = fread(file_hot.data(), 2, file_hot.size(), lf) == file_hot.size();
-            }
-            fclose(lf);
-            if (ok) {
-                file_nt = (int) nt;
-                LLAMA_LOG_INFO("%s: using learned profile %s\n", __func__, lpath);
-            }
-        }
-    }
-    if (cparams.moe_profile_path && cparams.moe_profile_path[0]) {
-        FILE * f = fopen(cparams.moe_profile_path, "rb");
-        if (!f) {
-            LLAMA_LOG_WARN("%s: cannot open %s, using built-in profile\n",
-                           __func__, cparams.moe_profile_path);
-        } else {
-            uint32_t nl = 0, nt = 0;
-            bool ok = fread(&nl, 4, 1, f) == 1 && fread(&nt, 4, 1, f) == 1 &&
-                      nl == (uint32_t) moe.n_layer && nt > 0 && nt <= (uint32_t) moe.n_expert;
-            if (ok) {
-                file_hot.resize((size_t) nl * nt);
-                ok = fread(file_hot.data(), 2, file_hot.size(), f) == file_hot.size();
-            }
-            fclose(f);
-            if (ok) { file_nt = (int) nt; }
-            else LLAMA_LOG_WARN("%s: bad profile %s, using built-in\n", __func__, cparams.moe_profile_path);
-        }
-    }
-#include "moe_hot_profile.h"
-    static_assert(MOE_HOT_NLAYER == 48, "hot profile layer count");
-    const int64_t t0 = ggml_time_us();
-    const int64_t budget_us = [] {
-        const char * e = getenv("MOE_SEED_BUDGET_MS");
-        int64_t ms = e && e[0] ? atoi(e) : 4000;
-        // Direction 1 needs the full profile: a partial seed leaves cold
-        // experts permanently mapped to the (zero) sentinel, which silently
-        // degrades every token. Give it the 15s full-seed budget.
-        if (getenv("MOE_STATIC_HOT") && atoi(getenv("MOE_STATIC_HOT"))) {
-            if (!(e && e[0]) || ms < 8000) ms = 15000;
-        }
-        return ms * 1000;
-    }();
-    // the profile carries 72 hot experts per layer, but the pool may hold fewer
-    // slots: clamp to what exists, or slot base+k runs past the layer and the
-    // DMA below writes outside the tensor.
-    const int max_slots = 240;
-    int seeded = 0;
-    const int total = moe_get_total_slots(moe.n_layer);
-    // seeded experts are a prior, not recent use: rank them below any real
-    // access so the LRU drops the coldest seed first
-    moe.lru.tick = (uint64_t) max_slots + 8;
-    for (int k = 0; k < max_slots; k++) {
-        for (int il = 0; il < moe.n_layer; il++) {
-            const int s_pl_il = moe_get_layer_slots(il, moe.n_layer);
-            if (k >= s_pl_il) continue;
-            if (ggml_time_us() - t0 > budget_us) {
-                LLAMA_LOG_WARN("%s: budget hit at round %d, %d seeded (profile: %s)\n", __func__, k, seeded,
-                               file_nt > 0 ? cparams.moe_profile_path : "built-in");
-                return;
-            }
-            int32_t e = -1;
-            if (file_nt > 0 && k < file_nt) {
-                e = file_hot[(size_t) il * file_nt + k];
-            } else if (k < MOE_HOT_PER_LAYER) {
-                e = moe_hot_experts[il][k];
-            } else {
-                e = (k * 7 + il * 13) % moe.n_expert;
-            }
-            if (e < 0 || e >= moe.n_expert) continue;
-            const int base = moe_get_layer_base_slot(il, moe.n_layer);
-            const int slot = base + k;
-            const int key  = il * moe.n_expert + e;
-            if (moe.slot_of[key] >= 0) continue;
-
-            const int local = slot - base;
-            const size_t g_slot = ggml_nbytes(moe.pool_gate[il]) / (size_t) (s_pl_il + 1);
-            const size_t u_slot = ggml_nbytes(moe.pool_up[il])   / (size_t) (s_pl_il + 1);
-            const size_t d_slot = ggml_nbytes(moe.pool_down[il]) / (size_t) (s_pl_il + 1);
-            if (!pager.fetch(il, e,
-                    (char *) moe.pool_gate[il]->data + (size_t) local * g_slot, g_slot,
-                    (char *) moe.pool_up[il]->data   + (size_t) local * u_slot, u_slot,
-                    (char *) moe.pool_down[il]->data + (size_t) local * d_slot, d_slot)) {
-                continue;
-            }
-            moe_publish(il, e, slot);
-            moe.lru.last[(size_t) slot] = (uint64_t) (max_slots - k) + 1;
-            seeded++;
-        }
-    }
-    if (moe.sentinel_slot) {
-        for (int il = 0; il < moe.n_layer; il++) {
-            const int s_pl_il = moe_get_layer_slots(il, moe.n_layer);
-            const int base = moe_get_layer_base_slot(il, moe.n_layer);
-            std::vector<int32_t> tab((size_t) moe.n_expert, s_pl_il);
-            for (int s = 0; s < s_pl_il; s++) {
-                const int k = moe.slot_key[(size_t) base + s];
-                if (k >= 0) tab[(size_t) (k - il * moe.n_expert)] = s;
-            }
-            ggml_backend_tensor_set(moe.slot_table[il], tab.data(), 0,
-                                    moe.n_expert * (int) sizeof(int32_t));
-        }
-        LLAMA_LOG_INFO("%s: Arrival-Slack static table published: %d hot experts seeded\n",
-                       __func__, seeded);
-    }
-    LLAMA_LOG_INFO("%s: loaded %d layers x %d hot experts from %s, seeded %d/%d in %.2fs\n",
-                   __func__, moe.n_layer, max_slots,
-                   file_nt > 0 ? cparams.moe_profile_path : "built-in",
-                   seeded, total, (ggml_time_us() - t0) / 1000000.0);
-}
-
-bool llama_context::moe_adapt_on() const {
-    static int v = -1;
-    if (v < 0) v = getenv("MOE_ADAPT") ? atoi(getenv("MOE_ADAPT")) : 0;
-    return moe_ready && v != 0;
-}
-
-void llama_context::moe_adapt_note(int il, int e) {
-    if (!moe_adapt_on()) return;
-    if (il < 0 || il >= moe.n_layer || e < 0 || e >= moe.n_expert) return;
-    const size_t k = (size_t) il * moe.n_expert + e;
-    if (moe.adapt_decay.empty()) {
-        moe.adapt_decay.assign((size_t) moe.n_layer * moe.n_expert, 0.0f);
-        moe.adapt_last.assign((size_t) moe.n_layer * moe.n_expert, -1);
-        moe.adapt_pend_e.assign((size_t) moe.n_layer * moe.n_expert, -1);
-    }
-    moe.adapt_decay[k] += 1.0f;
-    moe.adapt_last[k] = (int32_t) moe.adapt_pass;
-}
-
-// Decay the demand histogram, then swap the coldest resident experts out of
-// VRAM for the hottest non-resident ones. Runs once every MOE_ADAPT_EVERY
-// decode steps, from the LAST layer's topk callback, at which point every
-// layer's routing for this step is already in moe.step_sel.
-//
-// Reads are issued through the pager's async prefetch path and only DMA'd into
-// the victim slot on the next pass, so the GPU stream never waits on the SSD.
-// Page every layer's experts for the step that just finished and republish the
-// tables, entirely between graph launches. The split-per-layer path exists only
-// so the host can rewrite a table mid-graph; doing it after the graph lets the
-// whole decode run as one unbroken CUDA graph, which is worth ~30 tok/s.
-void llama_context::moe_post_refresh() {
-    static int on = -1;
-    if (on < 0) on = getenv("MOE_POST_REFRESH") ? atoi(getenv("MOE_POST_REFRESH")) : 1;
-    if (!on || !moe_ready) return;
-
-    const int n_exp  = moe.n_expert;
-    const int n_used = moe.n_used;
-
-    for (int il = 0; il < moe.n_layer; il++) {
-        ggml_tensor * t = moe.step_topk[(size_t) il];
-        if (!t) continue;
-        std::vector<int32_t> ids((size_t) n_used);
-        ggml_backend_tensor_get(t, ids.data(), 0, ids.size() * sizeof(int32_t));
-        moe_page_batch(il, ids.data(), n_used);
-        // remember this step's routing: the next one is prefetched from it, so a
-        // miss costs a concurrent read instead of a stall in front of the graph
-        for (int k = 0; k < n_used; k++) {
-            moe.step_sel[(size_t) il * n_used + k] = ids[k];
-        }
-    }
-
-    // Queue reads for what the previous step routed to. routing is independent
-    // across layers, so only a layer's own previous ids predict it, and the
-    // staging arena is far smaller than 48 layers x n_used: without a budget
-    // these reads occupy every stage and the next step's demand fetch cannot
-    // get one at all.
-    int budget = std::max(0, pager.n_free_staging() - 2 * n_used);
-    for (int il = 0; il < moe.n_layer && budget > 0; il++) {
-        for (int k = 0; k < n_used && budget > 0; k++) {
-            const int32_t e = moe.step_sel[(size_t) il * n_used + k];
-            if (e < 0 || e >= n_exp) continue;
-            if (moe.slot_of[(size_t) il * n_exp + e] >= 0) continue;
-            if (pager.prefetch(il, e)) budget--;
-        }
-    }
-}
-
-void llama_context::moe_predict_and_prefetch() {
-    if (!moe_ready || !moe_predictor_is_ready()) return;
-
-    const int n_layer = moe.n_layer;
-    const int n_exp   = moe.n_expert;
-    const int n_used  = moe.n_used;
-
-    // Rolling history buffer [4, n_layer, n_used]
-    static std::vector<uint16_t> history(4 * 48 * 10, 0);
-
-    // Shift previous 3 steps: [0..2] <- [1..3]
-    memmove(history.data(), history.data() + n_layer * n_used, 3 * n_layer * n_used * sizeof(uint16_t));
-
-    // Append newly completed decode step's routing into slice 3
-    for (int il = 0; il < n_layer; il++) {
-        for (int k = 0; k < n_used; k++) {
-            const int32_t e = moe.step_sel[(size_t) il * n_used + k];
-            history[(3 * n_layer + il) * n_used + k] = (e >= 0 && e < n_exp) ? (uint16_t) e : 0;
-        }
-    }
-
-    static std::vector<uint16_t> cold_top16(n_layer * 16, 0);
-    static float s_lat_total = 0.0f;
-    static long  s_pred_steps = 0;
-    static long  s_pf_enqueued = 0;
-
-    // Pass moe.slot_of.data() to mask out resident experts and return pure COLD candidates
-    const float lat_ms = moe_predictor_predict(history.data(), cold_top16.data(), moe.slot_of.data());
-    s_lat_total += lat_ms;
-    s_pred_steps++;
-
-    if (moe.pred16.size() != (size_t) n_layer * 16) moe.pred16.resize((size_t) n_layer * 16);
-    memcpy(moe.pred16.data(), cold_top16.data(), moe.pred16.size() * sizeof(uint16_t));
-
-    // The predictor only hits 1.2% of the routed experts, so feeding the
-    // read-ahead pool from it just burns NVMe bandwidth. It stays off unless
-    // MOE_RA_FROM_PRED explicitly asks for it.
-    const bool ra_from_pred = getenv("MOE_RA_FROM_PRED") && atoi(getenv("MOE_RA_FROM_PRED"));
-    const int max_cold_per_layer = 8;
-    int step_enqueued = 0;
-    if (ra_from_pred) {
-        std::lock_guard<std::mutex> lock(or_mtx);
-        for (int il = 0; il < n_layer && or_q.size() < 3072; il++) {
-            for (int k = 0; k < max_cold_per_layer && or_q.size() < 3072; k++) {
-                const int32_t e = cold_top16[(size_t) il * 16 + k];
-                if (e < 0 || e >= n_exp) continue;
-                if (moe.slot_of[(size_t) il * n_exp + e] >= 0) continue;
-                or_q.push_back(((uint32_t) il << 16) | (uint32_t) e);
-                step_enqueued++;
-            }
-        }
-        s_pf_enqueued += step_enqueued;
-    }
-
-    if (s_pred_steps == 1 || (s_pred_steps % 25 == 0)) {
-        const double acc = moe.pred_fresh > 0 ? 100.0 * (double) moe.pred_hit /
-                (double) (moe.pred_fresh * n_used) : 0.0;
-        fprintf(stderr, "[moe_predictor] step=%ld lat=%.4f ms (mean=%.4f ms), enq=%d total_enq=%ld "
-                "acc=%.1f%% ra_done=%ld\n",
-            s_pred_steps, lat_ms, s_lat_total / s_pred_steps, step_enqueued, s_pf_enqueued,
-            acc, moe.ra_done.load());
-        fflush(stderr);
-    }
-}
-
-void llama_context::moe_adapt_run() {
-    if (!moe_adapt_on()) return;
-    const int n_exp = moe.n_expert;
-    const int s_pl  = moe.s_per_layer;
-
-    moe.adapt_pass++;
-    if (moe.adapt_decay.empty()) return;
-
-    const int every = [] { const char * e = getenv("MOE_ADAPT_EVERY"); return (e && atoi(e) > 0) ? atoi(e) : 4; }();
-    if (moe.adapt_pass % every) return;
-
-    // decay: a demand 4 passes ago is worth ~2^-2 of a fresh one at 0.8
-    for (auto & d : moe.adapt_decay) d *= 0.8f;
-
-    // DMA the previous pass's candidates into their victim slots
-    for (int il = 0; il < moe.n_layer; il++) {
-        for (int e = 0; e < n_exp; e++) {
-            const int slot = moe.adapt_pend_e[(size_t) il * n_exp + e];
-            if (slot < 0) continue;
-            moe.adapt_pend_e[(size_t) il * n_exp + e] = -1;
-            const int base  = il * s_pl;                 // adapt_pend_e holds a
-            const int local = slot - base;                // GLOBAL slot index
-            if (local < 0 || local >= s_pl) continue;
-            const size_t g_slot = ggml_nbytes(moe.pool_gate[il]) / (size_t) std::max(1, moe.n_slots);
-            const size_t u_slot = ggml_nbytes(moe.pool_up[il])   / (size_t) std::max(1, moe.n_slots);
-            const size_t d_slot = ggml_nbytes(moe.pool_down[il]) / (size_t) std::max(1, moe.n_slots);
-            if (!pager.commit(il, e,
-                    (char *) moe.pool_gate[il]->data + (size_t) local * g_slot, g_slot,
-                    (char *) moe.pool_up[il]->data   + (size_t) local * u_slot, u_slot,
-                    (char *) moe.pool_down[il]->data + (size_t) local * d_slot, d_slot)) {
-                moe.adapt_cold++;         // recompute next pass
-                continue;
-            }
-            moe.adapt_bytes += (long)(g_slot + u_slot + d_slot);
-            // drop any slot the demand path gave this expert in the meantime,
-            // so one expert never ends up mapped from two slots
-            const int stale = moe.slot_of[(size_t) il * n_exp + e];
-            if (stale >= 0 && stale != slot) moe.slot_key[(size_t) stale] = -1;
-            moe_publish(il, e, slot);
-        }
-    }
-
-    const int protect = every * 4;   // never evict what a recent batch may still want
-    const int n_swap  = 2;           // swaps per layer per pass
-    // The swap pass is opt-in: it measurably degrades the reply (repeated
-    // tokens), so the default path is the demand-paged pool with the offline
-    // hot profile. MOE_ADAPT_SWAP=1 re-enables it for experiments.
-    if (![] { const char * e = getenv("MOE_ADAPT_SWAP"); return e && atoi(e) != 0; }()) {
-        return;
-    }
-
-    for (int il = 0; il < moe.n_layer; il++) {
-        const size_t lb = (size_t) il * n_exp;
-        const int    base = il * s_pl;
-        // residents with their demand score
-        std::vector<std::pair<float, int>> res;   // (score, slot)
-        for (int s = 0; s < s_pl; s++) {
-            const int k = moe.slot_key[(size_t) il * s_pl + s];
-            if (k < 0) continue;
-            res.emplace_back(moe.adapt_decay[(size_t) k], s);
-        }
-        if (res.empty()) continue;
-        std::sort(res.begin(), res.end());        // coldest first
-        // hottest non-residents
-        std::vector<std::pair<float, int>> cand;  // (score, expert)
-        for (int e = 0; e < n_exp; e++) {
-            if (moe.slot_of[lb + e] >= 0) continue;
-            cand.emplace_back(moe.adapt_decay[lb + e], e);
-        }
-        if (cand.empty()) continue;
-        const size_t nc = std::min((size_t) n_swap, cand.size());
-        std::partial_sort(cand.begin(), cand.begin() + nc, cand.end(),
-                          std::greater<std::pair<float, int>>());
-
-        for (size_t i = 0; i < nc && i < (size_t) n_swap; i++) {
-            const int victim_slot = res[i].second;
-            const int victim_exp  = moe.slot_key[(size_t) il * s_pl + victim_slot] - (int) (lb);
-            const float v_score   = res[i].first;
-            const float c_score   = cand[i].first;
-            // only swap when the candidate is strictly hotter, and never evict
-            // an expert this or a very recent batch may still need
-            if (victim_exp >= 0 && moe.adapt_last[lb + victim_exp] > (int32_t)(moe.adapt_pass - protect)) continue;
-            if (c_score <= v_score) continue;
-            // reserve the victim slot until the swap lands: freeing it here would
-            // let the demand path reassign it before the commit DMA arrives
-            moe.adapt_pend_e[lb + cand[i].second] = base + victim_slot;   // global
-            if (pager.prefetch(il, cand[i].second)) moe.adapt_swaps++;
-        }
-    }
-}
-
-// Restore the hot profile once, right when decoding starts after a prefill
-// phase. Micro-chunk paging during a long prefill walks moe_rr through every
-// layer's slots, so decode token 0 would otherwise start cold. Re-seeding
-// replays the profile top-down; experts the prefill already made resident
-// are hits (no reread), so this only fetches what prefill evicted.
-// Deliberately NOT called for pure decode streams (last_ntok already 1).
-void llama_context::moe_reseed_decode() {
-    if (!moe_ready) return;
-    const int64_t t0 = ggml_time_us();
-    moe_seed_hot();
-    LLAMA_LOG_INFO("%s: decode-start reseed done in %.2fs (hit=%ld miss=%ld)\n",
-                   __func__, (ggml_time_us() - t0) / 1000000.0, moe.n_hit, moe.n_miss);
-}
-
-// Queue async reads for experts the next layer(s) will likely need. Runs at
-// reads overlap the GPU compute of the layers between il and the target.
-// Predictor: previous-step recency per layer (measured overlap 35% at t-1,
-// 54% at t-1..t-4). Experts already resident or in flight are skipped, and
-// reap() recycles completions.
-// Always on: admission control (below) plus the pager's victim-drop keep a
-// prefetch burst from ever starving a demand fetch.
-void llama_context::moe_prefetch_ahead(int il, const int32_t * sel, int n) {
-    // prefetch is always on: with admission control below, a prefetch burst
-    // can never starve a demand fetch, and unconverted reads are dropped by
-    // the pager's victim-drop when staging fills
-    if (!moe_ready || il < 0 || il >= moe.n_layer) return;
-    const bool do_issue = true;
-    const int n_exp = moe.n_expert;
-    const int n_used = moe.n_used;
-    // remember this step's routing for the token-ahead predictor below
-    // (top-k width may exceed n_used on some layers; keep what fits)
-    for (int k = 0; k < n && k < n_used; k++) {
-        const int32_t e = sel[k];
-        moe.step_sel[(size_t) il * n_used + k] = (e >= 0 && e < n_exp) ? e : -1;
-    }
-    // admission control: keep at least demand-reserve free stages so a
-    // prefetch burst can never starve a demand fetch (which would corrupt text)
-    const int reserve = 2 * n_used + 4;
-    // layer-ahead: prefetch the PREVIOUS step's top-k for the next layers
-    // (temporal recency: measured 35% overlap at t-1, 54% at t-1..t-4).
-    // same-step/same-id across layers carries no signal (routing is
-    // independent per layer), so this step's own ids are NOT reused here.
-    for (int d = 1; d <= 2 && do_issue && pager.n_free_staging() > reserve; d++) {
-        const int jl = il + d;
-        if (jl >= moe.n_layer) break;
-        for (int k = 0; k < n_used; k++) {
-            const int32_t e = moe.step_sel[(size_t) jl * n_used + k];
-            if (e < 0 || e >= n_exp) continue;
-            if (moe.slot_of[(size_t) jl * n_exp + e] >= 0) continue;
-            if (!pager.prefetch(jl, e)) break;
-            if (pager.n_free_staging() <= reserve) break;
-        }
-    }
-    // token-ahead: at the last layer, warm up layer 0/1 with their own most
-    // recent routing (what token t+1's start most likely repeats)
-    if (do_issue && il == moe.n_layer - 1) {
-        for (int jl = 0; jl < 2 && jl < moe.n_layer; jl++) {
-            for (int k = 0; k < n_used; k++) {
-                const int32_t e = moe.step_sel[(size_t) jl * n_used + k];
-                if (e < 0 || e >= n_exp) continue;
-                if (moe.slot_of[(size_t) jl * n_exp + e] >= 0) continue;
-                if (!pager.prefetch(jl, e)) break;
-                if (pager.n_free_staging() <= reserve) break;
-            }
-        }
-    }
-    pager.reap();
-}
-
-void llama_context::moe_publish(int il, int e, int slot) {
-    if (!moe_ready || il < 0 || il >= moe.n_layer) return;
-    const int n_exp = moe.n_expert;
-    const int s_pl = moe_get_layer_slots(il, moe.n_layer);
-    const int base = moe_get_layer_base_slot(il, moe.n_layer);
-    const int key = il * n_exp + e;
-    if (slot < base || slot >= base + s_pl) return;
-    const int old = moe.slot_key[slot];
-    if (old >= 0 && old != key) moe.slot_of[old] = -1;
-    // an expert may never be reachable from two slots: the pool would keep
-    // stale weights for one of them and the swap pass would pick the same
-    // victim twice
-    const int prev = moe.slot_of[key];
-    if (prev >= 0 && prev != slot) moe.slot_key[(size_t) prev] = -1;
-    moe.slot_key[slot] = key;
-    moe.slot_of[key]   = slot;
-    // remap the whole layer table: expert -> local slot. An expert with no
-    // resident slot must map to the all-zero sentinel row: get_rows would
-    // otherwise read index -1, which is out of bounds and silently corrupts
-    // every layer that still has a cold expert.
-    std::vector<int32_t> tab((size_t) n_exp, s_pl);
-    for (int s = 0; s < s_pl; s++) {
-        const int k = moe.slot_key[(size_t) base + s];
-        if (k >= 0) tab[k - il * n_exp] = s;
-    }
-    if (!moe_doorbell_on(this)) {
-        ggml_backend_tensor_set(moe.slot_table[il], tab.data(), 0, n_exp * sizeof(int32_t));
-    }
-}
-
-const ggml_tensor * llama_context::moe_pool_tensor(const char * which, int il) const {
-    if (!moe_ready || il < 0 || il >= moe.n_layer) return nullptr;
-    if (!strcmp(which, "gate"))  return moe.pool_gate[il];
-    if (!strcmp(which, "up"))    return moe.pool_up[il];
-    if (!strcmp(which, "down"))  return moe.pool_down[il];
-    if (!strcmp(which, "table")) return moe.slot_table[il];
-    return nullptr;
-}
-
-// ----------------------------------------------------------------------------
-// sparse MoE demand pager: installed as the scheduler eval callback when
-// --moe-direct-io is on. On ffn_moe_topk-<il> (data phase) we read the selected
-// expert ids, page any that are not resident into the layer's pool via the
-// O_DIRECT pager, and update the layer slot table before MUL_MAT_ID runs.
-// Chains to any user-supplied cb_eval afterwards.
-static bool llama_moe_page_cb(struct ggml_tensor * t, bool ask, void * ud) {
-    auto * ctx = (llama_context *) ud;
-    const char * nm = ggml_get_name(t);
-    if (!nm) {
-        return false;
-    }
-    // MOE_TRACE_LOGITS: dump the continuous router scores (the tensor feeding
-    // argsort_top_k) so a logit-space transition model can be trained offline.
-    // ffn_moe_probs[_masked|_biased] are all [n_expert, n_tokens] F32.
-    if (!ask && getenv("MOE_TRACE_LOGITS")
-        && (!strcmp(nm, "ffn_moe_probs") || !strcmp(nm, "ffn_moe_probs_masked")
-            || !strcmp(nm, "ffn_moe_probs_biased"))) {
-        static FILE * lf = nullptr;
-        static bool  linit = false;
-        if (!linit) {
-            linit = true;
-            const char * p = getenv("MOE_TRACE_LOGITS");
-            if (p && p[0]) lf = fopen((std::string(p) + ".logits.f32").c_str(), "wb");
-        }
-        if (lf) {
-            // name is ffn_moe_probs[_masked|_biased]-<il>
-            int il = atoi(strrchr(nm, '-') + 1);
-            std::vector<float> buf((size_t) t->ne[0] * t->ne[1]);
-            ggml_backend_tensor_get(t, buf.data(), 0, buf.size() * sizeof(float));
-            int32_t h = il;
-            fwrite(&h, sizeof(h), 1, lf);
-            fwrite(buf.data(), sizeof(float), buf.size(), lf);
-            fflush(lf);
-        }
-    }
-    if (!ctx || !ctx->moe_enabled()) {
-        return false;
-    }
-
-    // oracle trace: keep the CURRENT normalized router weights fresh on
-    // decode for the post-refresh path (M67 capture is in-stream at KICK)
-    if (oracle_trace_enabled() && strncmp(nm, "ffn_moe_weights_norm-", 21) == 0) {
-        const int ilw = atoi(nm + 21);
-        if (ilw >= 0 && ilw < ctx->moe.n_layer && t->ne[1] == 1) {
-            ggml_set_output(t);
-            ctx->moe.step_weights[(size_t) ilw] = t;
-        }
-        return false;
-    }
-
-    if (strncmp(nm, "ffn_moe_topk-", 13) != 0) {
-        return false;
-    }
-    int il = atoi(nm + 13);
-    if (il < 0 || il >= ctx->moe.n_layer) {
-        return false;
-    }
-    if (moe_doorbell_on(ctx)) {
-        // The resolve kernel runs on the compute stream and pages cold experts
-        // through the host doorbell. No graph split is needed for any batch.
-        return false;
-    }
-    if (ask) {
-        static int mode = -1;
-        if (mode < 0) {
-            if (getenv("MOE_NOSPLIT") && atoi(getenv("MOE_NOSPLIT"))) mode = 2;
-            else if (getenv("MOE_POST_REFRESH") && atoi(getenv("MOE_POST_REFRESH"))) mode = 4;
-            else if (getenv("MOE_STATIC_HOT") && atoi(getenv("MOE_STATIC_HOT"))) mode = 3;
-            else mode = 0;
-        }
-        if (mode == 2) return false; // n_splits = 1
-        if (mode == 4 && t->ne[1] == 1) return false;
-        if (mode == 3) return false;
-        return true; // Mode 0
-    }
-    // data phase: page the selected experts (I32 [n_used, n_tokens]).
-    // the graph only reads the pool when the slot_ids remap node exists;
-    // detect it by name so full-tensor prefill never pays paging stalls.
-    // (slot remap engages for decode and for micro-chunks <= 8 tokens.)
-    {
-        static int m2 = -1;
-        if (t->ne[1] == 1) {
-            // capture the CURRENT routing tensor for the oracle trace and the
-            // post-refresh path; the old code returned before the assignment
-            // below and left step_topk pointing at a freed prefill arena
-            if (oracle_trace_enabled()) ggml_set_output(t);
-            ctx->moe.step_topk[(size_t) il] = t;
-            return true; // Decode: page experts on host during graph build so GPU kernel finds them resident → fast path → no doorbell → no deadlock
-        }
-        if (m2 < 0) {
-            if (getenv("MOE_STATIC_HOT") && atoi(getenv("MOE_STATIC_HOT"))) m2 = 3;
-            else if (getenv("MOE_ADAPT") && atoi(getenv("MOE_ADAPT"))) m2 = 4;
-            else if (getenv("MOE_BOUNDARY") && atoi(getenv("MOE_BOUNDARY"))) m2 = 1;
-            else if (getenv("MOE_NOSPLIT") && atoi(getenv("MOE_NOSPLIT"))) m2 = 2;
-            else m2 = 0;
-        }
-        if (m2 == 3) return true;          // Direction 1: table is static on device
-        if (m2 == 1) return true;          // boundary: paged from the boundary refresh
-        // mode 4 (MOE_SPLIT_LAYER): the split only exists at one layer, so only
-        // that layer can refresh the table; the rest read what is resident.
-        // mode 4 (adaptive) falls through: every selected expert is demand-paged,
-        // so no routing ever reads the zero sentinel slot.
-    }
-    const int64_t ntok = t->ne[1];
-    const int64_t nw = t->ne[0];
-    std::vector<int32_t> ids((size_t) nw * ntok);
-    ggml_backend_tensor_get(t, ids.data(), 0, ids.size() * sizeof(int32_t));
-    if (moe_doorbell_on(ctx)) {
-        if (ntok == 1) {
-            return true;
-        }
-        ctx->moe_page_batch_sorted(il, ids.data(), (int) (nw * ntok));
-        return true;
-    }
-    ctx->moe_page_batch_sorted(il, ids.data(), (int) (nw * ntok));
-    // else: large prefill batch runs on the full tensors; skip paging so no
-    // QD1 fetch stalls land on the prompt path
-    // layer-ahead + token-ahead async reads for the layers after this one;
-    // decode-only: prefill rows predict the wrong step and would pollute
-    // staging with useless reads. admission-controlled inside, never blocks.
-    if (ntok == 1) {
-        ctx->moe.step_topk[(size_t) il] = t;   // for moe_post_refresh()
-        for (int64_t j = 0; j < ntok; j++) {
-            ctx->moe_prefetch_ahead(il, ids.data() + (size_t) j * nw, (int) nw);
-        }
-        // adaptive swap tier: at the last layer every layer's routing for this
-        // step is collected, so the decay/swap pass has the full picture
-        if (ctx->moe_adapt_on() && il == ctx->moe.n_layer - 1) {
-            ctx->moe_adapt_run();
-        }
-        // optional routing trace (MOE_TRACE_DIR=file prefix): one u16 row
-        // [n_used] per layer per decode step for offline profile building.
-        // layers run 0..47 in order; flush a full step at the last layer.
-        // zero cost when unset.
-        static FILE * tf = nullptr;
-        static bool tinit = false;
-        if (!tinit) {
-            tinit = true;
-            const char * p = getenv("MOE_TRACE_DIR");
-            if (p && p[0]) {
-                tf = fopen((std::string(p) + ".ids.u16").c_str(), "wb");
-            }
-        }
-        if (tf) {
-            static std::vector<uint16_t> tbuf;
-            if (tbuf.empty()) tbuf.resize((size_t) ctx->moe.n_layer * ctx->moe.n_used, 0);
-            for (int64_t k = 0; k < nw && k < ctx->moe.n_used; k++) {
-                const int32_t e = ids[(size_t) k];
-                tbuf[(size_t) il * ctx->moe.n_used + k] = (e >= 0 && e < 65536) ? (uint16_t) e : 0;
-            }
-            if (il == ctx->moe.n_layer - 1) {
-                fwrite(tbuf.data(), 2, tbuf.size(), tf);
-                fflush(tf);
-            }
-        }
-    }
-    {
-        // prefetch telemetry: hit rate of demand commits against in-flight
-        // prefetches, plus demand hit/miss totals and prefill fast-path rate
-        static int n_rep = 0;
-        if ((++n_rep % 200) == 0) {
-            LLAMA_LOG_INFO("%s: pf issued=%ld hit=%ld demand hit=%ld miss=%ld fail=%ld iofail=%ld prefill resident=%ld miss=%ld\n",
-                __func__, ctx->pager.stats_pf_issued(), ctx->pager.stats_pf_hit(),
-                ctx->moe.n_hit, ctx->moe.n_miss, ctx->moe.n_page_fail,
-                ctx->pager.stats_io_fail(), ctx->moe.prefill_resident, ctx->moe.prefill_miss);
-        }
-    }
-    return true;   // MUST return true in the data phase (per cb_eval contract)
 }
