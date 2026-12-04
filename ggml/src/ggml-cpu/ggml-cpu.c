@@ -1727,6 +1727,20 @@ static void ggml_compute_forward_mul_mat_id(
     const int n_ids = ids->ne[0]; // n_expert_used
     const int n_as  = ne02;       // n_expert
 
+    if (ids->ne[1] == 1 && n_ids <= 64 && ids->nb[0] == sizeof(int32_t)) {
+        const int32_t * selected = ids->data;
+        int id = 0;
+        while (id < n_ids && selected[id] == -1) {
+            ++id;
+        }
+        if (id == n_ids) {
+            for (id = ith; id < n_ids; id += nth) {
+                memset((char *) dst->data + id*nb1, 0, ne0*sizeof(float));
+            }
+            return;
+        }
+    }
+
     void * wdata_cur = params->wdata;
 
     if (src1->type != vec_dot_type) {
