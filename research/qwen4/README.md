@@ -21,3 +21,15 @@ The trace replay trains static placement on the first three quarters of the exis
 The engram probe issues reads using replayed completion tokens and verifies the rows against mmap. The thread pool and aligned buffers have bounded size. The reported direct time includes the Python worker and gather overhead. The probe requires NumPy and the in-tree GGUF package. Where direct reads are unavailable, the report retains the mmap results.
 
 The source audit used Strata PR #7774 at `ac85058ca`. See [the Strata MIT notice](../../tools/inkling2/LICENSE.Strata).
+
+Run the ordinary-decode sweep on the held-out chat, coding, reasoning and agent prompts with:
+
+```sh
+python3 research/qwen4/bench_decode.py \
+  --model-dir "$HOME/Models/Qwen4-35B-A3B-GGUF" \
+  --tokens 160 --repeat 2 --out /tmp/qwen4-ordinary
+```
+
+`--corpus q2` selects the original Q2 prompts. `--cold` adds a first-request measurement before the benchmark warm-up, so use it in separate cold runs when comparing scored cache state. The harness records request boundaries and system swap-counter deltas. System-wide swap counts can include other processes.
+
+Use `--case` and `--prime-case` for repeated-working-set diagnostics. `--activity-trigger` creates a marker after warm-up for an external profiler. Keep both the per-request logs and profiler output outside Git.
