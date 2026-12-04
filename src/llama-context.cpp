@@ -18,6 +18,7 @@
 #include <array>
 #include <cinttypes>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -313,6 +314,358 @@ struct bel_copy_scope {
         }
     }
 };
+
+constexpr uint32_t BEL_Q4T1_MAGIC    = 0x31543451u;
+constexpr uint32_t BEL_Q4T1_VERSION  = 1u;
+constexpr int      BEL_Q4_TRUNK      = 40;
+constexpr int      BEL_Q4_TOTAL_L    = 41;
+constexpr int      BEL_Q4_NE         = 256;
+constexpr int      BEL_Q4_TOPK       = 8;
+constexpr int      BEL_Q4_DM         = 2048;
+
+#pragma pack(push, 1)
+struct bel_q4t1_header {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t hdr_bytes;
+    uint32_t record_bytes;
+    uint16_t n_layers;
+    uint16_t has_mtp;
+    uint16_t n_expert;
+    uint8_t  topk;
+    uint8_t  tap_stride;
+    uint16_t d_model;
+    uint16_t n_taps;
+    uint32_t flags;
+    uint64_t tap_mask;
+    uint64_t n_records;
+    uint8_t  reserved[16];
+};
+
+struct bel_q4t1_prefix {
+    int32_t  tok_in;
+    int32_t  pos;
+    int32_t  req_id;
+    uint32_t step_seq;
+    uint16_t batch_idx;
+    uint16_t batch_n;
+    uint8_t  step_kind;
+    uint8_t  pad0[3];
+    uint64_t active_mask;
+    uint8_t  topk_ids[BEL_Q4_TOTAL_L][BEL_Q4_TOPK];
+    uint16_t topk_wts_f16[BEL_Q4_TOTAL_L][BEL_Q4_TOPK];
+    uint16_t router_margin_f16[BEL_Q4_TOTAL_L];
+    uint16_t pad1;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(bel_q4t1_header) == 64, "Q4T1 header must be 64 bytes");
+static_assert(sizeof(bel_q4t1_prefix) == 1100, "Q4T1 prefix must be 1100 bytes");
+
+struct bel_q4_trace_writer {
+    std::mutex mu;
+    std::string path;
+    FILE * fp = nullptr;
+    uint8_t  tap_stride = 1;
+    uint16_t n_taps = 0;
+    uint64_t tap_mask = 0;
+    uint32_t record_bytes = 0;
+    uint64_t n_records = 0;
+    uint32_t next_step_seq = 1;
+    std::array<int8_t, BEL_Q4_TOTAL_L> tap_slot = {};
+
+    // Per-graph step capture state (guarded by mu across flush/begin)
+    bool     active = false;
+    bool     skip_step = false;
+    uint8_t  cur_kind = 0;
+    uint32_t cur_step_seq = 0;
+    int32_t  cur_n_tokens = 0;
+    std::vector<int32_t>  cur_toks;
+    std::vector<int32_t>  cur_pos;
+    std::vector<int32_t>  cur_req;
+    std::vector<uint64_t> cur_active_mask;
+    std::vector<uint8_t>  cur_records;
+    std::vector<uint8_t>  scratch_raw;
+    std::vector<float>    scratch_f32;
+};
+
+static bel_q4_trace_writer g_q4_trace;
+
+static const char * bel_q4_trace_path() {
+    static const std::string p = []() {
+        const char * v = std::getenv("BEL_QWEN4_TRACE");
+        return v ? std::string(v) : std::string();
+    }();
+    return p.empty() ? nullptr : p.c_str();
+}
+
+static bool bel_q4_trace_enabled() {
+    return bel_q4_trace_path() != nullptr;
+}
+
+static bool bel_q4_trace_prefill_enabled() {
+    static const bool on = []() {
+        const char * v = std::getenv("BEL_QWEN4_TRACE_PREFILL");
+        return v && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+static uint8_t bel_q4_trace_stride() {
+    static const uint8_t s = []() {
+        const char * v = std::getenv("BEL_QWEN4_TRACE_STRIDE");
+        int k = v ? std::atoi(v) : 1;
+        return (k == 2 || k == 4) ? (uint8_t) k : (uint8_t) 1;
+    }();
+    return s;
+}
+
+static void bel_q4_trace_ensure_open_locked() {
+    if (g_q4_trace.fp != nullptr) {
+        return;
+    }
+    const char * path = bel_q4_trace_path();
+    if (!path) {
+        return;
+    }
+    g_q4_trace.path = path;
+    g_q4_trace.tap_stride = bel_q4_trace_stride();
+    g_q4_trace.tap_slot.fill(-1);
+    uint16_t slot = 0;
+    uint64_t mask = 0;
+    for (int il = 0; il < BEL_Q4_TRUNK; ++il) {
+        if ((il % g_q4_trace.tap_stride) == 0) {
+            g_q4_trace.tap_slot[il] = (int8_t) slot++;
+            mask |= (1ull << il);
+        }
+    }
+    g_q4_trace.tap_slot[BEL_Q4_TRUNK] = (int8_t) slot++;
+    mask |= (1ull << BEL_Q4_TRUNK);
+    g_q4_trace.n_taps = slot;
+    g_q4_trace.tap_mask = mask;
+    g_q4_trace.record_bytes = (uint32_t) (sizeof(bel_q4t1_prefix) + slot * (4u + BEL_Q4_DM));
+
+    g_q4_trace.fp = std::fopen(path, "wb+");
+    if (!g_q4_trace.fp) {
+        LLAMA_LOG_ERROR("%s: failed to open BEL_QWEN4_TRACE file '%s'\n", __func__, path);
+        return;
+    }
+    bel_q4t1_header hdr{};
+    hdr.magic        = BEL_Q4T1_MAGIC;
+    hdr.version      = BEL_Q4T1_VERSION;
+    hdr.hdr_bytes    = sizeof(bel_q4t1_header);
+    hdr.record_bytes = g_q4_trace.record_bytes;
+    hdr.n_layers     = BEL_Q4_TRUNK;
+    hdr.has_mtp      = 1;
+    hdr.n_expert     = BEL_Q4_NE;
+    hdr.topk         = BEL_Q4_TOPK;
+    hdr.tap_stride   = g_q4_trace.tap_stride;
+    hdr.d_model      = BEL_Q4_DM;
+    hdr.n_taps       = g_q4_trace.n_taps;
+    hdr.flags        = 1u;
+    hdr.tap_mask     = g_q4_trace.tap_mask;
+    hdr.n_records    = 0;
+    std::fwrite(&hdr, sizeof(hdr), 1, g_q4_trace.fp);
+    std::fflush(g_q4_trace.fp);
+    LLAMA_LOG_INFO("%s: Q4T1 trace enabled -> %s (stride=%u, taps=%u, rec=%u B)\n",
+            __func__, path, (unsigned) g_q4_trace.tap_stride, (unsigned) g_q4_trace.n_taps, g_q4_trace.record_bytes);
+}
+
+static void bel_q4_trace_begin(bool is_mtp, const llama_ubatch & ubatch) {
+    std::lock_guard<std::mutex> lk(g_q4_trace.mu);
+    bel_q4_trace_ensure_open_locked();
+    if (!g_q4_trace.fp || ubatch.n_tokens <= 0) {
+        g_q4_trace.active = false;
+        g_q4_trace.skip_step = true;
+        return;
+    }
+    const int32_t nt = ubatch.n_tokens;
+    const bool is_prefill = (!is_mtp && nt > 8);
+    g_q4_trace.skip_step = is_prefill && !bel_q4_trace_prefill_enabled();
+    g_q4_trace.active = !g_q4_trace.skip_step;
+    if (!g_q4_trace.active) {
+        return;
+    }
+    g_q4_trace.cur_kind = is_mtp ? 3 : (nt <= 1 ? 0 : (nt <= 8 ? 1 : 2));
+    g_q4_trace.cur_step_seq = g_q4_trace.next_step_seq++;
+    g_q4_trace.cur_n_tokens = nt;
+    g_q4_trace.cur_toks.resize((size_t) nt);
+    g_q4_trace.cur_pos.resize((size_t) nt);
+    g_q4_trace.cur_req.resize((size_t) nt);
+    g_q4_trace.cur_active_mask.assign((size_t) nt, 0ull);
+    for (int32_t b = 0; b < nt; ++b) {
+        g_q4_trace.cur_toks[b] = ubatch.token ? (int32_t) ubatch.token[b] : -1;
+        g_q4_trace.cur_pos[b]  = ubatch.pos ? (int32_t) ubatch.pos[b] : -1;
+        g_q4_trace.cur_req[b]  = (ubatch.seq_id && ubatch.n_seq_id && ubatch.n_seq_id[b] > 0) ? (int32_t) ubatch.seq_id[b][0] : 0;
+    }
+    g_q4_trace.cur_records.assign((size_t) nt * g_q4_trace.record_bytes, 0);
+}
+
+static bool bel_q4_tensor_to_f32(const ggml_tensor * t, std::vector<uint8_t> & raw, std::vector<float> & out, int64_t expected_ne) {
+    if (!t || ggml_nelements(t) != expected_ne || !ggml_is_contiguous(t)) {
+        return false;
+    }
+    const size_t nb = ggml_nbytes(t);
+    if (t->type == GGML_TYPE_F32) {
+        out.resize((size_t) expected_ne);
+        ggml_backend_tensor_get(t, out.data(), 0, nb);
+        return true;
+    }
+    const auto * traits = ggml_get_type_traits(t->type);
+    if (!traits || !traits->to_float) {
+        return false;
+    }
+    raw.resize(nb);
+    out.resize((size_t) expected_ne);
+    ggml_backend_tensor_get(t, raw.data(), 0, nb);
+    traits->to_float(raw.data(), out.data(), expected_ne);
+    return true;
+}
+
+static bool bel_q4_trace_cb(struct ggml_tensor * t, bool ask, void *) {
+    if (ask) {
+        if (g_q4_trace.skip_step || !g_q4_trace.active) {
+            return false;
+        }
+        return std::strncmp(t->name, "ffn_moe_logits-", 15) == 0;
+    }
+    if (std::strncmp(t->name, "ffn_moe_logits-", 15) != 0) {
+        return true;
+    }
+    const int il = std::atoi(t->name + 15);
+    if (il < 0 || il >= BEL_Q4_TOTAL_L) {
+        return true;
+    }
+
+    std::lock_guard<std::mutex> lk(g_q4_trace.mu);
+    const int32_t nt = g_q4_trace.cur_n_tokens;
+    if (!g_q4_trace.active || nt <= 0 || t->ne[0] != BEL_Q4_NE || t->ne[1] != nt) {
+        return true;
+    }
+
+    std::vector<float> logits;
+    if (!bel_q4_tensor_to_f32(t, g_q4_trace.scratch_raw, logits, (int64_t) BEL_Q4_NE * nt)) {
+        return true;
+    }
+
+    std::vector<float> h_vec;
+    const int8_t slot = g_q4_trace.tap_slot[il];
+    const bool want_h = (slot >= 0 && t->src[1] && t->src[1]->ne[0] == BEL_Q4_DM && t->src[1]->ne[1] == nt &&
+            bel_q4_tensor_to_f32(t->src[1], g_q4_trace.scratch_raw, h_vec, (int64_t) BEL_Q4_DM * nt));
+
+    std::array<int, BEL_Q4_NE> order;
+    std::array<float, BEL_Q4_NE> probs;
+    for (int32_t b = 0; b < nt; ++b) {
+        const float * lg = logits.data() + (size_t) b * BEL_Q4_NE;
+        float mx = lg[0];
+        for (int e = 1; e < BEL_Q4_NE; ++e) {
+            if (lg[e] > mx) mx = lg[e];
+        }
+        double sum = 0.0;
+        for (int e = 0; e < BEL_Q4_NE; ++e) {
+            const float p = std::exp(lg[e] - mx);
+            probs[e] = p;
+            sum += (double) p;
+            order[e] = e;
+        }
+        const float inv_sum = (sum > 0.0) ? (float) (1.0 / sum) : 0.0f;
+        for (int e = 0; e < BEL_Q4_NE; ++e) {
+            probs[e] *= inv_sum;
+        }
+        std::partial_sort(order.begin(), order.begin() + BEL_Q4_TOPK + 1, order.end(),
+                [&](int a, int c) { return probs[a] > probs[c]; });
+
+        uint8_t * rec = g_q4_trace.cur_records.data() + (size_t) b * g_q4_trace.record_bytes;
+        auto * pfx = reinterpret_cast<bel_q4t1_prefix *>(rec);
+        g_q4_trace.cur_active_mask[b] |= (1ull << il);
+        float wsum = 0.0f;
+        for (int k = 0; k < BEL_Q4_TOPK; ++k) {
+            const int eid = order[k];
+            pfx->topk_ids[il][k] = (uint8_t) eid;
+            wsum += probs[eid];
+        }
+        const float wnorm = (wsum > 1e-6f) ? (1.0f / wsum) : 1.0f;
+        for (int k = 0; k < BEL_Q4_TOPK; ++k) {
+            pfx->topk_wts_f16[il][k] = ggml_fp32_to_fp16(probs[order[k]] * wnorm);
+        }
+        const float margin = probs[order[BEL_Q4_TOPK - 1]] - probs[order[BEL_Q4_TOPK]];
+        pfx->router_margin_f16[il] = ggml_fp32_to_fp16(margin);
+
+        if (want_h) {
+            const float * hv = h_vec.data() + (size_t) b * BEL_Q4_DM;
+            float amax = 1e-8f;
+            for (int i = 0; i < BEL_Q4_DM; ++i) {
+                const float av = std::fabs(hv[i]);
+                if (av > amax) amax = av;
+            }
+            const float sc = amax / 127.0f;
+            const float inv = 127.0f / amax;
+            float * sc_arr = reinterpret_cast<float *>(rec + sizeof(bel_q4t1_prefix));
+            int8_t * q8_arr = reinterpret_cast<int8_t *>(rec + sizeof(bel_q4t1_prefix) + g_q4_trace.n_taps * sizeof(float)) + (size_t) slot * BEL_Q4_DM;
+            sc_arr[slot] = sc;
+            for (int i = 0; i < BEL_Q4_DM; ++i) {
+                int q = (int) std::lrint(hv[i] * inv);
+                q8_arr[i] = (int8_t) std::clamp(q, -127, 127);
+            }
+        }
+    }
+    return true;
+}
+
+static void bel_q4_trace_flush_header_locked() {
+    if (!g_q4_trace.fp) {
+        return;
+    }
+    std::fflush(g_q4_trace.fp);
+    const auto cur_pos = std::ftell(g_q4_trace.fp);
+    std::fseek(g_q4_trace.fp, (long) offsetof(bel_q4t1_header, n_records), SEEK_SET);
+    std::fwrite(&g_q4_trace.n_records, sizeof(uint64_t), 1, g_q4_trace.fp);
+    std::fseek(g_q4_trace.fp, cur_pos, SEEK_SET);
+    std::fflush(g_q4_trace.fp);
+}
+
+static void bel_q4_trace_end(ggml_status status) {
+    std::lock_guard<std::mutex> lk(g_q4_trace.mu);
+    if (!g_q4_trace.active || !g_q4_trace.fp) {
+        g_q4_trace.active = false;
+        return;
+    }
+    if (status == GGML_STATUS_SUCCESS && g_q4_trace.cur_n_tokens > 0) {
+        for (int32_t b = 0; b < g_q4_trace.cur_n_tokens; ++b) {
+            if (g_q4_trace.cur_active_mask[b] == 0) {
+                continue;
+            }
+            uint8_t * rec = g_q4_trace.cur_records.data() + (size_t) b * g_q4_trace.record_bytes;
+            auto * pfx = reinterpret_cast<bel_q4t1_prefix *>(rec);
+            pfx->tok_in      = g_q4_trace.cur_toks[b];
+            pfx->pos         = g_q4_trace.cur_pos[b];
+            pfx->req_id      = g_q4_trace.cur_req[b];
+            pfx->step_seq    = g_q4_trace.cur_step_seq;
+            pfx->batch_idx   = (uint16_t) b;
+            pfx->batch_n     = (uint16_t) g_q4_trace.cur_n_tokens;
+            pfx->step_kind   = g_q4_trace.cur_kind;
+            pfx->active_mask = g_q4_trace.cur_active_mask[b];
+            if (std::fwrite(rec, g_q4_trace.record_bytes, 1, g_q4_trace.fp) == 1) {
+                g_q4_trace.n_records += 1;
+            }
+        }
+        if ((g_q4_trace.n_records % 64) == 0) {
+            bel_q4_trace_flush_header_locked();
+        }
+    }
+    g_q4_trace.active = false;
+}
+
+static void bel_q4_trace_close() {
+    std::lock_guard<std::mutex> lk(g_q4_trace.mu);
+    if (g_q4_trace.fp) {
+        bel_q4_trace_flush_header_locked();
+        std::fclose(g_q4_trace.fp);
+        g_q4_trace.fp = nullptr;
+        LLAMA_LOG_INFO("%s: closed Q4T1 trace (%llu records)\n",
+                __func__, (unsigned long long) g_q4_trace.n_records);
+    }
+}
 
 } // namespace
 
@@ -915,6 +1268,9 @@ llama_context::~llama_context() {
     synchronize();
     if (bel_op_prof_level() > 0) {
         bel_op_prof_dump(this);
+    }
+    if (bel_q4_trace_enabled() && model.arch == LLM_ARCH_QWEN4EXP) {
+        bel_q4_trace_close();
     }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
@@ -2138,7 +2494,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->reset();
 
         ggml_backend_sched_reset(sched.get());
-        if (cparams.cb_eval == nullptr && bel_op_prof_level() >= 2) {
+        if (cparams.cb_eval == nullptr && bel_q4_trace_enabled() && model.arch == LLM_ARCH_QWEN4EXP) {
+            ggml_backend_sched_set_eval_callback(sched.get(), bel_q4_trace_cb, nullptr);
+        } else if (cparams.cb_eval == nullptr && bel_op_prof_level() >= 2) {
             ggml_backend_sched_set_eval_callback(sched.get(), bel_op_prof_cb, bel_op_prof_state_ptr(this));
         } else {
             ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
@@ -2175,6 +2533,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    const bool q4_trace = bel_q4_trace_enabled() && model.arch == LLM_ARCH_QWEN4EXP;
+    if (q4_trace) {
+        bel_q4_trace_begin(cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP, ubatch);
+    }
     const int prof_level = bel_op_prof_level();
     if (prof_level > 0) {
         bel_op_prof_begin(this, cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP, ubatch.n_tokens);
@@ -2185,6 +2547,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             synchronize();
         }
         bel_op_prof_end(this);
+    }
+    if (q4_trace) {
+        bel_q4_trace_end(status);
     }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
