@@ -36,6 +36,7 @@ def test_betelgeuse_telemetry_reports_available_fields(server):
     assert telemetry["speculative"]["methods"] == []
     assert telemetry["speculative"]["speed_comparison_basis"] is None
     assert telemetry["mla"]["available"] is False
+    assert telemetry["recent_requests"] == []
 
 
 def test_betelgeuse_telemetry_tracks_generation(server):
@@ -48,6 +49,17 @@ def test_betelgeuse_telemetry_tracks_generation(server):
     assert telemetry["performance"]["generated_tokens_total"] > 0
     assert telemetry["server"]["active_requests"] == 0
     assert telemetry["context"]["active_tokens"] == sum(slot["context_tokens"] for slot in telemetry["slots"])
+
+    recent = telemetry["recent_requests"]
+    assert len(recent) == 1
+    assert recent[0]["prompt_tokens"] > 0
+    assert recent[0]["generated_tokens"] == 4
+    assert recent[0]["stop"] == "limit"
+    assert recent[0]["finished_at_ms"] > 0
+
+    server.make_request("POST", "/completion", data={"prompt": "Another test", "n_predict": 2})
+    recent = server.make_request("GET", "/betelgeuse/telemetry").body["recent_requests"]
+    assert [r["generated_tokens"] for r in recent] == [2, 4]  # newest first
 
 
 def test_betelgeuse_dashboard_and_startup_profile(server, tmp_path):
