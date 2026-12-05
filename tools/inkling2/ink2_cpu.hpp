@@ -67,6 +67,7 @@ void* node_alloc(size_t bytes, int node);
 void node_free(void* p, size_t bytes);
 const char* isa();                          // "avx512" | "avx2" | nullptr (no usable kernel: AVX2 + FMA + F16C needed)
 
+bool affinity_allows(int cpu);   // the CPU is in the process affinity captured at start (systemd CPUAffinity=, taskset)
 void start(const Setup& s);                 // starts the pools; they spin on the bell (and nap when it is idle)
 void stop();
 
