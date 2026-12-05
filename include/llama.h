@@ -1220,6 +1220,9 @@ extern "C" {
     // Set whether the context outputs the input embeddings of a specific layer
     LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
 
+    // For Qwen4, extract the mixed attention input instead of the residual stream mean.
+    LLAMA_API void llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);
+
     // Get the input embeddings of a specific layer, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
 

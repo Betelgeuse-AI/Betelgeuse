@@ -836,6 +836,8 @@ struct server_slot {
     common_speculative * spec;
 
     llama_tokens spec_draft;
+    llama_tokens spec_serial_draft;
+    size_t spec_serial_accepted = 0;
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
@@ -986,6 +988,8 @@ struct server_slot {
 
         if (can_speculate()) {
             spec_draft.clear();
+            spec_serial_draft.clear();
+            spec_serial_accepted = 0;
             spec_i_batch.clear();
             spec_ckpt.clear();
         }
@@ -1670,6 +1674,7 @@ private:
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
     common_speculative_ptr spec;
+    bool spec_dflash2_serial = false;
 
     bool add_bos_token = true;
 
@@ -2121,6 +2126,14 @@ private:
                                         params_base.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
         const bool has_spec = has_draft || spec_mtp;
+        const char * experimental_batch = std::getenv("BEL_EXPERIMENTAL_DFLASH2_BATCH");
+        const bool allow_dflash2_batch = experimental_batch && std::atoi(experimental_batch) != 0;
+        params_base.speculative.qwen4_dflash2_sequential = has_draft && !allow_dflash2_batch &&
+            std::all_of(params_base.speculative.types.begin(), params_base.speculative.types.end(), [](auto type) {
+                return type == COMMON_SPECULATIVE_TYPE_NONE || type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+            }) &&
+            std::find(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                    COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != params_base.speculative.types.end();
 
         if (callback_state) {
             std::vector<std::string> stages = {"text_model"};
@@ -2409,6 +2422,18 @@ private:
 
         if (ctx_dft) {
             ctx_dft_seq_rm_type = common_context_can_seq_rm(ctx_dft);
+        }
+
+        char target_arch[32] = {};
+        llama_model_meta_val_str(model_tgt, "general.architecture", target_arch, sizeof(target_arch));
+        const bool qwen4_dflash2 = spec && model_dft && std::string_view(target_arch) == "qwen4exp" &&
+                llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2;
+        spec_dflash2_serial = qwen4_dflash2 && params_base.speculative.qwen4_dflash2_sequential;
+        if (spec_dflash2_serial) {
+            SRV_INF("%s\n", "Qwen4 DFlash2 uses sequential greedy target verification");
+        } else if (qwen4_dflash2 && !allow_dflash2_batch) {
+            SRV_ERR("%s\n", "Qwen4 DFlash2 requires --spec-type draft-dflash2 without other speculative types");
+            return false;
         }
 
         if (spec) {
@@ -4910,6 +4935,10 @@ private:
             if (spec) {
                 common_speculative_get_draft_params(spec.get(), slot.id).drafting = false;
 
+                if (spec_dflash2_serial && !slot.spec_serial_draft.empty()) {
+                    return;
+                }
+
                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
@@ -4946,6 +4975,10 @@ private:
                             sampling.mirostat == 0 && sampling.xtc_probability == 0.0f &&
                             !sampling.samplers.empty() && sampling.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE &&
                             std::find(sampling.samplers.begin(), sampling.samplers.end(), COMMON_SAMPLER_TYPE_ADAPTIVE_P) == sampling.samplers.end();
+
+                        if (spec_dflash2_serial && !target_greedy) {
+                            return;
+                        }
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
@@ -4991,6 +5024,13 @@ private:
                 if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
                     GGML_ABORT("failed to remove sequence %d\n", slot.id);
                 }
+            }
+
+            if (spec_dflash2_serial) {
+                // Keep proposals out of the target batch. Only verified tokens reach the target and the draft KV.
+                slot.spec_serial_draft.swap(draft);
+                slot.spec_serial_accepted = 0;
+                return;
             }
 
             if (!draft.empty()) {
@@ -5966,6 +6006,23 @@ private:
             slot.i_batch = -1;
 
             common_sampler_accept(slot.smpl.get(), id, true);
+
+            if (!slot.spec_serial_draft.empty()) {
+                auto & accepted = slot.spec_serial_accepted;
+                if (accepted < slot.spec_serial_draft.size() && id == slot.spec_serial_draft[accepted]) {
+                    ++accepted;
+                } else {
+                    common_speculative_accept(spec.get(), slot.id, accepted);
+                    slot.stats.n_draft_accepted += accepted;
+                    ++slot.stats.n_draft_verif_steps;
+                    slot.n_accepted_per_pos.resize(common_speculative_n_max(spec.get()), 0);
+                    for (size_t i = 0; i < accepted; ++i) {
+                        ++slot.n_accepted_per_pos[i];
+                    }
+                    slot.spec_serial_draft.clear();
+                    accepted = 0;
+                }
+            }
 
             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
             const int64_t t_now = ggml_time_us();

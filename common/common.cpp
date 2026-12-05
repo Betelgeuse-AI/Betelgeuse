@@ -1292,6 +1292,16 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         return;
     }
 
+    if (params.speculative.qwen4_dflash2_sequential) {
+        char arch[32] = {};
+        llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch));
+        if (std::string_view(arch) == "qwen4exp") {
+            cparams.n_rs_seq = 0;
+            cparams.n_outputs_max = std::min(cparams.n_batch, cparams.n_seq_max);
+            cparams.n_outputs_max_per_seq = 1;
+        }
+    }
+
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
     // these decision models return a score for each token via the embeddings output

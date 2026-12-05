@@ -1642,6 +1642,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
 
+        llama_set_embeddings_layer_inp_attn(this->params.ctx_tgt, true);
+
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
         init({
             /* .n_draft_max      = */ block_size - 1,

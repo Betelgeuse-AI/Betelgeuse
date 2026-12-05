@@ -893,9 +893,14 @@ class DFlashModel(Qwen3Model):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._target_is_inkling2 = False
+        self._target_is_qwen4 = False
         if self.target_model_dir is not None:
+            from . import get_model_class
+
             target_hparams = ModelBase.load_hparams(self.target_model_dir, False)
-            self._target_is_inkling2 = get_model_architecture(target_hparams, ModelType.TEXT).startswith("Inkling2")
+            target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
+            self._target_is_qwen4 = get_model_class(target_arch).model_arch == gguf.MODEL_ARCH.QWEN4EXP
+            self._target_is_inkling2 = target_arch.startswith("Inkling2")
             if self._target_is_inkling2:
                 # the target GGUF keeps only the tokenizer rows of the padded vocab
                 target_hparams = {**target_hparams, **target_hparams.get("text_config", {})}
@@ -924,7 +929,12 @@ class DFlashModel(Qwen3Model):
         target_arch = get_model_architecture(target_hparams, ModelType.TEXT)
         target_cls = get_model_class(target_arch)
 
-        if target_cls is not type(self):
+        if self._target_is_qwen4:
+            from .qwen4exp import qwen4_tokenizer_dir
+
+            self.dir_model = qwen4_tokenizer_dir(self.dir_model)
+            self._set_vocab_gpt2()
+        elif target_cls is not type(self):
             if target_arch == "NemotronHForCausalLM":
                 setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
             target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
@@ -936,6 +946,14 @@ class DFlashModel(Qwen3Model):
         mask_token_id = self.hparams.get("dflash_config", {}).get("mask_token_id")
         if mask_token_id is not None:
             self.gguf_writer.add_mask_token_id(mask_token_id)
+
+    def get_vocab_base_pre(self, tokenizer) -> str:
+        pre = super().get_vocab_base_pre(tokenizer)
+        if self._target_is_qwen4:
+            from .qwen4exp import qwen4_vocab_pre
+
+            pre = qwen4_vocab_pre(self.dir_model, pre)
+        return pre
 
     def set_gguf_parameters(self):
         super().set_gguf_parameters()
