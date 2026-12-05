@@ -10088,14 +10088,15 @@ static void ggml_compute_forward_ssm_conv_f32(
     const int nth = params->nth;
 
     const int nc  = src1->ne[0]; // d_conv
-    const int ncs = src0->ne[0]; // d_conv - 1 + n_t
+    const int ncs = src0->ne[0]; // (d_conv - 1) * dil + n_t
     const int nr  = src0->ne[1]; // d_inner
     const int n_t =  dst->ne[1]; // tokens per sequence
     const int n_s =  dst->ne[2]; // number of sequences in the batch
+    const int dil = MAX(1, ggml_get_op_params_i32(dst, 0));
 
     GGML_ASSERT( dst->ne[0] == nr);
     GGML_ASSERT(src0->nb[0] == sizeof(float));
-    GGML_ASSERT(src1->nb[0] == sizeof(float));
+    GGML_ASSERT(src1->nb[0] == ggml_type_size(src1->type));
     GGML_ASSERT(src0->nb[1] == src0->ne[0]*sizeof(float));
 
     // rows per thread
@@ -10111,7 +10112,7 @@ static void ggml_compute_forward_ssm_conv_f32(
             // {d_conv - 1 + n_t, d_inner, n_seqs}
             // sliding window
             const float * s = (const float *) ((const char *) src0->data + ir0*(src0->nb[1]) + i2*(src0->nb[0]) + i3*(src0->nb[2])); // {d_conv, d_inner, n_s}
-            const float * c = (const float *) ((const char *) src1->data + ir0*(src1->nb[1])); // {d_conv, d_inner}
+            const char * c = ((const char *) src1->data + ir0*(src1->nb[1])); // {d_conv, d_inner}
             float * x = (float *) ((char *) dst->data + ir0*(dst->nb[0]) + i2*(dst->nb[1]) + i3*(dst->nb[2])); // {d_inner, n_t, n_s}
 
             // TODO: transpose the output for smaller strides for big batches?
@@ -10123,7 +10124,12 @@ static void ggml_compute_forward_ssm_conv_f32(
 
                 // d_conv
                 for (int i0 = 0; i0 < nc; ++i0) {
-                    sumf += s[i0 + i1*ncs] * c[i0 + i1*nc];
+                    const float wv = src1->type == GGML_TYPE_F16 ?
+                        GGML_FP16_TO_FP32(((const ggml_fp16_t *) c)[i0 + i1*nc]) :
+                        (src1->type == GGML_TYPE_BF16 ?
+                            GGML_BF16_TO_FP32(((const ggml_bf16_t *) c)[i0 + i1*nc]) :
+                            ((const float *) c)[i0 + i1*nc]);
+                    sumf += s[i0*dil + i1*ncs] * wv;
                 }
                 x[i1] = sumf;
             }

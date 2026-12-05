@@ -3769,6 +3769,336 @@ struct ggml_cuda_prefill_streamer {
     }
 };
 
+struct ggml_cuda_mmq_q8_cache_slot {
+    void * ptr       = nullptr;
+    size_t nbytes    = 0;
+    int    ds_layout = -1;
+    int    prec_src1 = 0;
+    bool   quantized = false;
+};
+
+void ggml_cuda_mmq_q8_cache_bind(
+        const ggml_backend_cuda_context * ctx,
+        const std::unordered_map<const ggml_tensor *, ggml_cuda_mmq_q8_cache_slot *> * map);
+
+struct ggml_cuda_mmq_q8_cache_scope {
+    struct item {
+        const ggml_tensor * match_dst;
+        int                 node_idx;
+    };
+    struct group {
+        std::vector<item> items;
+        size_t            nbytes    = 0;
+        size_t            slab_off  = 0;
+        int               ds_layout = -1;
+        int               prec_src1 = 0;
+        int               first_idx = INT_MAX;
+        int               last_idx  = -1;
+    };
+    struct key {
+        const void * src1_data;
+        const void * ids_data;
+        int          ds_layout;
+        int          prec_src1;
+        int          src1_type;
+        int64_t      ne10, ne11, ne12, ne13;
+        size_t       nb11, nb12, nb13;
+        int64_t      ids_ne0;
+        size_t       ids_nb1;
+        bool operator==(const key & o) const {
+            return src1_data == o.src1_data && ids_data == o.ids_data && ds_layout == o.ds_layout &&
+                   prec_src1 == o.prec_src1 && src1_type == o.src1_type &&
+                   ne10 == o.ne10 && ne11 == o.ne11 && ne12 == o.ne12 && ne13 == o.ne13 &&
+                   nb11 == o.nb11 && nb12 == o.nb12 && nb13 == o.nb13 &&
+                   ids_ne0 == o.ids_ne0 && ids_nb1 == o.ids_nb1;
+        }
+    };
+    struct key_hash {
+        size_t operator()(const key & k) const {
+            size_t h = (uintptr_t) k.src1_data ^ ((uintptr_t) k.ids_data << 1);
+            h ^= (size_t) k.ds_layout * 0x9e3779b97f4a7c15ULL;
+            h ^= (size_t) k.ne10 ^ ((size_t) k.ne11 << 16) ^ ((size_t) k.ne12 << 32);
+            return h;
+        }
+    };
+
+    ggml_cuda_pool_alloc<char>                                      slab;
+    std::vector<ggml_cuda_mmq_q8_cache_slot>                        slots;
+    std::unordered_map<const ggml_tensor *, ggml_cuda_mmq_q8_cache_slot *> node_map;
+    bool                                                            bound = false;
+
+    ggml_cuda_mmq_q8_cache_scope() = default;
+    ~ggml_cuda_mmq_q8_cache_scope() {
+        if (bound) {
+            ggml_cuda_mmq_q8_cache_bind(nullptr, nullptr);
+        }
+    }
+
+    static bool spans_overlap(uintptr_t a0, uintptr_t a1, uintptr_t b0, uintptr_t b1) {
+        return a0 < b1 && b0 < a1;
+    }
+
+    static std::pair<uintptr_t, uintptr_t> tensor_span(const ggml_tensor * t) {
+        if (t == nullptr || t->data == nullptr) {
+            return { 0, 0 };
+        }
+        const uintptr_t p0 = (uintptr_t) t->data;
+        const size_t    nb = ggml_nbytes(t);
+        return { p0, p0 + std::max<size_t>(nb, 1) };
+    }
+
+    void init(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph,
+              const ggml_cuda_stream_context & stream_ctx, int cc) {
+        static const bool enabled = [] {
+            const char * env = getenv("BEL_MMQ_Q8_CACHE");
+            return !env || atoi(env) != 0;
+        }();
+        if (!enabled || cgraph == nullptr || cgraph->n_nodes <= 1) {
+            return;
+        }
+
+        std::unordered_map<const ggml_tensor *, bool> skip_concurrent;
+        for (const auto & kv : stream_ctx.concurrent_events) {
+            for (const auto & sm : kv.second.stream_mapping) {
+                skip_concurrent[sm.first] = true;
+            }
+            for (const ggml_tensor * ord : kv.second.original_order) {
+                skip_concurrent[ord] = true;
+            }
+        }
+
+        struct open_entry {
+            group     g;
+            uintptr_t s0, s1;
+            uintptr_t i0, i1;
+        };
+        std::unordered_map<key, open_entry, key_hash> active;
+        std::vector<group> finished;
+
+        auto close_entry = [&](const key & k) {
+            auto it = active.find(k);
+            if (it == active.end()) {
+                return;
+            }
+            if (it->second.g.items.size() >= 2) {
+                finished.push_back(std::move(it->second.g));
+            }
+            active.erase(it);
+        };
+
+        auto invalidate_writes = [&](const ggml_tensor * node) {
+            if (active.empty() || node == nullptr || ggml_cuda_is_view_or_noop(node) ||
+                (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                return;
+            }
+            const auto w_main = tensor_span(node);
+            const auto w_view = node->view_src ? tensor_span(node->view_src) : std::pair<uintptr_t, uintptr_t>{ 0, 0 };
+            std::vector<key> to_close;
+            for (const auto & kv : active) {
+                const open_entry & oe = kv.second;
+                bool hit = (w_main.first && (spans_overlap(oe.s0, oe.s1, w_main.first, w_main.second) ||
+                                             (oe.i0 && spans_overlap(oe.i0, oe.i1, w_main.first, w_main.second)))) ||
+                           (w_view.first && (spans_overlap(oe.s0, oe.s1, w_view.first, w_view.second) ||
+                                             (oe.i0 && spans_overlap(oe.i0, oe.i1, w_view.first, w_view.second))));
+                if (hit) {
+                    to_close.push_back(kv.first);
+                }
+            }
+            for (const key & k : to_close) {
+                close_entry(k);
+            }
+        };
+
+        const int warp_size = ggml_cuda_info().devices[cuda_ctx->device].warp_size;
+
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const ggml_tensor * node = cgraph->nodes[i];
+            invalidate_writes(node);
+
+            if (skip_concurrent.count(node) > 0) {
+                continue;
+            }
+            if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) {
+                continue;
+            }
+
+            // Skip partner node when {op, op, GLU} fuses into glu.
+            const ggml_tensor * match_dst = node;
+            bool fused_glu = false;
+            if (i + 2 < cgraph->n_nodes) {
+                const ggml_tensor * n1 = cgraph->nodes[i + 1];
+                const ggml_tensor * n2 = cgraph->nodes[i + 2];
+                if (n1->op == node->op && n2->op == GGML_OP_GLU &&
+                    ((n2->src[0] == node && n2->src[1] == n1) || (n2->src[1] == node && n2->src[0] == n1)) &&
+                    n1->src[0] != nullptr && node->src[0] != nullptr &&
+                    n1->src[0]->type == node->src[0]->type && ggml_are_same_shape(n1->src[0], node->src[0]) &&
+                    n1->src[1] == node->src[1] &&
+                    (node->op != GGML_OP_MUL_MAT_ID || n1->src[2] == node->src[2])) {
+                    match_dst = n2;
+                    fused_glu = true;
+                }
+            }
+
+            const ggml_tensor * src0 = node->src[0];
+            const ggml_tensor * src1 = node->src[1];
+            const ggml_tensor * ids  = node->op == GGML_OP_MUL_MAT_ID ? node->src[2] : nullptr;
+            if (src0 == nullptr || src1 == nullptr || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
+                node->type != GGML_TYPE_F32) {
+                if (fused_glu) {
+                    invalidate_writes(cgraph->nodes[i + 1]);
+                    invalidate_writes(cgraph->nodes[i + 2]);
+                    i += 2;
+                }
+                continue;
+            }
+
+            bool uses_mmq = false;
+            if (!ids) {
+                const bool use_mmvf = src0->type == GGML_TYPE_F32 && node->ne[1] > MMVF_MAX_BATCH_SIZE &&
+                    node->ne[2] == 1 && node->ne[3] == 1 && src0->ne[1] == 1 &&
+                    ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(node);
+                const bool use_mmf = src1->type == GGML_TYPE_F32 &&
+                    ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[1], false);
+                const bool use_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, node, cc);
+                const bool use_vq  = !use_few && ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]);
+                uses_mmq = !use_mmvf && !use_mmf && !use_few && !use_vq &&
+                           ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[1], 0);
+            } else {
+                const bool dedup_bcast = src1->ne[1] == 1 && ids->ne[0] > 1;
+                const bool use_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, node, cc);
+                const bool use_vq  = !use_few && node->ne[2] <= MMVQ_MAX_BATCH_SIZE &&
+                    ggml_is_quantized(src0->type) && node->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc);
+                uses_mmq = dedup_bcast && !use_few && !use_vq &&
+                           ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], src0->ne[2]);
+            }
+
+            const ggml_prec prec_src1 = ggml_cuda_mmq_get_prec_src1(src0->type, ggml_prec_get_src(node, 1), cc);
+            if (!uses_mmq || prec_src1 == GGML_PREC_Q4) {
+                if (fused_glu) {
+                    invalidate_writes(cgraph->nodes[i + 1]);
+                    invalidate_writes(cgraph->nodes[i + 2]);
+                    i += 2;
+                }
+                continue;
+            }
+
+            const int ds_layout = (int) mmq_get_q8_1_ds_layout(src0->type);
+            const key k = {
+                src1->data, ids ? ids->data : nullptr, ds_layout, (int) prec_src1, (int) src1->type,
+                src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
+                src1->nb[1], src1->nb[2], src1->nb[3],
+                ids ? ids->ne[0] : 0, ids ? ids->nb[1] : 0
+            };
+
+            auto it = active.find(k);
+            if (it == active.end()) {
+                const int64_t ne10_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
+                const int64_t nrows_q8    = ids ? (src1->ne[2] * ids->ne[0]) : (src1->ne[3] * src1->ne[2] * src1->ne[1]);
+                const size_t  raw_bytes   = (size_t) nrows_q8 * (size_t) ne10_padded * sizeof(block_q8_1_mmq) / QK8_1_MMQ + 20480;
+                const size_t  aln_bytes   = GGML_PAD(raw_bytes, 256);
+
+                const auto sp = tensor_span(src1);
+                const auto ip = ids ? tensor_span(ids) : std::pair<uintptr_t, uintptr_t>{ 0, 0 };
+                open_entry oe;
+                oe.g.nbytes    = aln_bytes;
+                oe.g.ds_layout = ds_layout;
+                oe.g.prec_src1 = (int) prec_src1;
+                oe.s0 = sp.first; oe.s1 = sp.second;
+                oe.i0 = ip.first; oe.i1 = ip.second;
+                it = active.emplace(k, std::move(oe)).first;
+            }
+
+            it->second.g.items.push_back({ match_dst, i });
+            it->second.g.first_idx = std::min(it->second.g.first_idx, i);
+            it->second.g.last_idx  = std::max(it->second.g.last_idx,  i);
+
+            if (fused_glu) {
+                invalidate_writes(cgraph->nodes[i + 1]);
+                invalidate_writes(cgraph->nodes[i + 2]);
+                i += 2;
+            }
+        }
+
+        for (auto & kv : active) {
+            if (kv.second.g.items.size() >= 2) {
+                finished.push_back(std::move(kv.second.g));
+            }
+        }
+        if (finished.empty()) {
+            return;
+        }
+
+        std::sort(finished.begin(), finished.end(), [](const group & a, const group & b) {
+            return a.first_idx < b.first_idx;
+        });
+
+        struct free_blk { size_t off; size_t sz; };
+        struct live_blk { int last_idx; size_t off; size_t sz; };
+        std::vector<free_blk> free_list;
+        std::vector<live_blk> live_list;
+        size_t slab_bytes = 0;
+
+        for (auto & g : finished) {
+            for (size_t li = 0; li < live_list.size(); ) {
+                if (live_list[li].last_idx < g.first_idx) {
+                    free_list.push_back({ live_list[li].off, live_list[li].sz });
+                    live_list[li] = live_list.back();
+                    live_list.pop_back();
+                } else {
+                    ++li;
+                }
+            }
+            size_t chosen_off = SIZE_MAX;
+            size_t best_sz = SIZE_MAX;
+            size_t best_idx = SIZE_MAX;
+            for (size_t fi = 0; fi < free_list.size(); ++fi) {
+                if (free_list[fi].sz >= g.nbytes && free_list[fi].sz < best_sz) {
+                    best_sz  = free_list[fi].sz;
+                    best_idx = fi;
+                    chosen_off = free_list[fi].off;
+                }
+            }
+            if (best_idx != SIZE_MAX) {
+                const size_t rem = free_list[best_idx].sz - g.nbytes;
+                if (rem >= 256) {
+                    free_list[best_idx].off += g.nbytes;
+                    free_list[best_idx].sz   = rem;
+                } else {
+                    free_list[best_idx] = free_list.back();
+                    free_list.pop_back();
+                }
+                g.slab_off = chosen_off;
+                live_list.push_back({ g.last_idx, chosen_off, rem >= 256 ? g.nbytes : best_sz });
+            } else {
+                g.slab_off = slab_bytes;
+                slab_bytes += g.nbytes;
+                live_list.push_back({ g.last_idx, g.slab_off, g.nbytes });
+            }
+        }
+
+        if (slab_bytes == 0) {
+            return;
+        }
+
+        char * base = slab.alloc(cuda_ctx->pool(), slab_bytes);
+        slots.resize(finished.size());
+        node_map.reserve(finished.size() * 3);
+        for (size_t gi = 0; gi < finished.size(); ++gi) {
+            const auto & g = finished[gi];
+            slots[gi].ptr       = base + g.slab_off;
+            slots[gi].nbytes    = g.nbytes;
+            slots[gi].ds_layout = g.ds_layout;
+            slots[gi].prec_src1 = g.prec_src1;
+            slots[gi].quantized = false;
+            for (const auto & it : g.items) {
+                node_map[it.match_dst] = &slots[gi];
+            }
+        }
+        ggml_cuda_mmq_q8_cache_bind(cuda_ctx, &node_map);
+        bound = true;
+    }
+};
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -3879,6 +4209,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             } else {
                 stream_ctx.concurrent_events.clear();
                 generic_concurrency = false;
+            }
+
+            ggml_cuda_mmq_q8_cache_scope mmq_q8_cache;
+            if (!use_cuda_graph) {
+                mmq_q8_cache.init(cuda_ctx, cgraph, stream_ctx, ggml_cuda_info().devices[cuda_ctx->device].cc);
             }
 
             ggml_cuda_prefill_streamer prefill_streamer;
@@ -5209,7 +5544,15 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         }
         case GGML_OP_SSM_CONV: {
             // assumes d_inner % threads == 0
-            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->src[0]->ne[1] % 128 == 0;
+            const int32_t dil = ggml_get_op_params_i32(op, 0);
+            if (op->src[0]->type != GGML_TYPE_F32 || op->src[0]->ne[1] % 128 != 0) {
+                return false;
+            }
+            if (dil <= 1) {
+                return op->src[1]->type == GGML_TYPE_F32;
+            }
+            return (op->src[1]->type == GGML_TYPE_F32 || op->src[1]->type == GGML_TYPE_F16 || op->src[1]->type == GGML_TYPE_BF16) &&
+                   op->src[1]->ne[0] <= 16 && (op->src[1]->ne[0] - 1) * dil <= 48;
         }
         case GGML_OP_CONT:
             return true;

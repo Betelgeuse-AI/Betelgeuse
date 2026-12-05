@@ -252,7 +252,76 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
 }
 
 template <typename T>
+static __global__ void __launch_bounds__(256) concat_dim0_src0_copy(
+        const T * __restrict__ src0,
+              T * __restrict__ dst,
+        int64_t ne00,
+        int64_t ne0,
+        int64_t n_rows) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t tot = ne00 * n_rows;
+    if (idx < tot) {
+        const int64_t row = idx / ne00;
+        const int64_t col = idx - row * ne00;
+        dst[row * ne0 + col] = src0[idx];
+    }
+}
+
+template <typename T>
+static __global__ void __launch_bounds__(256) concat_dim0_transposed_src1(
+        const char * __restrict__ src1,
+              T    * __restrict__ dst,
+        int64_t ne00,
+        int64_t ne10,
+        int64_t ne11,
+        int64_t ne12,
+        int64_t ne13,
+        size_t  nb10,
+        size_t  nb12,
+        size_t  nb13,
+        int64_t ne0,
+        size_t  dst_nb2,
+        size_t  dst_nb3) {
+    const int64_t slice = blockIdx.z;
+    const int64_t i3 = slice / ne12;
+    const int64_t i2 = slice - i3 * ne12;
+
+    const char * s1 = src1 + i3 * nb13 + i2 * nb12;
+    T *          d  = (T *) ((char *) dst + i3 * dst_nb3 + i2 * dst_nb2) + ne00;
+
+    __shared__ T tile[32][33];
+
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int64_t base_c = (int64_t) blockIdx.x * 32;
+    const int64_t base_t = (int64_t) blockIdx.y * 32;
+
+#pragma unroll
+    for (int j = 0; j < 32; j += 8) {
+        const int64_t c = base_c + tx;
+        const int64_t t = base_t + ty + j;
+        if (c < ne11 && t < ne10) {
+            tile[ty + j][tx] = ((const T *) (s1 + (size_t) t * nb10))[c];
+        }
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int j = 0; j < 32; j += 8) {
+        const int64_t t = base_t + tx;
+        const int64_t c = base_c + ty + j;
+        if (t < ne10 && c < ne11) {
+            d[c * ne0 + t] = tile[tx][ty + j];
+        }
+    }
+}
+
+template <typename T>
 static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int dim, cudaStream_t stream) {
+    static const bool concat_tiled = [] {
+        const char * env = getenv("BEL_CONCAT_TILED");
+        return !env || atoi(env) != 0;
+    }();
     if (dim != 3 && ggml_is_contiguous_to_3(src0) && ggml_is_contiguous_to_3(src1)) {
         concat_cont_cuda<T>(src0, src1, dst, dim, stream);
     } else if (dim == 3 && ggml_is_contiguous(src0) && ggml_is_contiguous(src1)) {
@@ -261,6 +330,27 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
 
         CUDA_CHECK(cudaMemcpyAsync((char *) dst->data,         src0->data, size0, cudaMemcpyDeviceToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync((char *) dst->data + size0, src1->data, size1, cudaMemcpyDeviceToDevice, stream));
+    } else if (concat_tiled && dim == 0 && !ggml_is_quantized(src0->type) &&
+               ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
+               src1->nb[1] == sizeof(T) && src1->nb[0] >= (size_t) src1->ne[1] * sizeof(T) &&
+               src1->ne[2] * src1->ne[3] <= 65535) {
+        const int64_t n_rows = src0->ne[1] * src0->ne[2] * src0->ne[3];
+        const int64_t tot0   = src0->ne[0] * n_rows;
+        if (tot0 > 0) {
+            const int64_t blocks0 = (tot0 + 255) / 256;
+            concat_dim0_src0_copy<T><<<(unsigned int) blocks0, 256, 0, stream>>>(
+                (const T *) src0->data, (T *) dst->data, src0->ne[0], dst->ne[0], n_rows);
+        }
+        const dim3 grid1(
+            (unsigned int) ((src1->ne[1] + 31) / 32),
+            (unsigned int) ((src1->ne[0] + 31) / 32),
+            (unsigned int) (src1->ne[2] * src1->ne[3]));
+        const dim3 block1(32, 8, 1);
+        concat_dim0_transposed_src1<T><<<grid1, block1, 0, stream>>>(
+            (const char *) src1->data, (T *) dst->data,
+            src0->ne[0], src1->ne[0], src1->ne[1], src1->ne[2], src1->ne[3],
+            src1->nb[0], src1->nb[2], src1->nb[3],
+            dst->ne[0], dst->nb[2], dst->nb[3]);
     } else {
         GGML_ASSERT(!ggml_is_quantized(src0->type));
 
