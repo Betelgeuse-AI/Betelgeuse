@@ -4941,6 +4941,11 @@ private:
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
                         const bool spec_reject = slot.use_spec_rejection();
+                        const auto & sampling = slot.task->params.sampling;
+                        const bool target_greedy = sampling.temp == 0.0f && sampling.dynatemp_range == 0.0f &&
+                            sampling.mirostat == 0 && sampling.xtc_probability == 0.0f &&
+                            !sampling.samplers.empty() && sampling.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE &&
+                            std::find(sampling.samplers.begin(), sampling.samplers.end(), COMMON_SAMPLER_TYPE_ADAPTIVE_P) == sampling.samplers.end();
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
@@ -4950,8 +4955,9 @@ private:
                             /* .prompt   = */ &slot.spec_prompt,
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
-                            /* .temp     = */ slot.task->params.sampling.temp,
-                            /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .temp     = */ sampling.temp,
+                            /* .seed     = */ sampling.seed,
+                            /* .target_greedy = */ target_greedy,
                         };
 
                         drafting.push_back(&slot);
