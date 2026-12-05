@@ -2,12 +2,32 @@
 
 #include "ggml-backend.h"
 
+#include <array>
 #include <map>
 #include <memory>
 #include <vector>
 
 struct llama_model;
 struct llm_graph_context;
+
+struct llama_moe_cache_snapshot {
+    struct group_state {
+        int32_t              n_slots  = 0;
+        int32_t              n_filled = 0;
+        std::vector<int32_t> key_of;
+        std::vector<int32_t> prev;
+        std::vector<int32_t> next;
+        std::array<int32_t, 8> head{};
+        std::array<int32_t, 8> tail{};
+        std::vector<int8_t>  list_of;
+        std::vector<float>   crf;
+        std::vector<int64_t> last_use;
+        std::vector<int64_t> clock;
+        std::vector<std::vector<int32_t>> canonical_slots;
+    };
+    std::vector<group_state> groups;
+    std::vector<uint32_t>    cpu_acc;
+};
 
 // the experts of a MoE layer, as llm_graph_context::build_moe_ffn passes them to the MoE cache
 struct llama_moe_cache_layer {
@@ -73,6 +93,9 @@ public:
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    llama_moe_cache_snapshot export_snapshot() const;
+    void restore_snapshot(const llama_moe_cache_snapshot & snap);
 
 private:
     struct impl;

@@ -1006,6 +1006,21 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+    if (prefill_copy_stream_ptr != nullptr) {
+        CUDA_CHECK(cudaStreamDestroy(prefill_copy_stream_ptr));
+    }
+    for (cudaEvent_t ev : prefill_copy_events) {
+        CUDA_CHECK(cudaEventDestroy(ev));
+    }
+    for (cudaEvent_t ev : prefill_compute_events) {
+        CUDA_CHECK(cudaEventDestroy(ev));
+    }
+    for (cudaEvent_t ev : prefill_router_events) {
+        CUDA_CHECK(cudaEventDestroy(ev));
+    }
+    if (prefill_ids_pin != nullptr) {
+        CUDA_CHECK(cudaFreeHost(prefill_ids_pin));
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -3212,6 +3227,11 @@ void ggml_backend_cuda_wait_copy_stream(ggml_backend_t backend) {
     }
 }
 
+void ggml_backend_cuda_set_prefill_stream_plan(ggml_backend_t backend, struct ggml_cuda_prefill_stream_plan * plan) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    cuda_ctx->prefill_plan = plan;
+}
+
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
@@ -3519,6 +3539,236 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
+struct ggml_cuda_prefill_streamer {
+    ggml_backend_cuda_context *      cuda_ctx = nullptr;
+    ggml_cuda_prefill_stream_plan *  plan     = nullptr;
+    cudaStream_t                     copy_s   = nullptr;
+
+    struct active_entry {
+        const ggml_cuda_prefill_stream_layer * layer = nullptr;
+        int first_idx  = -1;
+        int last_idx   = -1;
+        int router_idx = -1;
+        const ggml_tensor * ids_tensor = nullptr;
+    };
+    std::vector<active_entry> active;
+    std::vector<uint8_t>      used_scratch;
+    size_t next_wait = 0;
+    size_t next_rec  = 0;
+
+    static void ensure_events(std::vector<cudaEvent_t> & vec, size_t n) {
+        const size_t prev = vec.size();
+        if (n <= prev) {
+            return;
+        }
+        vec.resize(n, nullptr);
+        for (size_t i = prev; i < n; ++i) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&vec[i], cudaEventDisableTiming));
+        }
+    }
+
+    void init(ggml_backend_cuda_context * ctx, ggml_cgraph * cgraph) {
+        cuda_ctx = ctx;
+        plan     = ctx->prefill_plan;
+        if (plan == nullptr || plan->n_layers <= 0) {
+            return;
+        }
+        std::unordered_map<const ggml_tensor *, int> tensor_to_plan;
+        tensor_to_plan.reserve(plan->n_layers * 4);
+        for (int k = 0; k < plan->n_layers; ++k) {
+            for (int t = 0; t < plan->layers[k].n_tensors; ++t) {
+                if (plan->layers[k].tensors[t] != nullptr) {
+                    tensor_to_plan[plan->layers[k].tensors[t]] = k;
+                }
+            }
+        }
+        std::vector<active_entry> found(plan->n_layers);
+        std::unordered_map<const ggml_tensor *, int> prod_idx;
+        if (plan->selective) {
+            prod_idx.reserve(cgraph->n_nodes);
+            for (int i = 0; i < cgraph->n_nodes; ++i) {
+                if (!ggml_cuda_is_view_or_noop(cgraph->nodes[i])) {
+                    prod_idx[cgraph->nodes[i]] = i;
+                }
+            }
+        }
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const ggml_tensor * node = cgraph->nodes[i];
+            if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] == nullptr) {
+                continue;
+            }
+            const auto it = tensor_to_plan.find(node->src[0]);
+            if (it == tensor_to_plan.end()) {
+                continue;
+            }
+            active_entry & e = found[it->second];
+            if (e.first_idx < 0) {
+                e.layer      = &plan->layers[it->second];
+                e.first_idx  = i;
+                e.ids_tensor = node->src[2];
+                if (plan->selective && e.ids_tensor != nullptr) {
+                    const ggml_tensor * base = e.ids_tensor;
+                    while (base->view_src != nullptr) {
+                        base = base->view_src;
+                    }
+                    const auto pit = prod_idx.find(base);
+                    if (pit != prod_idx.end()) {
+                        e.router_idx = pit->second;
+                    }
+                }
+            }
+            e.last_idx = i;
+        }
+        for (int k = 0; k < plan->n_layers; ++k) {
+            if (found[k].first_idx >= 0) {
+                active.push_back(found[k]);
+            }
+        }
+        if (active.empty()) {
+            plan = nullptr;
+            return;
+        }
+        std::sort(active.begin(), active.end(), [](const active_entry & a, const active_entry & b) {
+            return a.first_idx < b.first_idx;
+        });
+        copy_s = ctx->prefill_copy_stream();
+        ensure_events(ctx->prefill_copy_events,    active.size());
+        ensure_events(ctx->prefill_compute_events, active.size());
+        if (plan->selective) {
+            ensure_events(ctx->prefill_router_events, active.size());
+        } else {
+            const size_t n_pre = std::min<size_t>(active.size(), std::max(1, plan->n_slots));
+            for (size_t a = 0; a < n_pre; ++a) {
+                enqueue_complete(a);
+            }
+        }
+    }
+
+    void enqueue_complete(size_t a) {
+        const auto * l = active[a].layer;
+        for (int t = 0; t < l->n_tensors; ++t) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                l->tensors[t]->data, l->hosts[t], l->total_bytes[t], cudaMemcpyHostToDevice, copy_s));
+            plan->bytes_uploaded += l->total_bytes[t];
+            plan->dma_calls++;
+        }
+        CUDA_CHECK(cudaEventRecord(cuda_ctx->prefill_copy_events[a], copy_s));
+    }
+
+    void enqueue_selective(size_t a) {
+        const active_entry & e = active[a];
+        const auto * l = e.layer;
+        const ggml_tensor * ids = e.ids_tensor;
+        if (ids == nullptr || ggml_nelements(ids) == 0) {
+            CUDA_CHECK(cudaEventRecord(cuda_ctx->prefill_copy_events[a], copy_s));
+            return;
+        }
+        const size_t ids_elems = (size_t) ggml_nelements(ids);
+        const bool is_compact_2d = (ids->ne[2] == 1 && ids->ne[3] == 1 && ids->nb[0] == sizeof(int32_t));
+        const size_t need_bytes = is_compact_2d ? (ids_elems * sizeof(int32_t)) : ggml_nbytes(ids);
+        if (cuda_ctx->prefill_ids_pin_cap < need_bytes) {
+            if (cuda_ctx->prefill_ids_pin != nullptr) {
+                CUDA_CHECK(cudaFreeHost(cuda_ctx->prefill_ids_pin));
+            }
+            const size_t alloc_bytes = std::max<size_t>(need_bytes, 256 * 1024);
+            CUDA_CHECK(cudaHostAlloc(&cuda_ctx->prefill_ids_pin, alloc_bytes, cudaHostAllocDefault));
+            cuda_ctx->prefill_ids_pin_cap = alloc_bytes;
+        }
+        if (e.router_idx >= 0) {
+            CUDA_CHECK(cudaStreamWaitEvent(copy_s, cuda_ctx->prefill_router_events[a], 0));
+        } else {
+            CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+        }
+        if (is_compact_2d) {
+            if (ggml_is_contiguous(ids)) {
+                CUDA_CHECK(cudaMemcpyAsync(cuda_ctx->prefill_ids_pin, ids->data, need_bytes, cudaMemcpyDeviceToHost, copy_s));
+            } else {
+                const size_t row_bytes = (size_t) ids->ne[0] * sizeof(int32_t);
+                CUDA_CHECK(cudaMemcpy2DAsync(
+                    cuda_ctx->prefill_ids_pin, row_bytes, ids->data, ids->nb[1], row_bytes, (size_t) ids->ne[1],
+                    cudaMemcpyDeviceToHost, copy_s));
+            }
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(cuda_ctx->prefill_ids_pin, ids->data, need_bytes, cudaMemcpyDeviceToHost, copy_s));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(copy_s));
+
+        const int64_t n_exp = l->n_expert;
+        used_scratch.assign((size_t) n_exp, 0);
+        const int64_t nb0 = is_compact_2d ? 1 : (ids->nb[0] / sizeof(int32_t));
+        const int64_t nb1 = is_compact_2d ? ids->ne[0] : (ids->nb[1] / sizeof(int32_t));
+        for (int64_t i1 = 0; i1 < ids->ne[1]; ++i1) {
+            for (int64_t i0 = 0; i0 < ids->ne[0]; ++i0) {
+                const int32_t id = cuda_ctx->prefill_ids_pin[i1 * nb1 + i0 * nb0];
+                if (id >= 0 && id < n_exp) {
+                    used_scratch[id] = 1;
+                }
+            }
+        }
+        if ((int32_t) a >= plan->n_slots) {
+            CUDA_CHECK(cudaStreamWaitEvent(copy_s, cuda_ctx->prefill_compute_events[a - plan->n_slots], 0));
+        }
+        for (int64_t first = 0; first < n_exp; ) {
+            if (!used_scratch[first]) {
+                ++first;
+                continue;
+            }
+            int64_t last = first;
+            while (last + 1 < n_exp && used_scratch[last + 1]) {
+                ++last;
+            }
+            for (int t = 0; t < l->n_tensors; ++t) {
+                const size_t esz = l->expert_size[t];
+                const size_t off = (size_t) first * esz;
+                const size_t pad = last < n_exp - 1 ? std::min<size_t>(esz, 512) : 0;
+                const size_t sz  = (size_t) (last + 1 - first) * esz + pad;
+                CUDA_CHECK(cudaMemcpyAsync(
+                    (char *) l->tensors[t]->data + off, (const char *) l->hosts[t] + off, sz, cudaMemcpyHostToDevice, copy_s));
+                plan->bytes_uploaded += sz;
+                plan->dma_calls++;
+            }
+            first = last + 1;
+        }
+        CUDA_CHECK(cudaEventRecord(cuda_ctx->prefill_copy_events[a], copy_s));
+    }
+
+    void before_node(int i) {
+        if (plan == nullptr) {
+            return;
+        }
+        while (next_wait < active.size() && i >= active[next_wait].first_idx) {
+            if (plan->selective) {
+                enqueue_selective(next_wait);
+            }
+            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->prefill_copy_events[next_wait], 0));
+            ++next_wait;
+        }
+    }
+
+    void after_nodes(int i_start, int i_end) {
+        if (plan == nullptr) {
+            return;
+        }
+        if (plan->selective) {
+            for (size_t a = next_wait; a < active.size(); ++a) {
+                const int r = active[a].router_idx;
+                if (r >= i_start && r <= i_end) {
+                    CUDA_CHECK(cudaEventRecord(cuda_ctx->prefill_router_events[a], cuda_ctx->stream()));
+                }
+            }
+        }
+        while (next_rec < active.size() && i_end >= active[next_rec].last_idx) {
+            CUDA_CHECK(cudaEventRecord(cuda_ctx->prefill_compute_events[next_rec], cuda_ctx->stream()));
+            if (!plan->selective && next_rec + (size_t) plan->n_slots < active.size()) {
+                const size_t next_a = next_rec + (size_t) plan->n_slots;
+                CUDA_CHECK(cudaStreamWaitEvent(copy_s, cuda_ctx->prefill_compute_events[next_rec], 0));
+                enqueue_complete(next_a);
+            }
+            ++next_rec;
+        }
+    }
+};
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -3631,6 +3881,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 generic_concurrency = false;
             }
 
+            ggml_cuda_prefill_streamer prefill_streamer;
+            if (!use_cuda_graph && cuda_ctx->prefill_plan != nullptr) {
+                prefill_streamer.init(cuda_ctx, cgraph);
+            }
+
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -3679,8 +3934,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                    prefill_streamer.after_nodes(i, i);
                     continue;
                 }
+
+                prefill_streamer.before_node(i);
 
                 int nodes_to_skip = (concurrent_event && concurrent_event->gdn_projection) || ggml_cuda_fusion_disabled() ? 0 :
                     ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
@@ -3692,6 +3950,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             nodes_to_skip + 1, ggml_op_name(node->op), node->name,
                             ggml_op_name(cgraph->nodes[last_fused]->op), cgraph->nodes[last_fused]->name);
 #endif
+                    prefill_streamer.after_nodes(i, i + nodes_to_skip);
                     i += nodes_to_skip;
                     continue;
                 }
@@ -3770,6 +4029,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
                }
+                prefill_streamer.after_nodes(i, i);
             }
         }
 
@@ -3870,7 +4130,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
-    if (graph->is_enabled()) {
+    if (cuda_ctx->prefill_plan == nullptr && graph->is_enabled()) {
         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
@@ -5299,6 +5559,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_wait_copy_stream") == 0) {
         return (void *)ggml_backend_cuda_wait_copy_stream;
+    }
+    if (strcmp(name, "ggml_backend_cuda_set_prefill_stream_plan") == 0) {
+        return (void *)ggml_backend_cuda_set_prefill_stream_plan;
     }
     return nullptr;
 }

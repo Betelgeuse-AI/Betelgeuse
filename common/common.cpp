@@ -2299,7 +2299,7 @@ bool common_replay_last_token(struct llama_context * ctx, llama_token last_token
     return true;
 }
 
-common_batch::common_batch(llama_context * ctx) : batch(llama_batch_ext_init(ctx)) {
+common_batch::common_batch(llama_context * ctx) : batch(llama_batch_ext_init(ctx)), ctx(ctx), n_batch_cap(llama_n_batch(ctx)) {
     const auto rope_type = llama_model_rope_type(llama_get_model(ctx));
     n_pos = rope_type == LLAMA_ROPE_TYPE_MROPE || rope_type == LLAMA_ROPE_TYPE_IMROPE ? GGML_MROPE_SECTIONS : 1;
 }
@@ -2385,6 +2385,11 @@ int32_t common_batch::add_embd_row(int32_t row, const llama_pos * pos, llama_seq
 llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
     GGML_ASSERT(batch && "common_batch was not initialized with a context");
     GGML_ASSERT(off >= 0 && n >= 0 && off + n <= size());
+
+    if (ctx != nullptr && n > n_batch_cap) {
+        batch.reset(llama_batch_ext_init(ctx));
+        n_batch_cap = llama_n_batch(ctx);
+    }
 
     llama_batch_ext * res = batch.get();
     llama_batch_ext_clear(res);

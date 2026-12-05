@@ -1443,6 +1443,21 @@ struct ggml_backend_cuda_context {
     int device;
     std::string name;
     cudaEvent_t copy_event = nullptr;
+    cudaStream_t prefill_copy_stream_ptr = nullptr;
+    struct ggml_cuda_prefill_stream_plan * prefill_plan = nullptr;
+    std::vector<cudaEvent_t> prefill_copy_events;
+    std::vector<cudaEvent_t> prefill_compute_events;
+    std::vector<cudaEvent_t> prefill_router_events;
+    int32_t * prefill_ids_pin = nullptr;
+    size_t prefill_ids_pin_cap = 0;
+
+    cudaStream_t prefill_copy_stream() {
+        if (prefill_copy_stream_ptr == nullptr) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(cudaStreamCreateWithFlags(&prefill_copy_stream_ptr, cudaStreamNonBlocking));
+        }
+        return prefill_copy_stream_ptr;
+    }
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};

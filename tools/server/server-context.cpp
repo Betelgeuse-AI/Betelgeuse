@@ -707,6 +707,13 @@ struct server_batch {
         tokens.reserve(n_tokens_alloc);
     }
 
+    void ensure_alloc(int32_t n_tokens_min) {
+        if (n_tokens_min > n_tokens_alloc) {
+            n_tokens_alloc = n_tokens_min;
+            tokens.reserve(n_tokens_alloc);
+        }
+    }
+
     bool add(int32_t id_slot, llama_token token, llama_pos pos, bool output, bool is_prompt) {
         if ((int32_t)tokens.size() >= n_tokens_alloc) {
             return false;
@@ -4698,6 +4705,19 @@ private:
                 break; // stop any further processing
             }
         }
+
+        if (llama_in_prefill_phase(ctx_tgt)) {
+            bool any_prompt_left = false;
+            for (const auto & slot : slots) {
+                if (slot.is_processing() && (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT)) {
+                    any_prompt_left = true;
+                    break;
+                }
+            }
+            if (!any_prompt_left) {
+                llama_prefill_phase_end(ctx_tgt);
+            }
+        }
     }
 
     // realtime conversations (SERVER_TASK_TYPE_REALTIME) drive their own decode loop, see server_realtime_slot
@@ -5000,9 +5020,42 @@ private:
             slot.handle_last_sampled_token(batch);
         });
 
+        // phase-aware prefill/decode transition
+        if (generating.empty() && llama_get_causal_attn(ctx_tgt) && !llama_in_prefill_phase(ctx_tgt)) {
+            int32_t pending_prompt_tokens = 0;
+            bool has_mtmd_pending = false;
+            for (const auto & slot : slots) {
+                if (!slot.is_processing()) {
+                    continue;
+                }
+                if (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT) {
+                    if (slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+                        continue;
+                    }
+                    if (!slot.task->tokens.has_mtmd) {
+                        int32_t cached_prefix = 0;
+                        if (slot.state == SLOT_STATE_PROCESSING_PROMPT) {
+                            cached_prefix = slot.prompt.n_tokens();
+                        } else if (slot.task->params.cache_prompt && !slot.task->is_stateless()) {
+                            cached_prefix = slot.prompt.tokens.get_common_prefix(slot.task->tokens);
+                        }
+                        pending_prompt_tokens += std::max<int32_t>(0, slot.task->n_tokens() - cached_prefix);
+                    } else {
+                        has_mtmd_pending = true;
+                    }
+                }
+            }
+            if (!has_mtmd_pending && pending_prompt_tokens > 0) {
+                llama_prefill_phase_begin(ctx_tgt, pending_prompt_tokens);
+            }
+        } else if (!generating.empty() && llama_in_prefill_phase(ctx_tgt)) {
+            llama_prefill_phase_end(ctx_tgt);
+        }
+
         // process in chunks of params.n_batch
         int32_t n_batch  = llama_n_batch(ctx_tgt);
         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+        batch.ensure_alloc(n_batch);
 
         auto & alora_scale       = batch.alora_scale;
         auto & alora_disabled_id = batch.alora_disabled_id;
@@ -5523,7 +5576,7 @@ private:
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+                            const int checkpoint_offsets[] = {4 + n_ubatch, 4};
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {

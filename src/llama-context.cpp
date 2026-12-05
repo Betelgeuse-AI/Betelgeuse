@@ -29,6 +29,37 @@
 
 namespace {
 
+int bel_env_int(const char * name, int def) {
+    const char * v = std::getenv(name);
+    return (v && *v) ? std::atoi(v) : def;
+}
+
+enum bel_prefill_stream_mode {
+    BEL_STREAM_OFF       = 0,
+    BEL_STREAM_COMPLETE  = 1,
+    BEL_STREAM_SELECTIVE = 2,
+};
+
+bel_prefill_stream_mode bel_prefill_stream_cfg() {
+    const char * v = std::getenv("BEL_PREFILL_STREAM");
+    if (!v || !*v) {
+        return BEL_STREAM_COMPLETE;
+    }
+    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0) {
+        return BEL_STREAM_OFF;
+    }
+    if (std::strcmp(v, "selective") == 0 || std::strcmp(v, "2") == 0) {
+        return BEL_STREAM_SELECTIVE;
+    }
+    return BEL_STREAM_COMPLETE;
+}
+
+bool bel_is_host_moe_weight(const ggml_tensor * t) {
+    return t != nullptr && t->buffer != nullptr &&
+        ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+        ggml_backend_buffer_is_host(t->buffer);
+}
+
 enum bel_prof_cat {
     BEL_CAT_META_VIEW = 0,
     BEL_CAT_ENGRAM_PLE,
@@ -1241,6 +1272,20 @@ llama_context::llama_context(
 
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+        }
+
+        orig_n_batch  = cparams.n_batch;
+        orig_n_ubatch = cparams.n_ubatch;
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            const auto dt = ggml_backend_dev_type(ggml_backend_get_device(backend_ptrs[i]));
+            if (dt == GGML_BACKEND_DEVICE_TYPE_GPU || dt == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_ptrs[i]));
+                if (auto fn = (decltype(prefill_set_plan_fn)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_prefill_stream_plan")) {
+                    prefill_gpu_backend = backend_ptrs[i];
+                    prefill_set_plan_fn = fn;
+                    break;
+                }
+            }
         }
 
         sched_reserve();
@@ -2902,6 +2947,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
 
+    if (prefill_phase_active && n_tokens_all == 1) {
+        exit_prefill_phase();
+    } else if (!prefill_phase_active && n_tokens_all >= (uint32_t) bel_env_int("BEL_PREFILL_MIN_TOKENS", 512)) {
+        enter_prefill_phase((int32_t) n_tokens_all);
+    }
+
     if (output_all) {
         // require that all tokens are output
         if (n_outputs_all != n_tokens_all) {
@@ -3795,6 +3846,13 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.moe_gate    =*/ nullptr,
+        /*.moe_gate_up =*/ nullptr,
+        /*.moe_up      =*/ nullptr,
+        /*.moe_down    =*/ nullptr,
+        /*.moe_table   =*/ nullptr,
+        /*.moe_n_layer =*/ 0,
+        /*.prefill_stage_map =*/ prefill_phase_active && !prefill_stage_map.empty() ? &prefill_stage_map : nullptr,
     };
 }
 
@@ -3841,7 +3899,22 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    const bool use_stream = prefill_phase_active && !prefill_stream_layers.empty() && prefill_set_plan_fn != nullptr && prefill_gpu_backend != nullptr;
+    if (use_stream) {
+        prefill_stream_plan = {};
+        prefill_stream_plan.selective = bel_prefill_stream_cfg() == BEL_STREAM_SELECTIVE;
+        prefill_stream_plan.n_slots   = 2;
+        prefill_stream_plan.n_layers  = (int32_t) prefill_stream_layers.size();
+        prefill_stream_plan.layers    = prefill_stream_layers.data();
+        prefill_set_plan_fn(prefill_gpu_backend, &prefill_stream_plan);
+    }
+
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    if (use_stream) {
+        prefill_set_plan_fn(prefill_gpu_backend, nullptr);
+        prefill_stream_bytes_total += prefill_stream_plan.bytes_uploaded;
+        prefill_stream_dma_total   += prefill_stream_plan.dma_calls;
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
@@ -4822,6 +4895,275 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
 // perf
 //
 
+bool llama_context::enter_prefill_phase(int32_t n_prompt_tokens) {
+    const int min_tokens = bel_env_int("BEL_PREFILL_MIN_TOKENS", 512);
+    if (prefill_phase_active || n_prompt_tokens < min_tokens || model.no_alloc() || !cparams.causal_attn || cparams.training) {
+        return false;
+    }
+    if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR || model.hparams.n_expert == 0) {
+        return false;
+    }
+
+    const bool phase_borrow = bel_env_int("BEL_PHASE_PREFILL", 1) != 0;
+    const bel_prefill_stream_mode stream_mode = bel_prefill_stream_cfg();
+    const int ub_cfg = bel_env_int("BEL_PREFILL_UBATCH", 0);
+    if (!phase_borrow && moe_cache != nullptr) {
+        // without releasing decode cache on 12 GiB VRAM there is no room for staging/large ubatch
+        return false;
+    }
+    if (!phase_borrow && stream_mode == BEL_STREAM_OFF && ub_cfg <= (int) orig_n_ubatch) {
+        return false;
+    }
+
+    // locate GPU backend and host MoE layers assigned to it
+    size_t gpu_idx = SIZE_MAX;
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        if (backend_ptrs[i] == prefill_gpu_backend ||
+            (!prefill_gpu_backend && ggml_backend_dev_type(ggml_backend_get_device(backend_ptrs[i])) == GGML_BACKEND_DEVICE_TYPE_GPU)) {
+            gpu_idx = i;
+            break;
+        }
+    }
+    if (gpu_idx == SIZE_MAX) {
+        return false;
+    }
+
+    const int64_t t0_us = ggml_time_us();
+    synchronize();
+
+    if (phase_borrow && moe_cache != nullptr) {
+        prefill_cache_snapshot = moe_cache->export_snapshot();
+        prefill_has_snapshot   = true;
+        moe_cache.reset();
+    }
+
+    sched.reset();
+    sched_params_cur = {};
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
+    gf_res_prev_active = nullptr;
+
+    // collect streamable host MoE layers (no per-tensor scale or Hadamard transform)
+    struct host_layer {
+        int32_t il;
+        std::vector<ggml_tensor *> w;
+    };
+    std::vector<host_layer> host_layers;
+    if (stream_mode != BEL_STREAM_OFF && prefill_set_plan_fn != nullptr && loras->empty()) {
+        ggml_backend_dev_t gpu_dev = ggml_backend_get_device(backend_ptrs[gpu_idx]);
+        for (uint32_t il = 0; il < model.layers.size(); ++il) {
+            if (model.dev_layer(il) != gpu_dev) {
+                continue;
+            }
+            const auto & ml = model.layers[il];
+            std::vector<ggml_tensor *> ts;
+            if (ml.ffn_gate_up_exps) {
+                ts.push_back(ml.ffn_gate_up_exps);
+            } else {
+                if (ml.ffn_gate_exps) ts.push_back(ml.ffn_gate_exps);
+                if (ml.ffn_up_exps)   ts.push_back(ml.ffn_up_exps);
+            }
+            if (ml.ffn_down_exps) ts.push_back(ml.ffn_down_exps);
+            if (ts.empty() || !std::all_of(ts.begin(), ts.end(), bel_is_host_moe_weight)) {
+                continue;
+            }
+            bool has_extra = false;
+            for (const ggml_tensor * w : ts) {
+                if (model.w_scales.scale.count(w) > 0 || model.w_scales.input_scale.count(w) > 0 || model.hdmd.rot.count(w) > 0) {
+                    has_extra = true;
+                }
+            }
+            if (!has_extra && ts.size() <= 4) {
+                host_layers.push_back({ (int32_t) il, std::move(ts) });
+            }
+        }
+    }
+
+    constexpr int32_t n_slots = 2;
+    size_t stage_bytes = 0;
+    if (!host_layers.empty()) {
+        ggml_backend_buffer_type_t gpu_buft = backend_buft[gpu_idx];
+        const size_t align = ggml_backend_buft_get_alignment(gpu_buft);
+        size_t max_slot_bytes = 0;
+        for (const auto & hl : host_layers) {
+            size_t b = 0;
+            for (const ggml_tensor * w : hl.w) {
+                b += GGML_PAD(ggml_nbytes(w) + 512, align);
+            }
+            max_slot_bytes = std::max(max_slot_bytes, b);
+        }
+        size_t free_mem = 0, tot_mem = 0;
+        ggml_backend_dev_memory(ggml_backend_get_device(backend_ptrs[gpu_idx]), &free_mem, &tot_mem);
+        const size_t need_buf = (size_t) n_slots * max_slot_bytes;
+        if (need_buf + 512ULL * 1024 * 1024 <= free_mem) {
+            ggml_backend_buffer_t raw_buf = ggml_backend_buft_alloc_buffer(gpu_buft, need_buf);
+            if (raw_buf != nullptr) {
+                prefill_stage_buf.reset(raw_buf);
+                ggml_backend_buffer_set_usage(prefill_stage_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                ggml_backend_buffer_clear(prefill_stage_buf.get(), 0);
+                stage_bytes = need_buf;
+
+                size_t total_t = 0;
+                for (const auto & hl : host_layers) {
+                    total_t += hl.w.size();
+                }
+                ggml_init_params gp = { total_t * ggml_tensor_overhead(), nullptr, true };
+                prefill_stage_ctx.reset(ggml_init(gp));
+                GGML_ASSERT(prefill_stage_ctx != nullptr);
+
+                uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(prefill_stage_buf.get());
+                prefill_stream_layers.resize(host_layers.size());
+                prefill_stage_map.clear();
+
+                for (size_t k = 0; k < host_layers.size(); ++k) {
+                    const auto & hl = host_layers[k];
+                    const int32_t slot = (int32_t) (k % n_slots);
+                    auto & sl = prefill_stream_layers[k];
+                    sl = {};
+                    sl.il        = hl.il;
+                    sl.slot      = slot;
+                    sl.n_tensors = (int32_t) hl.w.size();
+                    sl.n_expert  = hl.w[0]->ne[2];
+                    size_t off = 0;
+                    for (size_t ti = 0; ti < hl.w.size(); ++ti) {
+                        const ggml_tensor * hw = hl.w[ti];
+                        ggml_tensor * sw = ggml_new_tensor_3d(prefill_stage_ctx.get(), hw->type, hw->ne[0], hw->ne[1], hw->ne[2]);
+                        GGML_ASSERT(sw->nb[2] == hw->nb[2]);
+                        ggml_format_name(sw, "prefill_stage.%s", hw->name);
+                        sw->buffer = prefill_stage_buf.get();
+                        sw->data   = base + (size_t) slot * max_slot_bytes + off;
+                        off += GGML_PAD(ggml_nbytes(hw) + 512, align);
+
+                        prefill_stage_map[hw] = sw;
+                        sl.tensors[ti]     = sw;
+                        sl.hosts[ti]       = hw->data;
+                        sl.expert_size[ti] = hw->nb[2];
+                        sl.total_bytes[ti] = ggml_nbytes(hw);
+                    }
+                }
+            }
+        }
+    }
+
+    // select largest microbatch fitting available VRAM without triggering cudaMalloc OOM on exit restore
+    std::vector<uint32_t> candidates;
+    if (ub_cfg > 0) {
+        candidates.push_back(std::min<uint32_t>((uint32_t) ub_cfg, cparams.n_ctx));
+    } else {
+        if (n_prompt_tokens >= 1536) candidates.push_back(std::min<uint32_t>(2048u, cparams.n_ctx));
+        candidates.push_back(std::min<uint32_t>(1024u, cparams.n_ctx));
+    }
+    candidates.push_back(std::min<uint32_t>(2048u, cparams.n_ctx));
+    candidates.push_back(std::min<uint32_t>(1024u, cparams.n_ctx));
+    candidates.push_back(orig_n_ubatch);
+
+    uint32_t chosen_ub = orig_n_ubatch;
+    size_t free_vram = 0, tot_vram = 0;
+    ggml_backend_dev_memory(ggml_backend_get_device(backend_ptrs[gpu_idx]), &free_vram, &tot_vram);
+
+    const size_t max_nodes = this->graph_max_nodes();
+    sched_new({ max_nodes, cparams.pipeline_parallel, cparams.op_offload });
+    if (memory) {
+        auto probe_mctx = memory->init_full();
+        std::vector<size_t> probe_sizes(backend_ptrs.size(), 0);
+        for (uint32_t cand : candidates) {
+            if (cand == 0) continue;
+            cparams.n_ubatch = cand;
+            std::fill(probe_sizes.begin(), probe_sizes.end(), 0);
+            auto * pgf = graph_reserve(cand, cparams.n_seq_max, std::min(cand, cparams.n_outputs_max), probe_mctx.get(), true, probe_sizes.data());
+            LLAMA_LOG_DEBUG("%s: probe ub=%u -> vram_need=%.2f MiB, vram_free=%.2f MiB (pgf=%p)\n",
+                __func__, cand, probe_sizes[gpu_idx] / 1024.0 / 1024.0, free_vram / 1024.0 / 1024.0, (void *) pgf);
+            if (pgf != nullptr && probe_sizes[gpu_idx] + 256ULL * 1024 * 1024 <= free_vram) {
+                chosen_ub = cand;
+                break;
+            }
+        }
+    }
+
+    cparams.n_ubatch = chosen_ub;
+    cparams.n_batch  = std::max(orig_n_batch, chosen_ub);
+    sched_need_reserve = true;
+    sched_reserve();
+
+    prefill_phase_active = true;
+    prefill_stream_bytes_total = 0;
+    prefill_stream_dma_total   = 0;
+
+    const char * mname = prefill_stream_layers.empty() ? "off" :
+        (stream_mode == BEL_STREAM_SELECTIVE ? "selective" : "complete");
+    LLAMA_LOG_INFO("%s: entered prefill phase in %.2f ms (ubatch %u -> %u, batch %u -> %u, staging=%.2f MiB, layers=%zu, stream=%s)\n",
+        __func__, (ggml_time_us() - t0_us) / 1000.0, orig_n_ubatch, cparams.n_ubatch, orig_n_batch, cparams.n_batch,
+        stage_bytes / 1024.0 / 1024.0, prefill_stream_layers.size(), mname);
+    return true;
+}
+
+void llama_context::exit_prefill_phase() {
+    if (!prefill_phase_active) {
+        return;
+    }
+
+    const int64_t t0_us = ggml_time_us();
+    synchronize();
+
+    const size_t up_bytes = prefill_stream_bytes_total;
+    const size_t up_dmas  = prefill_stream_dma_total;
+
+    prefill_stage_map.clear();
+    prefill_stream_layers.clear();
+    prefill_stage_ctx.reset();
+    prefill_stage_buf.reset();
+
+    cparams.n_batch  = orig_n_batch;
+    cparams.n_ubatch = orig_n_ubatch;
+
+    sched.reset();
+    sched_params_cur = {};
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
+    gf_res_prev_active = nullptr;
+
+    if (cparams.moe_cache_size > 0) {
+        size_t restore_cache_size = cparams.moe_cache_size;
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(backend_ptrs[i]);
+            if (backend_ptrs[i] == prefill_gpu_backend ||
+                (!prefill_gpu_backend && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU)) {
+                size_t free_vram = 0, tot_vram = 0;
+                ggml_backend_dev_memory(dev, &free_vram, &tot_vram);
+                const size_t min_headroom = 264ULL * 1024 * 1024;
+                if (free_vram <= min_headroom) {
+                    restore_cache_size = 0;
+                } else if (restore_cache_size + min_headroom > free_vram) {
+                    restore_cache_size = free_vram - min_headroom;
+                    LLAMA_LOG_WARN("%s: clamping restored moe_cache %.2f -> %.2f MiB (free VRAM %.2f MiB)\n",
+                        __func__, cparams.moe_cache_size / 1024.0 / 1024.0, restore_cache_size / 1024.0 / 1024.0,
+                        free_vram / 1024.0 / 1024.0);
+                }
+                break;
+            }
+        }
+        if (restore_cache_size > 0) {
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, restore_cache_size, cparams.moe_cache_cpu_share);
+            if (prefill_has_snapshot) {
+                moe_cache->restore_snapshot(prefill_cache_snapshot);
+            }
+        }
+    }
+    prefill_has_snapshot   = false;
+    prefill_cache_snapshot = {};
+
+    sched_need_reserve = true;
+    sched_reserve();
+
+    prefill_phase_active = false;
+
+    LLAMA_LOG_INFO("%s: exited prefill phase in %.2f ms (restored ubatch=%u, batch=%u, streamed=%.2f GiB in %zu DMAs)\n",
+        __func__, (ggml_time_us() - t0_us) / 1000.0, cparams.n_ubatch, cparams.n_batch,
+        up_bytes / (1024.0 * 1024.0 * 1024.0), up_dmas);
+}
+
 llama_perf_context_data llama_context::perf_get_data() const {
     llama_perf_context_data data = {};
 
@@ -5336,6 +5678,18 @@ uint32_t llama_n_batch(const llama_context * ctx) {
 
 uint32_t llama_n_ubatch(const llama_context * ctx) {
     return ctx->n_ubatch();
+}
+
+bool llama_prefill_phase_begin(llama_context * ctx, int32_t n_prompt_tokens) {
+    return ctx->enter_prefill_phase(n_prompt_tokens);
+}
+
+void llama_prefill_phase_end(llama_context * ctx) {
+    ctx->exit_prefill_phase();
+}
+
+bool llama_in_prefill_phase(const llama_context * ctx) {
+    return ctx->in_prefill_phase();
 }
 
 uint32_t llama_n_seq_max(const llama_context * ctx) {

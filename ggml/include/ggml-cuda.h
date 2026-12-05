@@ -44,6 +44,28 @@ GGML_BACKEND_API void ggml_backend_cuda_set_tensor_copy_stream_async(ggml_backen
 GGML_BACKEND_API void ggml_backend_cuda_copy_stream_record(ggml_backend_t backend);
 GGML_BACKEND_API void ggml_backend_cuda_wait_copy_stream(ggml_backend_t backend);
 
+struct ggml_cuda_prefill_stream_layer {
+    int32_t il;
+    int32_t slot;
+    int32_t n_tensors;
+    int64_t n_expert;
+    const struct ggml_tensor * tensors[4];
+    const void *               hosts[4];
+    size_t                     expert_size[4];
+    size_t                     total_bytes[4];
+};
+
+struct ggml_cuda_prefill_stream_plan {
+    bool    selective;
+    int32_t n_slots;
+    int32_t n_layers;
+    const struct ggml_cuda_prefill_stream_layer * layers;
+    size_t  bytes_uploaded;
+    size_t  dma_calls;
+};
+
+GGML_BACKEND_API void ggml_backend_cuda_set_prefill_stream_plan(ggml_backend_t backend, struct ggml_cuda_prefill_stream_plan * plan);
+
 typedef void (*ggml_cuda_moe_slot_resolve_fn_t)(
     void * stream,
     const int32_t * topk,

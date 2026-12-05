@@ -16,6 +16,7 @@ Research changes live in `research/*` and `feat/*` branches; do not merge unvali
   `INK2_ALLOW_TUNING_OVERRIDE`; see `docs/betelgeuse.md` before changing those defaults.
 - Release packaging is Linux x86-64 CUDA SM86 only. Do not bundle model weights, private prompts,
   raw routing traces, credentials or scratch build output.
+- Always enable `ccache` for local C/C++/CUDA builds (`-DGGML_CCACHE=ON`; also pass `-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache` when configuring fresh or Ninja build directories).
 - Do not merge experimental MLA/CISA, activation quantisation, speculative decoding or unfinished
   research branches into the release line.
 - Publishing the canonical branch, annotated tag and GitHub release requires explicit user approval.

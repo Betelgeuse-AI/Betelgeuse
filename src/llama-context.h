@@ -11,6 +11,7 @@
 #include "llama-moe-cache.h"
 
 #include "ggml-cpp.h"
+#include "ggml-cuda.h"
 #include "ggml-opt.h"
 
 #include <array>
@@ -19,6 +20,7 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 struct llama_model;
@@ -218,6 +220,10 @@ struct llama_context {
     void perf_reset();
 
     llama_memory_breakdown memory_breakdown() const;
+
+    bool enter_prefill_phase(int32_t n_prompt_tokens);
+    void exit_prefill_phase();
+    bool in_prefill_phase() const { return prefill_phase_active; }
 
     //
     // training
@@ -576,6 +582,23 @@ private:
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
+
+    // phase-aware prefill allocation and async layer streaming
+    uint32_t orig_n_batch  = 0;
+    uint32_t orig_n_ubatch = 0;
+    bool     prefill_phase_active = false;
+    bool     prefill_has_snapshot = false;
+    llama_moe_cache_snapshot prefill_cache_snapshot;
+
+    ggml_backend_t          prefill_gpu_backend = nullptr;
+    ggml_backend_buffer_ptr prefill_stage_buf;
+    ggml_context_ptr        prefill_stage_ctx;
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> prefill_stage_map;
+    std::vector<ggml_cuda_prefill_stream_layer>            prefill_stream_layers;
+    ggml_cuda_prefill_stream_plan                          prefill_stream_plan = {};
+    void (*prefill_set_plan_fn)(ggml_backend_t, ggml_cuda_prefill_stream_plan *) = nullptr;
+    size_t prefill_stream_bytes_total = 0;
+    size_t prefill_stream_dma_total   = 0;
 
     // training
     ggml_opt_context_t opt_ctx = nullptr;

@@ -1073,6 +1073,108 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
     }
+
+    llama_moe_cache_snapshot export_snapshot() const {
+        llama_moe_cache_snapshot snap;
+        snap.groups.resize(groups.size());
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            const group & g = groups[ig];
+            auto & sg = snap.groups[ig];
+            sg.n_slots         = g.n_slots;
+            sg.n_filled        = g.lru.n_filled;
+            sg.key_of          = g.lru.key_of;
+            sg.prev            = g.lru.prev;
+            sg.next            = g.lru.next;
+            std::copy(std::begin(g.lru.head), std::end(g.lru.head), sg.head.begin());
+            std::copy(std::begin(g.lru.tail), std::end(g.lru.tail), sg.tail.begin());
+            sg.list_of         = g.lru.list_of;
+            sg.crf             = g.lru.crf;
+            sg.last_use        = g.lru.last_use;
+            sg.clock           = g.lru.clock;
+            sg.canonical_slots = g.canonical_slots;
+        }
+        snap.cpu_acc.resize(layers.size(), 0);
+        for (size_t il = 0; il < layers.size(); ++il) {
+            snap.cpu_acc[il] = layers[il].cpu_acc;
+        }
+        return snap;
+    }
+
+    void restore_snapshot(const llama_moe_cache_snapshot & snap) {
+        if (snap.groups.size() != groups.size()) {
+            return;
+        }
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            group & g = groups[ig];
+            const auto & sg = snap.groups[ig];
+            if (sg.n_slots != g.n_slots || sg.n_filled <= 0 || g.n_slots <= 0) {
+                continue;
+            }
+            const device & d = devices[g.id];
+            auto set_fn = d.copy_set ? d.copy_set : ggml_backend_tensor_set_async;
+
+            // upload active experts sorted by layer/expert to coalesce host reads
+            struct entry {
+                int32_t il;
+                int32_t expert;
+                int32_t slot;
+            };
+            std::vector<entry> items;
+            items.reserve(sg.n_filled);
+            for (int32_t s = 0; s < sg.n_slots; ++s) {
+                const int32_t key = sg.key_of[s];
+                if (key >= 0) {
+                    items.push_back({ g.lru.key_layer(key), g.lru.key_expert(key), s });
+                }
+            }
+            std::sort(items.begin(), items.end(), [](const entry & a, const entry & b) {
+                if (a.il != b.il) return a.il < b.il;
+                return a.expert < b.expert;
+            });
+
+            for (const entry & e : items) {
+                const layer & l = layers[e.il];
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const ggml_tensor * w = l.experts[ip];
+                    ggml_tensor * bank    = g.banks[ip];
+                    const size_t esz      = w->nb[2];
+                    set_fn(d.backend, bank, (const uint8_t *) w->data + e.expert * esz, e.slot * esz, esz);
+                    for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                        if (ggml_tensor * sbank = g.scale_banks[ip][k]) {
+                            const int64_t rows  = g.scale_rows[ip][k];
+                            const size_t  ssize = rows * sizeof(float);
+                            set_fn(d.backend, sbank, l.scales[ip][k].data() + e.expert * rows, e.slot * ssize, ssize);
+                        }
+                    }
+                }
+            }
+            if (d.copy_set && d.copy_record && d.wait_copy) {
+                d.copy_record(d.backend);
+                d.wait_copy(d.backend);
+            }
+
+            g.lru.n_filled = sg.n_filled;
+            g.lru.key_of   = sg.key_of;
+            g.lru.prev     = sg.prev;
+            g.lru.next     = sg.next;
+            std::copy(sg.head.begin(), sg.head.end(), std::begin(g.lru.head));
+            std::copy(sg.tail.begin(), sg.tail.end(), std::begin(g.lru.tail));
+            g.lru.list_of  = sg.list_of;
+            g.lru.crf      = sg.crf;
+            g.lru.last_use = sg.last_use;
+            g.lru.clock    = sg.clock;
+            g.canonical_slots = sg.canonical_slots;
+            for (int32_t il : g.layers) {
+                g.lru.slot_map[il] = g.canonical_slots[il].data();
+                if (layers[il].slot_map != nullptr && layers[il].slot_map->data != nullptr) {
+                    std::memcpy(layers[il].slot_map->data, g.canonical_slots[il].data(), ggml_nbytes(layers[il].slot_map));
+                }
+            }
+        }
+        for (size_t il = 0; il < layers.size() && il < snap.cpu_acc.size(); ++il) {
+            layers[il].cpu_acc = snap.cpu_acc[il];
+        }
+    }
 };
 
 llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
@@ -1208,4 +1310,12 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
         res[ggml_backend_buffer_get_type(pimpl->buf_host.get())] += pimpl->buf_host_size;
     }
     return res;
+}
+
+llama_moe_cache_snapshot llama_moe_cache::export_snapshot() const {
+    return pimpl->export_snapshot();
+}
+
+void llama_moe_cache::restore_snapshot(const llama_moe_cache_snapshot & snap) {
+    pimpl->restore_snapshot(snap);
 }

@@ -602,6 +602,9 @@ extern "C" {
     LLAMA_API uint32_t llama_n_ctx_seq  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_batch    (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_ubatch   (const struct llama_context * ctx);
+    LLAMA_API bool     llama_prefill_phase_begin(struct llama_context * ctx, int32_t n_prompt_tokens);
+    LLAMA_API void     llama_prefill_phase_end  (struct llama_context * ctx);
+    LLAMA_API bool     llama_in_prefill_phase   (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
 
