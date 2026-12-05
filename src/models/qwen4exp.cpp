@@ -1701,7 +1701,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
         const char * env = getenv("BEL_PLE_DIRECT_CONV");
         return !env || atoi(env) != 0;
     }();
-    if (direct_ple_conv && !cparams.rs_replay &&
+    if (direct_ple_conv &&
         (w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) &&
         hc_dim % 128 == 0 && kern <= 16 && hist <= 48) {
         conv_out = ggml_ssm_conv_dilated(ctx0, padded, ggml_reshape_2d(ctx0, w, kern, hc_dim), (int32_t) dil);
