@@ -1654,6 +1654,10 @@ private:
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
     server_metrics metrics;
+
+    // the last finished requests, oldest first, for the dashboard's request history
+    static constexpr size_t n_recent_requests_max = 100;
+    std::deque<json> recent_requests;
     std::mutex direct_ngram_metrics_mutex;
     double direct_ngram_plain_ms = 0.0;
     uint64_t direct_ngram_plain_tokens = 0;
@@ -3320,7 +3324,36 @@ private:
         queue_results.send(std::move(res));
     }
 
+    void record_recent_request(const server_slot & slot) {
+        const server_slot_stats & st = slot.stats;
+        const char * stop = slot.stop == STOP_TYPE_EOS   ? "eos"   :
+                            slot.stop == STOP_TYPE_WORD  ? "word"  :
+                            slot.stop == STOP_TYPE_LIMIT ? "limit" : "none";
+        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        recent_requests.push_back({
+            {"finished_at_ms",               now_ms},
+            {"task_id",                      slot.task->id},
+            {"slot_id",                      slot.id},
+            {"stop",                         stop},
+            {"truncated",                    slot.truncated},
+            {"prompt_tokens",                slot.task->n_tokens()},
+            {"cached_tokens",                st.n_prompt_cached},
+            {"processed_tokens",             st.n_prompt_processed},
+            {"generated_tokens",             st.n_gen},
+            {"prompt_ms",                    st.t_prompt_ms()},
+            {"generation_ms",                st.t_gen_ms()},
+            {"prompt_tokens_per_second",     st.n_prompt_tps()},
+            {"generation_tokens_per_second", st.n_gen_tps()},
+        });
+        while (recent_requests.size() > n_recent_requests_max) {
+            recent_requests.pop_front();
+        }
+    }
+
     void send_final_response(server_slot & slot) {
+        record_recent_request(slot);
+
         auto res = std::make_unique<server_task_result_cmpl_final>();
 
         res->id      = slot.task->id;
@@ -4126,6 +4159,9 @@ private:
                     res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
                     res->metrics             = metrics;
                     if (task.type == SERVER_TASK_TYPE_BETELGEUSE_TELEMETRY) {
+                        for (auto it = recent_requests.rbegin(); it != recent_requests.rend(); ++it) {
+                            res->recent_requests.push_back(*it);
+                        }
                         for (const server_slot & slot : slots) {
                             json slot_data = slot.to_json(true);
                             slot_data["stats"] = slot.stats.to_json();
@@ -6949,7 +6985,7 @@ void server_routes::init_routes() {
     this->get_betelgeuse_telemetry = [this](const server_http_req & req) {
         auto res = create_response(true);
         auto make_payload = [&](const server_metrics & metrics, const json & slots, const json & memory_breakdown,
-                                int active_slots, int deferred, bool sleeping) {
+                                const json & recent_requests, int active_slots, int deferred, bool sleeping) {
             json methods = json::array();
             json method_options = json::array({"none", "ngram-mod"});
             bool ngram_mod = false;
@@ -7104,12 +7140,13 @@ void server_routes::init_routes() {
                 {"mla", {{"available", false}, {"enabled", nullptr}, {"visits", nullptr}}},
                 {"slots", slot_states},
                 {"requests", requests},
+                {"recent_requests", recent_requests},
             };
         };
 
         if (queue_tasks.is_sleeping()) {
             std::unique_lock<std::mutex> lock(mutex_cache);
-            res->ok(make_payload(cached_metrics, json::array(), json::object(), 0, 0, true));
+            res->ok(make_payload(cached_metrics, json::array(), json::object(), json::array(), 0, 0, true));
             return res;
         }
 
@@ -7122,7 +7159,7 @@ void server_routes::init_routes() {
         if (!result) {
             if (!req.should_stop()) {
                 std::unique_lock<std::mutex> lock(mutex_cache);
-                res->ok(make_payload(cached_metrics, json::array(), json::object(), 0, 0, true));
+                res->ok(make_payload(cached_metrics, json::array(), json::object(), json::array(), 0, 0, true));
             }
             return res;
         }
@@ -7133,6 +7170,7 @@ void server_routes::init_routes() {
         auto * metrics_result = dynamic_cast<server_task_result_metrics *>(result.get());
         GGML_ASSERT(metrics_result != nullptr);
         res->ok(make_payload(metrics_result->metrics, metrics_result->slots_data, metrics_result->memory_breakdown,
+                                metrics_result->recent_requests,
                              metrics_result->n_processing_slots, metrics_result->n_tasks_deferred, false));
         return res;
     };
