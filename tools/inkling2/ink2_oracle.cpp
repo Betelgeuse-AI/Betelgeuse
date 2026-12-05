@@ -309,6 +309,153 @@ static void gemm_vnni_batch_rows(const Q8Mat & mat, const uint8_t * __restrict__
         default: gemm_vnni_batch_t<8>(mat, X_u8, bias, res_add, Y, r0, r1, act_scale, silu, ld_res, ld_y); break;
     }
 }
+
+__attribute__((target("avx512f,avx512vl,avx512bw,avx512vnni")))
+static inline int32_t hsum_epi32_512(__m512i v) {
+    return _mm512_reduce_add_epi32(v);
+}
+
+__attribute__((target("avx512f,avx512vl,avx512bw,avx512vnni")))
+static void gemv_vnni512_rows(const Q8Mat & mat, const uint8_t * __restrict__ x_u8,
+                              const float * __restrict__ bias, const float * __restrict__ res_add,
+                              float * __restrict__ y, int r0, int r1, float act_scale, bool silu) {
+    const int K = mat.cols;
+    const int8_t * W = mat.w.data();
+    const float * rs = mat.scale.data();
+    const int32_t * zp = mat.zp_i32.data();
+    int r = r0;
+    for (; r + 3 < r1; r += 4) {
+        const int8_t * w0 = W + (size_t) (r + 0) * K;
+        const int8_t * w1 = W + (size_t) (r + 1) * K;
+        const int8_t * w2 = W + (size_t) (r + 2) * K;
+        const int8_t * w3 = W + (size_t) (r + 3) * K;
+        __m512i acc0 = _mm512_setzero_si512();
+        __m512i acc1 = _mm512_setzero_si512();
+        __m512i acc2 = _mm512_setzero_si512();
+        __m512i acc3 = _mm512_setzero_si512();
+        for (int k = 0; k < K; k += 64) {
+            const __m512i xv = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(x_u8 + k));
+            acc0 = _mm512_dpbusd_epi32(acc0, xv, _mm512_loadu_si512(reinterpret_cast<const __m512i *>(w0 + k)));
+            acc1 = _mm512_dpbusd_epi32(acc1, xv, _mm512_loadu_si512(reinterpret_cast<const __m512i *>(w1 + k)));
+            acc2 = _mm512_dpbusd_epi32(acc2, xv, _mm512_loadu_si512(reinterpret_cast<const __m512i *>(w2 + k)));
+            acc3 = _mm512_dpbusd_epi32(acc3, xv, _mm512_loadu_si512(reinterpret_cast<const __m512i *>(w3 + k)));
+        }
+        const int32_t d[4] = {
+            hsum_epi32_512(acc0) - zp[r + 0],
+            hsum_epi32_512(acc1) - zp[r + 1],
+            hsum_epi32_512(acc2) - zp[r + 2],
+            hsum_epi32_512(acc3) - zp[r + 3],
+        };
+        for (int i = 0; i < 4; ++i) {
+            float v = (float) d[i] * (act_scale * rs[r + i]) + (bias ? bias[r + i] : 0.0f);
+            if (silu) v = v / (1.0f + std::exp(-v));
+            y[r + i] = res_add ? (res_add[r + i] + v) : v;
+        }
+    }
+    for (; r < r1; ++r) {
+        const int8_t * wr = W + (size_t) r * K;
+        __m512i acc = _mm512_setzero_si512();
+        for (int k = 0; k < K; k += 64) {
+            const __m512i xv = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(x_u8 + k));
+            acc = _mm512_dpbusd_epi32(acc, xv, _mm512_loadu_si512(reinterpret_cast<const __m512i *>(wr + k)));
+        }
+        const int32_t d = hsum_epi32_512(acc) - zp[r];
+        float v = (float) d * (act_scale * rs[r]) + (bias ? bias[r] : 0.0f);
+        if (silu) v = v / (1.0f + std::exp(-v));
+        y[r] = res_add ? (res_add[r] + v) : v;
+    }
+}
+
+template <int TB>
+__attribute__((target("avx512f,avx512vl,avx512bw,avx512vnni")))
+static void gemm_vnni512_batch_t(const Q8Mat & mat, const uint8_t * __restrict__ X_u8,
+                                 const float * __restrict__ bias, const float * __restrict__ res_add,
+                                 float * __restrict__ Y, int r0, int r1, const float * __restrict__ act_scale,
+                                 bool silu, int ld_res, int ld_y) {
+    const int K = mat.cols;
+    const int8_t * W = mat.w.data();
+    const float * rs = mat.scale.data();
+    const int32_t * zp = mat.zp_i32.data();
+    const uint8_t * xp[TB];
+    for (int t = 0; t < TB; ++t) xp[t] = X_u8 + (size_t) t * K;
+
+    int r = r0;
+    if constexpr (TB <= 4) {
+        for (; r + 1 < r1; r += 2) {
+            const int8_t * w0 = W + (size_t) (r + 0) * K;
+            const int8_t * w1 = W + (size_t) (r + 1) * K;
+            __m512i a0[TB], a1[TB];
+            for (int t = 0; t < TB; ++t) {
+                a0[t] = _mm512_setzero_si512();
+                a1[t] = _mm512_setzero_si512();
+            }
+            for (int k = 0; k < K; k += 64) {
+                const __m512i wv0 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(w0 + k));
+                const __m512i wv1 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(w1 + k));
+                for (int t = 0; t < TB; ++t) {
+                    const __m512i xv = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(xp[t] + k));
+                    a0[t] = _mm512_dpbusd_epi32(a0[t], xv, wv0);
+                    a1[t] = _mm512_dpbusd_epi32(a1[t], xv, wv1);
+                }
+            }
+            const float b0 = bias ? bias[r + 0] : 0.0f;
+            const float b1 = bias ? bias[r + 1] : 0.0f;
+            const float rs0 = rs[r + 0], rs1 = rs[r + 1];
+            const int32_t z0 = zp[r + 0], z1 = zp[r + 1];
+            for (int t = 0; t < TB; ++t) {
+                const float sc = act_scale[t];
+                float v0 = (float) (hsum_epi32_512(a0[t]) - z0) * (sc * rs0) + b0;
+                float v1 = (float) (hsum_epi32_512(a1[t]) - z1) * (sc * rs1) + b1;
+                if (silu) {
+                    v0 = v0 / (1.0f + std::exp(-v0));
+                    v1 = v1 / (1.0f + std::exp(-v1));
+                }
+                const float * ra = res_add ? (res_add + (size_t) t * ld_res) : nullptr;
+                float * yt = Y + (size_t) t * ld_y;
+                yt[r + 0] = ra ? (ra[r + 0] + v0) : v0;
+                yt[r + 1] = ra ? (ra[r + 1] + v1) : v1;
+            }
+        }
+    }
+    for (; r < r1; ++r) {
+        const int8_t * wr = W + (size_t) r * K;
+        __m512i acc[TB];
+        for (int t = 0; t < TB; ++t) acc[t] = _mm512_setzero_si512();
+        for (int k = 0; k < K; k += 64) {
+            const __m512i wv = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(wr + k));
+            for (int t = 0; t < TB; ++t) {
+                const __m512i xv = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(xp[t] + k));
+                acc[t] = _mm512_dpbusd_epi32(acc[t], xv, wv);
+            }
+        }
+        const float b = bias ? bias[r] : 0.0f;
+        const float rsc = rs[r];
+        const int32_t z = zp[r];
+        for (int t = 0; t < TB; ++t) {
+            float v = (float) (hsum_epi32_512(acc[t]) - z) * (act_scale[t] * rsc) + b;
+            if (silu) v = v / (1.0f + std::exp(-v));
+            const float * ra = res_add ? (res_add + (size_t) t * ld_res) : nullptr;
+            Y[(size_t) t * ld_y + r] = ra ? (ra[r] + v) : v;
+        }
+    }
+}
+
+__attribute__((target("avx512f,avx512vl,avx512bw,avx512vnni")))
+static void gemm_vnni512_batch_rows(const Q8Mat & mat, const uint8_t * __restrict__ X_u8,
+                                    const float * __restrict__ bias, const float * __restrict__ res_add,
+                                    float * __restrict__ Y, int r0, int r1, const float * __restrict__ act_scale,
+                                    bool silu, int T, int ld_res, int ld_y) {
+    switch (T) {
+        case 1: gemv_vnni512_rows(mat, X_u8, bias, res_add, Y, r0, r1, act_scale[0], silu); break;
+        case 2: gemm_vnni512_batch_t<2>(mat, X_u8, bias, res_add, Y, r0, r1, act_scale, silu, ld_res, ld_y); break;
+        case 3: gemm_vnni512_batch_t<3>(mat, X_u8, bias, res_add, Y, r0, r1, act_scale, silu, ld_res, ld_y); break;
+        case 4: gemm_vnni512_batch_t<4>(mat, X_u8, bias, res_add, Y, r0, r1, act_scale, silu, ld_res, ld_y); break;
+        case 5: gemm_vnni512_batch_t<5>(mat, X_u8, bias, res_add, Y, r0, r1, act_scale, silu, ld_res, ld_y); break;
+        case 6: gemm_vnni512_batch_t<6>(mat, X_u8, bias, res_add, Y, r0, r1, act_scale, silu, ld_res, ld_y); break;
+        case 7: gemm_vnni512_batch_t<7>(mat, X_u8, bias, res_add, Y, r0, r1, act_scale, silu, ld_res, ld_y); break;
+        default: gemm_vnni512_batch_t<8>(mat, X_u8, bias, res_add, Y, r0, r1, act_scale, silu, ld_res, ld_y); break;
+    }
+}
 #endif
 
 static void gemv_scalar_rows(const Q8Mat & mat, const uint8_t * __restrict__ x_u8,
@@ -514,6 +661,7 @@ struct ConveyorRuntime::Impl {
     I2O2Model coda_m;
     I2O2Model pre_m;
     bool use_vnni = false;
+    bool use_avx512_vnni = false;
     bool use_avx2_f16c = false;
     std::vector<int> cpu_pins;
 
@@ -586,6 +734,10 @@ struct ConveyorRuntime::Impl {
     void call_mat_batch(const Q8Mat & m, const uint8_t * x, const float * b, const float * res,
                         float * y, int r0, int r1, const float * sc, bool silu, int T, int ld_res, int ld_y) const {
 #if defined(__x86_64__) || defined(_M_X64)
+        if (use_avx512_vnni) {
+            gemm_vnni512_batch_rows(m, x, b, res, y, r0, r1, sc, silu, T, ld_res, ld_y);
+            return;
+        }
         if (use_vnni) {
             gemm_vnni_batch_rows(m, x, b, res, y, r0, r1, sc, silu, T, ld_res, ld_y);
             return;
@@ -598,6 +750,10 @@ struct ConveyorRuntime::Impl {
         const auto call_mat = [&](const Q8Mat & m, const uint8_t * x, const float * b, const float * res,
                                   float * y, int r0, int r1, float sc, bool silu) {
 #if defined(__x86_64__) || defined(_M_X64)
+            if (use_avx512_vnni) {
+                gemv_vnni512_rows(m, x, b, res, y, r0, r1, sc, silu);
+                return;
+            }
             if (use_vnni) {
                 gemv_vnni_rows(m, x, b, res, y, r0, r1, sc, silu);
                 return;
@@ -1197,6 +1353,8 @@ bool ConveyorRuntime::init(const OracleConfig & cfg, OracleHostIO * io, const fl
     impl_->io = io;
     impl_->bio = batch_io;
 #if defined(__x86_64__) || defined(_M_X64)
+    impl_->use_avx512_vnni = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+                              __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512vnni");
     impl_->use_vnni = __builtin_cpu_supports("avxvnni") && __builtin_cpu_supports("avx2");
     impl_->use_avx2_f16c = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c") && __builtin_cpu_supports("fma");
 #endif
@@ -1231,7 +1389,7 @@ bool ConveyorRuntime::init(const OracleConfig & cfg, OracleHostIO * io, const fl
     const int hw = (int) std::thread::hardware_concurrency();
     impl_->nthreads = std::max(1, std::min(cfg.threads, hw > 0 ? hw : 5));
     impl_->cpu_pins = pick_oracle_cpus(impl_->nthreads);
-    impl_->stats.vnni_active = impl_->use_vnni;
+    impl_->stats.vnni_active = impl_->use_vnni || impl_->use_avx512_vnni;
     impl_->stats.weight_bytes = impl_->coda_m.i8_bytes() + impl_->pre_m.i8_bytes();
 
     for (int t = 1; t < impl_->nthreads; ++t) {
