@@ -619,7 +619,8 @@ static void ggml_cuda_flash_attn_ext_vec(ggml_backend_cuda_context & ctx, ggml_t
 enum best_fattn_kernel {
     BEST_FATTN_KERNEL_NONE    =   0,
     BEST_FATTN_KERNEL_TILE    = 200,
-    BEST_FATTN_KERNEL_VEC     = 100,
+    BEST_FATTN_KERNEL_VEC      = 100,
+    BEST_FATTN_KERNEL_VEC_ROWS = 101,
     BEST_FATTN_KERNEL_MMA_F16 = 400,
 };
 
@@ -788,6 +789,19 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     // 192 satisfies % 64 == 0 but has no vec instance (DKQ != DV); force it onto the MMA path.
     const bool can_use_vector_kernel = Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0;
 
+    if (cc == GGML_CUDA_CC_AMPERE_GA10X && can_use_vector_kernel && Q->ne[0] == 256 &&
+            Q->ne[1] > 1 && Q->ne[1] <= 8 && Q->ne[3] == 1 && mask && mask->ne[2] == 1 &&
+            K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0 &&
+            ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type)) {
+        static const bool canonical_rows = [] {
+            const char * value = getenv("GGML_CUDA_EXPERIMENTAL_FATTN_CANONICAL_ROWS");
+            return value && atoi(value) != 0;
+        }();
+        if (canonical_rows) {
+            return BEST_FATTN_KERNEL_VEC_ROWS;
+        }
+    }
+
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc)) {
         if (can_use_vector_kernel) {
@@ -904,6 +918,7 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_K = true;
             need_f16_V = true;
             break;
+        case BEST_FATTN_KERNEL_VEC_ROWS:
         case BEST_FATTN_KERNEL_VEC: {
             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
@@ -930,6 +945,12 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         case BEST_FATTN_KERNEL_VEC:
             ggml_cuda_flash_attn_ext_vec(ctx, dst);
             break;
+        case BEST_FATTN_KERNEL_VEC_ROWS: {
+            ggml_tensor canonical = *dst;
+            ggml_set_op_params_i32(&canonical, FATTN_CANONICAL_ROWS_PARAM, 1);
+            ggml_cuda_flash_attn_ext_vec(ctx, &canonical);
+            break;
+        }
         case BEST_FATTN_KERNEL_MMA_F16:
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
             break;

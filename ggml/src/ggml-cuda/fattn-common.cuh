@@ -1305,6 +1305,9 @@ static __global__ void flash_attn_combine_results(
     dst[tid] = fattn_normalize(VKQ_numerator, VKQ_denominator);
 }
 
+// CUDA-only hint on a private launch descriptor.
+static constexpr int FATTN_CANONICAL_ROWS_PARAM = 5;
+
 template <int DV, int ncols1, int ncols2, typename T_K_stride, typename T_V_stride>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel,
@@ -1566,8 +1569,11 @@ void launch_fattn(
         const int blocks_per_wave = nsm * max_blocks_per_sm;
         int nwaves_best = 0;
         int efficiency_percent_best = 0;
+        // Keep the split-K reduction tree that a single query row would use.
+        const int ntiles_for_split = ggml_get_op_params_i32(dst, FATTN_CANONICAL_ROWS_PARAM)
+            ? ntiles_dst / ntiles_x : ntiles_dst;
         for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= ntiles_KV; ++parallel_blocks_test) {
-            const int nblocks_total = ntiles_dst * parallel_blocks_test;
+            const int nblocks_total = ntiles_for_split * parallel_blocks_test;
             const int nwaves = (nblocks_total + blocks_per_wave - 1) / blocks_per_wave;
             const int efficiency_percent = 100 * nblocks_total / (nwaves*blocks_per_wave);
 
