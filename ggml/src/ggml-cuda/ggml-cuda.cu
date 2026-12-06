@@ -3478,7 +3478,85 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
 }
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 
-static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device) {
+static bool ggml_cuda_evict_lru_graph(ggml_backend_cuda_context * cuda_ctx, const ggml_cuda_graph * keep_graph) {
+    auto victim = cuda_ctx->cuda_graphs.end();
+    for (auto it = cuda_ctx->cuda_graphs.begin(); it != cuda_ctx->cuda_graphs.end(); ++it) {
+        if (it->second.get() == keep_graph || it->second->instances.empty()) {
+            continue;
+        }
+        if (victim == cuda_ctx->cuda_graphs.end() || it->second->last_used_time < victim->second->last_used_time) {
+            victim = it;
+        }
+    }
+    if (victim == cuda_ctx->cuda_graphs.end()) {
+        return false;
+    }
+    cuda_ctx->cuda_graphs.erase(victim);
+    return true;
+}
+
+static int ggml_cuda_graph_max_cached() {
+    static const int max_cached = [] {
+        const char * env = getenv("GGML_CUDA_GRAPH_MAX_CACHED");
+        return env != nullptr ? atoi(env) : 0;
+    }();
+    return max_cached;
+}
+
+static void ggml_cuda_graph_instantiate_checked(
+        ggml_backend_cuda_context * cuda_ctx,
+        ggml_cuda_graph * keep_graph,
+        cudaGraphExec_t * handle,
+        cudaGraph_t cuda_graph) {
+    const int max_cached = ggml_cuda_graph_max_cached();
+    if (max_cached > 0) {
+        for (;;) {
+            int n_active = 0;
+            for (const auto & [key, g] : cuda_ctx->cuda_graphs) {
+                if (g.get() != keep_graph && !g->instances.empty()) {
+                    ++n_active;
+                }
+            }
+            if (n_active + 1 <= max_cached) {
+                break;
+            }
+            if (!ggml_cuda_evict_lru_graph(cuda_ctx, keep_graph)) {
+                break;
+            }
+        }
+    }
+
+    // Keep headroom for ggml_cuda_pool_vmm::alloc on wider verify batches.
+    constexpr size_t min_free_vram = 256ULL * 1024 * 1024;
+    for (;;) {
+        size_t free_vram = 0, total_vram = 0;
+        if (cudaMemGetInfo(&free_vram, &total_vram) != cudaSuccess || free_vram >= min_free_vram) {
+            break;
+        }
+        if (!ggml_cuda_evict_lru_graph(cuda_ctx, keep_graph)) {
+            break;
+        }
+    }
+
+    cudaError_t stat = cudaGraphInstantiate(handle, cuda_graph, nullptr, nullptr, 0);
+    while (stat == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        if (!ggml_cuda_evict_lru_graph(cuda_ctx, keep_graph)) {
+            break;
+        }
+        // Wait for deferred cudaGraphExecDestroy frees on stream before retrying.
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+        stat = cudaGraphInstantiate(handle, cuda_graph, nullptr, nullptr, 0);
+    }
+    CUDA_CHECK(stat);
+}
+
+static void ggml_cuda_graph_update_executable(
+        ggml_backend_cuda_context * cuda_ctx,
+        ggml_cuda_graph * keep_graph,
+        ggml_cuda_graph_instance & instance,
+        cudaGraph_t cuda_graph,
+        int device) {
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     std::vector<ggml_cuda_graph_cluster> clusters = ggml_cuda_graph_get_clusters(cuda_graph, device);
     if (instance.clusters != clusters) {
@@ -3486,7 +3564,8 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
             GGML_LOG_DEBUG("%s: cluster dims changed, re-instantiating CUDA graph\n", __func__);
         }
         CUDA_CHECK(cudaGraphExecDestroy(instance));
-        CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
+        instance.handle = nullptr;
+        ggml_cuda_graph_instantiate_checked(cuda_ctx, keep_graph, &instance.handle, cuda_graph);
         instance.clusters = std::move(clusters);
         return;
     }
@@ -3513,7 +3592,7 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
         (void)cudaGetLastError();
         CUDA_CHECK(cudaGraphExecDestroy(instance));
         instance.handle = nullptr;
-        CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
+        ggml_cuda_graph_instantiate_checked(cuda_ctx, keep_graph, &instance.handle, cuda_graph);
     } else {
         GGML_ASSERT(stat == cudaSuccess);
     }
@@ -3534,11 +3613,11 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
 
     if (idx < graph->instances.size()) {
-        ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device);
+        ggml_cuda_graph_update_executable(cuda_ctx, graph, graph->instances[idx], cuda_graph, cuda_ctx->device);
     } else {
         GGML_ASSERT(idx == graph->instances.size());
         graph->instances.emplace_back();
-        CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx].handle, cuda_graph, nullptr, nullptr, 0));
+        ggml_cuda_graph_instantiate_checked(cuda_ctx, graph, &graph->instances[idx].handle, cuda_graph);
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
         graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK

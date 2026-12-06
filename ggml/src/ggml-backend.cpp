@@ -2385,13 +2385,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     return GGML_STATUS_SUCCESS;
 }
 
-ggml_backend_sched_t ggml_backend_sched_new(
+static ggml_backend_sched_t ggml_backend_sched_new_impl(
         ggml_backend_t * backends,
         ggml_backend_buffer_type_t * bufts,
         int n_backends,
         size_t graph_size,
         bool parallel,
-        bool op_offload) {
+        bool op_offload,
+        ggml_backend_sched_t primary) {
     GGML_ASSERT(n_backends > 0);
     GGML_ASSERT(n_backends <= GGML_SCHED_MAX_BACKENDS);
     GGML_ASSERT(ggml_backend_dev_type(ggml_backend_get_device(backends[n_backends - 1])) == GGML_BACKEND_DEVICE_TYPE_CPU);
@@ -2454,12 +2455,35 @@ ggml_backend_sched_t ggml_backend_sched_new(
         }
     }
 
-    sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
+    sched->galloc = primary ? ggml_gallocr_new_shared(primary->galloc) : ggml_gallocr_new_n(sched->bufts, n_backends);
     sched->op_offload = op_offload;
 
     ggml_backend_sched_reset(sched);
 
     return sched;
+}
+
+ggml_backend_sched_t ggml_backend_sched_new(
+        ggml_backend_t * backends,
+        ggml_backend_buffer_type_t * bufts,
+        int n_backends,
+        size_t graph_size,
+        bool parallel,
+        bool op_offload) {
+    return ggml_backend_sched_new_impl(backends, bufts, n_backends, graph_size, parallel, op_offload, NULL);
+}
+
+ggml_backend_sched_t ggml_backend_sched_new_shared(
+        ggml_backend_sched_t primary,
+        size_t graph_size) {
+    GGML_ASSERT(primary != NULL);
+    return ggml_backend_sched_new_impl(
+        primary->backends, primary->bufts, primary->n_backends,
+        graph_size, primary->n_copies > 1, primary->op_offload, primary);
+}
+
+uint64_t ggml_backend_sched_get_alloc_generation(ggml_backend_sched_t sched) {
+    return sched ? ggml_gallocr_get_generation(sched->galloc) : 0;
 }
 
 void ggml_backend_sched_free(ggml_backend_sched_t sched) {

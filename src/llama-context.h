@@ -433,7 +433,21 @@ public:
     void moe_reseed_decode();
 
 private:
-    llm_graph_result * get_gf_res_prev();
+    struct gf_cache_slot {
+        llm_graph_result_ptr   res;
+        ggml_backend_sched_ptr sched;
+        uint64_t               alloc_gen = 0;
+        uint64_t               last_use  = 0;
+    };
+
+    ggml_backend_sched_t active_sched() const;
+    void invalidate_graph_cache(bool free_sched, bool resize_max_nodes = false);
+    void set_sched_eval_callback(ggml_backend_sched_t target_sched);
+    gf_cache_slot * find_gf_cache_slot(const llm_graph_params & gparams, size_t max_slots, uint64_t cur_gen);
+    gf_cache_slot * pick_gf_cache_slot(const llm_graph_params & gparams, size_t max_slots, uint64_t cur_gen);
+    bool build_and_alloc_graph(
+            gf_cache_slot * slot, ggml_backend_sched_t target_sched, const llama_ubatch & ubatch,
+            llm_graph_type gtype, const llama_memory_context_i * mctx, bool verify, ggml_status & ret);
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -620,11 +634,14 @@ private:
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
-    // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
-    std::array<llm_graph_result_ptr, 2> gf_res_prev;
+    // Cached graph + scheduler split/alloc plans sharing compute buffers from sched.
+    std::vector<gf_cache_slot> gf_res_cache;
     llm_graph_result_ptr gf_res_reserve;
 
-    llm_graph_result * gf_res_prev_active = nullptr;
+    gf_cache_slot * gf_res_cache_active = nullptr;
+    uint64_t gf_res_cache_tick = 0;
+    bool multi_width_graph_cache = false;
+    bool sched_async_pending = false;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

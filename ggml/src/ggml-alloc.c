@@ -477,8 +477,16 @@ struct node_alloc {
     struct tensor_alloc src[GGML_MAX_SRC];
 };
 
+struct ggml_gallocr_buffers {
+    struct vbuffer ** buffers; // [n_buffers]
+    int n_buffers;
+    int ref_count;
+    uint64_t generation;
+};
+
 struct ggml_gallocr {
     ggml_backend_buffer_type_t * bufts; // [n_buffers]
+    struct ggml_gallocr_buffers * shared_bufs;
     struct vbuffer ** buffers; // [n_buffers]
     struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
     int n_buffers;
@@ -493,22 +501,36 @@ struct ggml_gallocr {
     int n_leafs;
 };
 
-ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
+static ggml_gallocr_t ggml_gallocr_new_n_impl(
+        ggml_backend_buffer_type_t * bufts,
+        int n_bufs,
+        struct ggml_gallocr_buffers * shared_bufs) {
     ggml_gallocr_t galloc = (ggml_gallocr_t)calloc(1, sizeof(struct ggml_gallocr));
     GGML_ASSERT(galloc != NULL);
 
     galloc->bufts = calloc(n_bufs, sizeof(ggml_backend_buffer_type_t));
     GGML_ASSERT(galloc->bufts != NULL);
 
-    galloc->buffers = calloc(n_bufs, sizeof(struct vbuffer *));
-    GGML_ASSERT(galloc->buffers != NULL);
+    if (shared_bufs == NULL) {
+        shared_bufs = calloc(1, sizeof(struct ggml_gallocr_buffers));
+        GGML_ASSERT(shared_bufs != NULL);
+        shared_bufs->buffers = calloc(n_bufs, sizeof(struct vbuffer *));
+        GGML_ASSERT(shared_bufs->buffers != NULL);
+        shared_bufs->n_buffers = n_bufs;
+        shared_bufs->ref_count = 1;
+        shared_bufs->generation = 1;
+    } else {
+        GGML_ASSERT(shared_bufs->n_buffers == n_bufs);
+        shared_bufs->ref_count++;
+    }
+    galloc->shared_bufs = shared_bufs;
+    galloc->buffers = shared_bufs->buffers;
 
     galloc->buf_tallocs = calloc(n_bufs, sizeof(struct ggml_dyn_tallocr *));
     GGML_ASSERT(galloc->buf_tallocs != NULL);
 
     for (int i = 0; i < n_bufs; i++) {
         galloc->bufts[i] = bufts[i];
-        galloc->buffers[i] = NULL;
 
         // check if the same buffer type is used multiple times and reuse the same allocator
         for (int j = 0; j < i; j++) {
@@ -529,6 +551,19 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
     return galloc;
 }
 
+ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
+    return ggml_gallocr_new_n_impl(bufts, n_bufs, NULL);
+}
+
+ggml_gallocr_t ggml_gallocr_new_shared(ggml_gallocr_t other) {
+    GGML_ASSERT(other != NULL && other->shared_bufs != NULL);
+    return ggml_gallocr_new_n_impl(other->bufts, other->n_buffers, other->shared_bufs);
+}
+
+uint64_t ggml_gallocr_get_generation(ggml_gallocr_t galloc) {
+    return galloc && galloc->shared_bufs ? galloc->shared_bufs->generation : 0;
+}
+
 ggml_gallocr_t ggml_gallocr_new(ggml_backend_buffer_type_t buft) {
     return ggml_gallocr_new_n(&buft, 1);
 }
@@ -538,8 +573,9 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
         return;
     }
 
+    const bool free_buffers = galloc->shared_bufs != NULL && --galloc->shared_bufs->ref_count == 0;
     for (int i = 0; i < galloc->n_buffers; i++) {
-        if (galloc->buffers != NULL) {
+        if (free_buffers && galloc->buffers != NULL) {
             // skip if already freed
             bool freed = false;
             for (int j = 0; j < i; j++) {
@@ -570,7 +606,10 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     ggml_hash_set_free(&galloc->hash_set);
     free(galloc->hash_values);
     free(galloc->bufts);
-    free(galloc->buffers);
+    if (free_buffers) {
+        free(galloc->shared_bufs->buffers);
+        free(galloc->shared_bufs);
+    }
     free(galloc->buf_tallocs);
     free(galloc->node_allocs);
     free(galloc->leaf_allocs);
@@ -930,6 +969,9 @@ static bool ggml_gallocr_reserve_n_impl(
                 }
             }
 #endif
+            if (galloc->shared_bufs != NULL) {
+                galloc->shared_bufs->generation++;
+            }
             ggml_vbuffer_free(galloc->buffers[i]);
             if (no_alloc) {
                 galloc->buffers[i] = NULL;
