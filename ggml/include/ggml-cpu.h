@@ -131,6 +131,16 @@ extern "C" {
 
     GGML_BACKEND_API ggml_backend_t ggml_backend_cpu_init(void);
 
+    // MUL_MAT_ID reserves op_params[1] for the CPU expert arithmetic policy.
+    static inline void ggml_cpu_mul_mat_id_set_vec_dot(struct ggml_tensor * op) {
+        GGML_ASSERT(op->op == GGML_OP_MUL_MAT_ID);
+        op->op_params[1] = 1;
+    }
+
+    static inline bool ggml_cpu_mul_mat_id_use_vec_dot(const struct ggml_tensor * op) {
+        return op->op_params[1] != 0;
+    }
+
     GGML_BACKEND_API bool ggml_backend_is_cpu                (ggml_backend_t backend);
     GGML_BACKEND_API void ggml_backend_cpu_set_n_threads     (ggml_backend_t backend_cpu, int n_threads);
     GGML_BACKEND_API void ggml_backend_cpu_set_threadpool    (ggml_backend_t backend_cpu, ggml_threadpool_t threadpool);

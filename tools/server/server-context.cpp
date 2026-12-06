@@ -1675,6 +1675,7 @@ private:
 
     common_speculative_ptr spec;
     bool spec_dflash2_serial = false;
+    bool spec_dflash2_batch = false;
 
     bool add_bos_token = true;
 
@@ -2429,6 +2430,7 @@ private:
         const bool qwen4_dflash2 = spec && model_dft && std::string_view(target_arch) == "qwen4exp" &&
                 llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2;
         spec_dflash2_serial = qwen4_dflash2 && params_base.speculative.qwen4_dflash2_sequential;
+        spec_dflash2_batch = qwen4_dflash2 && allow_dflash2_batch && !spec_dflash2_serial;
         if (spec_dflash2_serial) {
             SRV_INF("%s\n", "Qwen4 DFlash2 uses sequential greedy target verification");
         } else if (qwen4_dflash2 && !allow_dflash2_batch) {
@@ -5809,6 +5811,17 @@ private:
                 return rows.size() == (size_t) n_view && rows.front() == off && rows.back() == off + n_view - 1;
             });
 
+        int32_t n_verify = 0;
+        if (spec_dflash2_batch) {
+            for (const auto & slot : slots) {
+                const auto & rows = slot.spec_i_batch;
+                if (!rows.empty() && rows.front() >= off && rows.back() < off + n_view) {
+                    n_verify += rows.size();
+                }
+            }
+        }
+        const auto process_type = n_verify == n_view && n_verify > 1 ? LLAMA_PROCESS_TYPE_VERIFY : LLAMA_PROCESS_TYPE_DECODE;
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
@@ -5817,7 +5830,7 @@ private:
                 ret = llama_process_moe_draft_verify(ctx_tgt, batch.view.get());
                 return;
             }
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            ret = llama_process(ctx_tgt, process_type, batch.view.get());
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }

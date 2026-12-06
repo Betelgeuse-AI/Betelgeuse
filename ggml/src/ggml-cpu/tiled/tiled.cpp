@@ -1238,7 +1238,7 @@ bool ggml_compute_forward_mul_mat_id_tiled(
         return false;
     }
     // profitability is per expert: the rows routed to this expert
-    if (!ggml_tiled_min_batch(cne1)) {
+    if (ggml_cpu_mul_mat_id_use_vec_dot(dst) || !ggml_tiled_min_batch(cne1)) {
         return false;
     }
     return ggml_tiled_matmul_type_dispatch(params, dst, expert_rows, cur_a, cne1, scratch);

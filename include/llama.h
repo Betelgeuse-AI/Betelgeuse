@@ -308,6 +308,7 @@ extern "C" {
     enum llama_process_type {
         LLAMA_PROCESS_TYPE_ENCODE,
         LLAMA_PROCESS_TYPE_DECODE,
+        LLAMA_PROCESS_TYPE_VERIFY, // decode a speculative target batch with ordinary CPU expert arithmetic
     };
 
     struct llama_model_kv_override {
