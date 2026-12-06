@@ -325,17 +325,19 @@ static bool llama_moe_cache_is_host_weight(const ggml_tensor * t) {
 }
 
 struct llama_moe_cache::impl {
-    using copy_stream_set_t    = void (*)(ggml_backend_t, ggml_tensor *, const void *, size_t, size_t);
-    using copy_stream_record_t = void (*)(ggml_backend_t);
-    using wait_copy_stream_t   = void (*)(ggml_backend_t);
+    using copy_stream_set_t       = void (*)(ggml_backend_t, ggml_tensor *, const void *, size_t, size_t);
+    using copy_stream_record_t    = void (*)(ggml_backend_t);
+    using wait_copy_stream_t      = void (*)(ggml_backend_t);
+    using overlap_max_batch_t     = int (*)(ggml_backend_t, ggml_type);
 
     // a GPU with its own budget and banks, it caches the layers assigned to it
     struct device {
         ggml_backend_t backend;
         ggml_backend_buffer_type_t buft;
-        copy_stream_set_t    copy_set    = nullptr;
-        copy_stream_record_t copy_record = nullptr;
-        wait_copy_stream_t   wait_copy   = nullptr;
+        copy_stream_set_t    copy_set          = nullptr;
+        copy_stream_record_t copy_record       = nullptr;
+        wait_copy_stream_t   wait_copy         = nullptr;
+        overlap_max_batch_t  overlap_max_batch = nullptr;
         size_t host_bytes = 0; // host experts of the layers it caches
         double split = 0.0;    // share of the budget
 
@@ -367,9 +369,9 @@ struct llama_moe_cache::impl {
         ggml_tensor * slot_map_fill = nullptr;// I32 [1, n_expert] fill slots when overlapping hits and transfers
         ggml_tensor * cpu_map  = nullptr;     // I32 [1, n_expert] in host memory, if cpu_share > 0
         std::vector<int32_t> cpu_experts;     // experts set in cpu_map
-        std::vector<int32_t> host_hit;
-        std::vector<int32_t> host_fill;
-        bool     has_fills = false;
+        bool     has_fills          = false;
+        bool     fill_dirty         = true;
+        int32_t  overlap_max_tokens = 1;
         uint32_t cpu_acc = 0;                 // fraction of a miss carried over to the next plan, in 1/65536
         int32_t n_used = 0;                   // experts selected per token by the graph, set by build_lookup
         std::vector<ggml_tensor *> experts;   // host expert tensors, in the order of the banks
@@ -437,9 +439,10 @@ struct llama_moe_cache::impl {
                 d.backend = backends[i];
                 d.buft    = bufts[i];
                 ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(d.backend));
-                d.copy_set    = (copy_stream_set_t)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_tensor_copy_stream_async");
-                d.copy_record = (copy_stream_record_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_copy_stream_record");
-                d.wait_copy   = (wait_copy_stream_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_wait_copy_stream");
+                d.copy_set          = (copy_stream_set_t)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_tensor_copy_stream_async");
+                d.copy_record       = (copy_stream_record_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_copy_stream_record");
+                d.wait_copy         = (wait_copy_stream_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_wait_copy_stream");
+                d.overlap_max_batch = (overlap_max_batch_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_cache_overlap_max_batch");
             }
         }
         if (const char * ov = getenv("BEL_MOE_CACHE_OVERLAP"); ov != nullptr && *ov != '\0') {
@@ -676,8 +679,6 @@ struct llama_moe_cache::impl {
                 ggml_format_name(l.slot_map_fill, "moe_cache.slot_map_fill-%d", il);
                 layer_of_fill[l.slot_map_fill] = il;
                 buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map_fill), alignment_host);
-                l.host_hit.assign(g.ref[0]->ne[2], -1);
-                l.host_fill.assign(g.ref[0]->ne[2], -1);
                 if (n_zero > 0) {
                     l.slot_map_cpu = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                     ggml_format_name(l.slot_map_cpu, "moe_cache.slot_map_cpu-%d", il);
@@ -938,7 +939,7 @@ struct llama_moe_cache::impl {
             if (l.has_fills && d.wait_copy != nullptr) {
                 d.wait_copy(backend);
             }
-            ggml_backend_tensor_set_async(backend, dst, l.host_fill.data(), 0, ggml_nbytes(l.slot_map_fill));
+            ggml_backend_tensor_set_async(backend, dst, l.slot_map_fill->data, 0, ggml_nbytes(l.slot_map_fill));
             return true;
         }
         const auto it = layer_of.find(src);
@@ -1022,7 +1023,7 @@ struct llama_moe_cache::impl {
             }
         }
 
-        const bool overlap = n_tokens == 1 && overlap_enabled && d.copy_set != nullptr;
+        const bool overlap = n_tokens <= l.overlap_max_tokens && overlap_enabled && d.copy_set != nullptr;
         l.has_fills = overlap && !fills.empty();
         // upload the missing experts; in overlap mode, use copy stream while compute runs resident hits
         const size_t bytes = upload_fills(l, g, d, overlap && l.has_fills);
@@ -1036,23 +1037,30 @@ struct llama_moe_cache::impl {
         st.cpu    += cpu.size();
         st.bytes  += bytes;
 
+        const size_t n_exp = (size_t) l.slot_map->ne[1];
         if (overlap) {
-            std::fill(l.host_hit.begin(), l.host_hit.end(), -1);
-            std::fill(l.host_fill.begin(), l.host_fill.end(), -1);
+            int32_t * hit_ptr  = (int32_t *) l.slot_map->data;
+            int32_t * fill_ptr = (int32_t *) l.slot_map_fill->data;
+            std::fill(hit_ptr, hit_ptr + n_exp, -1);
+            if (l.fill_dirty || l.has_fills) {
+                std::fill(fill_ptr, fill_ptr + n_exp, -1);
+                l.fill_dirty = l.has_fills;
+            }
             for (int64_t i = 0; i < n_elem; ++i) {
                 const int32_t e = ids_ptr[i];
                 const int32_t s = g.lru.slot_map[il][e];
                 if (s < g.n_slots) {
-                    l.host_hit[e] = s;
+                    hit_ptr[e] = s;
                 }
             }
             for (const auto & f : fills) {
-                l.host_hit[f.expert]  = -1;
-                l.host_fill[f.expert] = f.slot;
+                hit_ptr[f.expert]  = -1;
+                fill_ptr[f.expert] = f.slot;
             }
-            ggml_backend_tensor_set_async(backend, dst, l.host_hit.data(), 0, ggml_nbytes(l.slot_map));
+            ggml_backend_tensor_set_async(backend, dst, hit_ptr, 0, ggml_nbytes(l.slot_map));
         } else {
-            ggml_backend_tensor_set_async(backend, dst, g.lru.slot_map[il], 0, ggml_nbytes(l.slot_map));
+            std::memcpy(l.slot_map->data, g.lru.slot_map[il], ggml_nbytes(l.slot_map));
+            ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
         }
 
         return true;
@@ -1248,7 +1256,18 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
 
     ggml_tensor * fill_slots = nullptr;
     const auto & dev = pimpl->devices[pimpl->layers[il].ig];
-    if (selected_experts->ne[1] == 1 && pimpl->overlap_enabled && dev.copy_set != nullptr && pimpl->layers[il].slot_map_fill != nullptr) {
+    int32_t max_overlap = (pimpl->overlap_enabled && dev.copy_set != nullptr) ? 8 : 0;
+    if (max_overlap > 0 && dev.overlap_max_batch != nullptr) {
+        for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
+            if (w != nullptr) {
+                max_overlap = std::min(max_overlap, dev.overlap_max_batch(pimpl->backend(il), w->type));
+            }
+        }
+    } else if (max_overlap > 0) {
+        max_overlap = 1;
+    }
+    pimpl->layers[il].overlap_max_tokens = max_overlap;
+    if (selected_experts->ne[1] <= max_overlap && pimpl->layers[il].slot_map_fill != nullptr) {
         ggml_tensor * fslots = ggml_get_rows(ctx0, pimpl->layers[il].slot_map_fill, ids);
         if (ggml_backend_supports_op(pimpl->backend(il), fslots)) {
             ggml_backend_sched_set_tensor_backend(g.sched, fslots, pimpl->backend(il));
@@ -1264,6 +1283,19 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
         ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data,
         ggml_tensor * extra_overlap) const {
     GGML_ASSERT(lookup.slots != nullptr);
+
+    // pre-expand cached weight views so gate/up/GLU stay adjacent for CUDA kernel fusion
+    static const bool expand_views_first = []() {
+        const char * e = getenv("BEL_MOE_PREEXPAND_VIEWS");
+        return !e || atoi(e) != 0;
+    }();
+    if (expand_views_first) {
+        for (const ggml_tensor * w : pimpl->layers[lookup.il].experts) {
+            if (ggml_tensor * cached = pimpl->get_experts(w)) {
+                ggml_build_forward_expand(g.gf, cached);
+            }
+        }
+    }
 
     ggml_tensor * experts = build(cur, selected_experts, lookup.slots, true, user_data);
     if (extra_overlap != nullptr) {

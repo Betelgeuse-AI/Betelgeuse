@@ -3208,13 +3208,14 @@ void ggml_backend_cuda_set_tensor_copy_stream_async(ggml_backend_t backend, ggml
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    ggml_cuda_set_device(cuda_ctx->device);
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream(cuda_ctx->device, 1)));
 }
 
 void ggml_backend_cuda_copy_stream_record(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
     if (cuda_ctx->copy_event == nullptr) {
-        ggml_cuda_set_device(cuda_ctx->device);
         CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->copy_event, cudaEventDisableTiming));
     }
     CUDA_CHECK(cudaEventRecord(cuda_ctx->copy_event, cuda_ctx->stream(cuda_ctx->device, 1)));
@@ -3230,6 +3231,15 @@ void ggml_backend_cuda_wait_copy_stream(ggml_backend_t backend) {
 void ggml_backend_cuda_set_prefill_stream_plan(ggml_backend_t backend, struct ggml_cuda_prefill_stream_plan * plan) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     cuda_ctx->prefill_plan = plan;
+}
+
+static int ggml_backend_cuda_moe_cache_overlap_max_batch(ggml_backend_t backend, enum ggml_type type) {
+    if (!ggml_is_quantized(type)) {
+        return 0;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+    return get_mmvq_mmid_max_batch(type, cc);
 }
 
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -5905,6 +5915,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_set_prefill_stream_plan") == 0) {
         return (void *)ggml_backend_cuda_set_prefill_stream_plan;
+    }
+    if (strcmp(name, "ggml_backend_cuda_moe_cache_overlap_max_batch") == 0) {
+        return (void *)ggml_backend_cuda_moe_cache_overlap_max_batch;
     }
     return nullptr;
 }

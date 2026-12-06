@@ -1409,8 +1409,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         cb(slot_ids, "ffn_moe_slot_ids", il);
     }
 
-    if (!slot_ids && ((n_tokens == 1 && moe_cache && model.layers[il].ffn_down_exps &&
-            moe_cache->get_experts(model.layers[il].ffn_down_exps)) ||
+    static const bool shared_overlap = []() {
+        const char * e = getenv("BEL_MOE_SHARED_OVERLAP");
+        return !e || atoi(e) != 0;
+    }();
+    if (!slot_ids && ((shared_overlap && n_tokens <= 8 && moe_cache &&
+            model.layers[il].ffn_down_exps && moe_cache->get_experts(model.layers[il].ffn_down_exps)) ||
             (n_tokens > 32 && prefill_stage_map && model.layers[il].ffn_down_exps &&
              prefill_stage_map->count(model.layers[il].ffn_down_exps)))) {
         ffn_shexp = build_shared();

@@ -2193,6 +2193,17 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         return false;
     }
 
+    // host-weight copy callbacks on fast-async backends handle stream sync internally (avoids stalling before fill map copies)
+    static const bool async_copy_cb = []() {
+        const char * e = getenv("BEL_MOE_ASYNC_FILL_MAP");
+        return !e || atoi(e) != 0;
+    }();
+    if (async_copy_cb && sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
+            sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
+            sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
+        return false;
+    }
+
     // wait for the split backend to finish using the input before overwriting it
     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
