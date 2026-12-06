@@ -841,11 +841,29 @@ struct server_slot {
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
+    std::vector<float> spec_draft_conf;
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
+
+    // adaptive DFlash2 verification state per slot
+    int32_t spec_last_w = -1;
+    int32_t spec_zero_streak = 0;
+    int32_t spec_cooldown_left = 0;
+    int32_t spec_drafted_rounds = 0;
+    double  spec_ewma_rate = 0.100;
+    bool spec_round_drafted = false;
+    bool spec_round_active = false;
+    int32_t spec_round_w = 0;
+    int64_t spec_round_t_draft_us = 0;
+    int64_t spec_round_t_after_draft_us = 0;
+    std::array<uint32_t, 8> spec_width_counts = {};
+    uint32_t spec_pre_fallback = 0;
+    uint32_t spec_post_fallback = 0;
+    int64_t spec_adapt_draft_us_sum = 0;
+    int64_t spec_adapt_rem_us_sum = 0;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
@@ -988,11 +1006,27 @@ struct server_slot {
 
         if (can_speculate()) {
             spec_draft.clear();
+            spec_draft_conf.clear();
             spec_serial_draft.clear();
             spec_serial_accepted = 0;
             spec_i_batch.clear();
             spec_ckpt.clear();
         }
+        spec_last_w = -1;
+        spec_zero_streak = 0;
+        spec_cooldown_left = 0;
+        spec_drafted_rounds = 0;
+        spec_ewma_rate = 0.100;
+        spec_round_drafted = false;
+        spec_round_active = false;
+        spec_round_w = 0;
+        spec_round_t_draft_us = 0;
+        spec_round_t_after_draft_us = 0;
+        spec_width_counts.fill(0);
+        spec_pre_fallback = 0;
+        spec_post_fallback = 0;
+        spec_adapt_draft_us_sum = 0;
+        spec_adapt_rem_us_sum = 0;
         generated_tokens.clear();
         generated_token_probs.clear();
         json_schema = json();
@@ -1375,6 +1409,21 @@ struct server_slot {
                     "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
         }
 
+        uint32_t w_sum = 0;
+        for (uint32_t c : spec_width_counts) {
+            w_sum += c;
+        }
+        if (w_sum > 0) {
+            SLT_INF(*this,
+                    "adaptive dflash2 = rounds=%u widths=[%u,%u,%u,%u,%u,%u,%u,%u] pre_fb=%u post_fb=%u draft_ms=%.2f rem_ms=%.2f\n",
+                    w_sum,
+                    spec_width_counts[0], spec_width_counts[1], spec_width_counts[2], spec_width_counts[3],
+                    spec_width_counts[4], spec_width_counts[5], spec_width_counts[6], spec_width_counts[7],
+                    spec_pre_fallback, spec_post_fallback,
+                    (double) spec_adapt_draft_us_sum / (1000.0 * w_sum),
+                    (double) spec_adapt_rem_us_sum / (1000.0 * w_sum));
+        }
+
         common_speculative_print_stats(spec);
     }
 
@@ -1676,6 +1725,111 @@ private:
     common_speculative_ptr spec;
     bool spec_dflash2_serial = false;
     bool spec_dflash2_batch = false;
+    bool spec_dflash2_adaptive = false;
+
+    struct dflash2_adaptive_cost {
+        double draft_ms  = 3.45;
+        double switch_ms = 5.00;
+        double switch_amort = 0.80;
+        double rem_ms[8] = {15.86, 20.18, 23.54, 26.51, 29.67, 32.54, 35.05, 37.63};
+        static constexpr double rem_init[8] = {15.86, 20.18, 23.54, 26.51, 29.67, 32.54, 35.05, 37.63};
+        // held-out causal survival calibration across depths 1..7 from Q2.3F
+        static constexpr double cal_shrink[7] = {1.000, 0.995, 0.985, 0.970, 0.960, 0.950, 0.940};
+
+        int32_t cooldown_streak     = 0;
+        int32_t cooldown_len        = 0;
+        bool    allow_pre_fallback  = true;
+        bool    allow_post_fallback = true;
+        int     trace_level         = 0;
+
+        void init() {
+            if (const char * e = std::getenv("BEL_DFLASH2_COOLDOWN_STREAK")) { cooldown_streak = std::max(0, std::atoi(e)); }
+            if (const char * e = std::getenv("BEL_DFLASH2_COOLDOWN_LEN"))    { cooldown_len    = std::max(0, std::atoi(e)); }
+            if (const char * e = std::getenv("BEL_DFLASH2_PRE_FALLBACK"))    { allow_pre_fallback  = std::atoi(e) != 0; }
+            if (const char * e = std::getenv("BEL_DFLASH2_POST_FALLBACK"))   { allow_post_fallback = std::atoi(e) != 0; }
+            if (const char * e = std::getenv("BEL_DFLASH2_SWITCH_MS"))       { switch_ms = std::clamp(std::atof(e), 0.0, 12.0); }
+            if (const char * e = std::getenv("BEL_DFLASH2_SWITCH_AMORT"))    { switch_amort = std::clamp(std::atof(e), 0.0, 1.0); }
+            if (const char * e = std::getenv("BEL_ADAPTIVE_TRACE"))          { trace_level = std::atoi(e); }
+        }
+
+        void update_draft(double ms) {
+            if (ms >= 1.0 && ms <= 12.0) {
+                draft_ms = 0.95 * draft_ms + 0.05 * ms;
+            }
+        }
+
+        void update_rem(int w, int prev_w, double ms) {
+            if (w < 0 || w > 7) {
+                return;
+            }
+            const double lo = 0.70 * rem_init[w];
+            const double hi = 1.45 * rem_init[w];
+            if (ms < lo || ms > hi) {
+                return;
+            }
+            if (prev_w < 0 || prev_w == w) {
+                rem_ms[w] = std::clamp(0.92 * rem_ms[w] + 0.08 * ms, 0.75 * rem_init[w], 1.25 * rem_init[w]);
+            } else {
+                const double sw = std::clamp(ms - rem_ms[w], 0.0, 6.0);
+                switch_ms = 0.92 * switch_ms + 0.08 * sw;
+            }
+        }
+
+        double eff_switch_ms() const {
+            return switch_ms * switch_amort;
+        }
+
+        double ord_rate_for(int prev_w) const {
+            const double sw0 = (prev_w > 0) ? eff_switch_ms() : 0.0;
+            return 1.0 / (rem_ms[0] + sw0);
+        }
+
+        bool should_pre_fallback(const server_slot & slot) const {
+            if (!allow_pre_fallback) {
+                return false;
+            }
+            if (slot.spec_cooldown_left > 0) {
+                return true;
+            }
+            if (slot.spec_last_w == 0 && slot.spec_ewma_rate < ord_rate_for(0)) {
+                return true;
+            }
+            if (slot.spec_drafted_rounds >= 6 && slot.spec_ewma_rate < ord_rate_for(slot.spec_last_w) * 0.85) {
+                return true;
+            }
+            return false;
+        }
+
+        int select_width(const server_slot & slot, int n_min_cand, int n_draft) const {
+            if (n_draft <= 0 || (int) slot.spec_draft_conf.size() < n_draft) {
+                return n_draft;
+            }
+            const int prev_w = slot.spec_last_w;
+            double exp_comm[8] = {1.0, 0, 0, 0, 0, 0, 0, 0};
+            double prod = 1.0;
+            const int lim = std::min(7, n_draft);
+            for (int k = 1; k <= lim; ++k) {
+                prod *= (double) slot.spec_draft_conf[k - 1];
+                const double p_surv = std::clamp(prod * cal_shrink[k - 1], 0.0, 1.0);
+                exp_comm[k] = exp_comm[k - 1] + p_surv;
+            }
+            int best_w = 0;
+            double best_rate = -1.0;
+            if (allow_post_fallback) {
+                best_rate = ord_rate_for(prev_w);
+                best_w = 0;
+            }
+            for (int w = std::max(1, n_min_cand); w <= lim; ++w) {
+                const double sw = (prev_w >= 0 && prev_w != w) ? eff_switch_ms() : 0.0;
+                const double rate = exp_comm[w] / (rem_ms[w] + sw);
+                if (rate > best_rate) {
+                    best_rate = rate;
+                    best_w = w;
+                }
+            }
+            return best_w;
+        }
+    } dflash2_cost;
 
     bool add_bos_token = true;
 
@@ -2431,6 +2585,19 @@ private:
                 llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2;
         spec_dflash2_serial = qwen4_dflash2 && params_base.speculative.qwen4_dflash2_sequential;
         spec_dflash2_batch = qwen4_dflash2 && allow_dflash2_batch && !spec_dflash2_serial;
+        {
+            const char * env_adapt = std::getenv("BEL_DFLASH2_ADAPTIVE");
+            spec_dflash2_adaptive = spec_dflash2_batch && params_base.speculative.dflash2_adaptive &&
+                    params_base.speculative.draft.n_max > params_base.speculative.draft.n_min &&
+                    (!env_adapt || std::atoi(env_adapt) != 0);
+            dflash2_cost.init();
+            if (spec_dflash2_adaptive) {
+                SRV_INF("%s (n_min=%d, n_max=%d, switch_ms=%.2f, cooldown=%d/%d)\n",
+                        "Qwen4 DFlash2 uses confidence-driven adaptive verification",
+                        params_base.speculative.draft.n_min, params_base.speculative.draft.n_max,
+                        dflash2_cost.switch_ms, dflash2_cost.cooldown_streak, dflash2_cost.cooldown_len);
+            }
+        }
         if (spec_dflash2_serial) {
             SRV_INF("%s\n", "Qwen4 DFlash2 uses sequential greedy target verification");
         } else if (qwen4_dflash2 && !allow_dflash2_batch) {
@@ -4960,6 +5127,19 @@ private:
                     } else {
                         GGML_ASSERT(slot.spec_i_batch.empty());
 
+                        if (spec_dflash2_adaptive && dflash2_cost.should_pre_fallback(slot)) {
+                            if (slot.spec_cooldown_left > 0) {
+                                --slot.spec_cooldown_left;
+                            }
+                            slot.spec_pre_fallback++;
+                            slot.spec_width_counts[0]++;
+                            slot.spec_round_drafted = false;
+                            slot.spec_round_active = true;
+                            slot.spec_round_w = 0;
+                            slot.spec_round_t_draft_us = 0;
+                            return;
+                        }
+
                         slot.spec_ckpt.update_pos(
                                 slot.prompt.n_tokens(),
                                 llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
@@ -4970,6 +5150,7 @@ private:
                         }
 
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        slot.spec_draft_conf.clear();
 
                         const bool spec_reject = slot.use_spec_rejection();
                         const auto & sampling = slot.task->params.sampling;
@@ -4990,6 +5171,7 @@ private:
                             /* .prompt   = */ &slot.spec_prompt,
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                            /* .result_conf = */ spec_dflash2_adaptive ? &slot.spec_draft_conf : nullptr,
                             /* .temp     = */ sampling.temp,
                             /* .seed     = */ sampling.seed,
                             /* .target_greedy = */ target_greedy,
@@ -5002,18 +5184,21 @@ private:
         });
 
         // generate the actual drafts (if any)
+        const int64_t t_draft_beg_us = spec_dflash2_adaptive && !drafting.empty() ? ggml_time_us() : 0;
         if (!drafting.empty()) {
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
             });
+        }
+        const int64_t t_draft_us = t_draft_beg_us > 0 ? (ggml_time_us() - t_draft_beg_us) : 0;
+        if (spec_dflash2_adaptive && !drafting.empty() && params_base.speculative.draft.n_max >= 7) {
+            dflash2_cost.update_draft((double) t_draft_us / (1000.0 * drafting.size()));
         }
 
         // make checkpoints if needed
         iterate(drafting, [&](server_slot & slot) {
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
-
-            slot.stats.n_draft_tokens += draft.size();
 
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -5027,6 +5212,27 @@ private:
                     GGML_ABORT("failed to remove sequence %d\n", slot.id);
                 }
             }
+
+            if (spec_dflash2_adaptive && !spec_dflash2_serial && !draft.empty()) {
+                const int w_pick = dflash2_cost.select_width(slot, params_base.speculative.draft.n_min, (int) draft.size());
+                slot.spec_width_counts[w_pick]++;
+                slot.spec_round_drafted = true;
+                slot.spec_round_active = true;
+                slot.spec_round_w = w_pick;
+                slot.spec_round_t_draft_us = t_draft_us / (int64_t) std::max<size_t>(1, drafting.size());
+                if (w_pick == 0) {
+                    slot.spec_post_fallback++;
+                    draft.clear();
+                    slot.spec_draft_q.clear();
+                } else if (w_pick < (int) draft.size()) {
+                    draft.resize(w_pick);
+                    if (!slot.spec_draft_q.empty()) {
+                        slot.spec_draft_q.resize(w_pick);
+                    }
+                }
+            }
+
+            slot.stats.n_draft_tokens += draft.size();
 
             if (spec_dflash2_serial) {
                 // Keep proposals out of the target batch. Only verified tokens reach the target and the draft KV.
@@ -5065,6 +5271,20 @@ private:
 
         // update the batch with the sampled/drafted tokens
         iterate(generating, [&](server_slot & slot) {
+            if (spec_dflash2_adaptive) {
+                if (!slot.spec_round_active && !slot.spec_draft.empty()) {
+                    slot.spec_round_active = true;
+                    slot.spec_round_drafted = false;
+                    slot.spec_round_w = (int32_t) slot.spec_draft.size();
+                    slot.spec_round_t_draft_us = 0;
+                } else if (!slot.spec_round_active && slot.spec_draft.empty()) {
+                    slot.spec_round_active = true;
+                    slot.spec_round_drafted = false;
+                    slot.spec_round_w = 0;
+                    slot.spec_round_t_draft_us = 0;
+                }
+                slot.spec_round_t_after_draft_us = ggml_time_us();
+            }
             slot.handle_last_sampled_token(batch);
         });
 
@@ -6040,6 +6260,34 @@ private:
             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
             const int64_t t_now = ggml_time_us();
 
+            if (spec_dflash2_adaptive && slot.spec_round_active) {
+                const int64_t rem_us = t_now - slot.spec_round_t_after_draft_us;
+                dflash2_cost.update_rem(0, slot.spec_last_w, (double) rem_us / 1000.0);
+                slot.spec_adapt_draft_us_sum += slot.spec_round_t_draft_us;
+                slot.spec_adapt_rem_us_sum += rem_us;
+                if (slot.spec_round_drafted) {
+                    slot.spec_drafted_rounds++;
+                    const double tot_ms = (double) (slot.spec_round_t_draft_us + rem_us) / 1000.0;
+                    slot.spec_ewma_rate = 0.80 * slot.spec_ewma_rate + 0.20 * (1.0 / std::max(1.0, tot_ms));
+                    slot.spec_zero_streak++;
+                    if (dflash2_cost.cooldown_streak > 0 && slot.spec_zero_streak >= dflash2_cost.cooldown_streak) {
+                        slot.spec_cooldown_left = dflash2_cost.cooldown_len;
+                        slot.spec_zero_streak = 0;
+                    }
+                } else {
+                    // nudge toward re-probing speculation after an ordinary fallback step
+                    slot.spec_ewma_rate = 0.80 * slot.spec_ewma_rate + 0.20 * (dflash2_cost.ord_rate_for(0) * 1.08);
+                }
+                if (dflash2_cost.trace_level >= 2) {
+                    fprintf(stderr, "ADROUND %d %d %d %d %d %d %lld %lld %d\n",
+                            slot.task->id, (int) slot.stats.n_gen, slot.spec_round_drafted ? 1 : 0,
+                            slot.spec_round_w, 0, 1, (long long) slot.spec_round_t_draft_us,
+                            (long long) rem_us, slot.spec_last_w);
+                }
+                slot.spec_last_w = 0;
+                slot.spec_round_active = false;
+            }
+
             slot.stats.n_gen += 1;
 
             if (slot.stats.n_gen == 1) {
@@ -6189,6 +6437,36 @@ private:
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+
+            if (spec_dflash2_adaptive && slot.spec_round_active) {
+                const int64_t t_now = ggml_time_us();
+                const int64_t rem_us = t_now - slot.spec_round_t_after_draft_us;
+                dflash2_cost.update_rem(slot.spec_round_w, slot.spec_last_w, (double) rem_us / 1000.0);
+                slot.spec_adapt_draft_us_sum += slot.spec_round_t_draft_us;
+                slot.spec_adapt_rem_us_sum += rem_us;
+                slot.spec_drafted_rounds++;
+                {
+                    const double tot_ms = (double) (slot.spec_round_t_draft_us + rem_us) / 1000.0;
+                    slot.spec_ewma_rate = 0.80 * slot.spec_ewma_rate + 0.20 * ((double) ids.size() / std::max(1.0, tot_ms));
+                }
+                if (n_accepted == 0) {
+                    slot.spec_zero_streak++;
+                    if (dflash2_cost.cooldown_streak > 0 && slot.spec_zero_streak >= dflash2_cost.cooldown_streak) {
+                        slot.spec_cooldown_left = dflash2_cost.cooldown_len;
+                        slot.spec_zero_streak = 0;
+                    }
+                } else {
+                    slot.spec_zero_streak = 0;
+                }
+                if (dflash2_cost.trace_level >= 2) {
+                    fprintf(stderr, "ADROUND %d %d %d %d %zu %zu %lld %lld %d\n",
+                            slot.task->id, (int) slot.stats.n_gen, slot.spec_round_drafted ? 1 : 0,
+                            slot.spec_round_w, n_accepted, ids.size(), (long long) slot.spec_round_t_draft_us,
+                            (long long) rem_us, slot.spec_last_w);
+                }
+                slot.spec_last_w = slot.spec_round_w;
+                slot.spec_round_active = false;
+            }
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;

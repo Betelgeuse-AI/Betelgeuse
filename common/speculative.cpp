@@ -1737,14 +1737,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 const int32_t top_k = selector_top_k;
                 const float * scores = row + top_k + (size_t) predecessor * top_k;
 
-                predecessor = (int32_t) std::distance(scores,
+                const int32_t argmax = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
+                predecessor = argmax;
                 if (params.p_min > 0.0f || sample) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
                     float sum = 0.0f;
                     for (int32_t k = 0; k < top_k; ++k) {
-                        probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
+                        probs[k] = std::exp((scores[k] - scores[argmax]) / temp);
                         sum += probs[k];
                     }
                     if (1.0f / sum < params.p_min) {
@@ -1778,6 +1779,13 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         q.push_back({ (llama_token) row[k], scores[k], probs[k] });
                     }
                 }
+                if (dp.result_conf != nullptr) {
+                    float sum_cal = 0.0f;
+                    for (int32_t k = 0; k < top_k; ++k) {
+                        sum_cal += std::exp(scores[k] - scores[argmax]);
+                    }
+                    dp.result_conf->push_back(std::exp(scores[predecessor] - scores[argmax]) / sum_cal);
+                }
                 result.push_back((llama_token) row[predecessor]);
             }
 
@@ -1785,6 +1793,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 result.clear();
                 if (sample) {
                     dp.result_q->clear();
+                }
+                if (dp.result_conf != nullptr) {
+                    dp.result_conf->clear();
                 }
             }
         }
@@ -3632,6 +3643,9 @@ void common_speculative_draft(common_speculative * spec) {
                         // trim the candidates only if the drafter produced them (n-gram drafters do not)
                         if (dp.result_q && !dp.result_q->empty()) {
                             dp.result_q->resize(dp.n_max);
+                        }
+                        if (dp.result_conf && !dp.result_conf->empty()) {
+                            dp.result_conf->resize(dp.n_max);
                         }
                     }
                 }

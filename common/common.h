@@ -421,6 +421,7 @@ struct common_params_speculative {
     // draft-model ones (n-gram drafting rejects constantly).
     uint32_t rs_seq_override = 0;   // --rs-seq: 0 = derive from the drafter
     bool qwen4_dflash2_sequential = false;
+    bool dflash2_adaptive = true;
 
     uint32_t need_n_rs_seq() const {
         // --spec-type APPENDS to the default {NONE}, so NONE can sit at index 0
