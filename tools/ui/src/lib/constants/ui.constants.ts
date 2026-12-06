@@ -5,8 +5,14 @@ import {
 	SHORTCUT_SEARCH,
 	SHORTCUT_SETTINGS
 } from './keyboard-shortcuts.constants';
-import { MCP_SERVERS_ROUTE_ID, MODELS_ROUTE_ID, SETTINGS_ROUTE_ID } from './routes.constants';
-import { Search, Settings, SquarePen } from '@lucide/svelte';
+import {
+	MCP_SERVERS_ROUTE_ID,
+	MODELS_ROUTE_ID,
+	MONITOR_ROUTE_ID,
+	ROUTES,
+	SETTINGS_ROUTE_ID
+} from './routes.constants';
+import { Gauge, Search, Settings, SquarePen } from '@lucide/svelte';
 import McpLogo from '$lib/components/app/mcp/McpLogo.svelte';
 import { SidebarAction, ToolSource } from '$lib/enums';
 import type { DesktopIconStripItem } from '$lib/types';
@@ -168,6 +174,12 @@ export const SIDEBAR_ACTIONS_ITEMS: DesktopIconStripItem[] = [
 
 /** The sidebar's footer: managing the app around the chats. */
 export const SIDEBAR_FOOTER_ITEMS: DesktopIconStripItem[] = [
+	{
+		activeRouteId: MONITOR_ROUTE_ID,
+		icon: Gauge,
+		route: ROUTES.MONITOR,
+		tooltip: 'Monitor'
+	},
 	{
 		action: SidebarAction.MANAGE_MODELS,
 		activeRouteId: MODELS_ROUTE_ID,
