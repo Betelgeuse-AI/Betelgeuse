@@ -35,6 +35,8 @@ int bel_env_int(const char * name, int def) {
     return (v && *v) ? std::atoi(v) : def;
 }
 
+constexpr uint32_t BEL_PREFILL_UBATCH_MAX_DEFAULT = 2048;
+
 enum bel_prefill_stream_mode {
     BEL_STREAM_OFF       = 0,
     BEL_STREAM_COMPLETE  = 1,
@@ -2227,15 +2229,33 @@ void llama_context::layer_inp_dev_alloc() {
         /*.mem_buffer =*/ nullptr,
         /*.no_alloc   =*/ true,
     };
-    ctx_layer_inp_dev.reset(ggml_init(params));
-
-    layer_inp_dev = ggml_new_tensor_2d(ctx_layer_inp_dev.get(), GGML_TYPE_F32, n_layer_inp*model.hparams.n_embd, cparams.n_batch);
-    ggml_set_name(layer_inp_dev, "layer_inp_dev");
+    // Rows index the whole target batch. Keep the capture buffer stable across phase changes for draft graphs.
+    uint32_t n_rows = cparams.n_batch;
+    if (cparams.causal_attn && !cparams.training && !model.no_alloc() && model.hparams.n_expert > 0 &&
+            model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
+            (prefill_gpu_backend || std::any_of(backend_ptrs.begin(), backend_ptrs.end(), [](ggml_backend_t backend) {
+                return ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_GPU;
+            }))) {
+        const int ub_cfg = bel_env_int("BEL_PREFILL_UBATCH", 0);
+        const uint32_t max_ubatch = std::max<int>(ub_cfg, BEL_PREFILL_UBATCH_MAX_DEFAULT);
+        n_rows = std::max(n_rows, std::min(max_ubatch, cparams.n_ctx));
+    }
 
     layer_inp_dev_dev = model.dev_output();
     auto * buft = layer_inp_dev_dev ? ggml_backend_dev_buffer_type(layer_inp_dev_dev) : ggml_backend_cpu_buffer_type();
 
-    buf_layer_inp_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_layer_inp_dev.get(), buft));
+    auto allocate = [&](uint32_t rows) {
+        ctx_layer_inp_dev.reset(ggml_init(params));
+        layer_inp_dev = ggml_new_tensor_2d(ctx_layer_inp_dev.get(), GGML_TYPE_F32, n_layer_inp*model.hparams.n_embd, rows);
+        ggml_set_name(layer_inp_dev, "layer_inp_dev");
+        buf_layer_inp_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_layer_inp_dev.get(), buft));
+    };
+
+    allocate(n_rows);
+    if (!buf_layer_inp_dev && n_rows > cparams.n_batch) {
+        LLAMA_LOG_WARN("%s: limiting device feature capture to %u rows\n", __func__, cparams.n_batch);
+        allocate(cparams.n_batch);
+    }
     if (!buf_layer_inp_dev) {
         // e.g. a large n_batch that does not fit next to the model, keep the host copies
         LLAMA_LOG_WARN("%s: failed to allocate the layer input device buffer, using host copies\n", __func__);
@@ -2980,6 +3000,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify) {
     }
 
     GGML_ASSERT(n_tokens_all <= cparams.n_batch);
+    GGML_ASSERT(!layer_inp_dev || n_tokens_all <= layer_inp_dev->ne[1]);
 
     if (llm_graph_pools_spans(cparams) && balloc->get_n_spans() > LLAMA_MAX_POOL_SPANS) {
         LLAMA_LOG_ERROR("%s: too many spans to pool, n_spans = %u > %d\n", __func__, balloc->get_n_spans(), LLAMA_MAX_POOL_SPANS);
@@ -5073,10 +5094,10 @@ bool llama_context::enter_prefill_phase(int32_t n_prompt_tokens) {
     if (ub_cfg > 0) {
         candidates.push_back(std::min<uint32_t>((uint32_t) ub_cfg, cparams.n_ctx));
     } else {
-        if (n_prompt_tokens >= 1536) candidates.push_back(std::min<uint32_t>(2048u, cparams.n_ctx));
+        if (n_prompt_tokens >= 1536) candidates.push_back(std::min(BEL_PREFILL_UBATCH_MAX_DEFAULT, cparams.n_ctx));
         candidates.push_back(std::min<uint32_t>(1024u, cparams.n_ctx));
     }
-    candidates.push_back(std::min<uint32_t>(2048u, cparams.n_ctx));
+    candidates.push_back(std::min(BEL_PREFILL_UBATCH_MAX_DEFAULT, cparams.n_ctx));
     candidates.push_back(std::min<uint32_t>(1024u, cparams.n_ctx));
     candidates.push_back(orig_n_ubatch);
 
@@ -5090,7 +5111,9 @@ bool llama_context::enter_prefill_phase(int32_t n_prompt_tokens) {
         auto probe_mctx = memory->init_full();
         std::vector<size_t> probe_sizes(backend_ptrs.size(), 0);
         for (uint32_t cand : candidates) {
-            if (cand == 0) continue;
+            if (cand == 0 || (layer_inp_dev && cand > layer_inp_dev->ne[1])) {
+                continue;
+            }
             cparams.n_ubatch = cand;
             std::fill(probe_sizes.begin(), probe_sizes.end(), 0);
             auto * pgf = graph_reserve(cand, cparams.n_seq_max, std::min(cand, cparams.n_outputs_max), probe_mctx.get(), true, probe_sizes.data());
