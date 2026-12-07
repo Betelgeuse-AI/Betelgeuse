@@ -3532,6 +3532,16 @@ static int ggml_cuda_graph_max_cached() {
     return max_cached;
 }
 
+static size_t ggml_cuda_graph_min_free_vram() {
+    // 256 MiB safe default; 96 MiB is the validated RTX 3060 profile under large MoE caches.
+    static const size_t min_free = [] {
+        const char * env = getenv("BEL_CUDA_GRAPH_MIN_FREE_MIB");
+        const int mib = (env != nullptr && *env != '\0') ? std::max(0, atoi(env)) : 256;
+        return (size_t) mib * 1024ULL * 1024ULL;
+    }();
+    return min_free;
+}
+
 static void ggml_cuda_graph_instantiate_checked(
         ggml_backend_cuda_context * cuda_ctx,
         ggml_cuda_graph * keep_graph,
@@ -3556,7 +3566,7 @@ static void ggml_cuda_graph_instantiate_checked(
     }
 
     // Keep headroom for ggml_cuda_pool_vmm::alloc on wider verify batches.
-    constexpr size_t min_free_vram = 256ULL * 1024 * 1024;
+    const size_t min_free_vram = ggml_cuda_graph_min_free_vram();
     for (;;) {
         size_t free_vram = 0, total_vram = 0;
         if (cudaMemGetInfo(&free_vram, &total_vram) != cudaSuccess || free_vram >= min_free_vram) {
