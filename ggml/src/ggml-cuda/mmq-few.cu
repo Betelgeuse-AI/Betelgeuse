@@ -36,6 +36,7 @@ static constexpr __host__ __device__ int mmq_few_unit_size(const ggml_type type)
         case GGML_TYPE_IQ3_S:  return mmq_few_unit_size_of<GGML_TYPE_IQ3_S>();
         case GGML_TYPE_IQ4_NL: return mmq_few_unit_size_of<GGML_TYPE_IQ4_NL>();
         case GGML_TYPE_IQ4_XS: return mmq_few_unit_size_of<GGML_TYPE_IQ4_XS>();
+        case GGML_TYPE_MXFP4:  return mmq_few_unit_size_of<GGML_TYPE_MXFP4>();
         case GGML_TYPE_NVFP4:  return mmq_few_unit_size_of<GGML_TYPE_NVFP4>();
         default:               return 0;
     }
@@ -81,7 +82,8 @@ static constexpr __host__ __device__ int mmq_few_nbytes_shared(const ggml_type t
 // With Q6_K and Q8_0 two CUDA blocks with 32-row tiles would not fit into an SM.
 static constexpr __host__ __device__ bool mmq_few_tall_supported(const ggml_type type) {
     return type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
-           type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_NVFP4;
+           type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_IQ4_XS ||
+           type == GGML_TYPE_MXFP4 || type == GGML_TYPE_NVFP4;
 }
 
 // The MUL_MAT_ID src1 quantizer keeps the natural value order, the NVFP4 decoder needs the nvfp4 order (see quantize_mmq_few_q8_1).
@@ -430,8 +432,24 @@ static __device__ __forceinline__ void mmq_few_vec_dot_iq4_xs(const char * const
     mmq_few_add_scaled(sum, d, sum_d);
 }
 
-// Q8_0 and IQ4_NL have a block with its own scale per 32 values.
-template <ggml_type type, int ncg>
+// Unaligned shared load of 4 contiguous bytes for 1-byte-aligned blocks (e.g. MXFP4).
+static __device__ __forceinline__ int mmq_few_load_int_b1(const void * ptr, const int i32, const bool known_aligned4, const uint32_t known_off) {
+    const uint8_t * p = (const uint8_t *) ptr + 4 * i32;
+    const uint32_t off = known_aligned4 ? known_off : (uint32_t) ((uintptr_t) p & 3u);
+    const uint32_t * w = (const uint32_t *) (p - off);
+    if (off == 0) {
+        return (int) w[0];
+    }
+    return (int) __funnelshift_r(w[0], w[1], off * 8u);
+}
+
+static __device__ __forceinline__ float mmq_few_e8m0_to_fp32_fast(const uint8_t e) {
+    const uint32_t bits = e == 0xFFu ? 0x7FC00000u : max(0x00400000u, (uint32_t) e << 23);
+    return __uint_as_float(bits);
+}
+
+// Q8_0, IQ4_NL and MXFP4 have a block with its own scale per 32 values.
+template <ggml_type type, int ncg, bool unaligned>
 static __device__ __forceinline__ void mmq_few_vec_dot_q8_0_iq4_nl(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
     const int t = threadIdx.x % 4;
 
@@ -447,6 +465,13 @@ static __device__ __forceinline__ void mmq_few_vec_dot_q8_0_iq4_nl(const char * 
                 lo[r] = get_int_b2(bx->qs,      t);
                 hi[r] = get_int_b2(bx->qs + 16, t);
                 d[r]  = __half2float(bx->d);
+            } else if constexpr (type == GGML_TYPE_MXFP4) {
+                const block_mxfp4 * bx = (const block_mxfp4 *) x[r] + s;
+                const uint32_t known_off = (uint32_t) ((17 * s + 1) & 3);
+                const int2 v = get_int_from_table_16(mmq_few_load_int_b1(bx->qs, t, !unaligned, known_off), kvalues_mxfp4);
+                lo[r] = v.x;
+                hi[r] = v.y;
+                d[r]  = mmq_few_e8m0_to_fp32_fast(bx->e);
             } else {
                 const block_iq4_nl * bx = (const block_iq4_nl *) x[r] + s;
                 const int2 v = get_int_from_table_16(get_int_b2(bx->qs, t), kvalues_iq4nl);
@@ -581,10 +606,10 @@ static __device__ __forceinline__ void mmq_few_vec_dot_nvfp4_fp4(const char * co
     }
 }
 
-template <ggml_type type, int ncg>
+template <ggml_type type, int ncg, bool unaligned = true>
 static __device__ __forceinline__ void mmq_few_vec_dot(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
-    if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL) {
-        mmq_few_vec_dot_q8_0_iq4_nl<type, ncg>(x, yf, sum);
+    if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_MXFP4) {
+        mmq_few_vec_dot_q8_0_iq4_nl<type, ncg, unaligned>(x, yf, sum);
     } else if constexpr (type == GGML_TYPE_Q3_K) {
         mmq_few_vec_dot_q3_K<ncg>(x, yf, sum);
     } else if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
@@ -774,7 +799,7 @@ static __global__ void mul_mat_q_few(
                 if constexpr (fp4) {
                     mmq_few_vec_dot_nvfp4_fp4<ncg>(xr, yf[k], sum[m]);
                 } else {
-                    mmq_few_vec_dot<type, ncg>(xr, yf[k], sum[m]);
+                    mmq_few_vec_dot<type, ncg, unaligned>(xr, yf[k], sum[m]);
                 }
             }
             if (has_next) {
@@ -833,9 +858,12 @@ static __global__ void mul_mat_q_few(
                 if (i < nrows_x && j < ncols) {
                     if constexpr (has_ids) {
                         const int e = pair[2 + j]; // token*n_expert_used + slot
-                        dst[int64_t(e / ncols_dst)*stride_channel_dst + int64_t(e % ncols_dst)*stride_col_dst + i] = sum[m][c][l];
+                        const float val = type == GGML_TYPE_MXFP4 ? 0.5f * sum[m][c][l] : sum[m][c][l];
+                        dst[int64_t(e / ncols_dst)*stride_channel_dst + int64_t(e % ncols_dst)*stride_col_dst + i] = val;
                     } else if constexpr (type == GGML_TYPE_NVFP4) {
                         dst[int64_t(j)*stride_col_dst + i] = (fp4 ? y_scale[j]*scale_x : scale_x)*sum[m][c][l];
+                    } else if constexpr (type == GGML_TYPE_MXFP4) {
+                        dst[int64_t(j)*stride_col_dst + i] = 0.5f * sum[m][c][l];
                     } else {
                         dst[int64_t(j)*stride_col_dst + i] = sum[m][c][l];
                     }
@@ -1478,6 +1506,9 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         case GGML_TYPE_IQ4_XS:
             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_IQ4_XS>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
             break;
+        case GGML_TYPE_MXFP4:
+            launch_mul_mat_q_few_switch_ncg<GGML_TYPE_MXFP4>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
+            break;
         case GGML_TYPE_NVFP4:
             launch_mul_mat_q_few_switch_ncg<GGML_TYPE_NVFP4>(src0, src1, dst, src1_q.get(), nullptr, x_scale_d, pairs.get(), npairs_max, ncg, stream);
             break;
@@ -1537,6 +1568,11 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         case GGML_TYPE_Q8_0:   return 5;
         case GGML_TYPE_IQ3_S:  return 5;
         case GGML_TYPE_IQ4_XS: return 6;
+        case GGML_TYPE_MXFP4: {
+            static const bool disable = std::getenv("BEL_DISABLE_MXFP4_MMQ_FEW") != nullptr &&
+                                        std::atoi(std::getenv("BEL_DISABLE_MXFP4_MMQ_FEW")) != 0;
+            return disable ? 0 : 5;
+        }
         default:               return 0;
     }
 }
@@ -1573,7 +1609,7 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
         return false;
     }
     // unaligned data needs the alignment of the decoder loads
-    const int x_alignment = mmq_few_unaligned(src0->type, nunits_stage) ? (ggml_type_size(src0->type) % 4 == 0 ? 4 : 2) : 16;
+    const int x_alignment = mmq_few_unaligned(src0->type, nunits_stage) ? (src0->type == GGML_TYPE_MXFP4 ? 1 : (ggml_type_size(src0->type) % 4 == 0 ? 4 : 2)) : 16;
     return ggml_cuda_is_aligned(src0, x_alignment) && ggml_cuda_is_aligned(src1, 16);
 }
 
