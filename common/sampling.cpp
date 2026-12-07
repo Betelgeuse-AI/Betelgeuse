@@ -624,10 +624,8 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
-
     // Check if a backend sampler has already sampled a token in which case we
-    // return that token id directly.
+    // return that token id directly, without touching the logits.
     {
         id = llama_get_sampled_token_ith(ctx, idx);
 
@@ -637,16 +635,11 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
             GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
             GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
 
-            for (size_t i = 0; i < cur_p.size; ++i) {
-                if (cur_p.data[i].id == id) {
-                    cur_p.selected = i;
-                    break;
-                }
-            }
-
             return id;
         }
     }
+
+    gsmpl->set_logits(ctx, idx);
 
     // apply reasoning budget first
     llama_sampler_apply(rbudget, &cur_p);
@@ -693,6 +686,49 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     id = cur_p.data[cur_p.selected].id;
 
     return id;
+}
+
+// eligible for GPU greedy verification: no grammar, no reasoning budget, and the
+// chain is inactive except for an optional zero-temperature stage and the final greedy
+// sampler (common_sampler_print marks active samplers with '+', inactive ones with '?')
+bool common_sampler_gpu_greedy_eligible(const struct common_sampler * gsmpl) {
+    if (!gsmpl || gsmpl->grmr || gsmpl->rbudget || !gsmpl->chain) {
+        return false;
+    }
+    const std::string printed = common_sampler_print(gsmpl);
+    size_t pos = printed.find("logits");
+    bool saw_greedy = false;
+    while (pos != std::string::npos) {
+        const size_t next = printed.find(" -> ", pos);
+        std::string entry = printed.substr(pos, next == std::string::npos ? std::string::npos : next - pos);
+        pos = next == std::string::npos ? std::string::npos : next + 4;
+        while (!entry.empty() && (entry.back() == ' ' || entry.back() == '\n' || entry.back() == '\t')) {
+            entry.pop_back();
+        }
+        if (entry == "logits") {
+            continue;
+        }
+        if (entry == "greedy" || entry == "+greedy") {
+            saw_greedy = true;
+            continue;
+        }
+        if (entry == "+temp-ext" || entry == "temp-ext") {
+            continue;
+        }
+        if (!entry.empty() && entry[0] == '?') {
+            continue;
+        }
+        return false;
+    }
+    if (!saw_greedy) {
+        return false;
+    }
+    llama_token_data probe[4] = {
+        { 3, 0.0f, 0.0f }, { 7, 3.0f, 0.0f }, { 5, 1.0f, 0.0f }, { 9, 2.0f, 0.0f },
+    };
+    llama_token_data_array arr = { probe, 4, -1, false };
+    llama_sampler_apply(gsmpl->chain, &arr);
+    return arr.selected >= 0 && probe[arr.selected].id == 7;
 }
 
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {

@@ -5,7 +5,7 @@
 #include "common.cuh"
 #include "sum.cuh"
 
-static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __restrict__ dst, const int64_t ncols) {
+static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __restrict__ dst, const int64_t ncols, const bool host_semantics) {
     const int64_t row = blockIdx.x;
 
     float maxval = -FLT_MAX;
@@ -62,7 +62,9 @@ static __global__ void argmax_f32(const float * __restrict__ x, int32_t * __rest
     }
 
     if (warp_id == 0 && lane_id == 0) {
-        dst[row] = argmax;
+        // the host greedy sampler starts at index 0 and never replaces it when that
+        // value is NaN; a row with no finite maximum also selects 0
+        dst[row] = (host_semantics && (isnan(rowx[0]) || argmax < 0)) ? 0 : argmax;
     }
 }
 
@@ -87,5 +89,6 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const dim3 blocks_dim(num_threads, 1, 1);
     const dim3 blocks_num(num_blocks, 1, 1);
 
-    argmax_f32<<<blocks_num, blocks_dim, 0, stream>>>(src0_d, dst_d, ne00);
+    const bool host_semantics = ggml_get_op_params_i32(dst, 0) != 0;
+    argmax_f32<<<blocks_num, blocks_dim, 0, stream>>>(src0_d, dst_d, ne00, host_semantics);
 }

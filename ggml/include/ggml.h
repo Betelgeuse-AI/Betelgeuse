@@ -902,6 +902,12 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
 
+    // argmax along rows with the host greedy sampler's semantics: index 0 blocks
+    // later columns when it is NaN, and a row with no finite maximum selects 0
+    GGML_API struct ggml_tensor * ggml_argmax_host(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a);
+
     // count number of equal elements in a and b
     GGML_API struct ggml_tensor * ggml_count_equal(
             struct ggml_context * ctx,

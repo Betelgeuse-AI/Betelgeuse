@@ -1084,8 +1084,16 @@ static void llama_sampler_greedy_backend_apply(
 
     struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
 
-    struct ggml_tensor * curl = ggml_argmax(ctx, logits);
+    struct ggml_tensor * curl = ggml_argmax_host(ctx, logits);
     ggml_set_name(curl, "greedy_argmax");
+
+    // the host greedy sampler starts at index 0 and returns it when no row value beats it,
+    // so an all-NaN/all--inf row yields 0 where the argmax kernel yields -1
+    {
+        struct ggml_tensor * idf = ggml_relu(ctx, ggml_cast(ctx, curl, GGML_TYPE_F32));
+        curl = ggml_cast(ctx, idf, GGML_TYPE_I32);
+        ggml_set_name(curl, "greedy_argmax_exact");
+    }
 
     if (data->candidates != nullptr) {
         struct ggml_tensor * candidates = ggml_reshape_2d(ctx, data->candidates, 1, ggml_nelements(data->candidates));
@@ -2049,7 +2057,7 @@ static void llama_sampler_backend_temp_sampling(
         struct ggml_tensor * logits = ggml_reshape_1d(ctx, data->logits, ggml_nelements(data->logits));
 
         // Find the most probable token index.
-        struct ggml_tensor * max_idx = ggml_argmax(ctx, logits);
+        struct ggml_tensor * max_idx = ggml_argmax_host(ctx, logits);
         ggml_set_name(max_idx, "temp_max_idx");
 
         if (data->candidates) {

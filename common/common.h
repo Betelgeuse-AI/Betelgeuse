@@ -302,6 +302,7 @@ struct common_params_sampling {
     bool                      reasoning_control = false;       // create the budget sampler on demand so reasoning can be ended at runtime
 
     bool backend_sampling = false;
+    bool gpu_greedy_verify = false; // sample eligible greedy verification rows on the GPU
 
     // print the parameters into a string
     std::string print() const;

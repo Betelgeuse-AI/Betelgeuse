@@ -2559,9 +2559,10 @@ struct ggml_tensor * ggml_mean(
 
 // ggml_argmax
 
-struct ggml_tensor * ggml_argmax(
+static struct ggml_tensor * ggml_argmax_impl(
         struct ggml_context * ctx,
-        struct ggml_tensor  * a) {
+        struct ggml_tensor  * a,
+        bool                  host_semantics) {
     GGML_ASSERT(ggml_is_matrix(a));
     GGML_ASSERT(a->ne[0] <= INT32_MAX);
 
@@ -2570,7 +2571,21 @@ struct ggml_tensor * ggml_argmax(
     result->op     = GGML_OP_ARGMAX;
     result->src[0] = a;
 
+    ggml_set_op_params_i32(result, 0, host_semantics ? 1 : 0);
+
     return result;
+}
+
+struct ggml_tensor * ggml_argmax(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a) {
+    return ggml_argmax_impl(ctx, a, false);
+}
+
+struct ggml_tensor * ggml_argmax_host(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a) {
+    return ggml_argmax_impl(ctx, a, true);
 }
 
 // ggml_count_equal

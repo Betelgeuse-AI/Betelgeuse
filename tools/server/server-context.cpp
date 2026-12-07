@@ -3183,6 +3183,14 @@ private:
             const bool need_pre_sample_logits = task.params.sampling.n_probs > 0 && !task.params.post_sampling_probs;
 
             bool use_backend_sampling = task.params.sampling.backend_sampling;
+            // opt-in GPU greedy verification: only a single greedy sampler without grammar,
+            // reasoning budget or logprob requests, so no sampler feature is dropped
+            use_backend_sampling |= task.params.sampling.gpu_greedy_verify &&
+                    common_sampler_gpu_greedy_eligible(slot.smpl.get());
+            SLT_INF(slot, "gpu_greedy_verify=%d eligible=%d backend_sampling=%d\n",
+                    (int) task.params.sampling.gpu_greedy_verify,
+                    (int) common_sampler_gpu_greedy_eligible(slot.smpl.get()),
+                    (int) use_backend_sampling);
 
             // TODO: getting pre sampling logits is not yet supported with backend sampling
             use_backend_sampling &= !need_pre_sample_logits;
