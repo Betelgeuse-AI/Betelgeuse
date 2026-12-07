@@ -1517,6 +1517,337 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
     }
 }
 
+#if defined(CP_ASYNC_AVAILABLE)
+static __device__ __forceinline__ uint32_t mmq_few_f32_to_ordered(const float value) {
+    const uint32_t bits = __float_as_uint(value);
+    const uint32_t mask = (uint32_t) (-(int32_t) (bits >> 31)) | 0x80000000U;
+    return bits ^ mask;
+}
+
+static __device__ __forceinline__ float mmq_few_ordered_to_f32(const uint32_t ord) {
+    const uint32_t mask = (ord & 0x80000000U) ? 0x80000000U : 0xFFFFFFFFU;
+    return __uint_as_float(ord ^ mask);
+}
+
+// Smallest candidate index wins ties (higher ~idx).
+static __device__ __forceinline__ uint64_t mmq_few_pack_cand(const float v, const int idx) {
+    return (uint64_t(mmq_few_f32_to_ordered(v)) << 32) | uint32_t(~idx);
+}
+
+static __device__ __forceinline__ int mmq_few_unpack_idx(const uint64_t key) {
+    return (int) (~uint32_t(key));
+}
+
+static __device__ __forceinline__ float mmq_few_unpack_val(const uint64_t key) {
+    return mmq_few_ordered_to_f32((uint32_t) (key >> 32));
+}
+
+static __device__ __forceinline__ uint64_t mmq_few_bitonic_swap_16(
+        const uint64_t k, const int stride, const bool keep_max, const uint32_t hw_mask) {
+    const uint32_t o_lo = __shfl_xor_sync(hw_mask, (uint32_t) k, stride, 16);
+    const uint32_t o_hi = __shfl_xor_sync(hw_mask, (uint32_t) (k >> 32), stride, 16);
+    const uint64_t other = (uint64_t(o_hi) << 32) | o_lo;
+    return keep_max ? (k >= other ? k : other) : (k <= other ? k : other);
+}
+
+static __device__ __forceinline__ uint64_t mmq_few_bitonic_sort_16(
+        uint64_t k, const int lane16, const bool ascending, const uint32_t hw_mask) {
+#pragma unroll
+    for (int size = 2; size <= 16; size <<= 1) {
+        const bool want_asc = ((lane16 & size) == 0) == ascending;
+#pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const bool is_hi = (lane16 & stride) != 0;
+            k = mmq_few_bitonic_swap_16(k, stride, is_hi == want_asc, hw_mask);
+        }
+    }
+    return k;
+}
+
+static __device__ __forceinline__ uint64_t mmq_few_bitonic_merge_desc_16(
+        uint64_t k, const int lane16, const uint32_t hw_mask) {
+#pragma unroll
+    for (int stride = 8; stride > 0; stride >>= 1) {
+        const bool is_hi = (lane16 & stride) != 0;
+        k = mmq_few_bitonic_swap_16(k, stride, !is_hi, hw_mask);
+    }
+    return k;
+}
+
+static __device__ __forceinline__ void mmq_few_topk16_update(
+        uint64_t & best_k, const uint64_t new_k, const int lane16, const int thresh_lane, const uint32_t hw_mask, const bool force) {
+    const uint32_t th_lo = __shfl_sync(hw_mask, (uint32_t) best_k, thresh_lane);
+    const uint32_t th_hi = __shfl_sync(hw_mask, (uint32_t) (best_k >> 32), thresh_lane);
+    const uint64_t thresh_k = (uint64_t(th_hi) << 32) | th_lo;
+    if ((__ballot_sync(hw_mask, new_k > thresh_k) & hw_mask) || force) {
+        const uint64_t new_asc = mmq_few_bitonic_sort_16(new_k, lane16, true, hw_mask);
+        const uint64_t merged  = (best_k >= new_asc) ? best_k : new_asc;
+        best_k = mmq_few_bitonic_merge_desc_16(merged, lane16, hw_mask);
+    }
+}
+#endif // defined(CP_ASYNC_AVAILABLE)
+
+template <bool write_logits>
+__launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), 2)
+static __global__ void mul_mat_q_few_q6k_topk(
+        const char * __restrict__ x,
+        const int4 * __restrict__ y_ptr,
+        float * __restrict__ dst_logits,
+        uint64_t * __restrict__ partial_cands,
+        const int nunits,
+        const int nrows_x,
+        const int ncols_dst,
+        const int64_t stride_row_x,
+        const int64_t stride_col_dst,
+        const float logit_scale) {
+#if defined(CP_ASYNC_AVAILABLE)
+    constexpr int nwarps       = MMQ_FEW_NWARPS;
+    constexpr int warp_size    = ggml_cuda_get_physical_warp_size();
+    constexpr int nrows        = MMQ_FEW_NROWS;
+    constexpr int unit_size    = mmq_few_unit_size(GGML_TYPE_Q6_K);
+    constexpr int nstages      = mmq_few_nstages(GGML_TYPE_Q6_K);
+    constexpr int nunits_stage = mmq_few_nunits_stage(GGML_TYPE_Q6_K, 1, 1, false);
+    constexpr bool unaligned   = mmq_few_unaligned(GGML_TYPE_Q6_K, nunits_stage);
+    constexpr int nchunks      = mmq_few_nchunks(GGML_TYPE_Q6_K, nunits_stage);
+    constexpr int sram_stride  = mmq_few_sram_stride(GGML_TYPE_Q6_K, nunits_stage);
+    constexpr int nbytes_stage = nrows * sram_stride;
+    constexpr int ncopies      = nrows * nchunks;
+    static_assert(warp_size == WARP_SIZE && nunits_stage == 1, "unsupported config");
+
+    extern __shared__ char data_mmq_few[];
+    char * ring = data_mmq_few + threadIdx.y * nstages * nbytes_stage;
+
+    const int ntiles   = (nrows_x + nrows - 1) / nrows;
+    const int tile_beg = ((int64_t) blockIdx.x * ntiles) / gridDim.x;
+    const int tile_end = ((int64_t) (blockIdx.x + 1) * ntiles) / gridDim.x;
+
+    const int      iu_begin    = threadIdx.y;
+    const int      iu_step     = nwarps;
+    const int      my_col      = threadIdx.y * 2 + (threadIdx.x >> 4);
+    const int      lane16      = threadIdx.x & 15;
+    const int      thresh_lane = (threadIdx.x & 16) | 15;
+    const uint32_t hw_mask     = (threadIdx.x & 16) ? 0xFFFF0000u : 0x0000FFFFu;
+    const bool     col_active  = my_col < ncols_dst;
+
+    uint64_t best_k = 0ULL;
+    ggml_cuda_pdl_sync();
+
+    for (int tile_id = tile_beg; tile_id < tile_end; ++tile_id) {
+        const int row0 = tile_id * nrows;
+
+        auto load_stage = [&](const int stage, const int iu0) {
+            const unsigned int dst_stage = ggml_cuda_cvta_generic_to_shared(ring + stage * nbytes_stage);
+#pragma unroll
+            for (int c0 = 0; c0 < ncopies; c0 += warp_size) {
+                const int c  = c0 + threadIdx.x;
+                const int i  = c / nchunks;
+                const int ic = c % nchunks;
+                if (ncopies % warp_size == 0 || c < ncopies) {
+                    const int row = min(row0 + i, nrows_x - 1);
+                    const char * src = x + int64_t(row) * stride_row_x + int64_t(iu0) * unit_size;
+                    const int off = (uintptr_t) src % 16;
+                    if (16 * ic < off + unit_size) {
+                        cp_async_cg_16<0>(dst_stage + i * sram_stride + 16 * ic, src - off + 16 * ic);
+                    }
+                }
+            }
+        };
+
+        int off_row[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int row = min(row0 + int(threadIdx.x) / 4 + 8 * r, nrows_x - 1);
+            off_row[r] = (uintptr_t) (x + int64_t(row) * stride_row_x) % 16;
+        }
+
+#pragma unroll
+        for (int stage = 0; stage < nstages - 1; ++stage) {
+            const int iu0 = iu_begin + stage * iu_step;
+            if (iu0 < nunits) {
+                load_stage(stage, iu0);
+            }
+            cp_async_commit_group();
+        }
+
+        mmq_few_y_frag yf[1];
+        if (iu_begin < nunits) {
+            mmq_few_load_y(yf[0], y_ptr + int64_t(iu_begin) * MMQ_FEW_Q8_1_INT4);
+        }
+
+        float sum[1][4] = {{0.0f}};
+        for (int iter = 0, iu0 = iu_begin; iu0 < nunits; ++iter, iu0 += iu_step) {
+            const int iu_load = iu0 + (nstages - 1) * iu_step;
+            if (iu_load < nunits) {
+                load_stage((iter + nstages - 1) % nstages, iu_load);
+            }
+            cp_async_commit_group();
+
+            const bool has_next = iu0 + iu_step < nunits;
+            cp_async_wait_group<nstages - 1>();
+            ggml_cuda_syncwarp();
+
+            const char * xs = ring + (iter % nstages) * nbytes_stage;
+            const int off_stage = (iu0 * unit_size) % 16;
+            const char * const xr[2] = {
+                xs + (threadIdx.x / 4 + 0) * sram_stride + (off_row[0] + off_stage) % 16,
+                xs + (threadIdx.x / 4 + 8) * sram_stride + (off_row[1] + off_stage) % 16,
+            };
+            mmq_few_vec_dot<GGML_TYPE_Q6_K, 1, unaligned>(xr, yf, sum);
+            if (has_next) {
+                mmq_few_load_y(yf[0], y_ptr + int64_t(iu0 + iu_step) * MMQ_FEW_Q8_1_INT4);
+            }
+            ggml_cuda_syncwarp();
+        }
+        cp_async_wait_all();
+
+        float * buf_sum = (float *) data_mmq_few;
+        __syncthreads();
+        if (threadIdx.y > 0) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                buf_sum[((threadIdx.y - 1) * 4 + i) * warp_size + threadIdx.x] = sum[0][i];
+            }
+        }
+        __syncthreads();
+        if (threadIdx.y == 0) {
+#pragma unroll
+            for (int w = 0; w < nwarps - 1; ++w) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    sum[0][i] += buf_sum[(w * 4 + i) * warp_size + threadIdx.x];
+                }
+            }
+            ggml_cuda_syncwarp();
+            float * s_tile = buf_sum;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const int r_loc = tile<16, 8, int>::get_i(l);
+                const int j     = tile<16, 8, int>::get_j(l);
+                const float val = sum[0][l] * logit_scale;
+                s_tile[j * nrows + r_loc] = val;
+                if constexpr (write_logits) {
+                    const int i = row0 + r_loc;
+                    if (i < nrows_x && j < ncols_dst) {
+                        dst_logits[int64_t(j) * stride_col_dst + i] = val;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        if (col_active) {
+            const float * s_tile = (const float *) data_mmq_few;
+            const int cand_idx   = row0 + lane16;
+            const uint64_t new_k = cand_idx < nrows_x ? mmq_few_pack_cand(s_tile[my_col * nrows + lane16], cand_idx) : 0ULL;
+            mmq_few_topk16_update(best_k, new_k, lane16, thresh_lane, hw_mask, tile_id == tile_beg);
+        }
+        __syncthreads(); // prevent next tile cp.async from overwriting s_tile
+    }
+
+    if (col_active) {
+        partial_cands[(size_t(my_col) * gridDim.x + blockIdx.x) * 16 + lane16] = best_k;
+    }
+    ggml_cuda_pdl_lc();
+#else
+    GGML_UNUSED_VARS(x, y_ptr, dst_logits, partial_cands, nunits, nrows_x, ncols_dst, stride_row_x, stride_col_dst, logit_scale);
+    NO_DEVICE_CODE;
+#endif // defined(CP_ASYNC_AVAILABLE)
+}
+
+__launch_bounds__(256, 4)
+static __global__ void mmq_few_merge_topk_16(
+        const uint64_t * __restrict__ partial_cands,
+        int32_t * __restrict__ out_ids,
+        float * __restrict__ out_vals,
+        const int n_blks) {
+#if defined(CP_ASYNC_AVAILABLE)
+    const int col = blockIdx.x;
+    const uint64_t * col_ptr = partial_cands + (size_t) col * n_blks * 16;
+    const int n_total = n_blks * 16;
+
+    const int      half_id     = threadIdx.x >> 4;
+    const int      lane16      = threadIdx.x & 15;
+    const int      thresh_lane = (threadIdx.x & 16) | 15;
+    const uint32_t hw_mask     = (threadIdx.x & 16) ? 0xFFFF0000u : 0x0000FFFFu;
+
+    ggml_cuda_pdl_sync();
+
+    uint64_t best_k = 0ULL;
+    for (int base = half_id * 16; base < n_total; base += 16 * 16) {
+        const uint64_t new_k = (base + lane16 < n_total) ? col_ptr[base + lane16] : 0ULL;
+        mmq_few_topk16_update(best_k, new_k, lane16, thresh_lane, hw_mask, base == half_id * 16);
+    }
+
+    __shared__ uint64_t s_cands[16 * 16];
+    s_cands[half_id * 16 + lane16] = best_k;
+    __syncthreads();
+
+    if (half_id == 0) {
+        uint64_t acc = s_cands[lane16];
+        for (int h = 1; h < 16; ++h) {
+            mmq_few_topk16_update(acc, s_cands[h * 16 + lane16], lane16, 15, 0x0000FFFFu, false);
+        }
+        out_ids[(size_t) col * 16 + lane16] = mmq_few_unpack_idx(acc);
+        if (out_vals != nullptr) {
+            out_vals[(size_t) col * 16 + lane16] = mmq_few_unpack_val(acc);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(partial_cands, out_ids, out_vals, n_blks);
+    NO_DEVICE_CODE;
+#endif // defined(CP_ASYNC_AVAILABLE)
+}
+
+void ggml_cuda_mul_mat_q_few_q6k_topk(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        ggml_tensor * logits_dst, ggml_tensor * ids_dst, ggml_tensor * vals_dst, float logit_scale) {
+    GGML_ASSERT(src0->type == GGML_TYPE_Q6_K);
+    GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
+    GGML_ASSERT(ids_dst->type == GGML_TYPE_I32 && ids_dst->ne[0] == 16 && ids_dst->ne[1] == src1->ne[1]);
+    GGML_ASSERT(vals_dst == nullptr || (vals_dst->type == GGML_TYPE_F32 && ggml_is_contiguous(vals_dst)));
+    GGML_ASSERT(src0->ne[0] % QK_K == 0 && src0->ne[1] >= 16);
+    GGML_ASSERT(src1->ne[1] >= 1 && src1->ne[1] <= MMQ_FEW_NCOLS);
+
+    cudaStream_t stream = ctx.stream();
+    const int nunits = (int) (src0->ne[0] / QK_K);
+    const int ncols  = (int) src1->ne[1];
+    const int nrows  = (int) src0->ne[1];
+    const int nsm    = ggml_cuda_info().devices[ctx.device].nsm;
+    const bool write_logits = logits_dst != nullptr;
+
+    ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), (int64_t) nunits * MMQ_FEW_Q8_1_INT4);
+    quantize_mmq_few_q8_1_cuda(src1->data, src1->type, src1_q.get(), MMQ_Q8_1_DS_LAYOUT_D4, false,
+        src1->ne[0], src1->nb[1]/src1->nb[0], src1->nb[2]/src1->nb[0], src1->nb[3]/src1->nb[0],
+        ncols, 1, 1, stream);
+
+    const int ntiles = (nrows + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS;
+    const int nctas  = std::min(ntiles, (write_logits ? 8 : 12) * nsm);
+    const int nbytes_shared = mmq_few_nbytes_shared(GGML_TYPE_Q6_K, 1, 1, false);
+
+    ggml_cuda_pool_alloc<uint64_t> partial_cands(ctx.pool(), (size_t) ncols * nctas * 16);
+    float * logits_d   = write_logits ? (float *) logits_dst->data : nullptr;
+    int64_t stride_col = write_logits ? (int64_t) (logits_dst->nb[1] / sizeof(float)) : 0;
+
+    const dim3 block_dims(WARP_SIZE, MMQ_FEW_NWARPS, 1);
+    const ggml_cuda_kernel_launch_params p_mm(dim3(nctas, 1, 1), block_dims, nbytes_shared, stream);
+    if (write_logits) {
+        CUDA_SET_SHARED_MEMORY_LIMIT(mul_mat_q_few_q6k_topk<true>, nbytes_shared);
+        ggml_cuda_kernel_launch(mul_mat_q_few_q6k_topk<true>, p_mm,
+            (const char *) src0->data, src1_q.get(), logits_d, partial_cands.get(),
+            nunits, nrows, ncols, (int64_t) src0->nb[1], stride_col, logit_scale);
+    } else {
+        CUDA_SET_SHARED_MEMORY_LIMIT(mul_mat_q_few_q6k_topk<false>, nbytes_shared);
+        ggml_cuda_kernel_launch(mul_mat_q_few_q6k_topk<false>, p_mm,
+            (const char *) src0->data, src1_q.get(), logits_d, partial_cands.get(),
+            nunits, nrows, ncols, (int64_t) src0->nb[1], stride_col, logit_scale);
+    }
+
+    float * vals_d = vals_dst ? (float *) vals_dst->data : nullptr;
+    const ggml_cuda_kernel_launch_params p_mg(dim3(ncols, 1, 1), dim3(256, 1, 1), 0, stream);
+    ggml_cuda_kernel_launch(mmq_few_merge_topk_16, p_mg,
+        partial_cands.get(), (int32_t *) ids_dst->data, vals_d, nctas);
+}
+
 // Min. number of src1 columns (MUL_MAT_ID: tokens) for the few-row MMQ, 0 if it is not used for this type, GPU and row length.
 // fp4: NVFP4 with 4-bit src1 (only when requested, see mmq_few_use_fp4).
 static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const int64_t ne00, const bool has_ids, const bool fp4) {
@@ -1613,6 +1944,27 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     return ggml_cuda_is_aligned(src0, x_alignment) && ggml_cuda_is_aligned(src1, 16);
 }
 
+bool ggml_cuda_should_use_mmq_few_q6k_topk(
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * mm_dst, const ggml_tensor * topk_dst, int cc) {
+    static const bool disable = std::getenv("BEL_DISABLE_FUSED_VOCAB_TOPK") != nullptr &&
+                                std::atoi(std::getenv("BEL_DISABLE_FUSED_VOCAB_TOPK")) != 0;
+    if (disable || mmq_few_use_wmma(cc) || ggml_get_src_scale(mm_dst, 0) != nullptr) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_Q6_K || src0->ne[1] < 16 || src0->ne[2] != 1 || src0->ne[3] != 1 ||
+            src0->nb[0] != ggml_type_size(GGML_TYPE_Q6_K) ||
+            (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
+            src1->ne[1] > MMQ_FEW_NCOLS || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+            src1->nb[0] != ggml_type_size(src1->type)) {
+        return false;
+    }
+    if (topk_dst->type != GGML_TYPE_I32 || topk_dst->ne[0] != 16 || topk_dst->ne[1] != src1->ne[1] ||
+            topk_dst->ne[2] != 1 || topk_dst->ne[3] != 1 || !ggml_is_contiguous(topk_dst)) {
+        return false;
+    }
+    return ggml_cuda_should_use_mmq_few(src0, src1, nullptr, mm_dst, cc);
+}
+
 #else // !defined(GGML_USE_MUSA)
 
 void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
@@ -1624,6 +1976,19 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
 bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
     GGML_UNUSED_VARS(src0, src1, ids, dst, cc);
     return false;
+}
+
+bool ggml_cuda_should_use_mmq_few_q6k_topk(
+        const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * mm_dst, const ggml_tensor * topk_dst, int cc) {
+    GGML_UNUSED_VARS(src0, src1, mm_dst, topk_dst, cc);
+    return false;
+}
+
+void ggml_cuda_mul_mat_q_few_q6k_topk(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        ggml_tensor * logits_dst, ggml_tensor * ids_dst, ggml_tensor * vals_dst, float logit_scale) {
+    GGML_UNUSED_VARS(ctx, src0, src1, logits_dst, ids_dst, vals_dst, logit_scale);
+    GGML_ABORT("few-row MMQ top-k is not supported on MUSA");
 }
 
 #endif // !defined(GGML_USE_MUSA)

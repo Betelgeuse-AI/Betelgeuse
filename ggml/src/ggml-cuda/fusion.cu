@@ -19,6 +19,8 @@
 #include "topk-moe.cuh"
 #include "unary.cuh"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <initializer_list>
 
@@ -1952,6 +1954,131 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
     }
 }
 
+struct ggml_cuda_mmq_few_topk_match {
+    ggml_tensor * mm_node       = nullptr;
+    ggml_tensor * logits_dst    = nullptr;
+    ggml_tensor * topk_node     = nullptr;
+    ggml_tensor * get_rows_node = nullptr;
+    float         logit_scale   = 1.0f;
+    int           node_count    = 0;
+};
+
+static bool ggml_cuda_match_mmq_few_q6k_topk(
+        int device, const ggml_cgraph * cgraph, int i, ggml_cuda_mmq_few_topk_match & match) {
+    if (i + 1 >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+    ggml_tensor * mm = cgraph->nodes[i];
+    if (mm->type != GGML_TYPE_F32 || mm->ne[2] != 1 || mm->ne[3] != 1 || !ggml_is_contiguous(mm)) {
+        return false;
+    }
+
+    const bool has_scale = cgraph->nodes[i + 1]->op == GGML_OP_SCALE;
+    const int logits_idx = has_scale ? i + 1 : i;
+    ggml_tensor * logits_node = cgraph->nodes[logits_idx];
+    if (logits_idx + 1 >= cgraph->n_nodes) {
+        return false;
+    }
+
+    int topk_idx = -1;
+    int get_rows_idx = -1;
+    ggml_tensor * topk = nullptr;
+    ggml_tensor * get_rows = nullptr;
+    if (cgraph->nodes[logits_idx + 1]->op == GGML_OP_TOP_K) {
+        topk_idx = logits_idx + 1;
+        topk = cgraph->nodes[topk_idx];
+        if (topk_idx + 2 < cgraph->n_nodes &&
+                cgraph->nodes[topk_idx + 1]->op == GGML_OP_RESHAPE &&
+                cgraph->nodes[topk_idx + 2]->op == GGML_OP_GET_ROWS &&
+                cgraph->nodes[topk_idx + 1]->src[0] == logits_node &&
+                cgraph->nodes[topk_idx + 2]->src[0] == cgraph->nodes[topk_idx + 1] &&
+                cgraph->nodes[topk_idx + 2]->src[1] == topk) {
+            get_rows_idx = topk_idx + 2;
+            get_rows = cgraph->nodes[get_rows_idx];
+        }
+    } else if (logits_idx + 3 < cgraph->n_nodes &&
+            cgraph->nodes[logits_idx + 1]->op == GGML_OP_RESHAPE &&
+            cgraph->nodes[logits_idx + 2]->op == GGML_OP_TOP_K &&
+            cgraph->nodes[logits_idx + 3]->op == GGML_OP_GET_ROWS &&
+            cgraph->nodes[logits_idx + 1]->src[0] == logits_node &&
+            cgraph->nodes[logits_idx + 3]->src[0] == cgraph->nodes[logits_idx + 1] &&
+            cgraph->nodes[logits_idx + 3]->src[1] == cgraph->nodes[logits_idx + 2]) {
+        topk_idx = logits_idx + 2;
+        topk = cgraph->nodes[topk_idx];
+        get_rows_idx = logits_idx + 3;
+        get_rows = cgraph->nodes[get_rows_idx];
+    } else {
+        return false;
+    }
+
+    if (get_rows && (get_rows->type != GGML_TYPE_F32 || !ggml_is_contiguous(get_rows) ||
+            get_rows->ne[0] != 1 || get_rows->ne[1] != 16 ||
+            get_rows->ne[2] != logits_node->ne[1] || get_rows->ne[3] != 1)) {
+        get_rows = nullptr;
+        get_rows_idx = -1;
+        if (topk_idx != logits_idx + 1) {
+            return false;
+        }
+    }
+
+    float scale = 1.0f;
+    if (has_scale) {
+        float bias = 0.0f;
+        memcpy(&scale, (const float *) logits_node->op_params + 0, sizeof(float));
+        memcpy(&bias,  (const float *) logits_node->op_params + 1, sizeof(float));
+        if (logits_node->src[0] != mm || logits_node->type != GGML_TYPE_F32 ||
+                !ggml_are_same_shape(logits_node, mm) || !ggml_is_contiguous(logits_node) ||
+                bias != 0.0f || !std::isfinite(scale)) {
+            return false;
+        }
+    }
+
+    if (topk->src[0] != logits_node) {
+        return false;
+    }
+
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (!ggml_cuda_should_use_mmq_few_q6k_topk(mm->src[0], mm->src[1], mm, topk, cc)) {
+        return false;
+    }
+
+    const int node_count = (get_rows ? get_rows_idx : topk_idx) - i + 1;
+    ggml_op ops[5];
+    for (int k = 0; k < node_count; ++k) {
+        ops[k] = cgraph->nodes[i + k]->op;
+    }
+
+    int outs_no_logits[2];
+    int n_outs_no_logits = 0;
+    outs_no_logits[n_outs_no_logits++] = topk_idx;
+    if (get_rows) {
+        outs_no_logits[n_outs_no_logits++] = get_rows_idx;
+    }
+
+    bool write_logits = false;
+    if (!ggml_can_fuse_subgraph(cgraph, i, node_count, ops, outs_no_logits, n_outs_no_logits)) {
+        int outs_with_logits[3];
+        int n_outs_with_logits = 0;
+        outs_with_logits[n_outs_with_logits++] = logits_idx;
+        outs_with_logits[n_outs_with_logits++] = topk_idx;
+        if (get_rows) {
+            outs_with_logits[n_outs_with_logits++] = get_rows_idx;
+        }
+        if (!ggml_can_fuse_subgraph(cgraph, i, node_count, ops, outs_with_logits, n_outs_with_logits)) {
+            return false;
+        }
+        write_logits = true;
+    }
+
+    match.mm_node       = mm;
+    match.logits_dst    = write_logits ? logits_node : nullptr;
+    match.topk_node     = topk;
+    match.get_rows_node = get_rows;
+    match.logit_scale   = scale;
+    match.node_count    = node_count;
+    return true;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2479,6 +2606,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 2;
     }
 
+    ggml_cuda_mmq_few_topk_match q6k_topk;
+    if (ggml_cuda_match_mmq_few_q6k_topk(cuda_ctx->device, cgraph, i, q6k_topk)) {
+        ggml_cuda_mul_mat_q_few_q6k_topk(*cuda_ctx, q6k_topk.mm_node->src[0], q6k_topk.mm_node->src[1],
+            q6k_topk.logits_dst, q6k_topk.topk_node, q6k_topk.get_rows_node, q6k_topk.logit_scale);
+        return q6k_topk.node_count - 1;
+    }
+
     return 0;
 }
 
@@ -2540,6 +2674,19 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                     params->user_data, const_cast<ggml_tensor *>(match.expert_scale), match.dst);
             }
             i += match.node_count - 1;
+        }
+
+        ggml_cuda_mmq_few_topk_match q6k_topk;
+        if (ggml_cuda_match_mmq_few_q6k_topk(cuda_ctx->device, cgraph, i, q6k_topk)) {
+            ggml_tensor * outs[3] = { q6k_topk.logits_dst, q6k_topk.topk_node, q6k_topk.get_rows_node };
+            for (ggml_tensor * out : outs) {
+                if (out != nullptr) {
+                    params->add_alloc_dep(params->user_data, q6k_topk.mm_node->src[0], out);
+                    params->add_alloc_dep(params->user_data, q6k_topk.mm_node->src[1], out);
+                }
+            }
+            i += q6k_topk.node_count - 1;
+            continue;
         }
 
         if (cgraph->nodes[i]->op == GGML_OP_UNARY || cgraph->nodes[i]->op == GGML_OP_SOFT_MAX ||
