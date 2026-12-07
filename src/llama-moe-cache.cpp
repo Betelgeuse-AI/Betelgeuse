@@ -9,13 +9,21 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace {
 
@@ -286,6 +294,333 @@ struct moe_cache_lru {
         clock[il] += n_tokens;
         return true;
     }
+
+    int32_t victim_for_prefetch(int32_t tgt_il, int32_t active_il, const uint8_t * pf_mask) const {
+        int32_t res = -1;
+        double res_score = -1.0;
+        for (int c = 0; c < n_class; ++c) {
+            int32_t cand_s = -1;
+            for (int32_t s = head[c]; s >= 0; s = next[s]) {
+                const int32_t key = key_of[s];
+                if (key < 0) {
+                    return s;
+                }
+                const int32_t kl = key_layer(key);
+                const int32_t ke = key_expert(key);
+                // keep active_il selected slots and tgt_il prefetch targets intact while GPU reads them
+                if (kl == active_il && seen[ke] == seen_gen) {
+                    continue;
+                }
+                if (kl == tgt_il && pf_mask[ke]) {
+                    continue;
+                }
+                cand_s = s;
+                break;
+            }
+            if (cand_s < 0) {
+                continue;
+            }
+            const int32_t key = key_of[cand_s];
+            const int64_t age = clock[key_layer(key)] - last_use[key];
+            const double score = std::ldexp((double) age, -c);
+            if (score > res_score) {
+                res = cand_s;
+                res_score = score;
+            }
+        }
+        return res;
+    }
+
+    void prefetch(int32_t tgt_il, int32_t active_il, const std::vector<int32_t> & cand, std::vector<fill> & out_fills) {
+        out_fills.clear();
+        if (cand.empty() || n_slots <= 0) {
+            return;
+        }
+        int32_t * slots = slot_map[tgt_il];
+        if (slots == nullptr) {
+            return;
+        }
+        std::vector<uint8_t> pf_mask(n_expert, 0);
+        for (int32_t e : cand) {
+            if (e >= 0 && e < n_expert) {
+                pf_mask[e] = 1;
+            }
+        }
+        for (int32_t e : cand) {
+            if (slots[e] < n_slots) {
+                continue;
+            }
+            const int32_t s = victim_for_prefetch(tgt_il, active_il, pf_mask.data());
+            if (s < 0) {
+                break;
+            }
+            if (key_of[s] >= 0) {
+                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+            } else {
+                n_filled++;
+            }
+            const int32_t key = make_key(tgt_il, e);
+            key_of[s] = key;
+            slots[e] = s;
+            last_use[key] = clock[tgt_il];
+            // place at class 0 without incrementing CRF so false positives evict first
+            move(s, 0);
+            out_fills.push_back({ e, s });
+        }
+    }
+};
+
+struct moe_q4o3_oracle {
+    static constexpr uint32_t k_magic   = 0x334F3451u; // "Q4O3"
+    static constexpr uint32_t k_version = 1u;
+    static constexpr int32_t  k_max_tok = 8;
+
+    struct head_weights {
+        int32_t src_il = -1;
+        int32_t tgt_il = -1;
+        std::vector<int8_t>  w_i8;   // [n_expert, d_in]
+        std::vector<float>   scale;  // [n_expert]
+        std::vector<float>   bias;   // [n_expert]
+        std::vector<int32_t> zp_i32; // [n_expert] = 128 * sum_k w_i8[r, k]
+    };
+
+    int32_t d_in = 0;
+    int32_t n_expert = 0;
+    int32_t lead_k = 1;
+    float   tau = 0.45f;
+    float   logit_tau = 0.0f;
+    bool    use_avx_vnni = false;
+    std::vector<head_weights> heads;
+
+    bool load(const char * path, float tau_override) {
+        FILE * fp = std::fopen(path, "rb");
+        if (!fp) {
+            LLAMA_LOG_WARN("%s: failed to open oracle file '%s'\n", __func__, path);
+            return false;
+        }
+        uint32_t hdr_u32[6] = {};
+        float    def_tau = 0.45f;
+        uint32_t flags = 0;
+        uint8_t  res[16] = {};
+        const bool ok_hdr = std::fread(hdr_u32, sizeof(uint32_t), 6, fp) == 6 &&
+                            std::fread(&def_tau, sizeof(float), 1, fp) == 1 &&
+                            std::fread(&flags, sizeof(uint32_t), 1, fp) == 1 &&
+                            std::fread(res, 1, sizeof(res), fp) == sizeof(res);
+        if (!ok_hdr || hdr_u32[0] != k_magic || hdr_u32[1] != k_version || hdr_u32[4] == 0 || (hdr_u32[2] % 32) != 0) {
+            std::fclose(fp);
+            LLAMA_LOG_WARN("%s: invalid Q4O3 header in '%s'\n", __func__, path);
+            return false;
+        }
+        d_in     = (int32_t) hdr_u32[2];
+        n_expert = (int32_t) hdr_u32[3];
+        const uint32_t n_tgt = hdr_u32[4];
+        lead_k   = (int32_t) hdr_u32[5];
+        tau      = tau_override > 0.0f ? std::clamp(tau_override, 0.01f, 0.99f) : std::clamp(def_tau, 0.01f, 0.99f);
+        logit_tau = std::log(tau / (1.0f - tau));
+
+        std::vector<int32_t> src_l(n_tgt), tgt_l(n_tgt);
+        if (std::fread(src_l.data(), sizeof(int32_t), n_tgt, fp) != n_tgt ||
+            std::fread(tgt_l.data(), sizeof(int32_t), n_tgt, fp) != n_tgt) {
+            std::fclose(fp);
+            return false;
+        }
+        heads.resize(n_tgt);
+        for (uint32_t hi = 0; hi < n_tgt; ++hi) {
+            auto & h = heads[hi];
+            h.src_il = src_l[hi];
+            h.tgt_il = tgt_l[hi];
+            h.w_i8.resize((size_t) n_expert * d_in);
+            h.scale.resize((size_t) n_expert);
+            h.bias.resize((size_t) n_expert);
+            h.zp_i32.resize((size_t) n_expert);
+            if (std::fread(h.w_i8.data(), 1, h.w_i8.size(), fp) != h.w_i8.size() ||
+                std::fread(h.scale.data(), sizeof(float), n_expert, fp) != (size_t) n_expert ||
+                std::fread(h.bias.data(), sizeof(float), n_expert, fp) != (size_t) n_expert) {
+                std::fclose(fp);
+                return false;
+            }
+            for (int32_t r = 0; r < n_expert; ++r) {
+                int32_t wsum = 0;
+                const int8_t * wr = h.w_i8.data() + (size_t) r * d_in;
+                for (int32_t k = 0; k < d_in; ++k) {
+                    wsum += (int32_t) wr[k];
+                }
+                h.zp_i32[r] = 128 * wsum;
+            }
+        }
+        std::fclose(fp);
+#if defined(__x86_64__) || defined(_M_X64)
+        use_avx_vnni = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("avxvnni") && __builtin_cpu_supports("fma");
+#endif
+        LLAMA_LOG_INFO("llama_moe_cache: loaded Q4O3 oracle '%s' (heads=%u, lead_k=%d, d_in=%d, tau=%.2f, avx_vnni=%d)\n",
+                path, n_tgt, lead_k, d_in, tau, use_avx_vnni ? 1 : 0);
+        return true;
+    }
+
+#if defined(__x86_64__) || defined(_M_X64)
+    __attribute__((target("avx2,avxvnni,fma")))
+    static inline int32_t hsum_epi32(__m256i v) {
+        const __m128i lo = _mm256_castsi256_si128(v);
+        const __m128i hi = _mm256_extracti128_si256(v, 1);
+        __m128i s = _mm_add_epi32(lo, hi);
+        s = _mm_hadd_epi32(s, s);
+        s = _mm_hadd_epi32(s, s);
+        return _mm_cvtsi128_si32(s);
+    }
+
+    __attribute__((target("avx2,avxvnni,fma")))
+    static float quant_rmsnorm_u8_avx2(const float * __restrict__ src, uint8_t * __restrict__ dst, int n) {
+        __m256 ssq = _mm256_setzero_ps();
+        for (int i = 0; i < n; i += 8) {
+            __m256 v = _mm256_loadu_ps(src + i);
+            ssq = _mm256_fmadd_ps(v, v, ssq);
+        }
+        __m128 s1 = _mm_add_ps(_mm256_castps256_ps128(ssq), _mm256_extractf128_ps(ssq, 1));
+        s1 = _mm_hadd_ps(s1, s1);
+        s1 = _mm_hadd_ps(s1, s1);
+        const float inv_rms = 1.0f / std::sqrt(_mm_cvtss_f32(s1) / (float) n + 1e-6f);
+        const __m256 v_inv_rms = _mm256_set1_ps(inv_rms);
+        __m256 v_max = _mm256_setzero_ps();
+        const __m256 v_sign = _mm256_set1_ps(-0.0f);
+        for (int i = 0; i < n; i += 8) {
+            __m256 v = _mm256_mul_ps(_mm256_loadu_ps(src + i), v_inv_rms);
+            v_max = _mm256_max_ps(v_max, _mm256_andnot_ps(v_sign, v));
+        }
+        __m128 m1 = _mm_max_ps(_mm256_castps256_ps128(v_max), _mm256_extractf128_ps(v_max, 1));
+        m1 = _mm_max_ps(m1, _mm_permute_ps(m1, 0x4E));
+        m1 = _mm_max_ps(m1, _mm_permute_ps(m1, 0xB1));
+        const float amax = std::max(1e-6f, _mm_cvtss_f32(m1));
+        const float scale = amax / 127.0f;
+        const __m256 v_inv_q = _mm256_set1_ps(127.0f * inv_rms / amax);
+        const __m256 v_128 = _mm256_set1_ps(128.0f);
+        for (int i = 0; i < n; i += 8) {
+            const __m256i qi = _mm256_cvtps_epi32(_mm256_fmadd_ps(_mm256_loadu_ps(src + i), v_inv_q, v_128));
+            alignas(32) int32_t tmp[8];
+            _mm256_store_si256((__m256i *) tmp, qi);
+            for (int j = 0; j < 8; ++j) {
+                const int q = tmp[j];
+                dst[i + j] = (uint8_t) (q < 0 ? 0 : (q > 255 ? 255 : q));
+            }
+        }
+        return scale;
+    }
+
+    template <int TB>
+    __attribute__((target("avx2,avxvnni,fma")))
+    static void lin_vnni_max(const head_weights & h, const uint8_t * __restrict__ X_u8,
+                             const float * __restrict__ act_sc, float * __restrict__ max_out, int K, int R) {
+        const uint8_t * xp[TB];
+        for (int t = 0; t < TB; ++t) {
+            xp[t] = X_u8 + (size_t) t * K;
+        }
+        const int8_t * W = h.w_i8.data();
+        const float * rs = h.scale.data();
+        const int32_t * zp = h.zp_i32.data();
+        const float * bias = h.bias.data();
+        int r = 0;
+        for (; r + 1 < R; r += 2) {
+            const int8_t * w0 = W + (size_t) (r + 0) * K;
+            const int8_t * w1 = W + (size_t) (r + 1) * K;
+            __m256i a0[TB], a1[TB];
+            for (int t = 0; t < TB; ++t) {
+                a0[t] = _mm256_setzero_si256();
+                a1[t] = _mm256_setzero_si256();
+            }
+            for (int k = 0; k < K; k += 32) {
+                const __m256i wv0 = _mm256_loadu_si256((const __m256i *) (w0 + k));
+                const __m256i wv1 = _mm256_loadu_si256((const __m256i *) (w1 + k));
+                for (int t = 0; t < TB; ++t) {
+                    const __m256i xv = _mm256_loadu_si256((const __m256i *) (xp[t] + k));
+                    a0[t] = _mm256_dpbusd_epi32(a0[t], xv, wv0);
+                    a1[t] = _mm256_dpbusd_epi32(a1[t], xv, wv1);
+                }
+            }
+            float m0 = -1e30f;
+            float m1 = -1e30f;
+            const float rs0 = rs[r + 0], rs1 = rs[r + 1];
+            const float b0 = bias[r + 0], b1 = bias[r + 1];
+            const int32_t z0 = zp[r + 0], z1 = zp[r + 1];
+            for (int t = 0; t < TB; ++t) {
+                m0 = std::max(m0, (float) (hsum_epi32(a0[t]) - z0) * (act_sc[t] * rs0) + b0);
+                m1 = std::max(m1, (float) (hsum_epi32(a1[t]) - z1) * (act_sc[t] * rs1) + b1);
+            }
+            max_out[r + 0] = m0;
+            max_out[r + 1] = m1;
+        }
+        for (; r < R; ++r) {
+            const int8_t * wr = W + (size_t) r * K;
+            __m256i acc[TB];
+            for (int t = 0; t < TB; ++t) acc[t] = _mm256_setzero_si256();
+            for (int k = 0; k < K; k += 32) {
+                const __m256i wv = _mm256_loadu_si256((const __m256i *) (wr + k));
+                for (int t = 0; t < TB; ++t) {
+                    acc[t] = _mm256_dpbusd_epi32(acc[t], _mm256_loadu_si256((const __m256i *) (xp[t] + k)), wv);
+                }
+            }
+            float m = -1e30f;
+            for (int t = 0; t < TB; ++t) {
+                m = std::max(m, (float) (hsum_epi32(acc[t]) - zp[r]) * (act_sc[t] * rs[r]) + bias[r]);
+            }
+            max_out[r] = m;
+        }
+    }
+#endif
+
+    void predict_max_logits(int32_t head_idx, const float * cur_f32, int n_tokens, float * max_out) const {
+        const head_weights & h = heads[head_idx];
+        uint8_t x_u8[k_max_tok * 2048];
+        float act_sc[k_max_tok];
+        std::vector<uint8_t> dyn_u8;
+        uint8_t * u8_ptr = x_u8;
+        if (d_in > 2048) {
+            dyn_u8.resize((size_t) n_tokens * d_in);
+            u8_ptr = dyn_u8.data();
+        }
+#if defined(__x86_64__) || defined(_M_X64)
+        if (use_avx_vnni) {
+            for (int t = 0; t < n_tokens; ++t) {
+                act_sc[t] = quant_rmsnorm_u8_avx2(cur_f32 + (size_t) t * d_in, u8_ptr + (size_t) t * d_in, d_in);
+            }
+            switch (n_tokens) {
+                case 1: lin_vnni_max<1>(h, u8_ptr, act_sc, max_out, d_in, n_expert); return;
+                case 2: lin_vnni_max<2>(h, u8_ptr, act_sc, max_out, d_in, n_expert); return;
+                case 3: lin_vnni_max<3>(h, u8_ptr, act_sc, max_out, d_in, n_expert); return;
+                case 4: lin_vnni_max<4>(h, u8_ptr, act_sc, max_out, d_in, n_expert); return;
+                case 5: lin_vnni_max<5>(h, u8_ptr, act_sc, max_out, d_in, n_expert); return;
+                case 6: lin_vnni_max<6>(h, u8_ptr, act_sc, max_out, d_in, n_expert); return;
+                case 7: lin_vnni_max<7>(h, u8_ptr, act_sc, max_out, d_in, n_expert); return;
+                case 8: lin_vnni_max<8>(h, u8_ptr, act_sc, max_out, d_in, n_expert); return;
+                default: break;
+            }
+        }
+#endif
+        for (int t = 0; t < n_tokens; ++t) {
+            const float * src = cur_f32 + (size_t) t * d_in;
+            uint8_t * dst = u8_ptr + (size_t) t * d_in;
+            double ssq = 0.0;
+            for (int k = 0; k < d_in; ++k) ssq += (double) src[k] * src[k];
+            const float inv_rms = 1.0f / std::sqrt((float) (ssq / d_in) + 1e-6f);
+            float amax = 1e-6f;
+            for (int k = 0; k < d_in; ++k) amax = std::max(amax, std::fabs(src[k] * inv_rms));
+            act_sc[t] = amax / 127.0f;
+            const float inv_q = 127.0f * inv_rms / amax;
+            for (int k = 0; k < d_in; ++k) {
+                const int q = (int) std::lrintf(src[k] * inv_q) + 128;
+                dst[k] = (uint8_t) std::clamp(q, 0, 255);
+            }
+        }
+        std::fill(max_out, max_out + n_expert, -1e30f);
+        for (int t = 0; t < n_tokens; ++t) {
+            const uint8_t * xt = u8_ptr + (size_t) t * d_in;
+            for (int r = 0; r < n_expert; ++r) {
+                const int8_t * wr = h.w_i8.data() + (size_t) r * d_in;
+                int32_t acc = 0;
+                for (int k = 0; k < d_in; ++k) acc += (int32_t) xt[k] * (int32_t) wr[k];
+                const float v = (float) (acc - h.zp_i32[r]) * (act_sc[t] * h.scale[r]) + h.bias[r];
+                max_out[r] = std::max(max_out[r], v);
+            }
+        }
+    }
 };
 
 using llama_moe_cache_scales = std::array<ggml_tensor *, LLAMA_MOE_CACHE_SCALE_COUNT>;
@@ -325,19 +660,23 @@ static bool llama_moe_cache_is_host_weight(const ggml_tensor * t) {
 }
 
 struct llama_moe_cache::impl {
-    using copy_stream_set_t       = void (*)(ggml_backend_t, ggml_tensor *, const void *, size_t, size_t);
-    using copy_stream_record_t    = void (*)(ggml_backend_t);
-    using wait_copy_stream_t      = void (*)(ggml_backend_t);
-    using overlap_max_batch_t     = int (*)(ggml_backend_t, ggml_type);
+    using copy_stream_set_t           = void (*)(ggml_backend_t, ggml_tensor *, const void *, size_t, size_t);
+    using copy_stream_record_t        = void (*)(ggml_backend_t);
+    using wait_copy_stream_t          = void (*)(ggml_backend_t);
+    using overlap_max_batch_t         = int (*)(ggml_backend_t, ggml_type);
+    using copy_stream_record_pf_t     = void (*)(ggml_backend_t);
+    using copy_stream_query_pf_t      = bool (*)(ggml_backend_t);
 
     // a GPU with its own budget and banks, it caches the layers assigned to it
     struct device {
         ggml_backend_t backend;
         ggml_backend_buffer_type_t buft;
-        copy_stream_set_t    copy_set          = nullptr;
-        copy_stream_record_t copy_record       = nullptr;
-        wait_copy_stream_t   wait_copy         = nullptr;
-        overlap_max_batch_t  overlap_max_batch = nullptr;
+        copy_stream_set_t       copy_set          = nullptr;
+        copy_stream_record_t    copy_record       = nullptr;
+        wait_copy_stream_t      wait_copy         = nullptr;
+        overlap_max_batch_t     overlap_max_batch = nullptr;
+        copy_stream_record_pf_t pf_record         = nullptr;
+        copy_stream_query_pf_t  pf_query          = nullptr;
         size_t host_bytes = 0; // host experts of the layers it caches
         double split = 0.0;    // share of the budget
 
@@ -376,6 +715,10 @@ struct llama_moe_cache::impl {
         int32_t n_used = 0;                   // experts selected per token by the graph, set by build_lookup
         std::vector<ggml_tensor *> experts;   // host expert tensors, in the order of the banks
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
+        int32_t oracle_head = -1;
+        int32_t oracle_tgt  = -1;
+        mutable std::unordered_map<const ggml_tensor *, ggml_tensor *> cur_of_lookup;
+        std::vector<moe_cache_lru::fill> pf_inflight;
     };
 
     struct binding {
@@ -412,8 +755,38 @@ struct llama_moe_cache::impl {
     ggml_backend_buffer_ptr buf_ids_pin;
     int32_t * ids_pin = nullptr;
     size_t ids_pin_cap = 0;
+    ggml_backend_buffer_ptr buf_cur_pin;
+    float * cur_pin = nullptr;
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
+
+    struct oracle_stats {
+        size_t calls      = 0;
+        size_t prefetched = 0;
+        size_t hits       = 0;
+        size_t bytes      = 0;
+        double cpu_us     = 0.0;
+    };
+    moe_q4o3_oracle oracle;
+    bool oracle_enabled     = false;
+    bool oracle_sync        = false;
+    int32_t oracle_min_tok  = 1;
+    int32_t oracle_max_pf   = 8;
+    oracle_stats stats_oracle;
+    std::vector<std::pair<float, int32_t>> pf_cand;
+    std::vector<int32_t> pf_selected;
+    std::vector<moe_cache_lru::fill> pf_fills;
+    std::vector<int32_t> pf_still_copying;
+
+    mutable std::mutex pf_mu;
+    mutable std::condition_variable pf_cv;
+    std::thread pf_thread;
+    bool pf_stop    = false;
+    bool pf_busy    = false;
+    int32_t pf_head = -1;
+    int32_t pf_src_il = -1;
+    int32_t pf_tgt_il = -1;
+    int32_t pf_n_tok  = 0;
 
     float    cpu_share = 0.0f;
     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
@@ -440,9 +813,11 @@ struct llama_moe_cache::impl {
                 d.buft    = bufts[i];
                 ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(d.backend));
                 d.copy_set          = (copy_stream_set_t)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_tensor_copy_stream_async");
-                d.copy_record       = (copy_stream_record_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_copy_stream_record");
-                d.wait_copy         = (wait_copy_stream_t)   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_wait_copy_stream");
-                d.overlap_max_batch = (overlap_max_batch_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_cache_overlap_max_batch");
+                d.copy_record       = (copy_stream_record_t)    ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_copy_stream_record");
+                d.wait_copy         = (wait_copy_stream_t)      ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_wait_copy_stream");
+                d.overlap_max_batch = (overlap_max_batch_t)     ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_cache_overlap_max_batch");
+                d.pf_record         = (copy_stream_record_pf_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_copy_stream_record_prefetch");
+                d.pf_query          = (copy_stream_query_pf_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_copy_stream_query_prefetch");
             }
         }
         if (const char * ov = getenv("BEL_MOE_CACHE_OVERLAP"); ov != nullptr && *ov != '\0') {
@@ -743,6 +1118,7 @@ struct llama_moe_cache::impl {
                     ids_pin_cap = cap;
                 }
             }
+            init_oracle(model);
         }
 
         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
@@ -814,9 +1190,151 @@ struct llama_moe_cache::impl {
     }
 
     ~impl() {
+        wait_pf_worker();
+        if (pf_thread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(pf_mu);
+                pf_stop = true;
+            }
+            pf_cv.notify_one();
+            pf_thread.join();
+        }
         log_stats();
         if (trace != nullptr) {
             fclose(trace);
+        }
+    }
+
+    void init_oracle(const llama_model & model) {
+        if (!overlap_enabled || devices.size() != 1 || groups.empty()) {
+            return;
+        }
+        const char * path = getenv("BEL_QWEN4_ORACLE");
+        if (path == nullptr || *path == '\0') {
+            return;
+        }
+        const device & d = devices[0];
+        if (d.copy_set == nullptr || d.pf_record == nullptr || d.pf_query == nullptr) {
+            return;
+        }
+        float tau_ov = -1.0f;
+        if (const char * t = getenv("BEL_QWEN4_ORACLE_TAU"); t != nullptr && *t != '\0') {
+            tau_ov = std::strtof(t, nullptr);
+        }
+        if (const char * m = getenv("BEL_QWEN4_ORACLE_MIN_TOKENS"); m != nullptr && *m != '\0') {
+            oracle_min_tok = std::clamp(std::atoi(m), 1, moe_q4o3_oracle::k_max_tok);
+        }
+        if (const char * c = getenv("BEL_QWEN4_ORACLE_MAX_PREFETCH"); c != nullptr && *c != '\0') {
+            oracle_max_pf = std::clamp(std::atoi(c), 1, 32);
+        }
+        if (const char * s = getenv("BEL_QWEN4_ORACLE_SYNC"); s != nullptr && *s != '\0') {
+            oracle_sync = std::atoi(s) != 0;
+        }
+        if (!oracle.load(path, tau_ov)) {
+            return;
+        }
+        const group & g0 = groups[0];
+        if (oracle.n_expert != g0.ref[0]->ne[2] || oracle.d_in != (int32_t) model.hparams.n_embd) {
+            LLAMA_LOG_WARN("%s: Q4O3 shape mismatch (oracle d_in=%d ne=%d vs model d_in=%u ne=%lld)\n",
+                    __func__, oracle.d_in, oracle.n_expert, model.hparams.n_embd, (long long) g0.ref[0]->ne[2]);
+            return;
+        }
+        for (size_t hi = 0; hi < oracle.heads.size(); ++hi) {
+            const int32_t sil = oracle.heads[hi].src_il;
+            const int32_t til = oracle.heads[hi].tgt_il;
+            if (sil >= 0 && sil < (int32_t) layers.size() && til >= 0 && til < (int32_t) layers.size() &&
+                layers[sil].ig == 0 && layers[til].ig == 0) {
+                layers[sil].oracle_head = (int32_t) hi;
+                layers[sil].oracle_tgt = til;
+            }
+        }
+        if (auto * hbuft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(d.backend))) {
+            const size_t bytes = (size_t) moe_q4o3_oracle::k_max_tok * oracle.d_in * sizeof(float);
+            if (auto * b = ggml_backend_buft_alloc_buffer(hbuft, bytes)) {
+                buf_cur_pin.reset(b);
+                cur_pin = (float *) ggml_backend_buffer_get_base(b);
+            }
+        }
+        if (!cur_pin) {
+            return;
+        }
+        // pre-create CUDA copy stream and prefetch event on main thread before spawning worker
+        d.pf_record(d.backend);
+        oracle_enabled = true;
+        if (!oracle_sync) {
+            pf_thread = std::thread([this]() { pf_worker_loop(); });
+        }
+    }
+
+    void wait_pf_worker() const {
+        if (!oracle_enabled || oracle_sync) {
+            return;
+        }
+        std::unique_lock<std::mutex> lk(pf_mu);
+        pf_cv.wait(lk, [this]() { return !pf_busy; });
+    }
+
+    void run_pf_task(int32_t head_idx, int32_t src_il, int32_t tgt_il, int32_t n_tokens) {
+        const auto t0 = std::chrono::steady_clock::now();
+        layer & tgt_l = layers[tgt_il];
+        group & g = groups[tgt_l.ig];
+        const device & d = devices[g.id];
+
+        std::array<float, 512> max_logits;
+        GGML_ASSERT(oracle.n_expert <= (int32_t) max_logits.size());
+        oracle.predict_max_logits(head_idx, cur_pin, n_tokens, max_logits.data());
+
+        pf_cand.clear();
+        const int32_t * tgt_slots = g.lru.slot_map[tgt_il];
+        for (int32_t e = 0; e < oracle.n_expert; ++e) {
+            if (tgt_slots[e] == g.lru.empty && max_logits[e] >= oracle.logit_tau) {
+                pf_cand.emplace_back(max_logits[e], e);
+            }
+        }
+        pf_selected.clear();
+        if (!pf_cand.empty()) {
+            const size_t keep = std::min<size_t>(pf_cand.size(), (size_t) oracle_max_pf);
+            if (pf_cand.size() > keep) {
+                std::partial_sort(pf_cand.begin(), pf_cand.begin() + keep, pf_cand.end(),
+                    [](const auto & a, const auto & b) { return a.first > b.first; });
+            }
+            for (size_t i = 0; i < keep; ++i) {
+                pf_selected.push_back(pf_cand[i].second);
+            }
+            std::sort(pf_selected.begin(), pf_selected.end());
+            g.lru.prefetch(tgt_il, src_il, pf_selected, pf_fills);
+            if (!pf_fills.empty()) {
+                const size_t bytes = upload_fill_vec(pf_fills, tgt_l, g, d, true);
+                d.pf_record(d.backend);
+                tgt_l.pf_inflight = pf_fills;
+                stats_oracle.bytes += bytes;
+            }
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        stats_oracle.calls++;
+        stats_oracle.cpu_us += std::chrono::duration<double, std::micro>(t1 - t0).count();
+    }
+
+    void pf_worker_loop() {
+        while (true) {
+            int32_t h = -1, sil = -1, til = -1, nt = 0;
+            {
+                std::unique_lock<std::mutex> lk(pf_mu);
+                pf_cv.wait(lk, [this]() { return pf_stop || pf_busy; });
+                if (pf_stop) {
+                    return;
+                }
+                h = pf_head;
+                sil = pf_src_il;
+                til = pf_tgt_il;
+                nt = pf_n_tok;
+            }
+            run_pf_task(h, sil, til, nt);
+            {
+                std::lock_guard<std::mutex> lk(pf_mu);
+                pf_busy = false;
+            }
+            pf_cv.notify_one();
         }
     }
 
@@ -903,25 +1421,25 @@ struct llama_moe_cache::impl {
         return n;
     }
 
-    size_t upload_fills(layer & l, group & g, const device & d, bool use_copy_stream) {
+    size_t upload_fill_vec(const std::vector<moe_cache_lru::fill> & fill_vec, const layer & l, group & g, const device & d, bool use_copy_stream) const {
         auto set_fn = use_copy_stream ? d.copy_set : ggml_backend_tensor_set_async;
         size_t bytes = 0;
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
             const size_t expert_size = w->nb[2];
-            for (size_t i = 0; i < fills.size();) {
+            for (size_t i = 0; i < fill_vec.size();) {
                 size_t n = 1;
-                while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
+                while (i + n < fill_vec.size() && fill_vec[i + n].expert == fill_vec[i].expert + (int32_t) n && fill_vec[i + n].slot == fill_vec[i].slot + (int32_t) n) {
                     n++;
                 }
-                set_fn(d.backend, bank, (const uint8_t *) w->data + fills[i].expert*expert_size, fills[i].slot*expert_size, n*expert_size);
+                set_fn(d.backend, bank, (const uint8_t *) w->data + fill_vec[i].expert*expert_size, fill_vec[i].slot*expert_size, n*expert_size);
                 bytes += n*expert_size;
                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                     if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
                         const int64_t rows = g.scale_rows[ip][k];
                         const size_t scale_size = rows*sizeof(float);
-                        set_fn(d.backend, scale_bank, l.scales[ip][k].data() + fills[i].expert*rows, fills[i].slot*scale_size, n*scale_size);
+                        set_fn(d.backend, scale_bank, l.scales[ip][k].data() + fill_vec[i].expert*rows, fill_vec[i].slot*scale_size, n*scale_size);
                         bytes += n*scale_size;
                     }
                 }
@@ -929,6 +1447,10 @@ struct llama_moe_cache::impl {
             }
         }
         return bytes;
+    }
+
+    size_t upload_fills(layer & l, group & g, const device & d, bool use_copy_stream) {
+        return upload_fill_vec(fills, l, g, d, use_copy_stream);
     }
 
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
@@ -983,6 +1505,8 @@ struct llama_moe_cache::impl {
         const int64_t n_elem   = ggml_nelements(sel);
         const int64_t n_tokens = n_elem/n_used;
 
+        wait_pf_worker();
+
         int32_t * ids_ptr = nullptr;
         if (ids_pin != nullptr && (size_t) n_elem <= ids_pin_cap) {
             ids_ptr = ids_pin;
@@ -991,6 +1515,18 @@ struct llama_moe_cache::impl {
             ids_ptr = ids.data();
         }
         ggml_backend_tensor_get_async(backend, sel, ids_ptr, 0, ggml_nbytes(sel));
+
+        const bool overlap = n_tokens <= l.overlap_max_tokens && overlap_enabled && d.copy_set != nullptr;
+        bool cur_copied = false;
+        if (oracle_enabled && overlap && l.oracle_head >= 0 && n_tokens >= oracle_min_tok && n_tokens <= moe_q4o3_oracle::k_max_tok && cur_pin != nullptr) {
+            const auto it_cur = l.cur_of_lookup.find(lookup);
+            const ggml_tensor * cur_t = it_cur != l.cur_of_lookup.end() ? it_cur->second : nullptr;
+            if (cur_t != nullptr && cur_t->data != nullptr && cur_t->type == GGML_TYPE_F32 &&
+                cur_t->ne[0] == oracle.d_in && cur_t->ne[1] == n_tokens && ggml_is_contiguous(cur_t)) {
+                ggml_backend_tensor_get_async(backend, cur_t, cur_pin, 0, (size_t) n_tokens * oracle.d_in * sizeof(float));
+                cur_copied = true;
+            }
+        }
         ggml_backend_synchronize(backend);
 
         if (trace != nullptr) {
@@ -998,6 +1534,14 @@ struct llama_moe_cache::impl {
                 ids.assign(ids_ptr, ids_ptr + n_elem);
             }
             write_trace(il, n_used);
+        }
+
+        // reconcile any speculative prefetches queued during the previous layer
+        bool pf_done = true;
+        pf_still_copying.clear();
+        if (!l.pf_inflight.empty()) {
+            pf_done = d.pf_query != nullptr ? d.pf_query(backend) : true;
+            stats_oracle.prefetched += l.pf_inflight.size();
         }
 
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
@@ -1011,6 +1555,23 @@ struct llama_moe_cache::impl {
         if (!g.lru.plan(il, ids_ptr, (size_t) n_elem, n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
+        if (!l.pf_inflight.empty()) {
+            for (const auto & pf : l.pf_inflight) {
+                if (pf.expert >= 0 && pf.expert < g.lru.n_expert && g.lru.seen[pf.expert] == g.lru.seen_gen) {
+                    stats_oracle.hits++;
+                    // in-flight prefetch still transferring on copy stream must wait in split_C via slot_map_fill
+                    if (!pf_done && g.lru.slot_map[il][pf.expert] == pf.slot) {
+                        pf_still_copying.push_back(pf.expert);
+                    }
+                }
+            }
+            l.pf_inflight.clear();
+        }
+        if (!overlap && oracle_enabled) {
+            for (auto & ly : layers) {
+                ly.pf_inflight.clear();
+            }
+        }
         if (has_cpu) {
             int32_t * cpu_map = (int32_t *) l.cpu_map->data;
             for (int32_t e : l.cpu_experts) {
@@ -1023,10 +1584,9 @@ struct llama_moe_cache::impl {
             }
         }
 
-        const bool overlap = n_tokens <= l.overlap_max_tokens && overlap_enabled && d.copy_set != nullptr;
-        l.has_fills = overlap && !fills.empty();
-        // upload the missing experts; in overlap mode, use copy stream while compute runs resident hits
-        const size_t bytes = upload_fills(l, g, d, overlap && l.has_fills);
+        l.has_fills = overlap && (!fills.empty() || !pf_still_copying.empty());
+        // upload missing demand experts; if in-flight prefetches still run on copy_stream, record copy_event for fill wait
+        const size_t bytes = upload_fills(l, g, d, overlap && !fills.empty());
         if (overlap && l.has_fills && d.copy_record != nullptr) {
             d.copy_record(backend);
         }
@@ -1057,10 +1617,30 @@ struct llama_moe_cache::impl {
                 hit_ptr[f.expert]  = -1;
                 fill_ptr[f.expert] = f.slot;
             }
+            for (int32_t e : pf_still_copying) {
+                hit_ptr[e]  = -1;
+                fill_ptr[e] = g.lru.slot_map[il][e];
+            }
             ggml_backend_tensor_set_async(backend, dst, hit_ptr, 0, ggml_nbytes(l.slot_map));
         } else {
             std::memcpy(l.slot_map->data, g.lru.slot_map[il], ggml_nbytes(l.slot_map));
             ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+        }
+
+        if (cur_copied) {
+            if (oracle_sync) {
+                run_pf_task(l.oracle_head, il, l.oracle_tgt, (int32_t) n_tokens);
+            } else {
+                {
+                    std::lock_guard<std::mutex> lk(pf_mu);
+                    pf_head   = l.oracle_head;
+                    pf_src_il = il;
+                    pf_tgt_il = l.oracle_tgt;
+                    pf_n_tok  = (int32_t) n_tokens;
+                    pf_busy   = true;
+                }
+                pf_cv.notify_one();
+            }
         }
 
         return true;
@@ -1080,9 +1660,16 @@ struct llama_moe_cache::impl {
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
+        if (stats_oracle.calls > 0) {
+            const double prec = stats_oracle.prefetched > 0 ? 100.0 * stats_oracle.hits / stats_oracle.prefetched : 0.0;
+            LLAMA_LOG_INFO("llama_moe_cache: oracle prefetch: calls = %zu, issued = %zu, hits = %zu (prec = %.1f%%), uploaded = %.2f MiB, avg_cpu_us = %.1f\n",
+                stats_oracle.calls, stats_oracle.prefetched, stats_oracle.hits, prec, stats_oracle.bytes/1024.0/1024.0,
+                stats_oracle.cpu_us / stats_oracle.calls);
+        }
     }
 
     llama_moe_cache_snapshot export_snapshot() const {
+        wait_pf_worker();
         llama_moe_cache_snapshot snap;
         snap.groups.resize(groups.size());
         for (size_t ig = 0; ig < groups.size(); ++ig) {
@@ -1109,6 +1696,10 @@ struct llama_moe_cache::impl {
     }
 
     void restore_snapshot(const llama_moe_cache_snapshot & snap) {
+        wait_pf_worker();
+        for (auto & ly : layers) {
+            ly.pf_inflight.clear();
+        }
         if (snap.groups.size() != groups.size()) {
             return;
         }
@@ -1243,6 +1834,12 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     g.cb(slots, "ffn_moe_slots", il);
 
     pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
+    if (pimpl->oracle_enabled && layer.cur != nullptr) {
+        if (pimpl->layers[il].cur_of_lookup.size() > 64) {
+            pimpl->layers[il].cur_of_lookup.clear();
+        }
+        pimpl->layers[il].cur_of_lookup[slots] = layer.cur;
+    }
 
     // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first
     ggml_build_forward_expand(g.gf, slots);

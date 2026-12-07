@@ -1443,6 +1443,7 @@ struct ggml_backend_cuda_context {
     int device;
     std::string name;
     cudaEvent_t copy_event = nullptr;
+    cudaEvent_t prefetch_event = nullptr;
     cudaStream_t prefill_copy_stream_ptr = nullptr;
     struct ggml_cuda_prefill_stream_plan * prefill_plan = nullptr;
     std::vector<cudaEvent_t> prefill_copy_events;

@@ -1006,6 +1006,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+    if (prefetch_event != nullptr) {
+        CUDA_CHECK(cudaEventDestroy(prefetch_event));
+    }
     if (prefill_copy_stream_ptr != nullptr) {
         CUDA_CHECK(cudaStreamDestroy(prefill_copy_stream_ptr));
     }
@@ -3226,6 +3229,32 @@ void ggml_backend_cuda_wait_copy_stream(ggml_backend_t backend) {
     if (cuda_ctx->copy_event != nullptr) {
         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->copy_event, 0));
     }
+}
+
+void ggml_backend_cuda_copy_stream_record_prefetch(ggml_backend_t backend) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    if (cuda_ctx->prefetch_event == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->prefetch_event, cudaEventDisableTiming));
+    }
+    CUDA_CHECK(cudaEventRecord(cuda_ctx->prefetch_event, cuda_ctx->stream(cuda_ctx->device, 1)));
+}
+
+bool ggml_backend_cuda_copy_stream_query_prefetch(ggml_backend_t backend) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    if (cuda_ctx->prefetch_event == nullptr) {
+        return true;
+    }
+    ggml_cuda_set_device(cuda_ctx->device);
+    cudaError_t st = cudaEventQuery(cuda_ctx->prefetch_event);
+    if (st == cudaSuccess) {
+        return true;
+    }
+    if (st == cudaErrorNotReady) {
+        return false;
+    }
+    CUDA_CHECK(st);
+    return false;
 }
 
 void ggml_backend_cuda_set_prefill_stream_plan(ggml_backend_t backend, struct ggml_cuda_prefill_stream_plan * plan) {
@@ -5991,6 +6020,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_wait_copy_stream") == 0) {
         return (void *)ggml_backend_cuda_wait_copy_stream;
+    }
+    if (strcmp(name, "ggml_backend_cuda_copy_stream_record_prefetch") == 0) {
+        return (void *)ggml_backend_cuda_copy_stream_record_prefetch;
+    }
+    if (strcmp(name, "ggml_backend_cuda_copy_stream_query_prefetch") == 0) {
+        return (void *)ggml_backend_cuda_copy_stream_query_prefetch;
     }
     if (strcmp(name, "ggml_backend_cuda_set_prefill_stream_plan") == 0) {
         return (void *)ggml_backend_cuda_set_prefill_stream_plan;
