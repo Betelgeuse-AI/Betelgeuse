@@ -2546,6 +2546,21 @@ extern "C" {
             struct ggml_tensor  * weights,
             struct ggml_tensor  * mask);
 
+    // Native 4-head QSA. Returns sorted physical cells (-1 for padding), including the incomplete tail.
+    // visible: I32 [2, queries] half-open range in pool order; pool_cells: I32 [pools] physical representative rows of k.
+    // pool_members: I32 [4, pools]; tail: I32 [3, queries]. n_cell is the exclusive bound on returned cell IDs.
+    // Experimental CUDA operator. Check backend support before use.
+    GGML_API struct ggml_tensor * ggml_lightning_indexer_qsa(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * weights,
+            struct ggml_tensor  * visible,
+            struct ggml_tensor  * pool_cells,
+            struct ggml_tensor  * pool_members,
+            struct ggml_tensor  * tail,
+            int32_t               n_cell);
+
     // DeepSeek V4 hyper-connections (ref. https://arxiv.org/pdf/2512.24880)
     // In short these operations are replacements for the original residual connection (x = transformer(x) + x)
     // using a richer representation through streams.

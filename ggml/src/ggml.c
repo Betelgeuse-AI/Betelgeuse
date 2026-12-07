@@ -6717,6 +6717,44 @@ struct ggml_tensor * ggml_lightning_indexer(
     return result;
 }
 
+struct ggml_tensor * ggml_lightning_indexer_qsa(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * weights,
+        struct ggml_tensor  * visible,
+        struct ggml_tensor  * pool_cells,
+        struct ggml_tensor  * pool_members,
+        struct ggml_tensor  * tail,
+        int32_t               n_cell) {
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && q->ne[0] == 128 && q->ne[1] == 4 && q->ne[3] == 1);
+    GGML_ASSERT(k->type == GGML_TYPE_Q4_0 && k->ne[0] == 128 && ggml_is_matrix(k) && k->ne[1] >= n_cell && k->ne[1] <= INT32_MAX);
+    GGML_ASSERT(weights->type == GGML_TYPE_F32 && weights->ne[0] == 4 && weights->ne[1] == q->ne[2] &&
+            ggml_is_matrix(weights) && ggml_is_contiguous(weights));
+    GGML_ASSERT(visible->type == GGML_TYPE_I32 && visible->ne[0] == 2 && visible->ne[1] == q->ne[2] &&
+            ggml_is_matrix(visible) && ggml_is_contiguous(visible));
+    GGML_ASSERT(pool_cells->type == GGML_TYPE_I32 && ggml_is_vector(pool_cells) &&
+            pool_cells->ne[0] > 0 && pool_cells->ne[0] <= INT32_MAX/4 && ggml_is_contiguous(pool_cells));
+    GGML_ASSERT(pool_members->type == GGML_TYPE_I32 && pool_members->ne[0] == 4 && pool_members->ne[1] == pool_cells->ne[0] &&
+            ggml_is_matrix(pool_members) && ggml_is_contiguous(pool_members));
+    GGML_ASSERT(tail->type == GGML_TYPE_I32 && tail->ne[0] == 3 && tail->ne[1] == q->ne[2] &&
+            ggml_is_matrix(tail) && ggml_is_contiguous(tail));
+    GGML_ASSERT(n_cell > 0 && q->ne[2] <= INT32_MAX/2304);
+
+    const int64_t n_pick = MIN(pool_cells->ne[0], 512);
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, GGML_PAD(4*n_pick + 3, 256), q->ne[2]);
+    ggml_set_op_params_i32(result, 0, n_cell);
+    result->op = GGML_OP_LIGHTNING_INDEXER;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = weights;
+    result->src[3] = visible;
+    result->src[4] = pool_cells;
+    result->src[5] = pool_members;
+    result->src[6] = tail;
+    return result;
+}
+
 // ggml_dsv4_hc_comb
 
 struct ggml_tensor * ggml_dsv4_hc_comb(

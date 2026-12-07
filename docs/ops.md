@@ -138,3 +138,5 @@ Legend:
 |                            TRUNC | ❌ | ❌ | ✅ | 🟡 | 🟡 | ❌ | ❌ | ✅ | ❌ | 🟡 | ✅ | ✅ | ✅ | ❌ | ❌ |
 |                          UPSCALE | ❌ | 🟡 | ✅ | ✅ | ❌ | ❌ | 🟡 | ✅ | ✅ | 🟡 | ✅ | ✅ | ✅ | ❌ | ❌ |
 |                            XIELU | ❌ | ❌ | ✅ | ✅ | ❌ | ❌ | ❌ | ✅ | ❌ | 🟡 | ✅ | ✅ | ✅ | ❌ | ❌ |
+
+The experimental `ggml_lightning_indexer_qsa()` variant of `LIGHTNING_INDEXER` returns I32 physical cell IDs instead of an F32 score matrix. It is available on CUDA SM86 with the tested CUB 3.3.4 selector dispatch. Check backend support for the specific graph before using it. Models continue to use their existing attention and selector paths.
