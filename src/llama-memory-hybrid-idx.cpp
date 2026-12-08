@@ -39,14 +39,18 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-    const layer_filter_cb & filter_idx) :
+    const layer_filter_cb & filter_idx,
+                     bool   host_attn,
+                   size_t   host_budget,
+                     bool   host_uva) :
     llama_memory_hybrid(
         model,
         no_alloc,
         type_k, type_v, v_trans, kv_size, n_swa, swa_type,
         type_r, type_s, rs_size,
         n_seq_max, n_rs_seq, rs_replay, offload, unified,
-        filter_attn, filter_recr),
+        filter_attn, filter_recr, host_attn, host_budget, host_uva),
+    host_attn(host_attn),
     hparams_idx(model.hparams),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
@@ -181,6 +185,7 @@ llama_pos llama_memory_hybrid_idx::mem_idx_stale_pos(llama_seq_id seq_id, llama_
 }
 
 bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    prepare_host_seq_rm(seq_id, p0, p1);
     // same order as llama_memory_hybrid::seq_rm: the recurrent cache can refuse, so try it first
     if (!get_mem_recr()->seq_rm(seq_id, p0, p1)) {
         return false;
@@ -197,6 +202,9 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
 
 void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
     // only whole sequences are copied: the recurrent state ignores the range, and a shared cell holds a single pool grouping
+    if (host_attn && (p0 > 0 || p1 >= 0)) {
+        throw std::logic_error("QSA host-backed partial sequence copy is not implemented");
+    }
     GGML_ASSERT(p0 <= 0 && p1 < 0 && "partial seq_cp is not supported");
 
     llama_memory_hybrid::seq_cp(seq_id_src, seq_id_dst, p0, p1);
@@ -220,6 +228,7 @@ void llama_memory_hybrid_idx::seq_keep(llama_seq_id seq_id) {
 }
 
 void llama_memory_hybrid_idx::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+    if (host_attn) throw std::logic_error("QSA host-backed KV context shift is not implemented");
     llama_memory_hybrid::seq_add(seq_id, p0, p1, shift);
 
     if (mem_idx) {
@@ -231,6 +240,7 @@ void llama_memory_hybrid_idx::seq_add(llama_seq_id seq_id, llama_pos p0, llama_p
 }
 
 void llama_memory_hybrid_idx::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    if (host_attn) throw std::logic_error("QSA host-backed KV context shift is not implemented");
     llama_memory_hybrid::seq_div(seq_id, p0, p1, d);
 
     if (mem_idx) {
@@ -252,6 +262,7 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
 }
 
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    if (host_attn) throw std::logic_error("QSA host-backed KV state save is not implemented");
     llama_memory_hybrid::state_write(io, seq_id, flags);
 
     // [TAG_HYBRID_IDX_STATE] the indexer section goes last, so it is a pure suffix: an old reader stops early instead of misparsing it
@@ -261,6 +272,7 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
 }
 
 void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (host_attn) throw std::logic_error("QSA host-backed KV state restore is not implemented");
     // note: repeats llama_memory_hybrid::state_read
     // the indexer needs the attention cache's cells, and a half-failed restore must leave all three caches alike
 
@@ -584,6 +596,15 @@ uint32_t llama_memory_hybrid_idx_context::get_n_stream() const {
     return ns_ubatch[i_cur];
 }
 
+qsa_host::store * llama_memory_hybrid_idx_context::get_host_store() const {
+    return mem ? mem->get_host_store() : nullptr;
+}
+
+uint32_t llama_memory_hybrid_idx_context::get_host_store_layer(int32_t il) const {
+    if (!mem) throw std::logic_error("QSA host store is unavailable");
+    return mem->get_host_store_layer(il);
+}
+
 llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd) : ctx(ctx) {
     // rows are the per-token part (glm5-next: key | gate, qwen4exp: key), then the pooled key
     const int64_t n_tok = k->ne[0] - n_embd;
@@ -749,11 +770,12 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const {
+        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, ggml_tensor * pool_visible) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_idxs->buffer));
-    GGML_ASSERT(ggml_backend_buffer_is_host(pool_mask->buffer));
+    GGML_ASSERT((pool_mask == nullptr) != (pool_visible == nullptr));
+    GGML_ASSERT(ggml_backend_buffer_is_host((pool_mask ? pool_mask : pool_visible)->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(tail_idxs->buffer));
 
     const uint32_t kpool = mem->get_kpool();
@@ -772,7 +794,12 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
     GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
-    GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+    if (pool_mask) {
+        GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+    } else {
+        GGML_ASSERT(pool_visible->type == GGML_TYPE_I32 && pool_visible->ne[0] == 2 && pool_visible->ne[1] == n_tokens);
+        GGML_ASSERT(sel_mask == nullptr);
+    }
     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
     GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
     GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
@@ -934,35 +961,43 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         }
     }
 
-    // a pool is visible when it belongs to the token's sequence and ends at or before it
+    // A query sees a prefix of the pools listed for its sequence.
+    auto visible = [&](uint32_t i) {
+        const llama_seq_id s = ubatch->seq_id[i][0];
+        const uint32_t p0 = seq_pool_start[s];
+        const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
+        const uint32_t nv = by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
+            (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, ubatch->pos[i]) - (pool_end.begin() + p0));
+        return std::make_pair(p0, p0 + nv);
+    };
     auto fill_mask = [&](auto * data) {
         using T = std::remove_pointer_t<decltype(data)>;
         const T keep = llama_cast<T>(0.0f);
         const T drop = llama_cast<T>(-INFINITY);
 
         for (uint32_t i = 0; i < n_tokens; ++i) {
-            const llama_seq_id s = ubatch->seq_id[i][0];
-            const llama_pos    p = ubatch->pos[i];
-
+            const auto [begin, end] = visible(i);
             T * row = data + (size_t) i*n_pool;
-            std::fill(row, row + n_pool, drop);
+            std::fill(row, row + begin, drop);
+            std::fill(row + begin, row + end, keep);
+            std::fill(row + end, row + n_pool, drop);
 
-            const uint32_t p0 = seq_pool_start[s];
-            const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
-            const uint32_t nv = by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
-                (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
-            std::fill(row + p0, row + p0 + nv, keep);
-
-            // Finite visible pools occupy the first min(nv, n_top) ranked slots.
             if (gm != nullptr) {
-                const uint32_t nvc = std::min(nv, n_top);
+                const uint32_t nvc = std::min(end - begin, n_top);
                 float * grow = gm + (size_t) i*n_sel;
                 std::fill(grow,                        grow + (size_t) nvc*kpool,  0.0f);
                 std::fill(grow + (size_t) nvc*kpool,   grow + (size_t) n_top*kpool, -INFINITY);
             }
         }
     };
-    if (pool_mask->type == GGML_TYPE_F16) {
+    if (!pool_mask) {
+        auto * spans = (int32_t *) pool_visible->data;
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            const auto [begin, end] = visible(i);
+            spans[2*i + 0] = begin;
+            spans[2*i + 1] = end;
+        }
+    } else if (pool_mask->type == GGML_TYPE_F16) {
         fill_mask((ggml_fp16_t *) pool_mask->data);
     } else {
         fill_mask((float *) pool_mask->data);

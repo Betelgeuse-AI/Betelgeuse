@@ -5,6 +5,10 @@
 #include "llama-model.h"
 #include "llama-context.h"
 
+#ifdef GGML_USE_CUDA
+#include "qsa-host-store.h"
+#endif
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -80,9 +84,11 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+                     bool   host_backed) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
+    host_backed(host_backed),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
@@ -98,6 +104,8 @@ llama_kv_cache::llama_kv_cache(
             kv_size = size_other;
         }
     }
+
+    const uint32_t storage_cells = host_backed ? 1 : kv_size;
 
     const uint32_t n_layer = hparams.n_layer_all;
 
@@ -230,8 +238,8 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
-        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, storage_cells, n_stream) : nullptr;
+        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, storage_cells, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
         has_v && ggml_format_name(v, "cache_%sv_l%d", name_tag, il);
@@ -240,8 +248,8 @@ llama_kv_cache::llama_kv_cache(
         std::vector<ggml_tensor *> v_stream;
 
         for (uint32_t s = 0; s < n_stream; ++s) {
-            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
-            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+            k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, storage_cells, k->nb[1], s*k->nb[2]) : nullptr);
+            v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, storage_cells, v->nb[1], s*v->nb[2]) : nullptr);
         }
 
         map_layer_ids[il] = layers.size();
@@ -422,6 +430,13 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
 }
 
 void llama_kv_cache::clear(bool data) {
+#ifdef GGML_USE_CUDA
+    if (host_store) {
+        for (uint32_t il = 0; il < layers.size(); ++il) {
+            host_store->seq_rm(il, 0, get_size());
+        }
+    }
+#endif
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
@@ -450,6 +465,10 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     if (p1 < 0) {
         p1 = std::numeric_limits<llama_pos>::max();
     }
+
+    const auto host_cells = host_cells_to_release(seq_id, p0, p1);
+    host_store_prepare_cells(host_cells);
+    host_store_remove_cells(host_cells);
 
     if (seq_id >= 0) {
         auto & cells = v_cells[seq_to_stream[seq_id]];
@@ -593,6 +612,15 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
 
     auto & cells = v_cells[seq_to_stream[seq_id]];
     auto & head  = v_heads[seq_to_stream[seq_id]];
+
+    std::vector<uint32_t> host_cells;
+    if (host_store) {
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (!cells.is_empty(i) && !cells.seq_has(i, seq_id)) host_cells.push_back(i);
+        }
+        host_store_prepare_cells(host_cells);
+        host_store_remove_cells(host_cells);
+    }
 
     uint32_t new_head = cells.size();
 
@@ -1242,6 +1270,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 }
 
 bool llama_kv_cache::get_can_shift() const {
+    if (host_backed) return false;
     // Step35 uses per-layer RoPE dims; K-shift assumes a single global n_rot.
     if (model.arch == LLM_ARCH_STEP35) {
         return false;
@@ -1299,6 +1328,79 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     const int32_t ikv = map_layer_ids.at(il);
 
     return layers[ikv].k;
+}
+
+void llama_kv_cache::set_host_store(qsa_host::store * store) {
+    if (store && !host_backed) throw std::logic_error("QSA host store requires a host-backed KV cache");
+    host_store = store;
+}
+
+std::vector<uint32_t> llama_kv_cache::host_cells_to_release(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const {
+    std::vector<uint32_t> result;
+    if (!host_store) return result;
+    if (p0 < 0) p0 = 0;
+    if (p1 < 0) p1 = std::numeric_limits<llama_pos>::max();
+
+    if (seq_id >= 0) {
+        const auto & cells = v_cells[seq_to_stream.at(seq_id)];
+        for (const auto & [pos, cell] : cells.seq_pos_get(seq_id)) {
+            if (pos >= p1) break;
+            if (pos >= p0 && cells.seq_count(cell) == 1) result.push_back(cell);
+        }
+    } else {
+        for (const auto & cells : v_cells) {
+            for (uint32_t i = 0; i < cells.size(); ++i) {
+                if (!cells.is_empty(i) && cells.pos_in(i, p0, p1)) result.push_back(i);
+            }
+        }
+    }
+    std::sort(result.begin(), result.end());
+    result.erase(std::unique(result.begin(), result.end()), result.end());
+    return result;
+}
+
+void llama_kv_cache::host_store_prepare_cells(const std::vector<uint32_t> & cells) {
+#ifdef GGML_USE_CUDA
+    if (!host_store || cells.empty()) return;
+    for (uint32_t layer = 0; layer < layers.size(); ++layer) {
+        for (size_t i = 0; i < cells.size();) {
+            uint32_t range_end = cells[i] + 1;
+            size_t next = i + 1;
+            while (next < cells.size() && cells[next] == range_end) {
+                ++range_end;
+                ++next;
+            }
+            host_store->prepare_seq_rm(layer, cells[i], range_end);
+            i = next;
+        }
+    }
+#else
+    GGML_UNUSED(cells);
+#endif
+}
+
+void llama_kv_cache::host_store_remove_cells(const std::vector<uint32_t> & cells) {
+#ifdef GGML_USE_CUDA
+    if (!host_store || cells.empty()) return;
+    for (uint32_t layer = 0; layer < layers.size(); ++layer) {
+        for (size_t i = 0; i < cells.size();) {
+            uint32_t range_end = cells[i] + 1;
+            size_t next = i + 1;
+            while (next < cells.size() && cells[next] == range_end) {
+                ++range_end;
+                ++next;
+            }
+            host_store->seq_rm(layer, cells[i], range_end);
+            i = next;
+        }
+    }
+#else
+    GGML_UNUSED(cells);
+#endif
+}
+
+void llama_kv_cache::prepare_host_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    host_store_prepare_cells(host_cells_to_release(seq_id, p0, p1));
 }
 
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
@@ -1423,6 +1525,7 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
 }
 
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+    if (host_backed) throw std::logic_error("QSA host-backed KV history is not a ggml tensor");
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * k = layers[ikv].k;
@@ -1443,6 +1546,7 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
 }
 
 ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
+    if (host_backed) throw std::logic_error("QSA host-backed KV history is not a ggml tensor");
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * v = layers[ikv].v;
@@ -1495,6 +1599,7 @@ ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
 }
 
 ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
+    if (host_backed) throw std::logic_error("QSA host-backed KV writes must use the native row store");
     GGML_UNUSED(sinfo);
 
     const int32_t ikv = map_layer_ids.at(il);
@@ -1530,6 +1635,7 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
 }
 
 ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const {
+    if (host_backed) throw std::logic_error("QSA host-backed KV writes must use the native row store");
     GGML_UNUSED(sinfo);
 
     const int32_t ikv = map_layer_ids.at(il);
@@ -2380,6 +2486,7 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
 }
 
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
+    if (host_backed) throw std::logic_error("QSA host-backed KV state save is not implemented");
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -2452,6 +2559,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 }
 
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    if (host_backed) throw std::logic_error("QSA host-backed KV state restore is not implemented");
     state_read_sinfo(io, seq_id, flags, nullptr, nullptr);
 }
 
@@ -2461,6 +2569,7 @@ void llama_kv_cache::state_read_sinfo(
   llama_state_seq_flags   flags,
       slot_info_vec_t *   sinfos_out,
 const slot_info_vec_t *   sinfos_in) {
+    if (host_backed) throw std::logic_error("QSA host-backed KV state restore is not implemented");
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;

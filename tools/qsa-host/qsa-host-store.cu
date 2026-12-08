@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -69,6 +70,15 @@ __global__ void pack(const unsigned char * const * src, unsigned char * dst, siz
     for (size_t i = lane; i < row_bytes/4; i += 32) to[i] = from[i];
 }
 
+__global__ void scatter(const unsigned char * src, unsigned char * dst, const uint32_t * offsets, size_t row_bytes, uint32_t n) {
+    const uint32_t row = blockIdx.x*4 + threadIdx.x/32;
+    const uint32_t lane = threadIdx.x%32;
+    if (row >= n) return;
+    const auto * from = reinterpret_cast<const uint32_t *>(src + row*row_bytes);
+    auto * to = reinterpret_cast<uint32_t *>(dst + offsets[row]);
+    for (size_t i = lane; i < row_bytes/4; i += 32) to[i] = from[i];
+}
+
 } // namespace
 
 selection plan(const int32_t * ids, size_t count, uint32_t cells, uint32_t tile_rows) {
@@ -116,9 +126,10 @@ struct store::impl {
     int device;
     std::vector<block> directory;
     std::vector<slot> slots;
+    std::vector<uint8_t> cell_state;
     std::vector<unsigned char> history;
     pinned_buffer history_pin, stage, ptrs, writeback;
-    device_buffer hot, packed, device_stage, device_ptrs;
+    device_buffer hot, packed, device_stage, device_ptrs, device_write;
     events sync;
     unsigned char * host = nullptr;
     unsigned char * host_uva = nullptr;
@@ -129,7 +140,7 @@ struct store::impl {
     bool failed = false;
 
     explicit impl(const config & c) : cfg(c) {
-        if (!c.layers || !c.cells || !c.block_rows || !c.hot_blocks || !c.tile_rows ||
+        if (!c.layers || !c.cells || !c.block_rows || !c.hot_blocks || c.tile_rows < c.block_rows ||
                 c.tile_rows > INT32_MAX || !c.row_bytes || c.row_bytes%4 || c.admit_rows > c.block_rows) {
             throw std::invalid_argument("invalid QSA host geometry");
         }
@@ -137,16 +148,17 @@ struct store::impl {
         const size_t blocks = mul(blocks_per_layer, c.layers);
         block_bytes = mul(c.block_rows, c.row_bytes);
         metrics.history_bytes = mul(block_bytes, blocks);
-        if (add(metrics.history_bytes, add(mul(blocks, sizeof(block)), mul(c.hot_blocks, sizeof(slot)))) > c.history_budget) {
+        metrics.host_metadata_bytes = add(mul(blocks, sizeof(block)), add(mul(c.hot_blocks, sizeof(slot)), mul(c.cells, c.layers)));
+        if (add(metrics.history_bytes, metrics.host_metadata_bytes) > c.history_budget) {
             throw std::invalid_argument("QSA host history budget exceeded");
         }
         const size_t rows_bytes = mul(c.row_bytes, c.tile_rows);
         const size_t ptr_bytes = mul(c.tile_rows, sizeof(void *));
         metrics.gpu_hot_bytes = mul(c.hot_blocks, block_bytes);
-        const size_t stage_bytes = c.uva ? block_bytes : add(rows_bytes, metrics.gpu_hot_bytes);
+        const size_t stage_bytes = c.uva ? rows_bytes : add(rows_bytes, metrics.gpu_hot_bytes);
         metrics.pinned_bytes = add(add(stage_bytes, ptr_bytes), add(block_bytes, c.uva ? metrics.history_bytes : 0));
         if (metrics.pinned_bytes > c.pin_budget) throw std::invalid_argument("QSA host pin budget exceeded");
-        metrics.gpu_work_bytes = add(add(rows_bytes, ptr_bytes), c.uva ? 0 : stage_bytes);
+        metrics.gpu_work_bytes = add(add(add(rows_bytes, ptr_bytes), rows_bytes), c.uva ? 0 : stage_bytes);
         cu(cudaGetDevice(&device));
         if (c.uva) {
             int mapped = 0;
@@ -156,6 +168,7 @@ struct store::impl {
         sync.allocate();
         directory.resize(blocks);
         slots.resize(c.hot_blocks);
+        cell_state.resize(mul(c.cells, c.layers), 0);
         if (c.uva) {
             history_pin.allocate(metrics.history_bytes, cudaHostAllocMapped);
             host = static_cast<unsigned char *>(history_pin.p);
@@ -170,6 +183,7 @@ struct store::impl {
         writeback.allocate(block_bytes);
         hot.allocate(metrics.gpu_hot_bytes);
         packed.allocate(rows_bytes);
+        device_write.allocate(rows_bytes);
         device_ptrs.allocate(ptr_bytes);
         if (!c.uva) device_stage.allocate(stage_bytes);
     }
@@ -187,23 +201,34 @@ struct store::impl {
         return size_t(layer)*blocks_per_layer + cell/cfg.block_rows;
     }
     size_t offset(uint32_t cell) const { return (cell%cfg.block_rows)*cfg.row_bytes; }
+    size_t cell_id(uint32_t layer, uint32_t cell) const { return size_t(layer)*cfg.cells + cell; }
 
     void prepare() {
         cu(cudaSetDevice(device));
         if (failed) throw std::runtime_error("QSA host store failed");
         if (live) throw std::logic_error("QSA host tile still leased");
         if (pending) {
+            const auto start = std::chrono::steady_clock::now();
             cu(cudaEventSynchronize(sync.done));
+            const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+            metrics.lease_wait_ns += elapsed;
+            metrics.sync_wait_ns += elapsed;
             pending = false;
         }
         for (auto & s : slots) s.leased = false;
+    }
+
+    void sync_stream(cudaStream_t stream) {
+        const auto start = std::chrono::steady_clock::now();
+        cu(cudaStreamSynchronize(stream));
+        metrics.sync_wait_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
     }
 
     void flush_slot(size_t s) {
         auto & entry = slots[s];
         if (!entry.dirty) return;
         cu(cudaMemcpyAsync(writeback.p, slot_ptr(s), block_bytes, cudaMemcpyDeviceToHost, sync.stream));
-        cu(cudaStreamSynchronize(sync.stream));
+        sync_stream(sync.stream);
         std::memcpy(host_ptr(entry.block_id), writeback.p, block_bytes);
         entry.dirty = false;
         ++metrics.writebacks;
@@ -265,6 +290,16 @@ const void * store::tile::data(cudaStream_t stream) {
     return pool->packed.p;
 }
 
+void store::tile::copy_to_host(void * dst, size_t bytes) {
+    if (!pool || !dst || bytes > pool->cfg.tile_rows*pool->cfg.row_bytes) throw std::invalid_argument("invalid QSA host tile copy");
+    auto * src = static_cast<const unsigned char *>(data(nullptr));
+    const auto start = std::chrono::steady_clock::now();
+    cu(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, nullptr));
+    pool->sync_stream(nullptr);
+    pool->metrics.d2h_bytes += bytes;
+    pool->metrics.copy_to_host_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+}
+
 void store::seed(uint32_t layer, const void * rows, size_t bytes) {
     auto & p = *pool;
     const size_t first = p.id(layer, 0);
@@ -277,6 +312,8 @@ void store::seed(uint32_t layer, const void * rows, size_t bytes) {
         ++p.directory[b].generation;
     }
     std::memcpy(p.host_ptr(first), rows, bytes);
+    std::fill(p.cell_state.begin() + size_t(layer)*p.cfg.cells,
+            p.cell_state.begin() + size_t(layer + 1)*p.cfg.cells, 1);
 }
 
 void store::seq_rm(uint32_t layer, uint32_t p0, uint32_t p1) {
@@ -295,6 +332,23 @@ void store::seq_rm(uint32_t layer, uint32_t p0, uint32_t p1) {
         }
         p.directory[b].slot = impl::absent;
         ++p.directory[b].generation;
+    }
+    for (uint32_t cell = p0; cell < p1; ++cell) {
+        auto & state = p.cell_state[p.cell_id(layer, cell)];
+        if (state == 1) state = 2;
+    }
+}
+
+void store::prepare_seq_rm(uint32_t layer, uint32_t p0, uint32_t p1) {
+    auto & p = *pool;
+    if (layer >= p.cfg.layers || p0 > p1 || p1 > p.cfg.cells) throw std::out_of_range("QSA host cell");
+    if (p0 == p1) return;
+    p.prepare();
+    const size_t first = p.id(layer, p0);
+    const size_t last = p.id(layer, p1 - 1);
+    for (size_t b = first; b <= last; ++b) {
+        const size_t s = p.hit(b);
+        if (s != impl::absent) p.flush_slot(s);
     }
 }
 
@@ -325,6 +379,8 @@ void store::seq_cp(uint32_t layer, uint32_t p0, uint32_t p1, uint32_t dst0) {
     auto * base = static_cast<unsigned char *>(p.host_ptr(p.id(layer, 0)));
     std::memmove(base + (size_t) dst0 * p.cfg.row_bytes, base + (size_t) p0 * p.cfg.row_bytes,
                  (size_t) (p1 - p0) * p.cfg.row_bytes);
+    std::fill(p.cell_state.begin() + size_t(layer)*p.cfg.cells + dst0,
+            p.cell_state.begin() + size_t(layer)*p.cfg.cells + dst0 + (p1 - p0), 1);
 }
 
 void store::seq_add(uint32_t, uint32_t, uint32_t, int32_t) {
@@ -344,6 +400,7 @@ void store::write(uint32_t layer, uint32_t cell, const void * row) {
     const size_t b = p.id(layer, cell);
     if (!row) throw std::invalid_argument("missing QSA host write row");
     p.prepare();
+    const auto start = std::chrono::steady_clock::now();
     try {
         size_t s = p.hit(b);
         const size_t off = p.offset(cell);
@@ -362,7 +419,80 @@ void store::write(uint32_t layer, uint32_t cell, const void * row) {
         p.slots[s].generation = ++p.directory[b].generation;
         p.slots[s].dirty = true;
         p.slots[s].last_use = ++p.epoch;
-        cu(cudaStreamSynchronize(p.sync.stream));
+        auto & cell_state = p.cell_state[p.cell_id(layer, cell)];
+        if (cell_state == 2) ++p.metrics.cell_reuses;
+        cell_state = 1;
+        p.sync_stream(p.sync.stream);
+        p.metrics.write_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+    } catch (...) {
+        p.failed = true;
+        throw;
+    }
+}
+
+void store::write_rows(uint32_t layer, const uint32_t * cells, const void * rows, size_t count) {
+    auto & p = *pool;
+    if (layer >= p.cfg.layers || (count && (!cells || !rows)) || count > p.cfg.tile_rows) {
+        throw std::invalid_argument("invalid QSA host write batch");
+    }
+    if (!count) return;
+    p.prepare();
+    const auto start = std::chrono::steady_clock::now();
+    try {
+        std::vector<size_t> order(count);
+        for (size_t i = 0; i < count; ++i) {
+            p.id(layer, cells[i]);
+            order[i] = i;
+        }
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return cells[a] < cells[b]; });
+        for (size_t i = 1; i < count; ++i) {
+            if (cells[order[i - 1]] == cells[order[i]]) throw std::invalid_argument("duplicate QSA host write cell");
+        }
+
+        auto * staged = static_cast<unsigned char *>(p.stage.p);
+        auto * offsets = static_cast<uint32_t *>(p.ptrs.p);
+        const auto * src = static_cast<const unsigned char *>(rows);
+        for (size_t i = 0; i < count; ++i) {
+            const uint32_t cell = cells[order[i]];
+            std::memcpy(staged + i*p.cfg.row_bytes, src + order[i]*p.cfg.row_bytes, p.cfg.row_bytes);
+            offsets[i] = p.offset(cell);
+        }
+
+        const size_t data_bytes = count*p.cfg.row_bytes;
+        cu(cudaMemcpyAsync(p.device_write.p, staged, data_bytes, cudaMemcpyHostToDevice, p.sync.stream));
+        cu(cudaMemcpyAsync(p.device_ptrs.p, offsets, count*sizeof(uint32_t), cudaMemcpyHostToDevice, p.sync.stream));
+        auto * device_offsets = static_cast<const uint32_t *>(p.device_ptrs.p);
+        auto * device_rows = static_cast<const unsigned char *>(p.device_write.p);
+
+        for (size_t i = 0; i < count;) {
+            const size_t b = p.id(layer, cells[order[i]]);
+            size_t end = i + 1;
+            while (end < count && p.id(layer, cells[order[end]]) == b) ++end;
+            size_t s = p.hit(b);
+            if (s == impl::absent) {
+                s = p.admit(b);
+                if (s == impl::absent) throw std::logic_error("QSA host write has no evictable block");
+                cu(cudaMemcpyAsync(p.slot_ptr(s), p.host_ptr(b), p.block_bytes, cudaMemcpyHostToDevice, p.sync.stream));
+                p.metrics.h2d_bytes += p.block_bytes;
+            }
+            scatter<<<(end - i + 3)/4, 128, 0, p.sync.stream>>>(device_rows + i*p.cfg.row_bytes,
+                    p.slot_ptr(s), device_offsets + i, p.cfg.row_bytes, end - i);
+            cu(cudaGetLastError());
+            auto & slot = p.slots[s];
+            for (size_t j = i; j < end; ++j) {
+                slot.generation = ++p.directory[b].generation;
+                auto & cell_state = p.cell_state[p.cell_id(layer, cells[order[j]])];
+                if (cell_state == 2) ++p.metrics.cell_reuses;
+                cell_state = 1;
+            }
+            slot.dirty = true;
+            slot.last_use = ++p.epoch;
+            slot.leased = false;
+            i = end;
+        }
+        p.metrics.h2d_bytes += data_bytes;
+        p.sync_stream(p.sync.stream);
+        p.metrics.write_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
     } catch (...) {
         p.failed = true;
         throw;
@@ -469,5 +599,9 @@ store::tile store::gather(uint32_t layer, const std::vector<uint32_t> & sorted_c
 }
 
 stats store::statistics() const { return pool->metrics; }
+
+void store::record_gather_time(uint64_t nanoseconds) {
+    pool->metrics.gather_ns += nanoseconds;
+}
 
 } // namespace qsa_host

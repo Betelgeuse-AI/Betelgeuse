@@ -4,6 +4,13 @@
 #include "llama-model.h"
 #include "llama-context.h"
 
+#ifdef GGML_USE_CUDA
+#include "qsa-host-store.h"
+#endif
+
+#include <algorithm>
+#include <stdexcept>
+
 //
 // llama_memory_hybrid
 //
@@ -30,7 +37,10 @@ llama_memory_hybrid::llama_memory_hybrid(
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn,
-    const layer_filter_cb & filter_recr) :
+    const layer_filter_cb & filter_recr,
+                     bool   host_attn,
+                   size_t   host_budget,
+                     bool   host_uva) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -39,7 +49,7 @@ llama_memory_hybrid::llama_memory_hybrid(
         type_k,
         type_v,
         v_trans,
-        offload,
+        offload && !host_attn,
         unified,
         kv_size,
         n_seq_max,
@@ -50,7 +60,10 @@ llama_memory_hybrid::llama_memory_hybrid(
             [&](int32_t il) { return !hparams.is_recr(il); }
             : filter_attn,
         nullptr,
-        nullptr
+        nullptr,
+        "",
+        false,
+        host_attn
     )),
     mem_recr(new llama_memory_recurrent(
         model,
@@ -65,7 +78,58 @@ llama_memory_hybrid::llama_memory_hybrid(
         filter_recr == nullptr ?
             [&](int32_t il) { return hparams.is_recr(il); }
             : filter_recr
-    )) {}
+    )) {
+    if (!host_attn) return;
+
+#ifdef GGML_USE_CUDA
+    const auto layer_ids = mem_attn->get_layer_ids();
+    if (layer_ids.empty() || !host_budget || !kv_size) throw std::invalid_argument("invalid QSA host store geometry");
+    const size_t k_row_bytes = ggml_row_size(type_k, hparams.n_embd_k_gqa(layer_ids.front()));
+    const size_t v_row_bytes = ggml_row_size(type_v, hparams.n_embd_v_gqa(layer_ids.front()));
+    for (const uint32_t il : layer_ids) {
+        if (ggml_row_size(type_k, hparams.n_embd_k_gqa(il)) != k_row_bytes ||
+                ggml_row_size(type_v, hparams.n_embd_v_gqa(il)) != v_row_bytes) {
+            throw std::invalid_argument("QSA host store requires uniform K/V row sizes");
+        }
+    }
+    const size_t mib = size_t(1) << 20;
+    const uint32_t block_rows = 16;
+    const uint32_t hot_blocks = std::min<uint32_t>(64, (kv_size + block_rows - 1)/block_rows);
+    const qsa_host::config cfg{
+        (uint32_t) layer_ids.size(), kv_size, block_rows, hot_blocks, kv_size, 4,
+        k_row_bytes + v_row_bytes, host_budget, std::min(host_budget, size_t(128)*mib), host_uva,
+    };
+    host_store = std::make_shared<qsa_host::store>(cfg);
+    host_layer_map.assign(hparams.n_layer_all, -1);
+    for (uint32_t i = 0; i < layer_ids.size(); ++i) host_layer_map[layer_ids[i]] = i;
+    mem_attn->set_host_store(host_store.get());
+    const auto stats = host_store->statistics();
+    LLAMA_LOG_INFO("%s: QSA host store mode=%s history=%.2f MiB metadata=%.2f MiB pinned=%.2f MiB GPU-hot=%.2f MiB GPU-work=%.2f MiB\n",
+            __func__, host_uva ? "uva" : "dma", stats.history_bytes/(1024.0*1024.0), stats.host_metadata_bytes/(1024.0*1024.0),
+            stats.pinned_bytes/(1024.0*1024.0), stats.gpu_hot_bytes/(1024.0*1024.0), stats.gpu_work_bytes/(1024.0*1024.0));
+#else
+    GGML_UNUSED(host_budget);
+    GGML_UNUSED(host_uva);
+    throw std::runtime_error("QSA host store requires CUDA");
+#endif
+}
+
+llama_memory_hybrid::~llama_memory_hybrid() {
+#ifdef GGML_USE_CUDA
+    if (host_store) {
+        const auto stats = host_store->statistics();
+        const double hit_rate = stats.block_hits + stats.block_misses == 0 ? 0.0 :
+            100.0*stats.block_hits/(stats.block_hits + stats.block_misses);
+        LLAMA_LOG_INFO("%s: QSA host store hits=%llu misses=%llu hit-rate=%.2f%% evictions=%llu writebacks=%llu cell-reuses=%llu H2D=%llu MiB UVA=%llu MiB D2H=%llu MiB lease-wait=%.3f ms sync-wait=%.3f ms writes=%.3f ms gathers=%.3f ms copy-to-host=%.3f ms\n",
+                __func__, (unsigned long long) stats.block_hits, (unsigned long long) stats.block_misses, hit_rate,
+                (unsigned long long) stats.evictions, (unsigned long long) stats.writebacks, (unsigned long long) stats.cell_reuses,
+                (unsigned long long) (stats.h2d_bytes/(1024*1024)),
+                (unsigned long long) (stats.uva_bytes/(1024*1024)),
+                (unsigned long long) (stats.d2h_bytes/(1024*1024)),
+                stats.lease_wait_ns/1e6, stats.sync_wait_ns/1e6, stats.write_ns/1e6, stats.gather_ns/1e6, stats.copy_to_host_ns/1e6);
+    }
+#endif
+}
 
 llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     do {
@@ -144,6 +208,7 @@ void llama_memory_hybrid::clear(bool data) {
 }
 
 bool llama_memory_hybrid::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    prepare_host_seq_rm(seq_id, p0, p1);
     // Try removing from the recurrent cache first since it may fail. If it does
     // fail, the cache will not have been mutated.
     if (!mem_recr->seq_rm(seq_id, p0, p1)) {
@@ -214,6 +279,21 @@ llama_kv_cache * llama_memory_hybrid::get_mem_attn() const {
 
 llama_memory_recurrent * llama_memory_hybrid::get_mem_recr() const {
     return mem_recr.get();
+}
+
+qsa_host::store * llama_memory_hybrid::get_host_store() const {
+    return host_store.get();
+}
+
+uint32_t llama_memory_hybrid::get_host_store_layer(int32_t il) const {
+    if (!host_store || il < 0 || (size_t) il >= host_layer_map.size() || host_layer_map[il] < 0) {
+        throw std::logic_error("QSA layer is not mapped to the host store");
+    }
+    return host_layer_map[il];
+}
+
+void llama_memory_hybrid::prepare_host_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    if (host_store) mem_attn->prepare_host_seq_rm(seq_id, p0, p1);
 }
 
 llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_status status) : status(status) {}

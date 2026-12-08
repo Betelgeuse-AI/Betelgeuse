@@ -4,14 +4,17 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 namespace {
 
 constexpr size_t row_bytes = 576;
 
-void check(bool ok) {
-    if (!ok) throw std::runtime_error("QSA host test failed");
+void check_impl(bool ok, int line) {
+    if (!ok) throw std::runtime_error("QSA host test failed at line " + std::to_string(line));
 }
+
+#define check(condition) check_impl(condition, __LINE__)
 
 void cu(cudaError_t e) { check(e == cudaSuccess); }
 
@@ -40,6 +43,13 @@ void round_trip(bool uva) {
     overwrite(0, 0, 241);
     overwrite(0, 5, 242);
     overwrite(1, 69, 243); // forces dirty eviction of block zero
+    const uint32_t write_cells[] = {12, 13, 16, 50};
+    std::vector<unsigned char> write_rows(std::size(write_cells)*row_bytes);
+    for (size_t i = 0; i < std::size(write_cells); ++i) {
+        std::fill(write_rows.begin() + i*row_bytes, write_rows.begin() + (i + 1)*row_bytes, 220 + i);
+        std::memcpy(history[0].data() + write_cells[i]*row_bytes, write_rows.data() + i*row_bytes, row_bytes);
+    }
+    s.write_rows(0, write_cells, write_rows.data(), std::size(write_cells));
     check(s.statistics().writebacks >= 1 && s.statistics().evictions >= 1);
 
     const int32_t ids[] = {5, -1, 0, 6, 5, 10, 69, -1, 8};
@@ -58,6 +68,13 @@ void round_trip(bool uva) {
     overwrite(0, 5, 247);
     for (size_t i = 0; i < sel.cells.size(); ++i) {
         check(std::memcmp(pinned + i*row_bytes, before.data() + sel.cells[i]*row_bytes, row_bytes) == 0);
+    }
+    {
+        auto t = s.gather(0, sel.cells);
+        t.copy_to_host(pinned, sel.cells.size()*row_bytes);
+    }
+    for (size_t i = 0; i < sel.cells.size(); ++i) {
+        check(std::memcmp(pinned + i*row_bytes, history[0].data() + sel.cells[i]*row_bytes, row_bytes) == 0);
     }
     s.flush();
     for (uint32_t layer = 0; layer < layers; ++layer) {
@@ -89,7 +106,7 @@ void round_trip(bool uva) {
     };
     {
         auto t = last();
-        cu(cudaMemcpyAsync(pinned, t.data(stream), row_bytes, cudaMemcpyDeviceToHost, stream));
+        t.copy_to_host(pinned, row_bytes);
     }
     check(std::memcmp(pinned, before.data() + 5*row_bytes, row_bytes) == 0);
     cu(cudaStreamDestroy(stream));

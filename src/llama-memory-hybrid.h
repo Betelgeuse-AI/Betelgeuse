@@ -6,8 +6,11 @@
 #include "llama-memory.h"
 #include "llama-memory-recurrent.h"
 
+#include <cstddef>
 #include <memory>
 #include <vector>
+
+namespace qsa_host { class store; }
 
 //
 // llama_memory_hybrid
@@ -40,9 +43,12 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+                     bool   host_attn = false,
+                     size_t host_budget = 0,
+                     bool   host_uva = false);
 
-    ~llama_memory_hybrid() = default;
+    ~llama_memory_hybrid();
 
     //
     // llama_memory_i
@@ -83,12 +89,17 @@ public:
 
     llama_kv_cache * get_mem_attn() const;
     llama_memory_recurrent * get_mem_recr() const;
+    qsa_host::store * get_host_store() const;
+    uint32_t get_host_store_layer(int32_t il) const;
+    void prepare_host_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
 
 private:
     const llama_hparams & hparams;
 
+    std::shared_ptr<qsa_host::store> host_store;
     const std::unique_ptr<llama_kv_cache> mem_attn;
     const std::unique_ptr<llama_memory_recurrent> mem_recr;
+    std::vector<int32_t> host_layer_map;
 };
 
 class llama_memory_hybrid_context : public llama_memory_context_i {

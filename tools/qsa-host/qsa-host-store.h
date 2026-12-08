@@ -25,15 +25,22 @@ struct config {
 struct stats {
     size_t history_bytes = 0;
     size_t pinned_bytes = 0;
+    size_t host_metadata_bytes = 0;
     size_t gpu_hot_bytes = 0;
     size_t gpu_work_bytes = 0;
     uint64_t block_hits = 0;
     uint64_t block_misses = 0;
     uint64_t evictions = 0;
     uint64_t writebacks = 0;
+    uint64_t cell_reuses = 0;
     uint64_t h2d_bytes = 0; // KV only
     uint64_t uva_bytes = 0; // KV requested by the gather kernel
     uint64_t d2h_bytes = 0;
+    uint64_t write_ns = 0;
+    uint64_t gather_ns = 0;
+    uint64_t copy_to_host_ns = 0;
+    uint64_t lease_wait_ns = 0;
+    uint64_t sync_wait_ns = 0;
 };
 
 struct selection {
@@ -55,6 +62,7 @@ public:
         ~tile();
         // The view has one consumer stream, until tile destruction.
         const void * data(cudaStream_t stream);
+        void copy_to_host(void * dst, size_t bytes);
 
     private:
         friend class store;
@@ -72,14 +80,17 @@ public:
     // CPU operations accept and return stored bytes, not decoded floats.
     void seed(uint32_t layer, const void * rows, size_t bytes);
     void write(uint32_t layer, uint32_t cell, const void * row);
+    void write_rows(uint32_t layer, const uint32_t * cells, const void * rows, size_t count);
     void read(uint32_t layer, uint32_t cell, void * row);
     void flush();
     tile gather(uint32_t layer, const std::vector<uint32_t> & sorted_cells);
+    void record_gather_time(uint64_t nanoseconds);
 
     // Ownership: drop the native sequence range [p0, p1) of one layer. Waits for
     // outstanding asynchronous leases, writes dirty blocks back exactly, and
     // invalidates the directory generations of every touched block.
     void seq_rm(uint32_t layer, uint32_t p0, uint32_t p1);
+    void prepare_seq_rm(uint32_t layer, uint32_t p0, uint32_t p1);
 
     // Ownership: copy the native sequence range [p0, p1) to dst0 in the same layer.
     // Source dirty blocks are written back first and destination generations are

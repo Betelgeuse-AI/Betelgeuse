@@ -13,6 +13,8 @@ struct llama_hparams;
 struct llama_model;
 struct llama_context;
 
+namespace qsa_host { class store; }
+
 //
 // llama_kv_cache
 //
@@ -116,7 +118,8 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+                       bool   host_backed = false);
 
     ~llama_kv_cache() = default;
 
@@ -168,6 +171,8 @@ public:
 
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
+    void set_host_store(qsa_host::store * store);
+    void prepare_host_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
@@ -303,6 +308,8 @@ private:
     const uint32_t n_swa = 0;
 
     const bool is_indexer = false;
+    const bool host_backed = false;
+    qsa_host::store * host_store = nullptr;
 
     // env: LLAMA_ATTN_ROT_DISABLE
     uint32_t n_rot_k = 0;
@@ -353,6 +360,10 @@ private:
     std::unordered_map<int32_t, int32_t> map_layer_ids;
 
     size_t total_size() const;
+
+    std::vector<uint32_t> host_cells_to_release(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
+    void host_store_prepare_cells(const std::vector<uint32_t> & cells);
+    void host_store_remove_cells(const std::vector<uint32_t> & cells);
 
     size_t size_k_bytes() const;
     size_t size_v_bytes() const;
