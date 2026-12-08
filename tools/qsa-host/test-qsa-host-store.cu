@@ -102,9 +102,57 @@ void round_trip(bool uva) {
         (unsigned long long) st.block_hits, (unsigned long long) st.block_misses);
 }
 
+
+void ownership(bool uva) {
+    constexpr uint32_t layers = 1, cells = 70, hot = 2;
+    constexpr size_t budget = 1 << 20;
+    const qsa_host::config cfg{layers, cells, 4, hot, 24, 1, row_bytes, budget, budget, uva};
+    qsa_host::store s(cfg);
+    std::vector<unsigned char> history(cells*row_bytes);
+    for (size_t i = 0; i < history.size(); ++i) history[i] = (i*29 + 7)%251;
+    s.seed(0, history.data(), history.size());
+    std::vector<unsigned char> row(row_bytes);
+    for (uint32_t cell : {4u, 5u, 6u}) { // one block
+        std::fill(row.begin(), row.end(), (int) (200 + cell));
+        s.write(0, cell, row.data());
+        std::memcpy(history.data() + cell*row_bytes, row.data(), row_bytes);
+    }
+    const auto wb0 = s.statistics().writebacks;
+    cudaStream_t stream;
+    cu(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    unsigned char * pinned = nullptr;
+    cu(cudaMallocHost(&pinned, cfg.tile_rows*row_bytes));
+    {
+        auto t = s.gather(0, {4, 5, 6});
+        cu(cudaMemcpyAsync(pinned, t.data(stream), 3*row_bytes, cudaMemcpyDeviceToHost, stream));
+        bool rejected = false;
+        try { s.seq_rm(0, 0, cells); } catch (const std::logic_error &) { rejected = true; }
+        check(rejected); // a live lease blocks ownership changes
+    }
+    s.seq_rm(0, 0, cells); // waits for the released tile
+    check(s.statistics().writebacks > wb0); // dirty blocks written back first
+    const auto ms0 = s.statistics().block_misses;
+    {
+        auto t = s.gather(0, {4, 5, 6});
+        cu(cudaMemcpyAsync(pinned, t.data(stream), 3*row_bytes, cudaMemcpyDeviceToHost, stream));
+        cu(cudaStreamSynchronize(stream));
+        for (int i = 0; i < 3; ++i) check(std::memcmp(pinned + i*row_bytes, history.data() + (4 + i)*row_bytes, row_bytes) == 0);
+    }
+    check(s.statistics().block_misses > ms0); // generations invalidated the stale slots
+    bool rejected = false;
+    try { s.seq_rm(0, 0, cells + 1); } catch (const std::out_of_range &) { rejected = true; }
+    check(rejected);
+    cu(cudaStreamDestroy(stream));
+    cu(cudaFreeHost(pinned));
+    printf("%s ownership seq_rm=exact writebacks=%llu\n", uva ? "uva" : "dma",
+        (unsigned long long) s.statistics().writebacks);
+}
+
 } // namespace
 
 int main() {
     round_trip(false);
     round_trip(true);
+    ownership(false);
+    ownership(true);
 }

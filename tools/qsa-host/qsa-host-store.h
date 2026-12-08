@@ -75,6 +75,11 @@ public:
     void read(uint32_t layer, uint32_t cell, void * row);
     void flush();
     tile gather(uint32_t layer, const std::vector<uint32_t> & sorted_cells);
+
+    // Ownership: drop the native sequence range [p0, p1) of one layer. Waits for
+    // outstanding asynchronous leases, writes dirty blocks back exactly, and
+    // invalidates the directory generations of every touched block.
+    void seq_rm(uint32_t layer, uint32_t p0, uint32_t p1);
     stats statistics() const;
 
 private:

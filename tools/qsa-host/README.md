@@ -1,6 +1,6 @@
 # Experimental QSA host row store
 
-This SM86 research component stores pre-quantized rows byte for byte. Feed it physical row IDs from the native selector, not logical positions. It does not own sequences or index keys. It is not connected to the model or enabled by `bel-server`.
+This SM86 research component stores pre-quantized rows byte for byte. Feed it physical row IDs from the native selector, not logical positions. It owns sequence removal (`seq_rm`) for a native cell range: the operation waits for asynchronous leases, writes dirty blocks back exactly and invalidates directory generations. Sequence copy and state save/restore are not implemented yet, and it does not own index keys. It is not connected to the model or enabled by `bel-server`.
 
 Use one owner thread. A tile has one consumer stream. Enqueue all uses before destroying the tile; the store waits for the recorded consumer event before any mutation or reuse. The tile keeps its allocations alive if the store owner is released first. Pageable history and explicit DMA are the default design. Mapped history requires explicit UVA mode and a pin budget that covers both history and staging. The allocator does not silently fall back.
 

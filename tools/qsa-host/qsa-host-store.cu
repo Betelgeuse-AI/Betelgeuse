@@ -279,6 +279,25 @@ void store::seed(uint32_t layer, const void * rows, size_t bytes) {
     std::memcpy(p.host_ptr(first), rows, bytes);
 }
 
+void store::seq_rm(uint32_t layer, uint32_t p0, uint32_t p1) {
+    auto & p = *pool;
+    if (layer >= p.cfg.layers || p0 > p1 || p1 > p.cfg.cells) throw std::out_of_range("QSA host cell");
+    if (p0 == p1) return;
+    p.prepare(); // waits for the released consumer event, refuses a live tile
+    const size_t first = p.id(layer, p0);
+    const size_t last  = p.id(layer, p1 - 1);
+    for (size_t b = first; b <= last; ++b) {
+        const size_t s = p.hit(b);
+        if (s != impl::absent) {
+            p.flush_slot(s); // exact bytes back to history before invalidation
+            p.slots[s] = {};
+            ++p.metrics.evictions;
+        }
+        p.directory[b].slot = impl::absent;
+        ++p.directory[b].generation;
+    }
+}
+
 void store::write(uint32_t layer, uint32_t cell, const void * row) {
     auto & p = *pool;
     const size_t b = p.id(layer, cell);
