@@ -26,12 +26,19 @@ struct config {
     size_t pin_budget;
     bool uva;
     uint32_t write_rows = 0;
+    uint32_t selector_ids = 0;
+    const char * nvme_path = nullptr;
+    size_t nvme_budget = 0;
 };
 
 struct stats {
     size_t history_bytes = 0;
     size_t pinned_bytes = 0;
     size_t host_metadata_bytes = 0;
+    size_t ram_history_bytes = 0;
+    size_t nvme_capacity_bytes = 0;
+    size_t nvme_resident_bytes = 0;
+    size_t nvme_allocated_bytes = 0;
     size_t gpu_hot_bytes = 0;
     size_t gpu_work_bytes = 0;
     uint64_t block_hits = 0;
@@ -61,6 +68,14 @@ struct stats {
     uint64_t copy_to_host_ns = 0;
     uint64_t lease_wait_ns = 0;
     uint64_t sync_wait_ns = 0;
+    uint64_t ram_history_hits = 0;
+    uint64_t ram_history_misses = 0;
+    uint64_t nvme_read_bytes = 0;
+    uint64_t nvme_write_bytes = 0;
+    uint64_t nvme_read_ops = 0;
+    uint64_t nvme_write_ops = 0;
+    uint64_t nvme_read_ns = 0;
+    uint64_t nvme_write_ns = 0;
 };
 
 struct selection {
@@ -85,6 +100,7 @@ public:
         void copy_to_host(void * dst, size_t bytes);
         void copy_q4(void * dst, const uint32_t * cells, size_t rows,
                 uint32_t active_cells, uint32_t cap, cudaStream_t stream);
+        void copy_q4_compact(void * dst, size_t rows, uint32_t cap, cudaStream_t stream);
 
     private:
         friend class store;
@@ -111,6 +127,8 @@ public:
             cudaStream_t stream, std::vector<uint32_t> & selected);
     void clear_q4_cuda(void * dst, uint32_t active_cells, uint32_t cap, cudaStream_t stream);
     void build_mask_cuda(const int32_t * ids, size_t stride, size_t width,
+            uint32_t cells, uint32_t cap, void * dst, cudaStream_t stream);
+    void build_compact_mask_cuda(const int32_t * ids, size_t stride, size_t width,
             uint32_t cells, uint32_t cap, void * dst, cudaStream_t stream);
     void set_cuda_gather_callback(cuda_callback callback);
     ggml_cuda_custom_dispatch * cuda_gather_dispatch();

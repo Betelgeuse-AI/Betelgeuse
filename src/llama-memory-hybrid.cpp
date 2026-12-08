@@ -100,6 +100,7 @@ llama_memory_hybrid::llama_memory_hybrid(
     const size_t layer_blocks = (size_t(kv_size) + block_rows - 1)/block_rows;
     const size_t total_blocks = layer_blocks*layer_ids.size();
     const size_t block_bytes = size_t(block_rows)* (k_row_bytes + v_row_bytes);
+    const uint32_t tile_rows = (uint32_t) GGML_PAD(std::min<uint64_t>(kv_size, uint64_t(2051)*16), 256);
     const char * hot_env = std::getenv("BEL_QSA_HOT_MIB");
     size_t hot_budget = 0;
     if (hot_env && *hot_env) {
@@ -117,10 +118,28 @@ llama_memory_hybrid::llama_memory_hybrid(
     const size_t effective_hot_budget = hot_budget ? hot_budget : default_hot_budget;
     const size_t hot_blocks_size = std::min(total_blocks, effective_hot_budget/block_bytes);
     const uint32_t hot_blocks = (uint32_t) std::max<size_t>(1, hot_blocks_size);
+    const char * nvme_path = std::getenv("BEL_QSA_NVME_PATH");
+    const char * nvme_mib_env = std::getenv("BEL_QSA_NVME_MIB");
+    const bool nvme_path_set = nvme_path && *nvme_path;
+    const bool nvme_budget_set = nvme_mib_env && *nvme_mib_env;
+    if (nvme_path_set != nvme_budget_set) throw std::invalid_argument("BEL_QSA_NVME_PATH and BEL_QSA_NVME_MIB must be set together");
+    size_t nvme_budget = 0;
+    if (nvme_budget_set) {
+        const std::string value(nvme_mib_env);
+        if (value.size() > 6 || value.find_first_not_of("0123456789") != std::string::npos) {
+            throw std::invalid_argument("BEL_QSA_NVME_MIB must be an integer from 1 to 262144");
+        }
+        const auto nvme_mib = std::stoul(value);
+        if (!nvme_mib || nvme_mib > 262144) throw std::invalid_argument("BEL_QSA_NVME_MIB must be an integer from 1 to 262144");
+        nvme_budget = nvme_mib*mib;
+    }
     const qsa_host::config cfg{
-        (uint32_t) layer_ids.size(), kv_size, block_rows, hot_blocks, kv_size, 4,
-        k_row_bytes + v_row_bytes, host_budget, std::min(host_budget, size_t(128)*mib), host_uva,
+        (uint32_t) layer_ids.size(), kv_size, block_rows, hot_blocks, tile_rows, 4,
+        k_row_bytes + v_row_bytes, host_budget, size_t(256)*mib, host_uva,
         std::min(kv_size, host_write_rows ? host_write_rows : kv_size),
+        2304*16,
+        nvme_path_set ? nvme_path : nullptr,
+        nvme_budget,
     };
     size_t free_before = 0;
     size_t total_vram = 0;
@@ -129,8 +148,8 @@ llama_memory_hybrid::llama_memory_hybrid(
         throw std::runtime_error(std::string("QSA host CUDA memory query failed: ") + cudaGetErrorString(cuda_status));
     }
     const size_t hot_bytes = size_t(hot_blocks)*block_bytes;
-    const size_t rows_bytes = size_t(kv_size)*(k_row_bytes + v_row_bytes);
-    const size_t descriptor_bytes = size_t(kv_size)*sizeof(void *);
+    const size_t rows_bytes = size_t(tile_rows)*(k_row_bytes + v_row_bytes);
+    const size_t descriptor_bytes = size_t(tile_rows)*sizeof(void *);
     const size_t write_bytes = size_t(std::min(kv_size, host_write_rows ? host_write_rows : kv_size))*(k_row_bytes + v_row_bytes);
     const size_t device_required = hot_bytes + rows_bytes + descriptor_bytes + write_bytes + (host_uva ? 0 : rows_bytes);
     if (device_required > free_before) {
@@ -142,8 +161,10 @@ llama_memory_hybrid::llama_memory_hybrid(
     for (uint32_t i = 0; i < layer_ids.size(); ++i) host_layer_map[layer_ids[i]] = i;
     mem_attn->set_host_store(host_store.get());
     const auto stats = host_store->statistics();
-    LLAMA_LOG_INFO("%s: QSA host store mode=%s history=%.2f MiB metadata=%.2f MiB pinned=%.2f MiB GPU-hot=%.2f MiB GPU-work=%.2f MiB hot-budget=%s available-before=%.2f/%.2f MiB\n",
-            __func__, host_uva ? "uva" : "dma", stats.history_bytes/(1024.0*1024.0), stats.host_metadata_bytes/(1024.0*1024.0),
+    LLAMA_LOG_INFO("%s: QSA host store mode=%s history=%.2f MiB RAM-history=%.2f MiB metadata=%.2f MiB NVMe-capacity=%.2f MiB pinned=%.2f MiB GPU-hot=%.2f MiB GPU-work=%.2f MiB hot-budget=%s available-before=%.2f/%.2f MiB\n",
+            __func__, host_uva ? "uva" : (nvme_path_set ? "dma+nvme" : "dma"), stats.history_bytes/(1024.0*1024.0),
+            stats.ram_history_bytes/(1024.0*1024.0), stats.host_metadata_bytes/(1024.0*1024.0),
+            stats.nvme_capacity_bytes/(1024.0*1024.0),
             stats.pinned_bytes/(1024.0*1024.0), stats.gpu_hot_bytes/(1024.0*1024.0), stats.gpu_work_bytes/(1024.0*1024.0),
             hot_budget ? hot_env : "default-96MiB", free_before/(1024.0*1024.0), total_vram/(1024.0*1024.0));
 #else
@@ -169,7 +190,7 @@ llama_memory_hybrid::~llama_memory_hybrid() {
                 (unsigned long long) (stats.d2h_bytes/(1024*1024)),
                 stats.d2h_selector_bytes/(1024.0*1024.0), stats.selector_ns/1e6,
                 stats.lease_wait_ns/1e6, stats.sync_wait_ns/1e6, stats.write_ns/1e6, stats.gather_ns/1e6, stats.copy_to_host_ns/1e6);
-        LLAMA_LOG_INFO("%s: QSA transfers write-input=%llu MiB write-block-load=%llu MiB gather-block=%llu MiB gather-row=%llu MiB metadata=%llu MiB writeback-D2H=%llu MiB gather-D2H=%llu MiB selector-bitmap-D2H=%.3f MiB repeated-same-hash=%llu repeated-changed-hash=%llu\n",
+        LLAMA_LOG_INFO("%s: QSA transfers write-input=%llu MiB write-block-load=%llu MiB gather-block=%llu MiB gather-row=%llu MiB metadata=%llu MiB writeback-D2H=%llu MiB gather-D2H=%llu MiB selector-list-D2H=%.3f MiB repeated-same-hash=%llu repeated-changed-hash=%llu\n",
                 __func__, (unsigned long long) (stats.h2d_write_input_bytes/(1024*1024)),
                 (unsigned long long) (stats.h2d_write_block_load_bytes/(1024*1024)),
                 (unsigned long long) (stats.h2d_gather_block_bytes/(1024*1024)),
@@ -180,6 +201,12 @@ llama_memory_hybrid::~llama_memory_hybrid() {
                 stats.d2h_selector_bytes/(1024.0*1024.0),
                 (unsigned long long) stats.repeated_write_same_hash,
                 (unsigned long long) stats.repeated_write_changed_hash);
+        LLAMA_LOG_INFO("%s: QSA history RAM=%.2f MiB NVMe-resident=%.2f/%.2f MiB NVMe-allocated=%.2f MiB reads=%llu/%.2f MiB %.3f ms writes=%llu/%.2f MiB %.3f ms RAM-hit/miss=%llu/%llu\n",
+                __func__, stats.ram_history_bytes/(1024.0*1024.0), stats.nvme_resident_bytes/(1024.0*1024.0),
+                stats.nvme_capacity_bytes/(1024.0*1024.0), stats.nvme_allocated_bytes/(1024.0*1024.0),
+                (unsigned long long) stats.nvme_read_ops, stats.nvme_read_bytes/(1024.0*1024.0), stats.nvme_read_ns/1e6,
+                (unsigned long long) stats.nvme_write_ops, stats.nvme_write_bytes/(1024.0*1024.0), stats.nvme_write_ns/1e6,
+                (unsigned long long) stats.ram_history_hits, (unsigned long long) stats.ram_history_misses);
     }
 #endif
 }

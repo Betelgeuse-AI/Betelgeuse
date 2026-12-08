@@ -3616,7 +3616,21 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     per_cell += 2*ggml_row_size(GGML_TYPE_Q4_0, 512);
                                 }
                                 const uint64_t bytes = per_cell*cparams.n_ctx_seq;
-                                if (bytes > (uint64_t(mib) << 20)) {
+                                const char * nvme_path = getenv("BEL_QSA_NVME_PATH");
+                                const char * nvme_mib_env = getenv("BEL_QSA_NVME_MIB");
+                                const bool nvme_path_set = nvme_path && *nvme_path;
+                                const bool nvme_budget_set = nvme_mib_env && *nvme_mib_env;
+                                if (nvme_path_set != nvme_budget_set) {
+                                    throw std::runtime_error("BEL_QSA_NVME_PATH and BEL_QSA_NVME_MIB must be set together");
+                                }
+                                if (nvme_budget_set) {
+                                    const std::string value(nvme_mib_env);
+                                    if (value.size() > 6 || value.find_first_not_of("0123456789") != std::string::npos ||
+                                            std::stoull(value) == 0 || std::stoull(value) > 262144) {
+                                        throw std::runtime_error("BEL_QSA_NVME_MIB must be an integer from 1 to 262144");
+                                    }
+                                }
+                                if (bytes > (uint64_t(mib) << 20) && !nvme_budget_set) {
                                     throw std::runtime_error(format("QSA host K/V needs %llu bytes, over the %lu MiB history budget", (unsigned long long) bytes, mib));
                                 }
                                 host_attn = true;

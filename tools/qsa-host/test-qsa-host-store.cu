@@ -257,7 +257,7 @@ void selector_union() {
     std::vector<uint32_t> selected;
     s.select_union_cuda(device_ids, std::size(input), cells, nullptr, selected);
     check((selected == std::vector<uint32_t>{0, 3, 31, 32, 33, 63}));
-    check(s.statistics().d2h_selector_bytes == 3*sizeof(uint32_t));
+    check(s.statistics().d2h_selector_bytes == sizeof(input));
     constexpr uint32_t mask_cells = 40;
     constexpr uint32_t mask_cap = mask_cells + 256;
     uint16_t * device_mask = nullptr;
@@ -279,6 +279,42 @@ void selector_union() {
     cu(cudaFree(device_ids));
     printf("selector exact GPU union cells=%zu D2H=%llu bytes\n", selected.size(),
             (unsigned long long) s.statistics().d2h_selector_bytes);
+}
+
+void selector_padded_stride() {
+    constexpr uint32_t cells = 64;
+    constexpr uint32_t stride = 2304;
+    constexpr uint32_t width = 16;
+    constexpr uint32_t cap = 32;
+    constexpr size_t budget = 1 << 20;
+    std::vector<int32_t> input(size_t(stride)*width, -1);
+    for (uint32_t q = 0; q < width; ++q) {
+        input[size_t(q)*stride] = q;
+        input[size_t(q)*stride + 1] = q + 1;
+    }
+    const qsa_host::config cfg{1, cells, 4, 2, cap, 1, row_bytes, budget, budget, false,
+            0, stride*width};
+    qsa_host::store s(cfg);
+    int32_t * device_ids = nullptr;
+    uint16_t * device_mask = nullptr;
+    cu(cudaMalloc(&device_ids, input.size()*sizeof(int32_t)));
+    cu(cudaMemcpy(device_ids, input.data(), input.size()*sizeof(int32_t), cudaMemcpyHostToDevice));
+    cu(cudaMalloc(&device_mask, size_t(cap)*width*sizeof(uint16_t)));
+    std::vector<uint32_t> selected;
+    s.select_union_cuda(device_ids, input.size(), cells, nullptr, selected);
+    check(selected.size() == width + 1);
+    s.build_compact_mask_cuda(device_ids, stride, width, cells, cap, device_mask, nullptr);
+    std::vector<uint16_t> mask(size_t(cap)*width);
+    cu(cudaMemcpy(mask.data(), device_mask, mask.size()*sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    for (uint32_t q = 0; q < width; ++q) {
+        for (uint32_t c = 0; c < cap; ++c) {
+            check(mask[size_t(q)*cap + c] == (c == q || c == q + 1 ? 0x0000 : 0xfc00));
+        }
+    }
+    check(s.statistics().d2h_selector_bytes == input.size()*sizeof(int32_t)*2);
+    cu(cudaFree(device_mask));
+    cu(cudaFree(device_ids));
+    printf("selector padded stride exact width=%u stride=%u ids=%zu\n", width, stride, input.size());
 }
 
 void q4_dense_layout() {
@@ -307,6 +343,108 @@ void q4_dense_layout() {
     check(actual == expected);
     cu(cudaFree(device));
     printf("Q4 attention columns exact rows=%zu cells=%u padded-cap=%u\n", selected.size(), cells, cap);
+}
+
+void q4_compact_layout() {
+    constexpr uint32_t cells = 64;
+    constexpr size_t budget = 1 << 20;
+    const qsa_host::config cfg{1, cells, 4, 2, 32, 1, row_bytes, budget, budget, false};
+    qsa_host::store s(cfg);
+    std::vector<unsigned char> history(cells*row_bytes);
+    for (size_t i = 0; i < history.size(); ++i) history[i] = (i*23 + 9)%251;
+    s.seed(0, history.data(), history.size());
+    const int32_t ids[] = {31, 3, 31, -1, 0, 33, 32, 3, 63, -1};
+    int32_t * device_ids = nullptr;
+    cu(cudaMalloc(&device_ids, sizeof(ids)));
+    cu(cudaMemcpy(device_ids, ids, sizeof(ids), cudaMemcpyHostToDevice));
+    std::vector<uint32_t> selected;
+    s.select_union_cuda(device_ids, std::size(ids), cells, nullptr, selected);
+    constexpr uint32_t cap = 8;
+    unsigned char * device_kv = nullptr;
+    cu(cudaMalloc(&device_kv, cap*row_bytes));
+    {
+        auto t = s.gather(0, selected);
+        t.copy_q4_compact(device_kv, selected.size(), cap, nullptr);
+    }
+    std::vector<unsigned char> actual(cap*row_bytes), expected(cap*row_bytes, 0);
+    cu(cudaMemcpy(actual.data(), device_kv, actual.size(), cudaMemcpyDeviceToHost));
+    for (size_t row = 0; row < selected.size(); ++row) {
+        std::memcpy(expected.data() + row*288, history.data() + size_t(selected[row])*row_bytes, 288);
+        std::memcpy(expected.data() + cap*288 + row*288,
+                history.data() + size_t(selected[row])*row_bytes + 288, 288);
+    }
+    check(actual == expected);
+
+    constexpr uint32_t width = 2;
+    constexpr uint32_t stride = 5;
+    uint16_t * device_mask = nullptr;
+    cu(cudaMalloc(&device_mask, cap*width*sizeof(uint16_t)));
+    s.build_compact_mask_cuda(device_ids, stride, width, cells, cap, device_mask, nullptr);
+    std::vector<uint16_t> mask(cap*width);
+    cu(cudaMemcpy(mask.data(), device_mask, mask.size()*sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    const uint16_t expected_mask[] = {0, 0, 0, 0xfc00, 0xfc00, 0xfc00, 0xfc00, 0xfc00,
+                                      0xfc00, 0, 0xfc00, 0, 0, 0, 0xfc00, 0xfc00};
+    check(std::equal(mask.begin(), mask.end(), std::begin(expected_mask)));
+    cu(cudaFree(device_mask));
+    cu(cudaFree(device_kv));
+    cu(cudaFree(device_ids));
+    printf("Q4 compact layout and selector mask exact rows=%zu cap=%u\n", selected.size(), cap);
+}
+
+void nvme_round_trip_and_lease() {
+    constexpr uint32_t cells = 256;
+    constexpr uint32_t block_rows = 4;
+    constexpr size_t budget = 32*1024;
+    constexpr size_t disk_budget = 58*4096;
+    const qsa_host::config cfg{1, cells, block_rows, 2, 32, 1, row_bytes,
+            budget, 1024*1024, false, 8, 64, "build", disk_budget};
+    qsa_host::store s(cfg);
+    check(s.statistics().ram_history_bytes == 6*4096);
+    std::vector<unsigned char> history(cells*row_bytes), actual(row_bytes), changed(row_bytes, 239);
+    for (size_t i = 0; i < history.size(); ++i) history[i] = (i*37 + 17)%253;
+    s.seed(0, history.data(), history.size());
+    check(s.statistics().nvme_write_bytes > 0);
+    check(s.statistics().nvme_resident_bytes <= disk_budget);
+    cudaStream_t stream;
+    cu(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    unsigned char * pinned = nullptr;
+    cu(cudaMallocHost(&pinned, 3*row_bytes));
+    {
+        auto tile = s.gather(0, {0, 4, 8});
+        cu(cudaMemcpyAsync(pinned, tile.data(stream), 3*row_bytes, cudaMemcpyDeviceToHost, stream));
+    }
+    s.write(0, 12, changed.data());
+    std::memcpy(history.data() + 12*row_bytes, changed.data(), row_bytes);
+    cu(cudaStreamSynchronize(stream));
+    for (uint32_t i = 0; i < 3; ++i) {
+        check(std::memcmp(pinned + size_t(i)*row_bytes, history.data() + size_t(i*4)*row_bytes, row_bytes) == 0);
+    }
+    for (uint32_t cell = 0; cell < cells; ++cell) {
+        s.read(0, cell, actual.data());
+        check(std::memcmp(actual.data(), history.data() + size_t(cell)*row_bytes, row_bytes) == 0);
+    }
+    s.seq_rm(0, 12, 13);
+    s.write(0, 12, changed.data());
+    std::memcpy(history.data() + 12*row_bytes, changed.data(), row_bytes);
+    s.seq_cp(0, 20, 24, 32);
+    std::memmove(history.data() + 32*row_bytes, history.data() + 20*row_bytes, 4*row_bytes);
+    s.seq_cp(0, 40, 46, 41);
+    std::memmove(history.data() + 41*row_bytes, history.data() + 40*row_bytes, 6*row_bytes);
+    for (uint32_t cell = 0; cell < cells; ++cell) {
+        s.read(0, cell, actual.data());
+        check(std::memcmp(actual.data(), history.data() + size_t(cell)*row_bytes, row_bytes) == 0);
+    }
+    check(s.statistics().nvme_read_ops > 0);
+    check(s.statistics().nvme_write_ops > 0);
+    check(s.statistics().nvme_resident_bytes <= disk_budget);
+    check(s.statistics().cell_reuses > 0);
+    cu(cudaFreeHost(pinned));
+    cu(cudaStreamDestroy(stream));
+    const auto st = s.statistics();
+    printf("NVMe O_DIRECT round-trip exact RAM=%zu KiB disk-resident=%zu KiB reads=%llu/%llu bytes writes=%llu/%llu bytes\n",
+            st.ram_history_bytes/1024, st.nvme_resident_bytes/1024,
+            (unsigned long long) st.nvme_read_ops, (unsigned long long) st.nvme_read_bytes,
+            (unsigned long long) st.nvme_write_ops, (unsigned long long) st.nvme_write_bytes);
 }
 
 void bounded_write_workspace() {
@@ -344,6 +482,9 @@ int main() {
     ownership_copy(true);
     eviction_transfer_accounting();
     selector_union();
+    selector_padded_stride();
     q4_dense_layout();
+    q4_compact_layout();
+    nvme_round_trip_and_lease();
     bounded_write_workspace();
 }
