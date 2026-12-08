@@ -309,6 +309,30 @@ void q4_dense_layout() {
     printf("Q4 attention columns exact rows=%zu cells=%u padded-cap=%u\n", selected.size(), cells, cap);
 }
 
+void bounded_write_workspace() {
+    constexpr uint32_t cells = 64;
+    constexpr uint32_t write_rows = 4;
+    constexpr size_t budget = 1 << 20;
+    const qsa_host::config cfg{1, cells, 4, 1, cells, 1, row_bytes, budget, budget, false, write_rows};
+    qsa_host::store s(cfg);
+    const size_t expected = 2*size_t(cells)*row_bytes + size_t(cells)*sizeof(void *) + size_t(write_rows)*row_bytes;
+    check(s.statistics().gpu_work_bytes == expected);
+    const uint32_t write_cells[] = {0, 1, 2, 3};
+    std::vector<unsigned char> rows(write_rows*row_bytes), actual(row_bytes);
+    for (size_t i = 0; i < rows.size(); ++i) rows[i] = (i*17 + 11)%251;
+    s.write_rows(0, write_cells, rows.data(), write_rows);
+    for (uint32_t row = 0; row < write_rows; ++row) {
+        s.read(0, row, actual.data());
+        check(std::memcmp(actual.data(), rows.data() + size_t(row)*row_bytes, row_bytes) == 0);
+    }
+    const uint32_t too_many[] = {0, 1, 2, 3, 4};
+    bool rejected = false;
+    try { s.write_rows(0, too_many, rows.data(), std::size(too_many)); }
+    catch (const std::invalid_argument &) { rejected = true; }
+    check(rejected);
+    printf("write workspace exact bytes=%zu rows=%u\n", expected, write_rows);
+}
+
 } // namespace
 
 int main() {
@@ -321,4 +345,5 @@ int main() {
     eviction_transfer_accounting();
     selector_union();
     q4_dense_layout();
+    bounded_write_workspace();
 }

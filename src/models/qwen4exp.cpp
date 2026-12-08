@@ -1235,7 +1235,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                     mask_inputs, 1, qwen4_host_gather, 1, store);
             mask->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
             mask->op_params[GGML_INTERNAL_OP_PARAMS + 1] = mctx_cur->get_n_kv();
-            mask->op_params[GGML_INTERNAL_OP_PARAMS + 1] = mctx_cur->get_n_kv();
             ggml_cuda_custom_dispatch::set(mask, store->cuda_gather_dispatch());
             cb(mask, "qsa_host_mask", il);
             const size_t row_bytes = ggml_row_size(GGML_TYPE_Q4_0, d);

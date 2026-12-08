@@ -3654,7 +3654,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_idx        */ std::move(filter_idx),
                             /* host_attn         */ host_attn,
                             /* host_budget       */ host_budget,
-                            /* host_uva          */ host_uva);
+                            /* host_uva          */ host_uva,
+                            /* host_write_rows   */ cparams.n_ubatch);
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,

@@ -42,7 +42,8 @@ llama_memory_hybrid::llama_memory_hybrid(
     const layer_filter_cb & filter_recr,
                      bool   host_attn,
                    size_t   host_budget,
-                     bool   host_uva) :
+                     bool   host_uva,
+                 uint32_t   host_write_rows) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -119,6 +120,7 @@ llama_memory_hybrid::llama_memory_hybrid(
     const qsa_host::config cfg{
         (uint32_t) layer_ids.size(), kv_size, block_rows, hot_blocks, kv_size, 4,
         k_row_bytes + v_row_bytes, host_budget, std::min(host_budget, size_t(128)*mib), host_uva,
+        std::min(kv_size, host_write_rows ? host_write_rows : kv_size),
     };
     size_t free_before = 0;
     size_t total_vram = 0;
@@ -129,7 +131,8 @@ llama_memory_hybrid::llama_memory_hybrid(
     const size_t hot_bytes = size_t(hot_blocks)*block_bytes;
     const size_t rows_bytes = size_t(kv_size)*(k_row_bytes + v_row_bytes);
     const size_t descriptor_bytes = size_t(kv_size)*sizeof(void *);
-    const size_t device_required = hot_bytes + 2*rows_bytes + descriptor_bytes + (host_uva ? 0 : rows_bytes + hot_bytes);
+    const size_t write_bytes = size_t(std::min(kv_size, host_write_rows ? host_write_rows : kv_size))*(k_row_bytes + v_row_bytes);
+    const size_t device_required = hot_bytes + rows_bytes + descriptor_bytes + write_bytes + (host_uva ? 0 : rows_bytes);
     if (device_required > free_before) {
         throw std::runtime_error(format("QSA host store needs %.2f MiB of CUDA memory but only %.2f MiB is free",
                 device_required/(1024.0*1024.0), free_before/(1024.0*1024.0)));

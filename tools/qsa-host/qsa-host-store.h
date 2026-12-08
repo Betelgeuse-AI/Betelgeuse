@@ -25,6 +25,7 @@ struct config {
     size_t history_budget;
     size_t pin_budget;
     bool uva;
+    uint32_t write_rows = 0;
 };
 
 struct stats {

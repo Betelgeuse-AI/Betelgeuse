@@ -46,7 +46,8 @@ public:
     const layer_filter_cb & filter_recr = nullptr,
                      bool   host_attn = false,
                      size_t host_budget = 0,
-                     bool   host_uva = false);
+                     bool   host_uva = false,
+                 uint32_t   host_write_rows = 0);
 
     ~llama_memory_hybrid();
 

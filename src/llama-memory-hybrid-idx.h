@@ -43,7 +43,8 @@ public:
     const layer_filter_cb & filter_idx,
                      bool   host_attn = false,
                      size_t host_budget = 0,
-                     bool   host_uva = false);
+                     bool   host_uva = false,
+                 uint32_t   host_write_rows = 0);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();

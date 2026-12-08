@@ -184,6 +184,7 @@ struct store::impl {
     };
 
     const config cfg;
+    uint32_t max_write_rows = 0;
     size_t blocks_per_layer;
     size_t block_bytes;
     int device;
@@ -207,9 +208,11 @@ struct store::impl {
 
     explicit impl(const config & c) : cfg(c) {
         if (!c.layers || !c.cells || !c.block_rows || c.block_rows > 64 || !c.hot_blocks || c.tile_rows < c.block_rows ||
-                c.tile_rows > INT32_MAX || !c.row_bytes || c.row_bytes%4 || c.admit_rows > c.block_rows) {
+                c.tile_rows > INT32_MAX || (c.write_rows && c.write_rows > c.tile_rows) ||
+                !c.row_bytes || c.row_bytes%4 || c.admit_rows > c.block_rows) {
             throw std::invalid_argument("invalid QSA host geometry");
         }
+        max_write_rows = c.write_rows ? c.write_rows : c.tile_rows;
         blocks_per_layer = (size_t(c.cells) + c.block_rows - 1)/c.block_rows;
         const size_t blocks = mul(blocks_per_layer, c.layers);
         block_bytes = mul(c.block_rows, c.row_bytes);
@@ -220,13 +223,14 @@ struct store::impl {
             throw std::invalid_argument("QSA host history budget exceeded");
         }
         const size_t rows_bytes = mul(c.row_bytes, c.tile_rows);
+        const size_t write_bytes = mul(c.row_bytes, max_write_rows);
         const size_t ptr_bytes = mul(c.tile_rows, sizeof(void *));
         metrics.gpu_hot_bytes = mul(c.hot_blocks, block_bytes);
         const size_t stage_bytes = c.uva ? rows_bytes : add(rows_bytes, metrics.gpu_hot_bytes);
         metrics.pinned_bytes = add(add(add(stage_bytes, ptr_bytes), mul(c.tile_rows, sizeof(uint32_t))),
                 add(block_bytes, c.uva ? metrics.history_bytes : 0));
         if (metrics.pinned_bytes > c.pin_budget) throw std::invalid_argument("QSA host pin budget exceeded");
-        metrics.gpu_work_bytes = add(add(add(rows_bytes, ptr_bytes), rows_bytes), c.uva ? 0 : stage_bytes);
+        metrics.gpu_work_bytes = add(add(add(rows_bytes, ptr_bytes), write_bytes), c.uva ? 0 : rows_bytes);
         cu(cudaGetDevice(&device));
         if (c.uva) {
             int mapped = 0;
@@ -253,9 +257,9 @@ struct store::impl {
         writeback.allocate(block_bytes);
         hot.allocate(metrics.gpu_hot_bytes);
         packed.allocate(rows_bytes);
-        device_write.allocate(rows_bytes);
+        device_write.allocate(write_bytes);
         device_ptrs.allocate(ptr_bytes);
-        if (!c.uva) device_stage.allocate(stage_bytes);
+        if (!c.uva) device_stage.allocate(rows_bytes);
         if (const char * path = std::getenv("BEL_QSA_TRACE")) {
             if (*path) {
                 trace_fp = std::fopen(path, "wb");
@@ -595,7 +599,7 @@ void store::write(uint32_t layer, uint32_t cell, const void * row) {
 
 void store::write_rows(uint32_t layer, const uint32_t * cells, const void * rows, size_t count) {
     auto & p = *pool;
-    if (layer >= p.cfg.layers || (count && (!cells || !rows)) || count > p.cfg.tile_rows) {
+    if (layer >= p.cfg.layers || (count && (!cells || !rows)) || count > p.max_write_rows) {
         throw std::invalid_argument("invalid QSA host write batch");
     }
     if (!count) return;
@@ -763,13 +767,13 @@ store::tile store::gather(uint32_t layer, const std::vector<uint32_t> & sorted_c
                     p.metrics.uva_bytes += p.cfg.row_bytes;
                 } else {
                     std::memcpy(staged + cold_base + cold_bytes, p.host_ptr(b) + off, p.cfg.row_bytes);
-                    ptr[i] = dev_staged + cold_base + cold_bytes;
+                    ptr[i] = dev_staged + cold_bytes;
                     cold_bytes += p.cfg.row_bytes;
                 }
             }
         }
         if (cold_bytes) {
-            cu(cudaMemcpyAsync(dev_staged + cold_base, staged + cold_base, cold_bytes, cudaMemcpyHostToDevice, p.sync.stream));
+            cu(cudaMemcpyAsync(dev_staged, staged + cold_base, cold_bytes, cudaMemcpyHostToDevice, p.sync.stream));
             p.metrics.h2d_bytes += cold_bytes;
             p.metrics.h2d_gather_row_bytes += cold_bytes;
         }
