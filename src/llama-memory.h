@@ -150,6 +150,8 @@ struct llama_memory_i {
 
     virtual std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const = 0;
 
+    virtual bool supports_state_io() const { return true; }
+
     //
     // state write/read
     //

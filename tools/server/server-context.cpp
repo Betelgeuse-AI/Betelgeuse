@@ -904,7 +904,8 @@ struct server_slot {
     server_prompt prompt;
 
     bool prompt_save(server_prompt_cache & prompt_cache) const {
-        if (prompt.tokens.size() == 0) {
+        if (prompt.tokens.size() == 0 || !llama_state_seq_io_supported(ctx_tgt) ||
+                (ctx_dft && !llama_state_seq_io_supported(ctx_dft))) {
             return false;
         }
 
@@ -937,6 +938,9 @@ struct server_slot {
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
+        if (!llama_state_seq_io_supported(ctx_tgt) || (ctx_dft && !llama_state_seq_io_supported(ctx_dft))) {
+            return false;
+        }
         bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
@@ -4377,6 +4381,12 @@ private:
                         break;
                     }
 
+                    if (!llama_state_seq_io_supported(ctx_tgt) ||
+                            (ctx_dft && !llama_state_seq_io_supported(ctx_dft))) {
+                        send_error(task, "Sequence state save is not supported by this context", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
+
                     const int64_t t_start = ggml_time_us();
 
                     std::string filename = task.slot_action.filename;
@@ -4436,6 +4446,12 @@ private:
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
                         queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
+                    if (!llama_state_seq_io_supported(ctx_tgt) ||
+                            (ctx_dft && !llama_state_seq_io_supported(ctx_dft))) {
+                        send_error(task, "Sequence state restore is not supported by this context", ERROR_TYPE_NOT_SUPPORTED);
                         break;
                     }
 

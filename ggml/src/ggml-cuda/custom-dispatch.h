@@ -9,7 +9,7 @@ struct ggml_cuda_custom_dispatch {
     using callback = void (*)(ggml_tensor * dst, void * stream, void * data);
 
     static constexpr uint64_t tag = 0x47474d4c43554441ULL;
-    static constexpr size_t offset = 32;
+    static constexpr size_t offset = GGML_MAX_OP_PARAMS - sizeof(uint64_t);
 
     callback compute;
     void * data;

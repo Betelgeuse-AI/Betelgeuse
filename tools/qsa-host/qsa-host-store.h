@@ -7,7 +7,12 @@
 #include <memory>
 #include <vector>
 
+struct ggml_tensor;
+struct ggml_cuda_custom_dispatch;
+
 namespace qsa_host {
+
+using cuda_callback = void (*)(ggml_tensor * dst, void * stream, void * data);
 
 struct config {
     uint32_t layers;
@@ -31,13 +36,27 @@ struct stats {
     uint64_t block_hits = 0;
     uint64_t block_misses = 0;
     uint64_t evictions = 0;
+    uint64_t clean_evictions = 0;
+    uint64_t dirty_evictions = 0;
+    uint64_t ownership_invalidations = 0;
     uint64_t writebacks = 0;
     uint64_t cell_reuses = 0;
+    uint64_t repeated_write_same_hash = 0;
+    uint64_t repeated_write_changed_hash = 0;
     uint64_t h2d_bytes = 0; // KV only
+    uint64_t h2d_write_input_bytes = 0; // logical write rows; write() may carry them in a block load
+    uint64_t h2d_write_block_load_bytes = 0;
+    uint64_t h2d_gather_block_bytes = 0;
+    uint64_t h2d_gather_row_bytes = 0;
+    uint64_t h2d_metadata_bytes = 0; // H2D descriptors, excluded from h2d_bytes
     uint64_t uva_bytes = 0; // KV requested by the gather kernel
     uint64_t d2h_bytes = 0;
+    uint64_t d2h_writeback_bytes = 0;
+    uint64_t d2h_gather_bytes = 0;
+    uint64_t d2h_selector_bytes = 0;
     uint64_t write_ns = 0;
     uint64_t gather_ns = 0;
+    uint64_t selector_ns = 0;
     uint64_t copy_to_host_ns = 0;
     uint64_t lease_wait_ns = 0;
     uint64_t sync_wait_ns = 0;
@@ -63,6 +82,8 @@ public:
         // The view has one consumer stream, until tile destruction.
         const void * data(cudaStream_t stream);
         void copy_to_host(void * dst, size_t bytes);
+        void copy_q4(void * dst, const uint32_t * cells, size_t rows,
+                uint32_t active_cells, uint32_t cap, cudaStream_t stream);
 
     private:
         friend class store;
@@ -85,6 +106,13 @@ public:
     void flush();
     tile gather(uint32_t layer, const std::vector<uint32_t> & sorted_cells);
     void record_gather_time(uint64_t nanoseconds);
+    void select_union_cuda(const int32_t * ids, size_t count, uint32_t cells,
+            cudaStream_t stream, std::vector<uint32_t> & selected);
+    void clear_q4_cuda(void * dst, uint32_t active_cells, uint32_t cap, cudaStream_t stream);
+    void build_mask_cuda(const int32_t * ids, size_t stride, size_t width,
+            uint32_t cells, uint32_t cap, void * dst, cudaStream_t stream);
+    void set_cuda_gather_callback(cuda_callback callback);
+    ggml_cuda_custom_dispatch * cuda_gather_dispatch();
 
     // Ownership: drop the native sequence range [p0, p1) of one layer. Waits for
     // outstanding asynchronous leases, writes dirty blocks back exactly, and

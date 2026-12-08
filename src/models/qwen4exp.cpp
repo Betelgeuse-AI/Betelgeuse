@@ -7,6 +7,7 @@
 
 #ifdef GGML_USE_CUDA
 #include "qsa-host-store.h"
+#include "../../ggml/src/ggml-cuda/custom-dispatch.h"
 #endif
 
 #include <algorithm>
@@ -1057,6 +1058,68 @@ static void qwen4_host_store(ggml_tensor * dst, int, int, void * userdata) {
     *static_cast<int32_t *>(dst->data) = 0;
 }
 
+struct qwen4_host_gather_workspace {
+    std::vector<uint32_t> seen;
+    std::vector<uint32_t> fetch;
+    std::vector<unsigned char> raw;
+    uint32_t epoch = 0;
+};
+
+static void qwen4_host_gather_plan(const int32_t * cells, size_t stride, size_t width,
+        uint32_t n_cells, qwen4_host_gather_workspace & workspace) {
+    if (workspace.seen.size() != n_cells) {
+        workspace.seen.assign(n_cells, 0);
+    }
+    if (++workspace.epoch == 0) {
+        std::fill(workspace.seen.begin(), workspace.seen.end(), 0);
+        workspace.epoch = 1;
+    }
+    workspace.fetch.clear();
+    workspace.fetch.reserve(stride*width);
+    for (size_t q = 0; q < width; ++q) {
+        for (size_t j = 0; j < stride; ++j) {
+            const int32_t cell = cells[q*stride + j];
+            if (cell < 0) continue;
+            GGML_ASSERT(uint32_t(cell) < n_cells);
+            if (workspace.seen[cell] != workspace.epoch) {
+                workspace.seen[cell] = workspace.epoch;
+                workspace.fetch.push_back(cell);
+            }
+        }
+    }
+    std::sort(workspace.fetch.begin(), workspace.fetch.end());
+}
+
+static void qwen4_host_gather_cuda(ggml_tensor * dst, void * stream_ptr, void * userdata) {
+    const auto * ids = dst->src[0];
+    auto * store = static_cast<qsa_host::store *>(userdata);
+    GGML_ASSERT(ids->type == GGML_TYPE_I32 && ggml_is_contiguous(ids));
+    GGML_ASSERT(store != nullptr);
+    const size_t stride = ids->ne[0];
+    const size_t width = ids->ne[1];
+    const auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    if (dst->type == GGML_TYPE_F16) {
+        store->build_mask_cuda(static_cast<const int32_t *>(ids->data), stride, width,
+                qwen4_host_op_param(dst, 1), dst->ne[0], dst->data, stream);
+        return;
+    }
+    GGML_ASSERT(dst->type == GGML_TYPE_Q4_0 && dst->ne[0] == 256 && dst->ne[1] == 2 && dst->ne[3] == 2);
+    const uint32_t cap = dst->ne[2];
+    const uint32_t n_cells = qwen4_host_op_param(dst, 1);
+    const auto start = std::chrono::steady_clock::now();
+    thread_local qwen4_host_gather_workspace workspace;
+    store->select_union_cuda(static_cast<const int32_t *>(ids->data), stride*width, n_cells, stream, workspace.fetch);
+    GGML_ASSERT(workspace.fetch.size() <= cap);
+    if (workspace.fetch.empty()) {
+        store->clear_q4_cuda(dst->data, n_cells, cap, stream);
+    } else {
+        auto tile = store->gather(qwen4_host_op_param(dst, 0), workspace.fetch);
+        tile.copy_q4(dst->data, workspace.fetch.data(), workspace.fetch.size(), n_cells, cap, stream);
+    }
+    store->record_gather_time(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count());
+}
+
 static void qwen4_host_gather(ggml_tensor * dst, int, int, void * userdata) {
     const auto * ids = dst->src[0];
     auto * store = static_cast<qsa_host::store *>(userdata);
@@ -1064,64 +1127,39 @@ static void qwen4_host_gather(ggml_tensor * dst, int, int, void * userdata) {
     GGML_ASSERT(store != nullptr);
     const int64_t stride = ids->ne[0];
     const int64_t width = ids->ne[1];
-    constexpr int64_t d_kv = 512;
     constexpr size_t row_bytes = 576;
-    const int64_t cap = dst->ne[0]/(2*d_kv + width);
     const int64_t n_cells = qwen4_host_op_param(dst, 1);
     const auto * cells = static_cast<const int32_t *>(ids->data);
-    auto * packed_k = static_cast<ggml_fp16_t *>(dst->data);
-    auto * packed_v = packed_k + cap*d_kv;
-    auto * mask = packed_v + cap*d_kv;
-
     const auto start = std::chrono::steady_clock::now();
-    std::vector<int32_t> column_for_cell(n_cells, -1);
-    std::vector<uint32_t> ordered;
-    ordered.reserve(stride*width);
-    for (int64_t q = 0; q < width; ++q) {
-        std::vector<uint32_t> query;
-        query.reserve(stride);
-        for (int64_t j = 0; j < stride; ++j) {
-            const int32_t cell = cells[q*stride + j];
-            if (cell < 0) continue;
-            GGML_ASSERT(cell < n_cells);
-            query.push_back(cell);
-        }
-        std::sort(query.begin(), query.end());
-        query.erase(std::unique(query.begin(), query.end()), query.end());
-        for (const uint32_t cell : query) {
-            if (column_for_cell[cell] < 0) {
-                column_for_cell[cell] = width == 1 ? ordered.size() : cell;
-                ordered.push_back(cell);
+    thread_local qwen4_host_gather_workspace workspace;
+    if (dst->type == GGML_TYPE_F16) {
+        const size_t cap = dst->ne[0];
+        auto * mask = static_cast<ggml_fp16_t *>(dst->data);
+        std::fill(mask, mask + cap*width, ggml_fp32_to_fp16(-INFINITY));
+        for (int64_t i = 0; i < width; ++i) {
+            for (int64_t j = 0; j < stride; ++j) {
+                const int32_t cell = cells[i*stride + j];
+                if (cell < 0) continue;
+                GGML_ASSERT(cell < n_cells && size_t(cell) < cap);
+                mask[i*cap + cell] = 0;
             }
         }
-    }
-    GGML_ASSERT(ordered.size() <= size_t(cap));
-    std::vector<uint32_t> fetch = ordered;
-    std::sort(fetch.begin(), fetch.end());
-    std::vector<unsigned char> raw(fetch.size()*row_bytes);
-    if (!fetch.empty()) {
-        auto tile = store->gather(qwen4_host_op_param(dst, 0), fetch);
-        tile.copy_to_host(raw.data(), raw.size());
-    }
-    std::fill(packed_k, packed_v, ggml_fp16_t(0));
-    std::fill(packed_v, mask, ggml_fp16_t(0));
-    const auto to_float = ggml_get_type_traits(GGML_TYPE_Q4_0)->to_float;
-    float row[d_kv];
-    for (size_t column = 0; column < ordered.size(); ++column) {
-        const uint32_t cell = ordered[column];
-        const size_t packed_column = column_for_cell[cell];
-        const auto row_idx = std::lower_bound(fetch.begin(), fetch.end(), cell) - fetch.begin();
-        to_float(raw.data() + row_idx*row_bytes, row, d_kv);
-        ggml_fp32_to_fp16_row(row, packed_k + packed_column*d_kv, d_kv);
-        to_float(raw.data() + row_idx*row_bytes + row_bytes/2, row, d_kv);
-        ggml_fp32_to_fp16_row(row, packed_v + packed_column*d_kv, d_kv);
-    }
-    std::fill(mask, mask + cap*width, ggml_fp32_to_fp16(-INFINITY));
-    for (int64_t i = 0; i < width; ++i) {
-        for (int64_t j = 0; j < stride; ++j) {
-            const int32_t cell = cells[i*stride + j];
-            if (cell < 0) continue;
-            mask[i*cap + column_for_cell[cell]] = 0;
+    } else {
+        GGML_ASSERT(dst->type == GGML_TYPE_Q4_0 && dst->ne[0] == 256 && dst->ne[1] == 2 && dst->ne[3] == 2);
+        const size_t cap = dst->ne[2];
+        qwen4_host_gather_plan(cells, stride, width, n_cells, workspace);
+        GGML_ASSERT(workspace.fetch.size() <= cap);
+        auto * output = static_cast<unsigned char *>(dst->data);
+        std::memset(output, 0, cap*row_bytes);
+        workspace.raw.resize(workspace.fetch.size()*row_bytes);
+        if (!workspace.fetch.empty()) {
+            auto tile = store->gather(qwen4_host_op_param(dst, 0), workspace.fetch);
+            tile.copy_to_host(workspace.raw.data(), workspace.raw.size());
+            for (size_t row = 0; row < workspace.fetch.size(); ++row) {
+                const size_t cell = workspace.fetch[row];
+                std::memcpy(output + cell*288, workspace.raw.data() + row*row_bytes, 288);
+                std::memcpy(output + cap*288 + cell*288, workspace.raw.data() + row*row_bytes + 288, 288);
+            }
         }
     }
     store->record_gather_time(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
@@ -1162,11 +1200,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_tensor * cur;
     if (sel->type == GGML_TYPE_I32) {
 #ifdef GGML_USE_CUDA
-        constexpr int64_t width_tile = 32;
+        const int64_t width_tile = std::min<int64_t>(n_tokens, 512);
         constexpr int64_t d = 256;
         constexpr int64_t d_kv = 512;
         auto * store = mctx_hyb->get_host_store();
         if (!store) throw std::logic_error("QSA host selection has no native row store");
+        store->set_cuda_gather_callback(qwen4_host_gather_cuda);
         const uint32_t store_layer = mctx_hyb->get_host_store_layer(il);
         auto * kk = ggml_cast(ctx0, ggml_view_2d(ctx0, k_cur, d_kv, n_tokens, k_cur->nb[2], 0), GGML_TYPE_Q4_0);
         auto * vv = ggml_cast(ctx0, ggml_view_2d(ctx0, v_cur, d_kv, n_tokens, v_cur->nb[2], 0), GGML_TYPE_Q4_0);
@@ -1178,28 +1217,37 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         cb(stored, "qsa_host_stored", il);
         ggml_build_forward_expand(gf, stored);
 
-        cur = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, d*q_cur->ne[1], n_tokens), 0.0f);
-        cb(cur, "qsa_host_output", il);
+        std::vector<ggml_tensor *> outputs;
+        outputs.reserve((n_tokens + width_tile - 1)/width_tile);
         for (int64_t start = 0; start < n_tokens; start += width_tile) {
             const auto width = std::min<int64_t>(width_tile, n_tokens - start);
-            const auto cap = width > 1 ? GGML_PAD(mctx_cur->get_n_kv(), 256) :
-                GGML_PAD(std::min<int64_t>(mctx_cur->get_n_kv(), n_sel), 256);
+            const auto cap = GGML_PAD(mctx_cur->get_n_kv(), 256);
             auto * ids = ggml_view_2d(ctx0, sel, sel->ne[0], width, sel->nb[1], start*sel->nb[1]);
-            ggml_tensor * reads[] = {ids, stored};
-            auto * tile = ggml_custom_4d(ctx0, GGML_TYPE_F16, cap*(2*d_kv + width), 1, 1, 1,
-                    reads, 2, qwen4_host_gather, 1, store);
-            tile->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
-            tile->op_params[GGML_INTERNAL_OP_PARAMS + 1] = mctx_cur->get_n_kv();
-            cb(tile, "qsa_host_tile", il);
-            const size_t row_bytes = d_kv*sizeof(ggml_fp16_t);
-            auto * kt = ggml_view_3d(ctx0, tile, d, 2, cap, row_bytes/2, row_bytes, 0);
-            auto * vt = ggml_view_3d(ctx0, tile, d, 2, cap, row_bytes/2, row_bytes, cap*row_bytes);
-            auto * mask = ggml_view_2d(ctx0, tile, cap, width, cap*sizeof(ggml_fp16_t), 2*cap*row_bytes);
+            ggml_tensor * kv_inputs[] = {ids, stored};
+            auto * kv = ggml_custom_4d(ctx0, GGML_TYPE_Q4_0, d, 2, cap, 2,
+                    kv_inputs, 2, qwen4_host_gather, 1, store);
+            kv->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
+            kv->op_params[GGML_INTERNAL_OP_PARAMS + 1] = mctx_cur->get_n_kv();
+            ggml_cuda_custom_dispatch::set(kv, store->cuda_gather_dispatch());
+            cb(kv, "qsa_host_kv_q4", il);
+            ggml_tensor * mask_inputs[] = {ids};
+            auto * mask = ggml_custom_4d(ctx0, GGML_TYPE_F16, cap, width, 1, 1,
+                    mask_inputs, 1, qwen4_host_gather, 1, store);
+            mask->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
+            mask->op_params[GGML_INTERNAL_OP_PARAMS + 1] = mctx_cur->get_n_kv();
+            mask->op_params[GGML_INTERNAL_OP_PARAMS + 1] = mctx_cur->get_n_kv();
+            ggml_cuda_custom_dispatch::set(mask, store->cuda_gather_dispatch());
+            cb(mask, "qsa_host_mask", il);
+            const size_t row_bytes = ggml_row_size(GGML_TYPE_Q4_0, d);
+            auto * kt = ggml_view_3d(ctx0, kv, d, 2, cap, row_bytes, 2*row_bytes, 0);
+            auto * vt = ggml_view_3d(ctx0, kv, d, 2, cap, row_bytes, 2*row_bytes, cap*2*row_bytes);
             auto * qt = ggml_view_3d(ctx0, q_cur, d, q_cur->ne[1], width, q_cur->nb[1], q_cur->nb[2], start*q_cur->nb[2]);
             auto * out = build_attn_mha(qt, kt, vt, mask, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
-            auto * dest = ggml_view_2d(ctx0, cur, cur->ne[0], width, cur->nb[1], start*cur->nb[1]);
-            ggml_build_forward_expand(gf, ggml_cpy(ctx0, out, dest));
+            outputs.push_back(out);
         }
+        cur = outputs.front();
+        for (size_t i = 1; i < outputs.size(); ++i) cur = ggml_concat(ctx0, cur, outputs[i], 1);
+        cb(cur, "qsa_host_output", il);
 #else
         throw std::logic_error("QSA host attention requires CUDA");
 #endif

@@ -209,6 +209,106 @@ void ownership_copy(bool uva) {
     printf("%s ownership seq_cp=exact rejects=explicit\n", uva ? "uva" : "dma");
 }
 
+void eviction_transfer_accounting() {
+    constexpr uint32_t cells = 64;
+    constexpr size_t budget = 1 << 20;
+    const qsa_host::config cfg{1, cells, 4, 1, 16, 1, row_bytes, budget, budget, false};
+    qsa_host::store s(cfg);
+    std::vector<unsigned char> history(cells*row_bytes);
+    std::vector<unsigned char> gathered(16*row_bytes);
+    for (size_t i = 0; i < history.size(); ++i) history[i] = (i*31 + 5)%251;
+    s.seed(0, history.data(), history.size());
+    {
+        auto t = s.gather(0, {0});
+        t.copy_to_host(gathered.data(), row_bytes);
+    }
+    {
+        auto t = s.gather(0, {4});
+        t.copy_to_host(gathered.data(), row_bytes);
+    }
+    check(s.statistics().clean_evictions == 1);
+    check(s.statistics().dirty_evictions == 0);
+    check(s.statistics().d2h_writeback_bytes == 0);
+
+    std::vector<unsigned char> row(row_bytes, 231), actual(row_bytes);
+    s.write(0, 8, row.data());
+    std::memcpy(history.data() + 8*row_bytes, row.data(), row_bytes);
+    {
+        auto t = s.gather(0, {12});
+        t.copy_to_host(gathered.data(), row_bytes);
+    }
+    check(s.statistics().dirty_evictions == 1);
+    check(s.statistics().d2h_writeback_bytes == row_bytes);
+    s.read(0, 8, actual.data());
+    check(std::memcmp(actual.data(), row.data(), row_bytes) == 0);
+    printf("eviction clean-writeback=0 dirty-writeback=%zu row-bytes=%zu\n",
+            (size_t) s.statistics().d2h_writeback_bytes, row_bytes);
+}
+
+void selector_union() {
+    constexpr uint32_t cells = 64;
+    constexpr size_t budget = 1 << 20;
+    const qsa_host::config cfg{1, cells, 4, 1, cells, 1, row_bytes, budget, budget, false};
+    qsa_host::store s(cfg);
+    const int32_t input[] = {31, 3, 31, -1, 0, 33, 32, 3, 63, -1};
+    int32_t * device_ids = nullptr;
+    cu(cudaMalloc(&device_ids, sizeof(input)));
+    cu(cudaMemcpy(device_ids, input, sizeof(input), cudaMemcpyHostToDevice));
+    std::vector<uint32_t> selected;
+    s.select_union_cuda(device_ids, std::size(input), cells, nullptr, selected);
+    check((selected == std::vector<uint32_t>{0, 3, 31, 32, 33, 63}));
+    check(s.statistics().d2h_selector_bytes == 3*sizeof(uint32_t));
+    constexpr uint32_t mask_cells = 40;
+    constexpr uint32_t mask_cap = mask_cells + 256;
+    uint16_t * device_mask = nullptr;
+    cu(cudaMalloc(&device_mask, mask_cap*sizeof(uint16_t)));
+    s.build_mask_cuda(device_ids, std::size(input), 1, mask_cells, mask_cap, device_mask, nullptr);
+    std::vector<uint16_t> mask(mask_cap);
+    cu(cudaMemcpy(mask.data(), device_mask, mask_cap*sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    for (uint32_t cell = 0; cell < mask_cap; ++cell) {
+        check(mask[cell] == (cell == 0 || cell == 3 || cell == 31 || cell == 32 || cell == 33 ? 0x0000 : 0xfc00));
+    }
+    cu(cudaFree(device_mask));
+
+    const int32_t invalid[] = {65, -1};
+    cu(cudaMemcpy(device_ids, invalid, sizeof(invalid), cudaMemcpyHostToDevice));
+    bool rejected = false;
+    try { s.select_union_cuda(device_ids, std::size(invalid), cells, nullptr, selected); }
+    catch (const std::out_of_range &) { rejected = true; }
+    check(rejected);
+    cu(cudaFree(device_ids));
+    printf("selector exact GPU union cells=%zu D2H=%llu bytes\n", selected.size(),
+            (unsigned long long) s.statistics().d2h_selector_bytes);
+}
+
+void q4_dense_layout() {
+    constexpr uint32_t cells = 32;
+    constexpr size_t budget = 1 << 20;
+    const qsa_host::config cfg{1, cells, 4, 2, cells, 1, row_bytes, budget, budget, false};
+    qsa_host::store s(cfg);
+    std::vector<unsigned char> history(cells*row_bytes);
+    for (size_t i = 0; i < history.size(); ++i) history[i] = (i*19 + 3)%251;
+    s.seed(0, history.data(), history.size());
+    const std::vector<uint32_t> selected{1, 8, 17};
+    constexpr uint32_t cap = cells + 256;
+    unsigned char * device = nullptr;
+    cu(cudaMalloc(&device, cap*row_bytes));
+    {
+        auto t = s.gather(0, selected);
+        t.copy_q4(device, selected.data(), selected.size(), 24, cap, nullptr);
+    }
+    std::vector<unsigned char> actual(cap*row_bytes), expected(cap*row_bytes, 0);
+    cu(cudaMemcpy(actual.data(), device, actual.size(), cudaMemcpyDeviceToHost));
+    for (const auto cell : selected) {
+        std::memcpy(expected.data() + size_t(cell)*288, history.data() + size_t(cell)*row_bytes, 288);
+        std::memcpy(expected.data() + size_t(cap)*288 + size_t(cell)*288,
+                history.data() + size_t(cell)*row_bytes + 288, 288);
+    }
+    check(actual == expected);
+    cu(cudaFree(device));
+    printf("Q4 attention columns exact rows=%zu cells=%u padded-cap=%u\n", selected.size(), cells, cap);
+}
+
 } // namespace
 
 int main() {
@@ -218,4 +318,7 @@ int main() {
     ownership(true);
     ownership_copy(false);
     ownership_copy(true);
+    eviction_transfer_accounting();
+    selector_union();
+    q4_dense_layout();
 }

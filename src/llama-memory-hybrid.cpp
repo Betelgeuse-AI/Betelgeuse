@@ -9,7 +9,9 @@
 #endif
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
+#include <string>
 
 //
 // llama_memory_hybrid
@@ -94,19 +96,53 @@ llama_memory_hybrid::llama_memory_hybrid(
     }
     const size_t mib = size_t(1) << 20;
     const uint32_t block_rows = 16;
-    const uint32_t hot_blocks = std::min<uint32_t>(64, (kv_size + block_rows - 1)/block_rows);
+    const size_t layer_blocks = (size_t(kv_size) + block_rows - 1)/block_rows;
+    const size_t total_blocks = layer_blocks*layer_ids.size();
+    const size_t block_bytes = size_t(block_rows)* (k_row_bytes + v_row_bytes);
+    const char * hot_env = std::getenv("BEL_QSA_HOT_MIB");
+    size_t hot_budget = 0;
+    if (hot_env && *hot_env) {
+        const std::string value(hot_env);
+        if (value.size() > 3 || value.find_first_not_of("0123456789") != std::string::npos) {
+            throw std::invalid_argument("BEL_QSA_HOT_MIB must be an integer from 1 to 512");
+        }
+        const auto requested_mib = std::stoul(value);
+        if (requested_mib == 0 || requested_mib > 512) {
+            throw std::invalid_argument("BEL_QSA_HOT_MIB must be an integer from 1 to 512");
+        }
+        hot_budget = size_t(requested_mib)*mib;
+    }
+    const size_t default_hot_budget = size_t(96)*mib;
+    const size_t effective_hot_budget = hot_budget ? hot_budget : default_hot_budget;
+    const size_t hot_blocks_size = std::min(total_blocks, effective_hot_budget/block_bytes);
+    const uint32_t hot_blocks = (uint32_t) std::max<size_t>(1, hot_blocks_size);
     const qsa_host::config cfg{
         (uint32_t) layer_ids.size(), kv_size, block_rows, hot_blocks, kv_size, 4,
         k_row_bytes + v_row_bytes, host_budget, std::min(host_budget, size_t(128)*mib), host_uva,
     };
+    size_t free_before = 0;
+    size_t total_vram = 0;
+    const auto cuda_status = cudaMemGetInfo(&free_before, &total_vram);
+    if (cuda_status != cudaSuccess) {
+        throw std::runtime_error(std::string("QSA host CUDA memory query failed: ") + cudaGetErrorString(cuda_status));
+    }
+    const size_t hot_bytes = size_t(hot_blocks)*block_bytes;
+    const size_t rows_bytes = size_t(kv_size)*(k_row_bytes + v_row_bytes);
+    const size_t descriptor_bytes = size_t(kv_size)*sizeof(void *);
+    const size_t device_required = hot_bytes + 2*rows_bytes + descriptor_bytes + (host_uva ? 0 : rows_bytes + hot_bytes);
+    if (device_required > free_before) {
+        throw std::runtime_error(format("QSA host store needs %.2f MiB of CUDA memory but only %.2f MiB is free",
+                device_required/(1024.0*1024.0), free_before/(1024.0*1024.0)));
+    }
     host_store = std::make_shared<qsa_host::store>(cfg);
     host_layer_map.assign(hparams.n_layer_all, -1);
     for (uint32_t i = 0; i < layer_ids.size(); ++i) host_layer_map[layer_ids[i]] = i;
     mem_attn->set_host_store(host_store.get());
     const auto stats = host_store->statistics();
-    LLAMA_LOG_INFO("%s: QSA host store mode=%s history=%.2f MiB metadata=%.2f MiB pinned=%.2f MiB GPU-hot=%.2f MiB GPU-work=%.2f MiB\n",
+    LLAMA_LOG_INFO("%s: QSA host store mode=%s history=%.2f MiB metadata=%.2f MiB pinned=%.2f MiB GPU-hot=%.2f MiB GPU-work=%.2f MiB hot-budget=%s available-before=%.2f/%.2f MiB\n",
             __func__, host_uva ? "uva" : "dma", stats.history_bytes/(1024.0*1024.0), stats.host_metadata_bytes/(1024.0*1024.0),
-            stats.pinned_bytes/(1024.0*1024.0), stats.gpu_hot_bytes/(1024.0*1024.0), stats.gpu_work_bytes/(1024.0*1024.0));
+            stats.pinned_bytes/(1024.0*1024.0), stats.gpu_hot_bytes/(1024.0*1024.0), stats.gpu_work_bytes/(1024.0*1024.0),
+            hot_budget ? hot_env : "default-96MiB", free_before/(1024.0*1024.0), total_vram/(1024.0*1024.0));
 #else
     GGML_UNUSED(host_budget);
     GGML_UNUSED(host_uva);
@@ -120,13 +156,27 @@ llama_memory_hybrid::~llama_memory_hybrid() {
         const auto stats = host_store->statistics();
         const double hit_rate = stats.block_hits + stats.block_misses == 0 ? 0.0 :
             100.0*stats.block_hits/(stats.block_hits + stats.block_misses);
-        LLAMA_LOG_INFO("%s: QSA host store hits=%llu misses=%llu hit-rate=%.2f%% evictions=%llu writebacks=%llu cell-reuses=%llu H2D=%llu MiB UVA=%llu MiB D2H=%llu MiB lease-wait=%.3f ms sync-wait=%.3f ms writes=%.3f ms gathers=%.3f ms copy-to-host=%.3f ms\n",
+        LLAMA_LOG_INFO("%s: QSA host store hits=%llu misses=%llu hit-rate=%.2f%% evictions=%llu clean-evictions=%llu dirty-evictions=%llu invalidations=%llu writebacks=%llu cell-reuses=%llu KV-H2D=%llu MiB UVA=%llu MiB KV-D2H=%llu MiB selector-D2H=%.3f MiB selector-work=%.3f ms lease-wait=%.3f ms sync-wait=%.3f ms writes=%.3f ms gathers=%.3f ms copy-to-host=%.3f ms\n",
                 __func__, (unsigned long long) stats.block_hits, (unsigned long long) stats.block_misses, hit_rate,
-                (unsigned long long) stats.evictions, (unsigned long long) stats.writebacks, (unsigned long long) stats.cell_reuses,
+                (unsigned long long) stats.evictions, (unsigned long long) stats.clean_evictions,
+                (unsigned long long) stats.dirty_evictions, (unsigned long long) stats.ownership_invalidations,
+                (unsigned long long) stats.writebacks, (unsigned long long) stats.cell_reuses,
                 (unsigned long long) (stats.h2d_bytes/(1024*1024)),
                 (unsigned long long) (stats.uva_bytes/(1024*1024)),
                 (unsigned long long) (stats.d2h_bytes/(1024*1024)),
+                stats.d2h_selector_bytes/(1024.0*1024.0), stats.selector_ns/1e6,
                 stats.lease_wait_ns/1e6, stats.sync_wait_ns/1e6, stats.write_ns/1e6, stats.gather_ns/1e6, stats.copy_to_host_ns/1e6);
+        LLAMA_LOG_INFO("%s: QSA transfers write-input=%llu MiB write-block-load=%llu MiB gather-block=%llu MiB gather-row=%llu MiB metadata=%llu MiB writeback-D2H=%llu MiB gather-D2H=%llu MiB selector-bitmap-D2H=%.3f MiB repeated-same-hash=%llu repeated-changed-hash=%llu\n",
+                __func__, (unsigned long long) (stats.h2d_write_input_bytes/(1024*1024)),
+                (unsigned long long) (stats.h2d_write_block_load_bytes/(1024*1024)),
+                (unsigned long long) (stats.h2d_gather_block_bytes/(1024*1024)),
+                (unsigned long long) (stats.h2d_gather_row_bytes/(1024*1024)),
+                (unsigned long long) (stats.h2d_metadata_bytes/(1024*1024)),
+                (unsigned long long) (stats.d2h_writeback_bytes/(1024*1024)),
+                (unsigned long long) (stats.d2h_gather_bytes/(1024*1024)),
+                stats.d2h_selector_bytes/(1024.0*1024.0),
+                (unsigned long long) stats.repeated_write_same_hash,
+                (unsigned long long) stats.repeated_write_changed_hash);
     }
 #endif
 }
