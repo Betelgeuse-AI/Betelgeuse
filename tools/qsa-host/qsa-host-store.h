@@ -80,6 +80,17 @@ public:
     // outstanding asynchronous leases, writes dirty blocks back exactly, and
     // invalidates the directory generations of every touched block.
     void seq_rm(uint32_t layer, uint32_t p0, uint32_t p1);
+
+    // Ownership: copy the native sequence range [p0, p1) to dst0 in the same layer.
+    // Source dirty blocks are written back first and destination generations are
+    // invalidated, so no stale backing can be resurrected.
+    void seq_cp(uint32_t layer, uint32_t p0, uint32_t p1, uint32_t dst0);
+
+    // Explicitly rejected until implemented: context shift and state save/restore.
+    // They throw std::logic_error so an experimental caller cannot bypass the store.
+    void seq_add(uint32_t layer, uint32_t p0, uint32_t p1, int32_t shift);
+    void state_save(std::vector<unsigned char> & out) const;
+    void state_restore(const std::vector<unsigned char> & in);
     stats statistics() const;
 
 private:

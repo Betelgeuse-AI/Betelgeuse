@@ -298,6 +298,47 @@ void store::seq_rm(uint32_t layer, uint32_t p0, uint32_t p1) {
     }
 }
 
+void store::seq_cp(uint32_t layer, uint32_t p0, uint32_t p1, uint32_t dst0) {
+    auto & p = *pool;
+    if (layer >= p.cfg.layers || p0 > p1 || p1 > p.cfg.cells || dst0 > p.cfg.cells - (p1 - p0)) {
+        throw std::out_of_range("QSA host cell");
+    }
+    if (p0 == p1 || p0 == dst0) return;
+    p.prepare();
+    // the source must be exact in history before it is copied
+    for (size_t b = p.id(layer, p0); b <= p.id(layer, p1 - 1); ++b) {
+        const size_t s = p.hit(b);
+        if (s != impl::absent) p.flush_slot(s);
+    }
+    // destination bytes are preserved before being replaced, then invalidated
+    for (size_t b = p.id(layer, dst0); b <= p.id(layer, dst0 + (p1 - p0) - 1); ++b) {
+        const size_t s = p.hit(b);
+        if (s != impl::absent) {
+            p.flush_slot(s);
+            p.slots[s] = {};
+            ++p.metrics.evictions;
+        }
+        p.directory[b].slot = impl::absent;
+        ++p.directory[b].generation;
+    }
+    // history is cell-contiguous per layer; memmove covers overlapping ranges
+    auto * base = static_cast<unsigned char *>(p.host_ptr(p.id(layer, 0)));
+    std::memmove(base + (size_t) dst0 * p.cfg.row_bytes, base + (size_t) p0 * p.cfg.row_bytes,
+                 (size_t) (p1 - p0) * p.cfg.row_bytes);
+}
+
+void store::seq_add(uint32_t, uint32_t, uint32_t, int32_t) {
+    throw std::logic_error("QSA host store context shift is not implemented");
+}
+
+void store::state_save(std::vector<unsigned char> &) const {
+    throw std::logic_error("QSA host store state save is not implemented");
+}
+
+void store::state_restore(const std::vector<unsigned char> &) {
+    throw std::logic_error("QSA host store state restore is not implemented");
+}
+
 void store::write(uint32_t layer, uint32_t cell, const void * row) {
     auto & p = *pool;
     const size_t b = p.id(layer, cell);

@@ -148,6 +148,50 @@ void ownership(bool uva) {
         (unsigned long long) s.statistics().writebacks);
 }
 
+
+void ownership_copy(bool uva) {
+    constexpr uint32_t layers = 1, cells = 70, hot = 2;
+    constexpr size_t budget = 1 << 20;
+    const qsa_host::config cfg{layers, cells, 4, hot, 24, 1, row_bytes, budget, budget, uva};
+    qsa_host::store s(cfg);
+    std::vector<unsigned char> history(cells*row_bytes);
+    for (size_t i = 0; i < history.size(); ++i) history[i] = (i*13 + 3)%249;
+    s.seed(0, history.data(), history.size());
+    std::vector<unsigned char> row(row_bytes), actual(row_bytes);
+    for (uint32_t cell : {8u, 9u, 10u}) {
+        std::fill(row.begin(), row.end(), (int) (100 + cell));
+        s.write(0, cell, row.data());
+        std::memcpy(history.data() + cell*row_bytes, row.data(), row_bytes);
+    }
+    const auto wb0 = s.statistics().writebacks;
+    s.seq_cp(0, 8, 11, 40);
+    check(s.statistics().writebacks > wb0); // source dirty blocks written back first
+    for (uint32_t i = 0; i < 3; ++i) {
+        s.read(0, 40 + i, actual.data());
+        check(std::memcmp(actual.data(), history.data() + (8 + i)*row_bytes, row_bytes) == 0);
+    }
+    // overlapping copy uses memmove semantics
+    s.seq_cp(0, 8, 14, 9);
+    for (uint32_t i = 0; i < 6; ++i) {
+        s.read(0, 9 + i, actual.data());
+        check(std::memcmp(actual.data(), history.data() + (8 + i)*row_bytes, row_bytes) == 0);
+    }
+    bool rejected = false;
+    try { s.seq_add(0, 0, cells, 4); } catch (const std::logic_error &) { rejected = true; }
+    check(rejected);
+    rejected = false;
+    std::vector<unsigned char> state;
+    try { s.state_save(state); } catch (const std::logic_error &) { rejected = true; }
+    check(rejected);
+    rejected = false;
+    try { s.state_restore(state); } catch (const std::logic_error &) { rejected = true; }
+    check(rejected);
+    rejected = false;
+    try { s.seq_cp(0, 0, 10, cells - 5); } catch (const std::out_of_range &) { rejected = true; }
+    check(rejected);
+    printf("%s ownership seq_cp=exact rejects=explicit\n", uva ? "uva" : "dma");
+}
+
 } // namespace
 
 int main() {
@@ -155,4 +199,6 @@ int main() {
     round_trip(true);
     ownership(false);
     ownership(true);
+    ownership_copy(false);
+    ownership_copy(true);
 }
