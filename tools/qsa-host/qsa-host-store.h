@@ -1,0 +1,84 @@
+#pragma once
+
+#include <cuda_runtime_api.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+namespace qsa_host {
+
+struct config {
+    uint32_t layers;
+    uint32_t cells;
+    uint32_t block_rows;
+    uint32_t hot_blocks;
+    uint32_t tile_rows;
+    uint32_t admit_rows;
+    size_t row_bytes;
+    size_t history_budget;
+    size_t pin_budget;
+    bool uva;
+};
+
+struct stats {
+    size_t history_bytes = 0;
+    size_t pinned_bytes = 0;
+    size_t gpu_hot_bytes = 0;
+    size_t gpu_work_bytes = 0;
+    uint64_t block_hits = 0;
+    uint64_t block_misses = 0;
+    uint64_t evictions = 0;
+    uint64_t writebacks = 0;
+    uint64_t h2d_bytes = 0; // KV only
+    uint64_t uva_bytes = 0; // KV requested by the gather kernel
+    uint64_t d2h_bytes = 0;
+};
+
+struct selection {
+    std::vector<uint32_t> cells;
+    std::vector<int32_t> local;
+};
+
+// At most 32 native query lists. Retain physical cell order; the selector owns visibility.
+selection plan(const int32_t * ids, size_t count, uint32_t cells, uint32_t tile_rows);
+
+class store {
+    struct impl;
+
+public:
+    class tile {
+    public:
+        tile(tile &&) noexcept;
+        tile & operator=(tile &&) = delete;
+        ~tile();
+        // The view has one consumer stream, until tile destruction.
+        const void * data(cudaStream_t stream);
+
+    private:
+        friend class store;
+        explicit tile(std::shared_ptr<impl> pool);
+        std::shared_ptr<impl> pool;
+        cudaStream_t consumer = nullptr;
+        bool consuming = false;
+    };
+
+    explicit store(const config & cfg);
+    store(const store &) = delete;
+    store & operator=(const store &) = delete;
+    ~store();
+
+    // CPU operations accept and return stored bytes, not decoded floats.
+    void seed(uint32_t layer, const void * rows, size_t bytes);
+    void write(uint32_t layer, uint32_t cell, const void * row);
+    void read(uint32_t layer, uint32_t cell, void * row);
+    void flush();
+    tile gather(uint32_t layer, const std::vector<uint32_t> & sorted_cells);
+    stats statistics() const;
+
+private:
+    std::shared_ptr<impl> pool;
+};
+
+} // namespace qsa_host
