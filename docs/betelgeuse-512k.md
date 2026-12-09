@@ -11,19 +11,54 @@ DDR4, NVMe. Headless system memory use is ~489 MiB.
 
 ## Launch profiles
 
-Common variables for every host-store launch:
+Two host-store profiles exist. The graph picks FAST vs LONG automatically
+from the allocated context cell count (`get_n_kv() <= 32768` is FAST):
+
+- **FAST** (short/medium contexts): dense 512-query tiles, physical-cell
+  columns, GPU bitmap selector, phase-aware prefill (ubatch 512 -> 2048).
+  This restores the Q3.3 execution shapes (measured 1726 tok/s prefill /
+  31.3 tok/s decode at 16K, selector D2H 0.666 MiB). Do not export
+  `BEL_PREFILL_MIN_TOKENS` for FAST.
+- **LONG** (up to 524,288): compact 16-query tiles with context-independent
+  workspace, fixed ubatch via `BEL_PREFILL_MIN_TOKENS=32768`, smaller hot
+  and expert caches. Prefill is slower per tile by design; decode keeps
+  RAM-first history. Do not use ubatch 512 in LONG mode: the graph reserve
+  OOMed at 1107.58 MiB in the Q3.4 configuration.
+
+Common variables:
 
 ```sh
 M="$HOME/Models/Qwen4-35B-A3B-GGUF"
 SHARD="$M/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
 PLE="$M/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
 DRAFT="$HOME/Models/Qwen4-35B-A3B-DFlash2-FP4-GGUF/Qwen4-35B-A3B-DFlash2-MXFP4.gguf"
-# The host store write batch is bounded by n_ubatch; keep the server in its
-# initial ubatch phase or prefill fails with "invalid QSA host write batch".
-export BEL_PREFILL_MIN_TOKENS=32768
 ```
 
-### 512K ordinary decode, NVFP4 historical KV, RAM-first (primary profile)
+### FAST profile (contexts up to 32768 allocated cells)
+
+```sh
+BEL_QSA_HOST_MIB=256 BEL_QSA_KV_FORMAT=nvfp4 \
+  build/bin/bel-server -m "$SHARD" --ple "$PLE" \
+  --host 127.0.0.1 --port 8080 \
+  -c 16384 -b 512 -ub 512 -np 1 -ngl 99 -fa on -ctk q4_0 -ctv q4_0 -kvu -t 6 \
+  --load-mode none --lazy-mode on --cache-ram 0 --no-warmup --fit off \
+  --n-cpu-moe 25 \
+  -ot 'blk\.25\.ffn_(up|down)_exps\.weight=CPU,per_layer_token_embd\.weight=CPU' \
+  --moe-cache-mib 2800 --moe-cache-cpu-share 0
+```
+
+Notes: leave `BEL_QSA_HOT_MIB` unset (default 96 MiB) so a 16K history is
+fully GPU-resident; set 16 only to reproduce the offloaded decode number
+(~18 tok/s at 16K, as in Q3.3). CUDA graphs stay enabled. The store write
+batch bound covers the phase-aware 2048 ubatch (minimum 2048 rows).
+
+### LONG profile: 512K ordinary decode, NVFP4 historical KV, RAM-first
+
+```sh
+export BEL_PREFILL_MIN_TOKENS=32768   # stay in initial ubatch phase (LONG only)
+```
+
+```sh
 
 ```sh
 BEL_QSA_HOST_MIB=3072 BEL_QSA_KV_FORMAT=nvfp4 BEL_QSA_HOT_MIB=16 \
@@ -231,8 +266,9 @@ Desired (not yet established) results at 512K: ~30 tok/s ordinary decode,
   need state save/restore will fail in host mode.
 - Prefill at 512K is quadratic in selection work. The bounded tile removes
   context-sized temporaries, not the underlying prefill compute.
-- A 16K `ubatch 512` host run can exceed the compute reservation; use
-  `ubatch 256` at 16K and above (measured constraint from Q3.4).
+- In LONG mode a 16K `ubatch 512` host run exceeds the compute reservation
+  (1107.58 MiB OOM, measured on Q3.4); use `ubatch 256`. FAST mode at the
+  same sizes uses dense tiles and phase-aware 2048 prefill instead.
 - NVMe overflow is correctness-validated but decode-slow under pressure.
 - The fast batched DFlash2 verifier arithmetic differs from sequential
   verification on some fixtures. It stays experimental.
