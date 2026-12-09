@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -142,6 +143,7 @@ llama_memory_hybrid::llama_memory_hybrid(
         nvme_path_set ? nvme_path : nullptr,
         nvme_budget,
         host_kv_format,
+        [] { const char * e = std::getenv("BEL_QSA_GPU_RESIDENT"); return e && *e && std::strcmp(e, "0") != 0; }(),
     };
     size_t free_before = 0;
     size_t total_vram = 0;

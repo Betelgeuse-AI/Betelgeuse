@@ -32,6 +32,7 @@ struct config {
     const char * nvme_path = nullptr;
     size_t nvme_budget = 0;
     uint32_t kv_format = 0; // 0 = Q4_0 rows, 1 = NVFP4 rows (same 576 B/cell)
+    bool gpu_resident = false; // persistent per-layer GPU history during layer-streamed prefill
 };
 
 // Historical KV row formats. Both pack one cell (K+V, 2 heads x 256 dims) into
@@ -263,6 +264,11 @@ public:
     // layer's complete NVFP4 history ([K plane cells][V plane cells]).
     // Allocation is lazy and failure is reported, never fatal.
     bool ensure_layer_buffers();
+    // GPU-resident prefill handoff: copy rows appended on the GPU since the
+    // last host write back to the host store (exact bytes), then invalidate
+    // the resident copies. Also runs automatically before any host-side
+    // operation (read/write/gather/seed/seq ops) via prepare().
+    void flush_resident();
     uint32_t load_layer(uint32_t layer, uint32_t first_cell, cudaStream_t consumer);
     void append_layer_rows(const void * kk, const void * vv, const int64_t * cells,
             uint32_t rows, cudaStream_t stream);

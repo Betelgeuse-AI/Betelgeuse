@@ -15,7 +15,9 @@
 #include <cstring>
 #include <deque>
 #include <fcntl.h>
+#include <functional>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -490,6 +492,27 @@ struct store::impl {
     bool layer_bufs_ready = false;
     uint32_t layer_counter = 0;
     uint32_t layer_slot = 0;
+    // GPU-resident prefill: one persistent buffer per store layer.
+    std::vector<std::unique_ptr<device_buffer>> resident_bufs;
+    std::vector<uint32_t> resident_upto; // leading cells authoritative on GPU
+    std::vector<uint32_t> host_upto;     // leading cells known written to host
+    bool resident_ready = false;
+    bool resident_active = false;
+    bool resident_flushing = false;
+    uint32_t resident_layer = 0;
+    uint32_t resident_first = 0;
+    std::function<void()> resident_flush_hook;
+    bool resident_dirty() const {
+        if (!resident_active) return false;
+        for (size_t i = 0; i < resident_upto.size(); ++i) {
+            if (resident_upto[i] > host_upto[i]) return true;
+        }
+        return false;
+    }
+    unsigned char * active_layer_buf() {
+        return resident_active ? static_cast<unsigned char *>((*resident_bufs[resident_layer]).p)
+                               : static_cast<unsigned char *>(layer_bufs[layer_slot].p);
+    }
     events sync;
     ggml_cuda_custom_dispatch gather_dispatch{};
     ggml_cuda_custom_dispatch quantize_dispatch{};
@@ -837,6 +860,7 @@ struct store::impl {
         cu(cudaSetDevice(device));
         if (failed) throw std::runtime_error("QSA host store failed");
         if (live) throw std::logic_error("QSA host tile still leased");
+        if (!resident_flushing && resident_flush_hook && resident_dirty()) resident_flush_hook();
         if (pending) {
             const auto start = std::chrono::steady_clock::now();
             cu(cudaEventSynchronize(sync.done));
@@ -931,7 +955,9 @@ struct store::impl {
     }
 };
 
-store::store(const config & cfg) : pool(std::make_shared<impl>(cfg)) {}
+store::store(const config & cfg) : pool(std::make_shared<impl>(cfg)) {
+    pool->resident_flush_hook = [this] { flush_resident(); };
+}
 store::~store() = default;
 store::tile::tile(std::shared_ptr<impl> p) : pool(std::move(p)) {}
 store::tile::tile(tile && other) noexcept = default;
@@ -1028,7 +1054,27 @@ void store::tile::copy_nvfp4_f16_dense(void * dst, const uint32_t * cells, size_
 
 bool store::ensure_layer_buffers() {
     auto & p = *pool;
-    if (p.layer_bufs_ready) return true;
+    if (p.layer_bufs_ready || p.resident_ready) return true;
+    if (p.cfg.gpu_resident) {
+        const size_t bytes = mul(p.cfg.cells, p.cfg.row_bytes);
+        try {
+            p.resident_bufs.clear();
+            for (uint32_t i = 0; i < p.cfg.layers; ++i) {
+                p.resident_bufs.push_back(std::make_unique<device_buffer>());
+                p.resident_bufs.back()->allocate(bytes);
+            }
+        } catch (...) {
+            p.resident_bufs.clear();
+            p.resident_active = false;
+            goto fallback;
+        }
+        p.resident_upto.assign(p.cfg.layers, 0);
+        p.host_upto.assign(p.cfg.layers, 0);
+        p.resident_active = true;
+        p.resident_ready = true;
+        return true;
+    }
+fallback:
     const size_t bytes = mul(p.cfg.cells, p.cfg.row_bytes);
     try {
         p.layer_bufs[0].allocate(bytes);
@@ -1042,9 +1088,77 @@ bool store::ensure_layer_buffers() {
     return true;
 }
 
+void store::flush_resident() {
+    auto & p = *pool;
+    if (!p.resident_active || p.resident_flushing) return;
+    if (!p.resident_dirty()) {
+        for (auto & u : p.resident_upto) u = 0;
+        return;
+    }
+    p.resident_flushing = true;
+    try {
+        cu(cudaDeviceSynchronize());
+        std::vector<uint32_t> cells;
+        for (uint32_t layer = 0; layer < p.cfg.layers; ++layer) {
+            uint32_t from = p.host_upto[layer];
+            const uint32_t to = p.resident_upto[layer];
+            auto * dev = static_cast<unsigned char *>((*p.resident_bufs[layer]).p);
+            while (from < to) {
+                const uint32_t n = std::min<uint32_t>(p.max_write_rows, to - from);
+                cu(cudaMemcpyAsync(p.stage.p, dev + size_t(from)*p.cfg.row_bytes,
+                        size_t(n)*p.cfg.row_bytes, cudaMemcpyDeviceToHost, p.sync.stream));
+                cu(cudaStreamSynchronize(p.sync.stream));
+                cells.resize(n);
+                for (uint32_t i = 0; i < n; ++i) cells[i] = from + i;
+                write_rows(layer, cells.data(), p.stage.p, n);
+                p.metrics.d2h_bytes += size_t(n)*p.cfg.row_bytes;
+                p.metrics.d2h_writeback_bytes += size_t(n)*p.cfg.row_bytes;
+                from += n;
+            }
+            p.host_upto[layer] = to;
+            p.resident_upto[layer] = 0;
+        }
+    } catch (...) {
+        p.resident_flushing = false;
+        p.failed = true;
+        throw;
+    }
+    p.resident_flushing = false;
+}
+
 uint32_t store::load_layer(uint32_t layer, uint32_t first_cell, cudaStream_t consumer) {
     auto & p = *pool;
     (void) consumer;
+    if (p.resident_active) {
+        p.resident_flushing = true;
+        p.prepare();
+        p.resident_flushing = false;
+        p.resident_layer = layer;
+        p.resident_first = first_cell;
+        if (first_cell > p.resident_upto[layer]) {
+            auto * dev = static_cast<unsigned char *>((*p.resident_bufs[layer]).p);
+            const uint32_t chunk_rows = (uint32_t) std::max<size_t>(p.cfg.block_rows,
+                    (p.stage_bytes / p.cfg.row_bytes / p.cfg.block_rows) * p.cfg.block_rows);
+            for (uint32_t base = p.resident_upto[layer]; base < first_cell; base += chunk_rows) {
+                const uint32_t rows = std::min(chunk_rows, first_cell - base);
+                for (uint32_t off = 0; off < rows; ) {
+                    const uint32_t cell = base + off;
+                    const uint32_t rows_in_block = std::min<uint32_t>(p.cfg.block_rows - cell % p.cfg.block_rows, rows - off);
+                    p.read_history(p.id(layer, cell), p.offset(cell),
+                            static_cast<unsigned char *>(p.stage.p) + size_t(off)*p.cfg.row_bytes,
+                            size_t(rows_in_block)*p.cfg.row_bytes);
+                    off += rows_in_block;
+                }
+                cu(cudaMemcpyAsync(dev + size_t(base)*p.cfg.row_bytes, p.stage.p,
+                        size_t(rows)*p.cfg.row_bytes, cudaMemcpyHostToDevice, p.sync.stream));
+                p.metrics.h2d_bytes += size_t(rows)*p.cfg.row_bytes;
+                p.metrics.h2d_gather_row_bytes += size_t(rows)*p.cfg.row_bytes;
+            }
+            p.resident_upto[layer] = first_cell;
+        }
+        cu(cudaEventRecord(p.sync.ready, p.sync.stream));
+        return layer;
+    }
     if (!p.layer_bufs_ready) throw std::logic_error("QSA layer buffers not allocated");
     p.prepare();
     const uint32_t slot = p.layer_counter++ % 2;
@@ -1076,16 +1190,20 @@ uint32_t store::load_layer(uint32_t layer, uint32_t first_cell, cudaStream_t con
 void store::append_layer_rows(const void * kk, const void * vv, const int64_t * cells,
         uint32_t rows, cudaStream_t stream) {
     auto & p = *pool;
-    if (!p.layer_bufs_ready || !kk || !vv || !cells || !rows) {
+    if (!(p.layer_bufs_ready || p.resident_active) || !kk || !vv || !cells || !rows) {
         throw std::invalid_argument("invalid QSA layer append");
     }
     const cudaStream_t s = stream ? stream : p.sync.stream;
     cu(cudaStreamWaitEvent(s, p.sync.ready, 0));
     append_rows_kernel<<<(rows), 256, 0, s>>>(
         static_cast<const uint8_t *>(kk), static_cast<const uint8_t *>(vv), cells,
-        static_cast<uint8_t *>(p.layer_bufs[p.layer_slot].p), rows);
+        p.active_layer_buf(), rows);
     cu(cudaGetLastError());
     if (!stream) cu(cudaStreamSynchronize(s));
+    if (p.resident_active) {
+        uint32_t & up = p.resident_upto[p.resident_layer];
+        up = std::max(up, p.resident_first + rows);
+    }
 }
 
 void store::dequant_layer_tiles(const int32_t * ids, size_t stride, size_t width,
@@ -1109,7 +1227,7 @@ void store::layer_tiles_impl(const int32_t * ids, size_t stride, size_t width,
         uint16_t * mask, cudaStream_t stream, int mode) {
     auto & p = *pool;
     const cudaStream_t s = stream ? stream : p.sync.stream;
-    if (!p.layer_bufs_ready || !ids || !stride || !width) {
+    if (!(p.layer_bufs_ready || p.resident_active) || !ids || !stride || !width) {
         throw std::invalid_argument("invalid QSA layer tiles");
     }
     const uint32_t words = (p.cfg.cells + 31)/32;
@@ -1134,7 +1252,7 @@ void store::layer_tiles_impl(const int32_t * ids, size_t stride, size_t width,
         expand_bitmap<<<words, 1, 0, s>>>(bitmap, prefix, union_cells, words);
         cu(cudaMemsetAsync(dst_f16, 0, size_t(cap)*2048, s));
         dequantize_nvfp4_cells<<<(cap*2), 256, 0, s>>>(
-            static_cast<const uint8_t *>(p.layer_bufs[p.layer_slot].p),
+            p.active_layer_buf(),
             static_cast<uint16_t *>(dst_f16), cap, cap, nullptr, union_cells, p.cfg.cells);
     }
     if (mode & 6) {
@@ -1148,7 +1266,24 @@ void store::layer_tiles_impl(const int32_t * ids, size_t stride, size_t width,
 void store::writeback_layer_rows(uint32_t layer, const int64_t * cells, uint32_t rows,
         cudaStream_t stream) {
     auto & p = *pool;
-    if (!p.layer_bufs_ready || !cells || !rows) {
+    if (!rows) return;
+    if (p.resident_active) {
+        // Rows stay on the GPU; flush_resident() copies them to the host at
+        // the next host-side operation. Verify the sequential-append
+        // contract the range tracking relies on; widen conservatively.
+        bool sequential = layer == p.resident_layer && cells[0] == p.resident_first;
+        uint32_t max_cell = 0;
+        for (uint32_t r = 0; r < rows; ++r) {
+            sequential = sequential && cells[r] == cells[0] + int64_t(r);
+            max_cell = std::max(max_cell, (uint32_t) cells[r] + 1);
+        }
+        if (!sequential) {
+            if (cells[0] < int64_t(p.host_upto[layer])) p.host_upto[layer] = 0;
+            p.resident_upto[layer] = std::max(p.resident_upto[layer], max_cell);
+        }
+        return;
+    }
+    if (!p.layer_bufs_ready || !cells) {
         throw std::invalid_argument("invalid QSA layer writeback");
     }
     cu(cudaEventRecord(p.sync.done, stream));
@@ -1198,6 +1333,7 @@ void store::seed(uint32_t layer, const void * rows, size_t bytes) {
     const size_t first = p.id(layer, 0);
     if (!rows || bytes != mul(p.cfg.cells, p.cfg.row_bytes)) throw std::invalid_argument("QSA host layer byte count");
     p.prepare();
+    if (p.resident_active) { p.resident_upto[layer] = 0; p.host_upto[layer] = 0; }
     for (size_t b = first; b < first + p.blocks_per_layer; ++b) {
         const size_t s = p.hit(b);
         if (s != impl::absent) p.slots[s] = {};
@@ -1242,6 +1378,7 @@ void store::seq_rm(uint32_t layer, uint32_t p0, uint32_t p1) {
     if (layer >= p.cfg.layers || p0 > p1 || p1 > p.cfg.cells) throw std::out_of_range("QSA host cell");
     if (p0 == p1) return;
     p.prepare(); // waits for the released consumer event, refuses a live tile
+    if (p.resident_active) { p.resident_upto[layer] = 0; p.host_upto[layer] = 0; }
     p.record('R', layer, nullptr, 0, p0, p1);
     const size_t first = p.id(layer, p0);
     const size_t last  = p.id(layer, p1 - 1);
@@ -1286,6 +1423,7 @@ void store::seq_cp(uint32_t layer, uint32_t p0, uint32_t p1, uint32_t dst0) {
     }
     if (p0 == p1 || p0 == dst0) return;
     p.prepare();
+    if (p.resident_active) { p.resident_upto[layer] = 0; p.host_upto[layer] = 0; }
     // the source must be exact in history before it is copied
     for (size_t b = p.id(layer, p0); b <= p.id(layer, p1 - 1); ++b) {
         const size_t s = p.hit(b);

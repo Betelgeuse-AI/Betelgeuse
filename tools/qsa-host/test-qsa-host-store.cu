@@ -485,6 +485,57 @@ void bounded_write_workspace() {
 
 } // namespace
 
+void resident_round_trip() {
+    constexpr uint32_t layers = 1, cells = 256, hot = 4;
+    constexpr size_t budget = 1 << 22;
+    qsa_host::config cfg{layers, cells, 4, hot, 24, 1, row_bytes, budget, budget, false};
+    cfg.gpu_resident = true;
+    qsa_host::store s(cfg);
+    std::vector<unsigned char> history(cells*row_bytes);
+    for (size_t i = 0; i < history.size(); ++i) history[i] = (i*31 + 5)%251;
+    s.seed(0, history.data(), history.size());
+    check(s.ensure_layer_buffers());
+    std::vector<unsigned char> row(row_bytes);
+    auto append_rows = [&](uint32_t first, uint32_t n, uint8_t base_k, uint8_t base_v) {
+        std::vector<unsigned char> kk(size_t(n)*288, 0), vv(size_t(n)*288, 0);
+        for (uint32_t r = 0; r < n; ++r) {
+            std::fill(kk.begin() + r*288, kk.begin() + (r + 1)*288, (unsigned char) (base_k + r));
+            std::fill(vv.begin() + r*288, vv.begin() + (r + 1)*288, (unsigned char) (base_v + r));
+        }
+        unsigned char *dkk = nullptr, *dvv = nullptr;
+        int64_t *dcells = nullptr;
+        cu(cudaMalloc(&dkk, kk.size())); cu(cudaMalloc(&dvv, vv.size())); cu(cudaMalloc(&dcells, n*sizeof(int64_t)));
+        cu(cudaMemcpy(dkk, kk.data(), kk.size(), cudaMemcpyHostToDevice));
+        cu(cudaMemcpy(dvv, vv.data(), vv.size(), cudaMemcpyHostToDevice));
+        std::vector<int64_t> hc(n);
+        for (uint32_t r = 0; r < n; ++r) hc[r] = first + r;
+        cu(cudaMemcpy(dcells, hc.data(), n*sizeof(int64_t), cudaMemcpyHostToDevice));
+        s.append_layer_rows(dkk, dvv, dcells, n, nullptr);
+        s.writeback_layer_rows(0, hc.data(), n, nullptr);
+        cu(cudaFree(dkk)); cu(cudaFree(dvv)); cu(cudaFree(dcells));
+        for (uint32_t r = 0; r < n; ++r) {
+            std::memcpy(history.data() + (first + r)*row_bytes, kk.data() + size_t(r)*288, 288);
+            std::memcpy(history.data() + (first + r)*row_bytes + 288, vv.data() + size_t(r)*288, 288);
+        }
+    };
+    // Session 1: prefix from host, append on GPU, read triggers the handoff flush.
+    s.load_layer(0, 64, nullptr);
+    append_rows(64, 8, 0xA0, 0xB0);
+    s.read(0, 66, row.data());
+    check(std::memcmp(row.data(), history.data() + 66*row_bytes, row_bytes) == 0);
+    s.read(0, 10, row.data());
+    check(std::memcmp(row.data(), history.data() + 10*row_bytes, row_bytes) == 0);
+    // Session 2: resident invalidated by the flush; reload prefix, append, flush explicitly.
+    s.load_layer(0, 72, nullptr);
+    append_rows(72, 8, 0xC0, 0xD0);
+    s.flush_resident();
+    s.read(0, 75, row.data());
+    check(std::memcmp(row.data(), history.data() + 75*row_bytes, row_bytes) == 0);
+    check(s.statistics().d2h_writeback_bytes >= 80*row_bytes);
+    printf("resident round-trip=exact writeback-bytes=%llu\n",
+           (unsigned long long) s.statistics().d2h_writeback_bytes);
+}
+
 int main() {
     round_trip(false);
     round_trip(true);
@@ -499,4 +550,5 @@ int main() {
     q4_compact_layout();
     nvme_round_trip_and_lease();
     bounded_write_workspace();
+    resident_round_trip();
 }
