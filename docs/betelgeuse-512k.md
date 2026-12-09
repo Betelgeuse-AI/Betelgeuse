@@ -60,10 +60,14 @@ selector synchronization in the host callback path; see
 LONG tiles use adaptive width (32..256 queries by populated length,
 union cap bounded at 131328 cells): incremental prefill at 64K
 populated measured 615 tok/s at fixed width 32 and 1199 tok/s
-adaptive. Sustained 2000 tok/s to 512K is not credible on SM86 —
-model compute plus quadratic indexer scoring bound it below that;
-see `research/qwen4/q3.10-layer-streamed-prefill.md` for the
-component ceiling analysis.
+adaptive. Phase ubatch can be raised with `BEL_PREFILL_UBATCH=4096`
+or `8192` (probe-gated by VRAM after the expert-cache handoff;
+measured +13.5% at 64K for 8192). Sustained 2000 tok/s to 512K is
+at/above the SM86 ceiling even with tensor-core indexing and
+indexed sparse FA (model forward alone is ~320-370 us/token);
+see `research/qwen4/q3.10-layer-streamed-prefill.md` and
+`research/qwen4/q3.11-prefill-feasibility.md` for the component
+ceiling analysis and latency ledger.
 
 ### LONG profile: 512K ordinary decode, NVFP4 historical KV, RAM-first
 
