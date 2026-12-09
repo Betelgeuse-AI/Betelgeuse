@@ -340,6 +340,15 @@ Verify release assets with `sha256sum -c SHA256SUMS.txt`. `latest.json` and
 `install-manifest.txt` use schema version 1. Only artifacts present in the manifest are installer
 choices.
 
+## Qwen4 512K profile (release candidate)
+
+The Qwen4 host-store path (RAM-first historical KV, optional NVMe overflow,
+NVFP4 or Q4_0 row format, adaptive DFlash2) has a final 524,288-token
+launch profile, memory ledger and manual qualification commands in
+[betelgeuse-512k.md](betelgeuse-512k.md). Populated 512K is not qualified
+until the manual benchmark there passes; do not publish release artifacts
+for it before then.
+
 ## Integration provenance
 
 The release line retains the validated native-lowbit work (packed FP16 tensor-core prefill,

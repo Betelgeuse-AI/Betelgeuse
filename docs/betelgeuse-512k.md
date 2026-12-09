@@ -1,0 +1,240 @@
+# Betelgeuse Qwen4 512K release profile
+
+Final populated-context target: **524,288 tokens** (reduced from 1,048,576).
+This profile is **not yet qualified at 512K populated context**. Qualification
+up to 256K context allocation and 16K populated serving was measured on the
+release-candidate branch (see `research/qwen4/q3.5-512k-release.md`). The full
+populated 128K/256K/512K benchmark is a manual step for the user.
+
+Target hardware: RTX 3060 12 GiB (SM86), Intel i5-12400, ~15.4 GiB usable
+DDR4, NVMe. Headless system memory use is ~489 MiB.
+
+## Launch profiles
+
+Common variables for every host-store launch:
+
+```sh
+M="$HOME/Models/Qwen4-35B-A3B-GGUF"
+SHARD="$M/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+PLE="$M/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
+DRAFT="$HOME/Models/Qwen4-35B-A3B-DFlash2-FP4-GGUF/Qwen4-35B-A3B-DFlash2-MXFP4.gguf"
+# The host store write batch is bounded by n_ubatch; keep the server in its
+# initial ubatch phase or prefill fails with "invalid QSA host write batch".
+export BEL_PREFILL_MIN_TOKENS=32768
+```
+
+### 512K ordinary decode, NVFP4 historical KV, RAM-first (primary profile)
+
+```sh
+BEL_QSA_HOST_MIB=3072 BEL_QSA_KV_FORMAT=nvfp4 BEL_QSA_HOT_MIB=16 \
+  build/bin/bel-server -m "$SHARD" --ple "$PLE" \
+  --host 127.0.0.1 --port 8080 \
+  -c 524288 -b 256 -ub 256 -np 1 -ngl 99 -fa on -ctk q4_0 -ctv q4_0 -kvu -t 6 \
+  --load-mode none --lazy-mode on --cache-ram 0 --no-warmup --fit off \
+  --n-cpu-moe 25 \
+  -ot 'blk\.25\.ffn_(up|down)_exps\.weight=CPU,per_layer_token_embd\.weight=CPU' \
+  --moe-cache-mib 2048 --moe-cache-cpu-share 0
+```
+
+Notes:
+
+- `-ctk q4_0 -ctv q4_0` is still required with the host store. It selects the
+  indexer cache type and passes the store validation gate. The main K/V row
+  format comes from `BEL_QSA_KV_FORMAT`, not from `-ctk/-ctv`.
+- `BEL_QSA_HOST_MIB` must cover history + metadata: 2880 MiB + ~55 MiB at
+  512K, hence 3072. Accepted range is now 1 to 8192 MiB (was 512).
+- Do not reduce `--n-cpu-moe` to free RAM. Measured at 256K: moving 5 layers
+  from CPU to GPU raised upfront GPU weight allocation and the MoE cache
+  allocation failed with only 1647 MiB VRAM free. Keep the validated 25.
+- Close the desktop session before the 512K run. RAM headroom is ~0.5 GiB
+  headless (see ledger). Desktop use consumes the rest and forces swap.
+
+### Same profile with the existing Q4_0 historical KV path
+
+Identical command with `BEL_QSA_KV_FORMAT=q4_0`. Byte-for-byte identical
+storage size (576 B/cell). Selector, transfers and hit rate measured equal
+to NVFP4 at 16K (93.0% block hit rate for both).
+
+### Adaptive DFlash2 speculative decode on the NVFP4 host path
+
+Add to the 512K command:
+
+```sh
+--spec-type draft-dflash2 -md "$DRAFT" -ngld 99 -ctkd bf16 -ctvd bf16 \
+--spec-draft-n-ubatch 64 --spec-draft-n-max 7 --spec-draft-n-min 1 --spec-draft-p-min 0 \
+--spec-draft-adaptive
+```
+
+with environment:
+
+```sh
+BEL_EXPERIMENTAL_DFLASH2_BATCH=1 BEL_CANONICAL_ARITHMETIC=0 BEL_CUDA_GRAPH_MIN_FREE_MIB=96
+```
+
+The fast batched verifier remains **experimental**. Its arithmetic is not
+bitwise-identical to sequential verification (Q2.3W result, unchanged).
+Sequential/GPU-greedy verification paths keep their previous contracts.
+
+### Optional NVMe overflow for historical KV
+
+Only when RAM is insufficient. Place both variables together; RAM remains
+the first tier and only overflow blocks go to NVMe:
+
+```sh
+BEL_QSA_HOST_MIB=2048 BEL_QSA_KV_FORMAT=nvfp4 BEL_QSA_HOT_MIB=16 \
+BEL_QSA_NVME_PATH="$PWD/build/qsa-nvme" BEL_QSA_NVME_MIB=4096 \
+  build/bin/bel-server ... # same arguments as the primary profile
+```
+
+Measured warning: with a forced tiny RAM tier (4 MiB at 4K) decode fell to
+~4 tok/s because every cold gather does synchronous O_DIRECT reads. A large
+RAM tier with small overflow will be faster but was not measured. Prefer
+fixing RAM pressure (headless run) over NVMe overflow for decode.
+
+### Legacy GPU-resident KV (no host store), up to 128K only
+
+```sh
+build/bin/bel-server -m "$SHARD" --ple "$PLE" \
+  --host 127.0.0.1 --port 8080 \
+  -c 131072 -b 512 -ub 512 -np 1 -ngl 99 -fa on -ctk q4_0 -ctv q4_0 -kvu -t 6 \
+  --load-mode none --lazy-mode on --cache-ram 0 --no-warmup --fit off \
+  --n-cpu-moe 25 \
+  -ot 'blk\.25\.ffn_(up|down)_exps\.weight=CPU,per_layer_token_embd\.weight=CPU' \
+  --moe-cache-mib 2800 --moe-cache-cpu-share 0
+```
+
+At 512K the legacy path needs 2880 MiB of GPU main KV plus 720 MiB of
+indexer cache on top of ~7.8 GiB of GPU weights and the expert cache. It
+does not fit in 12 GiB. Use the host store at 256K and above.
+
+### Optional smaller weight quantisation
+
+No smaller Qwen4 GGUF is present on the reference machine. If one is
+downloaded (for example a UD-Q2_K_XL build), swap `$SHARD`/`$PLE` for its
+paths. The pinned host-expert allocation (25 layers x 416 MiB at UD-IQ4_XS)
+shrinks in proportion to the expert tensor size, which is the main RAM
+lever if the 512K RAM ledger does not fit headless. Re-measure before use:
+quantisation changes expert arithmetic and output tokens.
+
+## Memory ledger at 524,288 tokens (1 sequence)
+
+Per-token persistent history (10 QSA layers):
+
+| Component | Bytes/token | At 512K |
+| --- | ---: | ---: |
+| Main K/V, NVFP4 or Q4_0 (288 B per head row x 2 heads x K/V x 10 layers) | 5760 | 2880 MiB |
+| Indexer raw+pooled keys, Q4_0, GPU-resident | 1440 | 720 MiB |
+| GDN recurrent state + conv history (30 layers, context-free) | - | 63.1 MiB |
+
+NVFP4 and Q4_0 rows are the same size for this geometry (256 dims/head:
+Q4_0 = 8 blocks x 18 B = 144 B; NVFP4 = 128 packed + 16 scale = 144 B).
+NVFP4 changes quantisation semantics to the trained format; it does not
+change the ledger.
+
+RAM (DMA mode, default expert placement, analytical from measured runs):
+
+| Item | MiB |
+| --- | ---: |
+| CUDA_Host pinned model buffers (25 CPU-MoE layers x 416 MiB experts + other) | 10680 |
+| Host-store history (pageable, not pinned) | 2880 |
+| Host-store metadata | 55 |
+| Pinned DMA staging (tile 18.1 + hot cache staging 16 + tables) | 35 |
+| Other process anon (graph staging, library, thread stacks) | ~900 |
+| **Process total** | **~14550** |
+| Headless usable RAM (15770 total - 489 OS) | 15281 |
+| **Headroom before page cache** | **~500-700** |
+
+VRAM (primary profile, measured parts from the 256K allocation run):
+
+| Item | MiB |
+| --- | ---: |
+| GPU model weights | 7975 |
+| MoE expert cache (`--moe-cache-mib 2048`) | 2048 |
+| Indexer cache at 512K | 720 |
+| Recurrent/context buffers | ~65 |
+| Host-store GPU (hot 16 + work buffers 36.7) | 53 |
+| Graph compute arena (ubatch 256) | ~194 + NVFP4 F16 tile reuse |
+| **Projected total** | **~11060 of 11909 usable** |
+
+DFlash2 adds a measured ~480 MiB process peak delta at 4K. The NVFP4 F16
+dequant tile is bounded by the query tile (<=16 rows, cap 33024 cells =
+67.6 MiB as a reused graph tensor), independent of context size.
+
+## NVFP4 format (host-store path only)
+
+Compatible with the vLLM Qwen4 QSA KV writer at vLLM `5787df724`:
+per 256-wide head row, 16 values share one E4M3 scale; scale =
+`clamp(amax/6, 2^-9, 448)` in E4M3fn; E2M1 codes by the same alternating
+midpoint comparisons (round-to-nearest-even); layout is
+`[128 packed bytes | 16 scale bytes]` per head, K and V written separately;
+no global scale; an infinite or NaN group amax stores scale byte `0x7f`.
+SM86 has no FP4 tensor cores, so the selected tile is dequantized to F16
+on the GPU and fed to the existing flash-attention kernels. Historical
+storage stays NVFP4. The indexer cache stays Q4_0 (vLLM keeps indexer
+dtype a separate option as well). The legacy `-ctk/-ctv` GPU path is
+unchanged and remains Q4_0.
+
+This is not ggml's weight `NVFP4` block format (64-value blocks, scales
+first, error-searched scale choice). The two formats are not interchanged.
+
+## Manual populated-context qualification
+
+Do not skip the headless/RAM check first:
+
+```sh
+free -h; nvidia-smi --query-gpu=memory.used --format=csv
+```
+
+Generate a needle prompt of exactly N tokens and record timings, tokens
+and memory. A minimal driver (save as `bench512.py` outside the repo):
+
+```python
+import json, sys, time
+from urllib.request import Request, urlopen
+N, OUT = int(sys.argv[1]), int(sys.argv[2])
+def req(path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    r = Request(f'http://127.0.0.1:8080/{path}', data, {'Content-Type': 'application/json'})
+    with urlopen(r, timeout=7200) as resp: return json.load(resp)
+needle = 'The launch code is 7391. '
+text = (needle + 'Record line. ') * (N // 4 + 16)
+toks = req('tokenize', {'content': text})['tokens'][:N]
+t0 = time.time()
+res = req('completion', {'prompt': toks, 'n_predict': OUT, 'temperature': 0,
+                         'cache_prompt': True, 'ignore_eos': True})
+print('wall_s', time.time() - t0)
+print(json.dumps(res['timings'], indent=2))
+print(res.get('content', '')[:200])
+```
+
+Run for N = 131072, 262144, 524288 with the primary profile (256K/512K)
+or the legacy profile (128K). Record per run:
+
+- prefill tok/s and decode tok/s from `timings` (committed tokens)
+- with DFlash2: `draft_n` / `draft_n_accepted` from `timings`
+- `nvidia-smi` peak process memory during the run
+- `/proc/<pid>/smaps_rollup` PSS at peak, and process `Swap` (must stay 0)
+- system MemAvailable minimum (`vmstat` / `free` sampling)
+- server log tail: `QSA host store hits=... hit-rate=...` and the
+  `NVMe-resident` / `reads=` line when overflow is enabled
+- retrieval: ask for the launch code in the completion prompt suffix and
+  check `7391` appears; repeat with the needle at 10%, 50%, 90% depth
+
+Desired (not yet established) results at 512K: ~30 tok/s ordinary decode,
+50-60 tok/s speculative decode, zero process swap.
+
+## Limitations
+
+- 512K populated context is not qualified until the manual run above passes.
+- Host-store mode rejects context shift and state save/restore; sequence
+  removal and metadata-only copy are supported. Server slot operations that
+  need state save/restore will fail in host mode.
+- Prefill at 512K is quadratic in selection work. The bounded tile removes
+  context-sized temporaries, not the underlying prefill compute.
+- A 16K `ubatch 512` host run can exceed the compute reservation; use
+  `ubatch 256` at 16K and above (measured constraint from Q3.4).
+- NVMe overflow is correctness-validated but decode-slow under pressure.
+- The fast batched DFlash2 verifier arithmetic differs from sequential
+  verification on some fixtures. It stays experimental.
+- Inkling2/DSpark is unchanged by this profile and was regression-checked
+  short-form only (8 tokens, coherent output).
