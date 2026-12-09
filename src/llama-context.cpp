@@ -4087,7 +4087,7 @@ ggml_status llama_context::graph_compute(
     if (use_stream) {
         prefill_stream_plan = {};
         prefill_stream_plan.selective = bel_prefill_stream_cfg() == BEL_STREAM_SELECTIVE;
-        prefill_stream_plan.n_slots   = 2;
+        prefill_stream_plan.n_slots   = prefill_stream_n_slots;
         prefill_stream_plan.n_layers  = (int32_t) prefill_stream_layers.size();
         prefill_stream_plan.layers    = prefill_stream_layers.data();
         prefill_set_plan_fn(prefill_gpu_backend, &prefill_stream_plan);
@@ -5170,7 +5170,7 @@ bool llama_context::enter_prefill_phase(int32_t n_prompt_tokens) {
         }
     }
 
-    constexpr int32_t n_slots = 2;
+    int32_t n_slots = 2;
     size_t stage_bytes = 0;
     if (!host_layers.empty()) {
         ggml_backend_buffer_type_t gpu_buft = backend_buft[gpu_idx];
@@ -5185,6 +5185,13 @@ bool llama_context::enter_prefill_phase(int32_t n_prompt_tokens) {
         }
         size_t free_mem = 0, tot_mem = 0;
         ggml_backend_dev_memory(ggml_backend_get_device(backend_ptrs[gpu_idx]), &free_mem, &tot_mem);
+        // fall back to a single staging slot when the double buffer plus
+        // headroom does not fit (e.g. 512K context): streaming without
+        // prefetch overlap beats no streaming at all
+        if ((size_t) n_slots * max_slot_bytes + 512ULL * 1024 * 1024 > free_mem) {
+            n_slots = 1;
+        }
+        prefill_stream_n_slots = n_slots;
         const size_t need_buf = (size_t) n_slots * max_slot_bytes;
         if (need_buf + 512ULL * 1024 * 1024 <= free_mem) {
             ggml_backend_buffer_t raw_buf = ggml_backend_buft_alloc_buffer(gpu_buft, need_buf);

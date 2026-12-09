@@ -609,6 +609,7 @@ private:
 
     ggml_backend_t          prefill_gpu_backend = nullptr;
     ggml_backend_buffer_ptr prefill_stage_buf;
+    int32_t prefill_stream_n_slots = 2; // staging slots actually allocated (1 on tight VRAM)
     ggml_context_ptr        prefill_stage_ctx;
     std::unordered_map<const ggml_tensor *, ggml_tensor *> prefill_stage_map;
     std::vector<ggml_cuda_prefill_stream_layer>            prefill_stream_layers;
