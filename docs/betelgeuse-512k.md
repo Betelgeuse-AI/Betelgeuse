@@ -62,12 +62,21 @@ union cap bounded at 131328 cells): incremental prefill at 64K
 populated measured 615 tok/s at fixed width 32 and 1199 tok/s
 adaptive. Phase ubatch can be raised with `BEL_PREFILL_UBATCH=4096`
 or `8192` (probe-gated by VRAM after the expert-cache handoff;
-measured +13.5% at 64K for 8192). Sustained 2000 tok/s to 512K is
-at/above the SM86 ceiling even with tensor-core indexing and
-indexed sparse FA (model forward alone is ~320-370 us/token);
-see `research/qwen4/q3.10-layer-streamed-prefill.md` and
-`research/qwen4/q3.11-prefill-feasibility.md` for the component
-ceiling analysis and latency ledger.
+measured +13.5% at 64K for 8192).
+
+For NVFP4 LONG prefill, layer-streamed execution now loads each QSA
+layer's history once per chunk into double-buffered GPU layer
+buffers, appends fresh rows on-GPU, attends via indexed rows, and
+writes back only new rows (no per-tile host admission). Measured at
+64K populated: 1529 tok/s overall, 1507 tok/s incremental segment,
+greedy continuation token-identical to the compact path. Disable
+with `BEL_QSA_LAYER_STREAM=0`. The indexer uses tensor-core scoring
+for >=256-row batches (selection agreement 82-88% exact rows,
+Jaccard 0.9993+ vs the FP32 reference). Sustained 2000 tok/s to
+512K remains above the demonstrated SM86 ceiling (~1500-1700 tok/s
+incremental with all components); see
+`research/qwen4/q3.10-layer-streamed-prefill.md`,
+`q3.11-prefill-feasibility.md`, and `q3.12-layer-streamed-prefill.md`.
 
 ### LONG profile: 512K ordinary decode, NVFP4 historical KV, RAM-first
 
