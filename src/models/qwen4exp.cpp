@@ -1238,6 +1238,108 @@ static void qwen4_host_gather(ggml_tensor * dst, int, int, void * userdata) {
     }
     store->record_gather_time(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
 }
+
+// Layer-streamed prefill callbacks (kinds via op_params[2]: 0 load, 1 append,
+// 2 dequant+remap, 3 writeback). CPU versions pass a null stream; the store
+// then synchronizes on its sync stream.
+static void qwen4_host_layer_load_cpu(ggml_tensor * dst, int, int, void * userdata) {
+    auto * store = static_cast<qsa_host::store *>(userdata);
+    const auto * idx = dst->src[0];
+    const int64_t first = static_cast<const int64_t *>(idx->data)[0];
+    store->load_layer((uint32_t) qwen4_host_op_param(dst, 0), (uint32_t) first, nullptr);
+    *static_cast<int32_t *>(dst->data) = 0;
+}
+
+static void qwen4_host_layer_append_cpu(ggml_tensor * dst, int, int, void * userdata) {
+    auto * store = static_cast<qsa_host::store *>(userdata);
+    const auto * kk = dst->src[0];
+    const auto * vv = dst->src[1];
+    const auto * idx = dst->src[2];
+    store->append_layer_rows(kk->data, vv->data, static_cast<const int64_t *>(idx->data),
+            (uint32_t) kk->ne[1], nullptr);
+    *static_cast<int32_t *>(dst->data) = 0;
+}
+
+static void qwen4_host_layer_dequant_cpu(ggml_tensor * dst, int, int, void * userdata) {
+    auto * store = static_cast<qsa_host::store *>(userdata);
+    const auto * ids = dst->src[0];
+    store->dequant_layer_tiles(static_cast<const int32_t *>(ids->data), ids->ne[0], ids->ne[1],
+            (uint32_t) dst->ne[2], (uint32_t) ids->ne[0], dst->data,
+            static_cast<int32_t *>(dst->src[2]->data), static_cast<uint16_t *>(dst->src[3]->data), nullptr);
+}
+
+static void qwen4_host_layer_remap_cpu(ggml_tensor * dst, int, int, void * userdata) {
+    auto * store = static_cast<qsa_host::store *>(userdata);
+    const auto * ids = dst->src[0];
+    store->remap_layer_tiles(static_cast<const int32_t *>(ids->data), ids->ne[0], ids->ne[1],
+            (uint32_t) ids->ne[0], static_cast<int32_t *>(dst->data), nullptr, nullptr);
+}
+
+static void qwen4_host_layer_mask_cpu(ggml_tensor * dst, int, int, void * userdata) {
+    auto * store = static_cast<qsa_host::store *>(userdata);
+    const auto * ids = dst->src[0];
+    store->mask_layer_tiles(static_cast<const int32_t *>(ids->data), ids->ne[0], ids->ne[1],
+            (uint32_t) ids->ne[0], static_cast<uint16_t *>(dst->data), nullptr);
+}
+
+static void qwen4_host_layer_writeback_cpu(ggml_tensor * dst, int, int, void * userdata) {
+    auto * store = static_cast<qsa_host::store *>(userdata);
+    const auto * idx = dst->src[1];
+    store->writeback_layer_rows((uint32_t) qwen4_host_op_param(dst, 0),
+            static_cast<const int64_t *>(idx->data), (uint32_t) idx->ne[0], nullptr);
+    *static_cast<int32_t *>(dst->data) = 0;
+}
+
+static void qwen4_host_layer_ops_cuda(ggml_tensor * dst, void * stream_ptr, void * userdata) {
+    auto * store = static_cast<qsa_host::store *>(userdata);
+    const auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    switch (qwen4_host_op_param(dst, 2)) {
+        case 0: {
+            const auto * idx = dst->src[0];
+            int64_t first = 0;
+            GGML_ASSERT(cudaMemcpy(&first, idx->data, sizeof(first), cudaMemcpyDeviceToHost) == cudaSuccess);
+            store->load_layer((uint32_t) qwen4_host_op_param(dst, 0), (uint32_t) first, stream);
+            break;
+        }
+        case 1: {
+            const auto * kk = dst->src[0];
+            const auto * vv = dst->src[1];
+            const auto * idx = dst->src[2];
+            store->append_layer_rows(kk->data, vv->data, static_cast<const int64_t *>(idx->data),
+                    (uint32_t) kk->ne[1], stream);
+            break;
+        }
+        case 2: {
+            const auto * ids = dst->src[0];
+            store->dequant_layer_tiles(static_cast<const int32_t *>(ids->data), ids->ne[0], ids->ne[1],
+                    (uint32_t) dst->ne[2], (uint32_t) ids->ne[0], dst->data,
+                    static_cast<int32_t *>(dst->src[2]->data), static_cast<uint16_t *>(dst->src[3]->data), stream);
+            break;
+        }
+        case 4: {
+            const auto * ids = dst->src[0];
+            store->remap_layer_tiles(static_cast<const int32_t *>(ids->data), ids->ne[0], ids->ne[1],
+                    (uint32_t) ids->ne[0], static_cast<int32_t *>(dst->data), nullptr, stream);
+            break;
+        }
+        case 5: {
+            const auto * ids = dst->src[0];
+            store->mask_layer_tiles(static_cast<const int32_t *>(ids->data), ids->ne[0], ids->ne[1],
+                    (uint32_t) ids->ne[0], static_cast<uint16_t *>(dst->data), stream);
+            break;
+        }
+        default: {
+            const auto * idx = dst->src[1];
+            thread_local std::vector<int64_t> cells;
+            cells.resize(idx->ne[0]);
+            GGML_ASSERT(cudaMemcpy(cells.data(), idx->data, cells.size()*sizeof(int64_t),
+                    cudaMemcpyDeviceToHost) == cudaSuccess);
+            store->writeback_layer_rows((uint32_t) qwen4_host_op_param(dst, 0), cells.data(),
+                    (uint32_t) cells.size(), stream);
+            break;
+        }
+    }
+}
 #endif
 
 // Dense GQA self-attention over the cells that the QSA mask keeps.
@@ -1314,11 +1416,42 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         }
         cb(kk, "qsa_host_quant", il);
         cb(vv, "qsa_host_quant", il);
-        ggml_tensor * writes[] = {kk, vv, inp->get_k_idxs(), inp->get_v_idxs()};
-        auto * stored = ggml_custom_4d(ctx0, GGML_TYPE_I32, 1, 1, 1, 1, writes, 4, qwen4_host_store, 1, store);
-        stored->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
-        cb(stored, "qsa_host_stored", il);
-        ggml_build_forward_expand(gf, stored);
+        // Layer-streamed prefill (LONG, NVFP4, large batches): load the
+        // layer history once into a GPU buffer, append fresh rows there,
+        // attend via indexed rows, write back only the new rows. The
+        // per-tile host admission path below remains the fallback and
+        // the decode path.
+        const char * ls_env = getenv("BEL_QSA_LAYER_STREAM");
+        const bool layer_stream = nvfp4 && !dense && n_tokens >= 256 && cparams.n_seq_max == 1 &&
+                (!ls_env || strcmp(ls_env, "0") != 0) && store->ensure_layer_buffers();
+        ggml_tensor * stored = nullptr;
+        ggml_tensor * appended = nullptr;
+        if (layer_stream) {
+            store->set_cuda_layer_callback(qwen4_host_layer_ops_cuda);
+            ggml_tensor * load_in[] = {inp->get_k_idxs()};
+            auto * loaded = ggml_custom_4d(ctx0, GGML_TYPE_I32, 1, 1, 1, 1, load_in, 1,
+                    qwen4_host_layer_load_cpu, 1, store);
+            loaded->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
+            loaded->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 0;
+            ggml_cuda_custom_dispatch::set(loaded, store->cuda_layer_dispatch());
+            cb(loaded, "qsa_layer_loaded", il);
+            // v_idxs kept as an input so the allocator retains its buffer
+            // (set_input still uploads it); append itself uses k_idxs.
+            ggml_tensor * app_in[] = {kk, vv, inp->get_k_idxs(), inp->get_v_idxs(), loaded};
+            appended = ggml_custom_4d(ctx0, GGML_TYPE_I32, 1, 1, 1, 1, app_in, 5,
+                    qwen4_host_layer_append_cpu, 1, store);
+            appended->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
+            appended->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 1;
+            ggml_cuda_custom_dispatch::set(appended, store->cuda_layer_dispatch());
+            cb(appended, "qsa_layer_appended", il);
+            ggml_build_forward_expand(gf, appended);
+        } else {
+            ggml_tensor * writes[] = {kk, vv, inp->get_k_idxs(), inp->get_v_idxs()};
+            stored = ggml_custom_4d(ctx0, GGML_TYPE_I32, 1, 1, 1, 1, writes, 4, qwen4_host_store, 1, store);
+            stored->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
+            cb(stored, "qsa_host_stored", il);
+            ggml_build_forward_expand(gf, stored);
+        }
 
         std::vector<ggml_tensor *> outputs;
         outputs.reserve((n_tokens + width_tile - 1)/width_tile);
@@ -1328,49 +1461,97 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                                         : std::min<int64_t>(mctx_cur->get_n_kv(), n_sel*width);
             const auto cap = GGML_PAD(max_rows, 256);
             auto * ids = ggml_view_2d(ctx0, sel, sel->ne[0], width, sel->nb[1], start*sel->nb[1]);
-            ggml_tensor * kv_inputs[] = {ids, stored};
-            ggml_tensor * kv;
             ggml_tensor * kt;
             ggml_tensor * vt;
-            if (nvfp4) {
-                kv = ggml_custom_4d(ctx0, GGML_TYPE_F16, d, 2, cap, 2,
-                        kv_inputs, 2, qwen4_host_gather, 1, store);
+            ggml_tensor * out;
+            if (layer_stream) {
+                const int64_t sel_len = sel->ne[0];
+                ggml_tensor * rows_in[] = {ids, appended};
+                auto * kv_rows = ggml_custom_4d(ctx0, GGML_TYPE_I32, sel_len, width, 1, 1,
+                        rows_in, 2, qwen4_host_layer_remap_cpu, 1, store);
+                kv_rows->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
+                kv_rows->op_params[GGML_INTERNAL_OP_PARAMS + 1] = mctx_cur->get_n_kv();
+                kv_rows->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 4;
+                ggml_cuda_custom_dispatch::set(kv_rows, store->cuda_layer_dispatch());
+                cb(kv_rows, "qsa_layer_kv_rows", il);
+                ggml_tensor * mask_in[] = {ids, kv_rows};
+                auto * mask = ggml_custom_4d(ctx0, GGML_TYPE_F16, sel_len, 1, 1, width,
+                        mask_in, 2, qwen4_host_layer_mask_cpu, 1, store);
+                mask->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
+                mask->op_params[GGML_INTERNAL_OP_PARAMS + 1] = mctx_cur->get_n_kv();
+                mask->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 5;
+                ggml_cuda_custom_dispatch::set(mask, store->cuda_layer_dispatch());
+                cb(mask, "qsa_layer_mask", il);
+                ggml_tensor * deq_in[] = {ids, appended, kv_rows, mask};
+                auto * kv = ggml_custom_4d(ctx0, GGML_TYPE_F16, d, 2, cap, 2,
+                        deq_in, 4, qwen4_host_layer_dequant_cpu, 1, store);
                 kv->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
                 kv->op_params[GGML_INTERNAL_OP_PARAMS + 1] = mctx_cur->get_n_kv();
-                kv->op_params[GGML_INTERNAL_OP_PARAMS + 2] = dense ? 5 : 2;
-                ggml_cuda_custom_dispatch::set(kv, store->cuda_gather_dispatch());
-                cb(kv, "qsa_host_kv_nvfp4_f16", il);
-                const size_t row_bytes = d*sizeof(ggml_fp16_t); // 512 B per head row
+                kv->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2;
+                ggml_cuda_custom_dispatch::set(kv, store->cuda_layer_dispatch());
+                cb(kv, "qsa_layer_kv_f16", il);
+                const size_t row_bytes = d*sizeof(ggml_fp16_t);
                 kt = ggml_view_3d(ctx0, kv, d, 2, cap, row_bytes, 2*row_bytes, 0);
                 vt = ggml_view_3d(ctx0, kv, d, 2, cap, row_bytes, 2*row_bytes, cap*2*row_bytes);
+                auto * qt = ggml_view_3d(ctx0, q_cur, d, q_cur->ne[1], width, q_cur->nb[1], q_cur->nb[2], start*q_cur->nb[2]);
+                out = build_attn_mha(qt, kt, vt, mask, kv_rows, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
             } else {
-                kv = ggml_custom_4d(ctx0, GGML_TYPE_Q4_0, d, 2, cap, 2,
-                        kv_inputs, 2, qwen4_host_gather, 1, store);
-                kv->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
-                kv->op_params[GGML_INTERNAL_OP_PARAMS + 1] = mctx_cur->get_n_kv();
-                kv->op_params[GGML_INTERNAL_OP_PARAMS + 2] = dense ? 3 : 0;
-                ggml_cuda_custom_dispatch::set(kv, store->cuda_gather_dispatch());
-                cb(kv, "qsa_host_kv_q4", il);
-                const size_t row_bytes = ggml_row_size(GGML_TYPE_Q4_0, d);
-                kt = ggml_view_3d(ctx0, kv, d, 2, cap, row_bytes, 2*row_bytes, 0);
-                vt = ggml_view_3d(ctx0, kv, d, 2, cap, row_bytes, 2*row_bytes, cap*2*row_bytes);
+                ggml_tensor * kv_inputs[] = {ids, stored};
+                ggml_tensor * kv;
+                if (nvfp4) {
+                    kv = ggml_custom_4d(ctx0, GGML_TYPE_F16, d, 2, cap, 2,
+                            kv_inputs, 2, qwen4_host_gather, 1, store);
+                    kv->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
+                    kv->op_params[GGML_INTERNAL_OP_PARAMS + 1] = mctx_cur->get_n_kv();
+                    kv->op_params[GGML_INTERNAL_OP_PARAMS + 2] = dense ? 5 : 2;
+                    ggml_cuda_custom_dispatch::set(kv, store->cuda_gather_dispatch());
+                    cb(kv, "qsa_host_kv_nvfp4_f16", il);
+                    const size_t row_bytes = d*sizeof(ggml_fp16_t); // 512 B per head row
+                    kt = ggml_view_3d(ctx0, kv, d, 2, cap, row_bytes, 2*row_bytes, 0);
+                    vt = ggml_view_3d(ctx0, kv, d, 2, cap, row_bytes, 2*row_bytes, cap*2*row_bytes);
+                } else {
+                    kv = ggml_custom_4d(ctx0, GGML_TYPE_Q4_0, d, 2, cap, 2,
+                            kv_inputs, 2, qwen4_host_gather, 1, store);
+                    kv->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
+                    kv->op_params[GGML_INTERNAL_OP_PARAMS + 1] = mctx_cur->get_n_kv();
+                    kv->op_params[GGML_INTERNAL_OP_PARAMS + 2] = dense ? 3 : 0;
+                    ggml_cuda_custom_dispatch::set(kv, store->cuda_gather_dispatch());
+                    cb(kv, "qsa_host_kv_q4", il);
+                    const size_t row_bytes = ggml_row_size(GGML_TYPE_Q4_0, d);
+                    kt = ggml_view_3d(ctx0, kv, d, 2, cap, row_bytes, 2*row_bytes, 0);
+                    vt = ggml_view_3d(ctx0, kv, d, 2, cap, row_bytes, 2*row_bytes, cap*2*row_bytes);
+                }
+                // mask depends on kv so the compact selector runs once per tile
+                ggml_tensor * mask_inputs[] = {ids, kv};
+                auto * mask = ggml_custom_4d(ctx0, GGML_TYPE_F16, cap, width, 1, 1,
+                        mask_inputs, 2, qwen4_host_gather, 1, store);
+                mask->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
+                mask->op_params[GGML_INTERNAL_OP_PARAMS + 1] = mctx_cur->get_n_kv();
+                mask->op_params[GGML_INTERNAL_OP_PARAMS + 2] = dense ? 4 : 1;
+                ggml_cuda_custom_dispatch::set(mask, store->cuda_gather_dispatch());
+                cb(mask, "qsa_host_mask", il);
+                auto * qt = ggml_view_3d(ctx0, q_cur, d, q_cur->ne[1], width, q_cur->nb[1], q_cur->nb[2], start*q_cur->nb[2]);
+                out = build_attn_mha(qt, kt, vt, mask, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
             }
-            // mask depends on kv so the compact selector runs once per tile
-            ggml_tensor * mask_inputs[] = {ids, kv};
-            auto * mask = ggml_custom_4d(ctx0, GGML_TYPE_F16, cap, width, 1, 1,
-                    mask_inputs, 2, qwen4_host_gather, 1, store);
-            mask->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
-            mask->op_params[GGML_INTERNAL_OP_PARAMS + 1] = mctx_cur->get_n_kv();
-            mask->op_params[GGML_INTERNAL_OP_PARAMS + 2] = dense ? 4 : 1;
-            ggml_cuda_custom_dispatch::set(mask, store->cuda_gather_dispatch());
-            cb(mask, "qsa_host_mask", il);
-            auto * qt = ggml_view_3d(ctx0, q_cur, d, q_cur->ne[1], width, q_cur->nb[1], q_cur->nb[2], start*q_cur->nb[2]);
-            auto * out = build_attn_mha(qt, kt, vt, mask, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
             outputs.push_back(out);
         }
         cur = outputs.front();
         for (size_t i = 1; i < outputs.size(); ++i) cur = ggml_concat(ctx0, cur, outputs[i], 1);
         cb(cur, "qsa_host_output", il);
+        if (layer_stream) {
+            ggml_tensor * wb_in[] = {cur, inp->get_k_idxs()};
+            auto * wb = ggml_custom_4d(ctx0, GGML_TYPE_I32, 1, 1, 1, 1, wb_in, 2,
+                    qwen4_host_layer_writeback_cpu, 1, store);
+            wb->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
+            wb->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 3;
+            ggml_cuda_custom_dispatch::set(wb, store->cuda_layer_dispatch());
+            cb(wb, "qsa_layer_writeback", il);
+            ggml_build_forward_expand(gf, wb);
+            // Anchor the writeback into the output chain so the scheduler
+            // cannot prune it as a dead side-effect node. The callback
+            // writes a zero dummy, so this add is the identity.
+            cur = ggml_add(ctx0, cur, ggml_cast(ctx0, wb, GGML_TYPE_F32));
+        }
 #else
         throw std::logic_error("QSA host attention requires CUDA");
 #endif

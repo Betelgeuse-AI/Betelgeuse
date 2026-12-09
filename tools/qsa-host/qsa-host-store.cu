@@ -303,17 +303,73 @@ __global__ void set_mask_from_bitmap(const int32_t * ids, const uint32_t * bitma
     mask[(i/stride)*cap + local] = 0;
 }
 
+// Expand a cell bitmap into the sorted union list using word prefixes.
+__global__ void expand_bitmap(const uint32_t * bitmap, const uint32_t * prefix, uint32_t * cells, uint32_t words) {
+    const uint32_t w = blockIdx.x;
+    if (w >= words) return;
+    uint32_t bits = bitmap[w];
+    uint32_t pos = prefix[w];
+    while (bits) {
+        const uint32_t b = (uint32_t) __ffs((int) bits) - 1;
+        cells[pos++] = w*32 + b;
+        bits &= bits - 1;
+    }
+}
+
+// Copy fresh K/V scratch rows into their physical cells of a layer buffer.
+__global__ void append_rows_kernel(const uint8_t * kk, const uint8_t * vv, const int64_t * cells,
+        uint8_t * buf, uint32_t rows) {
+    const uint32_t row = blockIdx.x;
+    if (row >= rows) return;
+    uint8_t * dst = buf + size_t(cells[row])*576;
+    const auto * krow = kk + size_t(row)*288;
+    const auto * vrow = vv + size_t(row)*288;
+    for (uint32_t i = threadIdx.x; i < 288; i += blockDim.x) {
+        dst[i] = krow[i];
+        dst[288 + i] = vrow[i];
+    }
+}
+
+// Per-query local indices into the union + mask values, from the bitmap.
+__global__ void remap_layer_rows(const int32_t * ids, const uint32_t * bitmap, const uint32_t * prefix,
+        int32_t * kv_rows, uint16_t * mask, size_t stride, size_t width, uint32_t cells, uint32_t sel_len) {
+    const size_t i = size_t(blockIdx.x)*blockDim.x + threadIdx.x;
+    if (i >= stride*width) return;
+    const int32_t cell = ids[i];
+    const size_t out_idx = (i/stride)*sel_len + (i % stride);
+    if (cell < 0 || uint32_t(cell) >= cells) {
+        if (kv_rows) kv_rows[out_idx] = -1;
+        if (mask) mask[out_idx] = 0xfc00;
+        return;
+    }
+    const uint32_t word = uint32_t(cell)/32;
+    const uint32_t bit = uint32_t(cell)%32;
+    const uint32_t below = bit ? ((1u << bit) - 1u) : 0u;
+    if (kv_rows) kv_rows[out_idx] = (int32_t) (prefix[word] + (uint32_t) __popc(bitmap[word] & below));
+    if (mask) mask[out_idx] = 0;
+}
+
 // One block dequantizes one stored cell side (K or V); 256 threads = 256 dims.
 // cells == nullptr writes compact rows; otherwise rows land at physical cells.
 __global__ void dequantize_nvfp4_cells(const uint8_t * packed, uint16_t * dst,
-        uint32_t rows, uint32_t cap, const uint32_t * cells) {
+        uint32_t rows, uint32_t cap, const uint32_t * dst_cells,
+        const uint32_t * src_cells = nullptr, uint32_t cell_limit = 0) {
     const uint32_t row = blockIdx.x/2;
     const uint32_t side = blockIdx.x % 2; // 0 = K, 1 = V
     if (row >= rows) return;
     const uint32_t t = threadIdx.x;
     static constexpr float mag_val[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
-    const uint8_t * src = packed + size_t(row)*576 + size_t(side)*288;
-    const uint32_t dst_row = cells ? cells[row] : row;
+    const uint32_t dst_row = dst_cells ? dst_cells[row] : row;
+    const uint32_t src_row = src_cells ? src_cells[row] : row;
+    if (cell_limit && src_row >= cell_limit) {
+        // Stale union entry beyond the current tile count: never referenced
+        // by kv_rows, but must not read out of bounds. Emit zeros.
+        uint16_t * plane0 = dst + size_t(side)*cap*512 + size_t(dst_row)*512;
+        reinterpret_cast<half *>(plane0)[t] = __float2half(0.0f);
+        reinterpret_cast<half *>(plane0)[256 + t] = __float2half(0.0f);
+        return;
+    }
+    const uint8_t * src = packed + size_t(src_row)*576 + size_t(side)*288;
     uint16_t * plane = dst + size_t(side)*cap*512 + size_t(dst_row)*512;
     for (uint32_t head = 0; head < 2; ++head) {
         const uint8_t * hsrc = src + size_t(head)*144;
@@ -430,9 +486,14 @@ struct store::impl {
     bool io_stopping = false;
     pinned_buffer history_pin, stage, ptrs, writeback, q4_cells;
     device_buffer hot, packed, device_stage, device_ptrs, device_write;
+    device_buffer layer_bufs[2];
+    bool layer_bufs_ready = false;
+    uint32_t layer_counter = 0;
+    uint32_t layer_slot = 0;
     events sync;
     ggml_cuda_custom_dispatch gather_dispatch{};
     ggml_cuda_custom_dispatch quantize_dispatch{};
+    ggml_cuda_custom_dispatch layer_dispatch{};
     unsigned char * host = nullptr;
     unsigned char * host_uva = nullptr;
     stats metrics;
@@ -963,6 +1024,165 @@ void store::tile::copy_nvfp4_f16_dense(void * dst, const uint32_t * cells, size_
             static_cast<uint16_t *>(dst), (uint32_t) rows, cap,
             static_cast<const uint32_t *>(p->device_ptrs.p));
     cu(cudaGetLastError());
+}
+
+bool store::ensure_layer_buffers() {
+    auto & p = *pool;
+    if (p.layer_bufs_ready) return true;
+    const size_t bytes = mul(p.cfg.cells, p.cfg.row_bytes);
+    try {
+        p.layer_bufs[0].allocate(bytes);
+        p.layer_bufs[1].allocate(bytes);
+    } catch (...) {
+        if (p.layer_bufs[0].p) { cudaFree(p.layer_bufs[0].p); p.layer_bufs[0].p = nullptr; }
+        if (p.layer_bufs[1].p) { cudaFree(p.layer_bufs[1].p); p.layer_bufs[1].p = nullptr; }
+        return false;
+    }
+    p.layer_bufs_ready = true;
+    return true;
+}
+
+uint32_t store::load_layer(uint32_t layer, uint32_t first_cell, cudaStream_t consumer) {
+    auto & p = *pool;
+    (void) consumer;
+    if (!p.layer_bufs_ready) throw std::logic_error("QSA layer buffers not allocated");
+    p.prepare();
+    const uint32_t slot = p.layer_counter++ % 2;
+    p.layer_slot = slot;
+    if (first_cell) {
+        auto * dev = static_cast<unsigned char *>(p.layer_bufs[slot].p);
+        const uint32_t chunk_rows = (uint32_t) std::max<size_t>(p.cfg.block_rows,
+                (p.stage_bytes / p.cfg.row_bytes / p.cfg.block_rows) * p.cfg.block_rows);
+        for (uint32_t base = 0; base < first_cell; base += chunk_rows) {
+            const uint32_t rows = std::min(chunk_rows, first_cell - base);
+            for (uint32_t off = 0; off < rows; ) {
+                const uint32_t cell = base + off;
+                const uint32_t rows_in_block = std::min<uint32_t>(p.cfg.block_rows - cell % p.cfg.block_rows, rows - off);
+                p.read_history(p.id(layer, cell), p.offset(cell),
+                        static_cast<unsigned char *>(p.stage.p) + size_t(off)*p.cfg.row_bytes,
+                        size_t(rows_in_block)*p.cfg.row_bytes);
+                off += rows_in_block;
+            }
+            cu(cudaMemcpyAsync(dev + size_t(base)*p.cfg.row_bytes, p.stage.p,
+                    size_t(rows)*p.cfg.row_bytes, cudaMemcpyHostToDevice, p.sync.stream));
+            p.metrics.h2d_bytes += size_t(rows)*p.cfg.row_bytes;
+            p.metrics.h2d_gather_row_bytes += size_t(rows)*p.cfg.row_bytes;
+        }
+    }
+    cu(cudaEventRecord(p.sync.ready, p.sync.stream));
+    return slot;
+}
+
+void store::append_layer_rows(const void * kk, const void * vv, const int64_t * cells,
+        uint32_t rows, cudaStream_t stream) {
+    auto & p = *pool;
+    if (!p.layer_bufs_ready || !kk || !vv || !cells || !rows) {
+        throw std::invalid_argument("invalid QSA layer append");
+    }
+    const cudaStream_t s = stream ? stream : p.sync.stream;
+    cu(cudaStreamWaitEvent(s, p.sync.ready, 0));
+    append_rows_kernel<<<(rows), 256, 0, s>>>(
+        static_cast<const uint8_t *>(kk), static_cast<const uint8_t *>(vv), cells,
+        static_cast<uint8_t *>(p.layer_bufs[p.layer_slot].p), rows);
+    cu(cudaGetLastError());
+    if (!stream) cu(cudaStreamSynchronize(s));
+}
+
+void store::dequant_layer_tiles(const int32_t * ids, size_t stride, size_t width,
+        uint32_t cap, uint32_t sel_len, void * dst_f16, int32_t * kv_rows,
+        uint16_t * mask, cudaStream_t stream) {
+    layer_tiles_impl(ids, stride, width, cap, sel_len, dst_f16, kv_rows, mask, stream, 7);
+}
+
+void store::remap_layer_tiles(const int32_t * ids, size_t stride, size_t width,
+        uint32_t sel_len, int32_t * kv_rows, uint16_t * mask, cudaStream_t stream) {
+    layer_tiles_impl(ids, stride, width, 0, sel_len, nullptr, kv_rows, mask, stream, 6);
+}
+
+void store::mask_layer_tiles(const int32_t * ids, size_t stride, size_t width,
+        uint32_t sel_len, uint16_t * mask, cudaStream_t stream) {
+    layer_tiles_impl(ids, stride, width, 0, sel_len, nullptr, nullptr, mask, stream, 4);
+}
+
+void store::layer_tiles_impl(const int32_t * ids, size_t stride, size_t width,
+        uint32_t cap, uint32_t sel_len, void * dst_f16, int32_t * kv_rows,
+        uint16_t * mask, cudaStream_t stream, int mode) {
+    auto & p = *pool;
+    const cudaStream_t s = stream ? stream : p.sync.stream;
+    if (!p.layer_bufs_ready || !ids || !stride || !width) {
+        throw std::invalid_argument("invalid QSA layer tiles");
+    }
+    const uint32_t words = (p.cfg.cells + 31)/32;
+    const size_t bitmap_off = 0;
+    const size_t invalid_off = size_t(words)*4;
+    const size_t prefix_off = invalid_off + 4;
+    const size_t union_off = prefix_off + size_t(words)*4;
+    if (union_off + size_t(p.cfg.tile_rows)*4 > p.device_ptr_bytes) {
+        throw std::invalid_argument("QSA layer bitmap workspace exceeds buffers");
+    }
+    auto * base = static_cast<uint8_t *>(p.device_ptrs.p);
+    auto * bitmap = reinterpret_cast<uint32_t *>(base + bitmap_off);
+    auto * invalid = reinterpret_cast<uint32_t *>(base + invalid_off);
+    auto * prefix = reinterpret_cast<uint32_t *>(base + prefix_off);
+    auto * union_cells = reinterpret_cast<uint32_t *>(base + union_off);
+    const size_t total = stride*width;
+    cu(cudaMemsetAsync(bitmap, 0, (size_t(words)*4 + 4), s));
+    mark_selected_cells<<<(unsigned int)((total + 255)/256), 256, 0, s>>>(ids, bitmap, invalid, total, p.cfg.cells);
+    popcount_words<<<(words + 255)/256, 256, 0, s>>>(bitmap, prefix, words);
+    scan_word_prefix<<<1, 1, 0, s>>>(prefix, words);
+    if (mode & 1) {
+        expand_bitmap<<<words, 1, 0, s>>>(bitmap, prefix, union_cells, words);
+        cu(cudaMemsetAsync(dst_f16, 0, size_t(cap)*2048, s));
+        dequantize_nvfp4_cells<<<(cap*2), 256, 0, s>>>(
+            static_cast<const uint8_t *>(p.layer_bufs[p.layer_slot].p),
+            static_cast<uint16_t *>(dst_f16), cap, cap, nullptr, union_cells, p.cfg.cells);
+    }
+    if (mode & 6) {
+        remap_layer_rows<<<(unsigned int)((total + 255)/256), 256, 0, s>>>(
+            ids, bitmap, prefix, kv_rows, mask, stride, width, p.cfg.cells, sel_len);
+    }
+    cu(cudaGetLastError());
+    if (!stream) cu(cudaStreamSynchronize(s));
+}
+
+void store::writeback_layer_rows(uint32_t layer, const int64_t * cells, uint32_t rows,
+        cudaStream_t stream) {
+    auto & p = *pool;
+    if (!p.layer_bufs_ready || !cells || !rows) {
+        throw std::invalid_argument("invalid QSA layer writeback");
+    }
+    cu(cudaEventRecord(p.sync.done, stream));
+    p.pending = true;
+    cu(cudaStreamWaitEvent(p.sync.stream, p.sync.done, 0));
+    const auto * dev = static_cast<const unsigned char *>(p.layer_bufs[p.layer_slot].p);
+    const size_t chunk_rows = std::max<size_t>(1, p.stage_bytes / p.cfg.row_bytes);
+    std::vector<uint32_t> cell_ids;
+    cell_ids.reserve(rows);
+    for (uint32_t r = 0; r < rows; ++r) cell_ids.push_back((uint32_t) cells[r]);
+    for (uint32_t base = 0; base < rows; base += (uint32_t) chunk_rows) {
+        const uint32_t n = std::min<uint32_t>((uint32_t) chunk_rows, rows - base);
+        bool contiguous = true;
+        for (uint32_t r = 1; r < n; ++r) {
+            if (cells[base + r] != cells[base] + r) { contiguous = false; break; }
+        }
+        if (contiguous) {
+            cu(cudaMemcpyAsync(p.stage.p, dev + size_t(cells[base])*p.cfg.row_bytes,
+                    size_t(n)*p.cfg.row_bytes, cudaMemcpyDeviceToHost, p.sync.stream));
+            cu(cudaStreamSynchronize(p.sync.stream));
+            write_rows(layer, cell_ids.data() + base, p.stage.p, n);
+        } else {
+            for (uint32_t r = 0; r < n; ++r) {
+                cu(cudaMemcpyAsync(p.stage.p, dev + size_t(cells[base + r])*p.cfg.row_bytes,
+                        p.cfg.row_bytes, cudaMemcpyDeviceToHost, p.sync.stream));
+                cu(cudaStreamSynchronize(p.sync.stream));
+                write_rows(layer, cell_ids.data() + base + r, p.stage.p, 1);
+            }
+        }
+        p.metrics.d2h_bytes += size_t(n)*p.cfg.row_bytes;
+        p.metrics.d2h_writeback_bytes += size_t(n)*p.cfg.row_bytes;
+    }
+    p.live = false;
+    cu(cudaEventRecord(p.sync.ready, p.sync.stream));
 }
 
 void quantize_nvfp4_cuda(const void * src, uint32_t src_kind, uint32_t rows,
@@ -1549,6 +1769,15 @@ ggml_cuda_custom_dispatch * store::cuda_quantize_dispatch() {
 
 uint32_t store::kv_format() const {
     return pool ? pool->cfg.kv_format : KV_Q4_0;
+}
+
+void store::set_cuda_layer_callback(cuda_callback callback) {
+    if (!callback) throw std::invalid_argument("missing QSA host CUDA layer callback");
+    pool->layer_dispatch = {callback, this, false};
+}
+
+ggml_cuda_custom_dispatch * store::cuda_layer_dispatch() {
+    return &pool->layer_dispatch;
 }
 
 } // namespace qsa_host

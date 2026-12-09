@@ -259,10 +259,31 @@ public:
     // launch when the bitmap workspace does not fit.
     void build_compact_mask_bitmap_cuda(const int32_t * ids, size_t stride, size_t width,
             uint32_t cells, uint32_t cap, void * dst, cudaStream_t stream);
+    // Layer-streamed prefill: two reusable GPU buffers holding one QSA
+    // layer's complete NVFP4 history ([K plane cells][V plane cells]).
+    // Allocation is lazy and failure is reported, never fatal.
+    bool ensure_layer_buffers();
+    uint32_t load_layer(uint32_t layer, uint32_t first_cell, cudaStream_t consumer);
+    void append_layer_rows(const void * kk, const void * vv, const int64_t * cells,
+            uint32_t rows, cudaStream_t stream);
+    void dequant_layer_tiles(const int32_t * ids, size_t stride, size_t width,
+            uint32_t cap, uint32_t sel_len, void * dst_f16, int32_t * kv_rows,
+            uint16_t * mask, cudaStream_t stream);
+    void remap_layer_tiles(const int32_t * ids, size_t stride, size_t width,
+            uint32_t sel_len, int32_t * kv_rows, uint16_t * mask, cudaStream_t stream);
+    void mask_layer_tiles(const int32_t * ids, size_t stride, size_t width,
+            uint32_t sel_len, uint16_t * mask, cudaStream_t stream);
+    void layer_tiles_impl(const int32_t * ids, size_t stride, size_t width,
+            uint32_t cap, uint32_t sel_len, void * dst_f16, int32_t * kv_rows,
+            uint16_t * mask, cudaStream_t stream, int mode);
+    void writeback_layer_rows(uint32_t layer, const int64_t * cells, uint32_t rows,
+            cudaStream_t stream);
     void set_cuda_gather_callback(cuda_callback callback);
     ggml_cuda_custom_dispatch * cuda_gather_dispatch();
     void set_cuda_quantize_callback(cuda_callback callback);
     ggml_cuda_custom_dispatch * cuda_quantize_dispatch();
+    void set_cuda_layer_callback(cuda_callback callback);
+    ggml_cuda_custom_dispatch * cuda_layer_dispatch();
     uint32_t kv_format() const;
 
     // Ownership: drop the native sequence range [p0, p1) of one layer. Waits for
