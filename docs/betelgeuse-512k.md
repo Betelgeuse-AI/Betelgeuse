@@ -106,9 +106,24 @@ Notes:
   512K, hence 3072. Accepted range is now 1 to 8192 MiB (was 512).
 - Do not reduce `--n-cpu-moe` to free RAM. Measured at 256K: moving 5 layers
   from CPU to GPU raised upfront GPU weight allocation and the MoE cache
-  allocation failed with only 1647 MiB VRAM free. Keep the validated 25.
+  allocation failed with only 1647 MiB VRAM free. Keep the validated 25
+  (the resident-B variant below raises it to 30, the opposite direction,
+  measured decode-neutral).
 - Close the desktop session before the 512K run. RAM headroom is ~0.5 GiB
   headless (see ledger). Desktop use consumes the rest and forces swap.
+
+### LONG-B inverted-residency variant (measured +12-15% at 64K)
+
+Same command with three changes: `BEL_QSA_GPU_RESIDENT=1` (NVFP4
+history stays in persistent per-layer GPU buffers during prefill, one
+host handoff flush at decode transition; allocation failure falls
+back to classic layer-streamed), `--n-cpu-moe 30` (4 more expert
+layers host-resident, 1664 MiB freed), `BEL_PREFILL_UBATCH=8192`.
+Measured at 64K populated: 1762 tok/s blended vs 1566 classic,
+decode/speculative unchanged, continuations byte-identical. FAST
+prompts (<32768) are ~15% slower with 30 host layers; use only for
+LONG ingestion. Details and 512K ledger:
+`research/qwen4/q3.13-inverted-residency.md`.
 
 ### Same profile with the existing Q4_0 historical KV path
 
