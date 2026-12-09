@@ -4,6 +4,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cmath>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -29,7 +31,119 @@ struct config {
     uint32_t selector_ids = 0;
     const char * nvme_path = nullptr;
     size_t nvme_budget = 0;
+    uint32_t kv_format = 0; // 0 = Q4_0 rows, 1 = NVFP4 rows (same 576 B/cell)
 };
+
+// Historical KV row formats. Both pack one cell (K+V, 2 heads x 256 dims) into
+// 576 bytes, so block, directory, DMA and NVMe layouts are format-neutral.
+enum kv_format : uint32_t {
+    KV_Q4_0   = 0,
+    KV_NVFP4  = 1,
+};
+
+// NVFP4 head row: 256 values as 128 packed E2M1 bytes followed by 16 E4M3
+// block scales (144 bytes). No global scale; the block scale already carries
+// amax/6. This matches the vLLM Qwen4 QSA KV writer byte for byte.
+inline uint8_t nvfp4_e4m3_encode(float v) {
+    if (std::isnan(v)) return 0x7f;
+    const uint8_t sign = std::signbit(v) ? 0x80 : 0x00;
+    const float ax = std::fabs(v);
+    if (!(ax > 0.0f)) return sign;
+    if (ax >= 448.0f) return sign | 0x7e;
+    auto round_even = [](float x) {
+        const float lo = std::floor(x);
+        const float frac = x - lo;
+        int r = (int) lo;
+        if (frac > 0.5f || (frac == 0.5f && (r & 1))) ++r;
+        return r;
+    };
+    int e = 0;
+    const float f = std::frexp(ax, &e); // ax = f * 2^e, f in [0.5, 1)
+    int exp_unb = e - 1;
+    if (exp_unb < -6) {
+        int m = round_even(ax*512.0f); // subnormal step is 2^-9
+        if (m >= 8) return sign | 0x08;
+        return sign | (uint8_t) m;
+    }
+    int m = round_even((2.0f*f - 1.0f)*8.0f);
+    if (m == 8) { m = 0; ++exp_unb; }
+    if (exp_unb > 8) return sign | 0x7e;
+    return sign | (uint8_t) ((exp_unb + 7) << 3 | m);
+}
+
+inline float nvfp4_e4m3_decode(uint8_t b) {
+    const int e = (b >> 3) & 0xf;
+    const int m = b & 0x7;
+    float v;
+    if (e == 15 && m == 7) {
+        v = std::numeric_limits<float>::quiet_NaN();
+    } else if (e == 0) {
+        v = std::ldexp((float) m, -9);
+    } else {
+        v = std::ldexp((float) (8 + m), e - 10);
+    }
+    return (b >> 7) ? -v : v;
+}
+
+inline void quantize_nvfp4_head_cpu(const float * x, uint8_t * out /*144*/) {
+    uint8_t codes[256];
+    for (int g = 0; g < 16; ++g) {
+        float amax = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const float v = x[g*16 + j];
+            const float ax = std::fabs(v);
+            amax = std::isnan(v) ? std::numeric_limits<float>::infinity() : std::fmax(amax, ax);
+        }
+        float scaled = amax*(1.0f/6.0f);
+        if (scaled < 0x1p-9f) scaled = 0x1p-9f;
+        if (scaled > 448.0f) scaled = 448.0f;
+        const uint8_t enc = nvfp4_e4m3_encode(scaled);
+        out[128 + g] = (amax < std::numeric_limits<float>::infinity()) ? enc : 0x7f;
+        const float s = nvfp4_e4m3_decode(enc);
+        for (int j = 0; j < 16; ++j) {
+            const float v = x[g*16 + j];
+            const float ax = std::fabs(v);
+            uint32_t mag = 0;
+            mag += (ax > 0.25f*s);
+            mag += (ax >= 0.75f*s);
+            mag += (ax > 1.25f*s);
+            mag += (ax >= 1.75f*s);
+            mag += (ax > 2.5f*s);
+            mag += (ax >= 3.5f*s);
+            mag += (ax > 5.0f*s);
+            codes[g*16 + j] = (uint8_t) (mag | (std::signbit(v) ? 8u : 0u));
+        }
+    }
+    for (int i = 0; i < 128; ++i) out[i] = (uint8_t) (codes[2*i] | (codes[2*i + 1] << 4));
+}
+
+inline void dequantize_nvfp4_head_cpu(const uint8_t * in /*144*/, float * x) {
+    static constexpr float mag_val[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    for (int g = 0; g < 16; ++g) {
+        const float s = nvfp4_e4m3_decode(in[128 + g]);
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t byte = in[(g*16 + j)/2];
+            const uint8_t code = (j & 1) ? (uint8_t) (byte >> 4) : (uint8_t) (byte & 0xf);
+            float v = mag_val[code & 0x7]*s;
+            x[g*16 + j] = (code >> 3) ? -v : v;
+        }
+    }
+}
+
+inline void quantize_nvfp4_row_cpu(const float * x /*512*/, uint8_t * out /*288*/) {
+    quantize_nvfp4_head_cpu(x, out);
+    quantize_nvfp4_head_cpu(x + 256, out + 144);
+}
+
+inline void dequantize_nvfp4_row_cpu(const uint8_t * in /*288*/, float * x /*512*/) {
+    dequantize_nvfp4_head_cpu(in, x);
+    dequantize_nvfp4_head_cpu(in + 144, x + 256);
+}
+
+// Quantize 512-wide rows (2 heads x 256) to 288-byte NVFP4 rows on CUDA.
+// src_kind: 0 = F32, 1 = F16, 2 = BF16. src_stride is in bytes per row.
+void quantize_nvfp4_cuda(const void * src, uint32_t src_kind, uint32_t rows,
+        size_t src_stride, void * dst, cudaStream_t stream);
 
 struct stats {
     size_t history_bytes = 0;
@@ -101,6 +215,9 @@ public:
         void copy_q4(void * dst, const uint32_t * cells, size_t rows,
                 uint32_t active_cells, uint32_t cap, cudaStream_t stream);
         void copy_q4_compact(void * dst, size_t rows, uint32_t cap, cudaStream_t stream);
+        // Dequantize NVFP4 rows to F16 plane layout [256, 2, cap, 2] bytes:
+        // per cell K is head0|head1 (1024 B), then the V plane at cap*1024.
+        void copy_nvfp4_f16_compact(void * dst, size_t rows, uint32_t cap, cudaStream_t stream);
 
     private:
         friend class store;
@@ -132,6 +249,9 @@ public:
             uint32_t cells, uint32_t cap, void * dst, cudaStream_t stream);
     void set_cuda_gather_callback(cuda_callback callback);
     ggml_cuda_custom_dispatch * cuda_gather_dispatch();
+    void set_cuda_quantize_callback(cuda_callback callback);
+    ggml_cuda_custom_dispatch * cuda_quantize_dispatch();
+    uint32_t kv_format() const;
 
     // Ownership: drop the native sequence range [p0, p1) of one layer. Waits for
     // outstanding asynchronous leases, writes dirty blocks back exactly, and

@@ -4,6 +4,7 @@
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <math_constants.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -161,6 +162,124 @@ __global__ void set_mask_from_ids(const int32_t * ids, __half * mask, uint32_t s
     }
 }
 
+// Device twins of the CPU NVFP4 helpers in qsa-host-store.h. Keep in sync;
+// test-qsa-nvfp4 compares CUDA and CPU bytes on edge-case inputs.
+__device__ __forceinline__ uint8_t nvfp4_e4m3_encode_dev(float v) {
+    if (isnan(v)) return 0x7f;
+    const uint8_t sign = signbit(v) ? 0x80 : 0x00;
+    const float ax = fabsf(v);
+    if (!(ax > 0.0f)) return sign;
+    if (ax >= 448.0f) return sign | 0x7e;
+    auto round_even = [](float x) {
+        const float lo = floorf(x);
+        const float frac = x - lo;
+        int r = (int) lo;
+        if (frac > 0.5f || (frac == 0.5f && (r & 1))) ++r;
+        return r;
+    };
+    int e = 0;
+    const float f = frexpf(ax, &e);
+    int exp_unb = e - 1;
+    if (exp_unb < -6) {
+        const int m = round_even(ax*512.0f);
+        if (m >= 8) return sign | 0x08;
+        return sign | (uint8_t) m;
+    }
+    int m = round_even((2.0f*f - 1.0f)*8.0f);
+    if (m == 8) { m = 0; ++exp_unb; }
+    if (exp_unb > 8) return sign | 0x7e;
+    return sign | (uint8_t) ((exp_unb + 7) << 3 | m);
+}
+
+__device__ __forceinline__ float nvfp4_e4m3_decode_dev(uint8_t b) {
+    const int e = (b >> 3) & 0xf;
+    const int m = b & 0x7;
+    float v;
+    if (e == 15 && m == 7) {
+        v = nanf("");
+    } else if (e == 0) {
+        v = ldexpf((float) m, -9);
+    } else {
+        v = ldexpf((float) (8 + m), e - 10);
+    }
+    return (b >> 7) ? -v : v;
+}
+
+__device__ __forceinline__ float nvfp4_load(const void * src, uint32_t kind, size_t byte_off) {
+    if (kind == 0) return reinterpret_cast<const float *>(src)[byte_off/4];
+    if (kind == 1) return __half2float(reinterpret_cast<const __half *>(src)[byte_off/2]);
+    const uint16_t h = reinterpret_cast<const uint16_t *>(src)[byte_off/2];
+    return __int_as_float((int) ((uint32_t) h << 16));
+}
+
+// One block quantizes one 256-wide head row (256 threads).
+__global__ void quantize_nvfp4_head_rows(const void * src, uint32_t kind, uint32_t rows,
+        size_t src_stride, void * dst) {
+    const uint32_t row = blockIdx.x/2;
+    const uint32_t head = blockIdx.x % 2;
+    if (row >= rows) return;
+    const uint32_t t = threadIdx.x;
+    const size_t elem_bytes = kind == 0 ? 4 : 2;
+    const size_t base = size_t(row)*src_stride + size_t(head)*256*elem_bytes;
+    __shared__ float vals[256];
+    __shared__ uint8_t codes[256];
+    __shared__ float scales[16];
+    __shared__ uint8_t scale_bytes[16];
+    vals[t] = nvfp4_load(src, kind, base + size_t(t)*elem_bytes);
+    __syncthreads();
+    if (t < 16) {
+        float amax = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const float v = vals[t*16 + j];
+            amax = isnan(v) ? CUDART_INF_F : fmaxf(amax, fabsf(v));
+        }
+        float scaled = amax*(1.0f/6.0f);
+        if (scaled < 0x1p-9f) scaled = 0x1p-9f;
+        if (scaled > 448.0f) scaled = 448.0f;
+        const uint8_t enc = nvfp4_e4m3_encode_dev(scaled);
+        scale_bytes[t] = (amax < CUDART_INF_F) ? enc : 0x7f;
+        scales[t] = nvfp4_e4m3_decode_dev(enc);
+    }
+    __syncthreads();
+    const float v = vals[t];
+    const float ax = fabsf(v);
+    const float s = scales[t/16];
+    uint32_t mag = 0;
+    mag += (ax > 0.25f*s);
+    mag += (ax >= 0.75f*s);
+    mag += (ax > 1.25f*s);
+    mag += (ax >= 1.75f*s);
+    mag += (ax > 2.5f*s);
+    mag += (ax >= 3.5f*s);
+    mag += (ax > 5.0f*s);
+    codes[t] = (uint8_t) (mag | (signbit(v) ? 8u : 0u));
+    __syncthreads();
+    auto * out = static_cast<uint8_t *>(dst) + size_t(row)*288 + size_t(head)*144;
+    if ((t & 1) == 0) out[t/2] = (uint8_t) (codes[t] | (codes[t + 1] << 4));
+    if (t < 16) out[128 + t] = scale_bytes[t];
+}
+
+// One block dequantizes one stored cell side (K or V); 256 threads = 256 dims.
+__global__ void dequantize_nvfp4_cells(const uint8_t * packed, uint16_t * dst,
+        uint32_t rows, uint32_t cap) {
+    const uint32_t row = blockIdx.x/2;
+    const uint32_t side = blockIdx.x % 2; // 0 = K, 1 = V
+    if (row >= rows) return;
+    const uint32_t t = threadIdx.x;
+    static constexpr float mag_val[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const uint8_t * src = packed + size_t(row)*576 + size_t(side)*288;
+    uint16_t * plane = dst + size_t(side)*cap*512 + size_t(row)*512;
+    for (uint32_t head = 0; head < 2; ++head) {
+        const uint8_t * hsrc = src + size_t(head)*144;
+        const float s = nvfp4_e4m3_decode_dev(hsrc[128 + t/16]);
+        const uint8_t byte = hsrc[t/2];
+        const uint8_t code = (t & 1) ? (uint8_t) (byte >> 4) : (uint8_t) (byte & 0xf);
+        float v = mag_val[code & 0x7]*s;
+        if (code >> 3) v = -v;
+        reinterpret_cast<__half *>(plane)[size_t(head)*256 + t] = __float2half_rn(v);
+    }
+}
+
 } // namespace
 
 selection plan(const int32_t * ids, size_t count, uint32_t cells, uint32_t tile_rows) {
@@ -258,6 +377,7 @@ struct store::impl {
     device_buffer hot, packed, device_stage, device_ptrs, device_write;
     events sync;
     ggml_cuda_custom_dispatch gather_dispatch{};
+    ggml_cuda_custom_dispatch quantize_dispatch{};
     unsigned char * host = nullptr;
     unsigned char * host_uva = nullptr;
     stats metrics;
@@ -755,6 +875,24 @@ void store::tile::copy_q4_compact(void * dst, size_t rows, uint32_t cap, cudaStr
     cu(cudaGetLastError());
 }
 
+void store::tile::copy_nvfp4_f16_compact(void * dst, size_t rows, uint32_t cap, cudaStream_t stream) {
+    if (!pool || !dst || !rows || rows > pool->cfg.tile_rows || rows > cap || pool->cfg.row_bytes != 576) {
+        throw std::invalid_argument("invalid QSA compact NVFP4 tile copy");
+    }
+    const auto * packed = static_cast<const uint8_t *>(data(stream));
+    cu(cudaMemsetAsync(dst, 0, size_t(cap)*2048, stream));
+    dequantize_nvfp4_cells<<<(uint32_t) rows*2, 256, 0, stream>>>(packed,
+            static_cast<uint16_t *>(dst), (uint32_t) rows, cap);
+    cu(cudaGetLastError());
+}
+
+void quantize_nvfp4_cuda(const void * src, uint32_t src_kind, uint32_t rows,
+        size_t src_stride, void * dst, cudaStream_t stream) {
+    if (!src || !dst || !rows || src_kind > 2) throw std::invalid_argument("invalid NVFP4 quantize arguments");
+    quantize_nvfp4_head_rows<<<rows*2, 256, 0, stream>>>(src, src_kind, rows, src_stride, dst);
+    cu(cudaGetLastError());
+}
+
 void store::seed(uint32_t layer, const void * rows, size_t bytes) {
     auto & p = *pool;
     const size_t first = p.id(layer, 0);
@@ -1234,6 +1372,19 @@ void store::set_cuda_gather_callback(cuda_callback callback) {
 
 ggml_cuda_custom_dispatch * store::cuda_gather_dispatch() {
     return &pool->gather_dispatch;
+}
+
+void store::set_cuda_quantize_callback(cuda_callback callback) {
+    if (!callback) throw std::invalid_argument("missing QSA host CUDA quantize callback");
+    pool->quantize_dispatch = {callback, this, false};
+}
+
+ggml_cuda_custom_dispatch * store::cuda_quantize_dispatch() {
+    return &pool->quantize_dispatch;
+}
+
+uint32_t store::kv_format() const {
+    return pool ? pool->cfg.kv_format : KV_Q4_0;
 }
 
 } // namespace qsa_host

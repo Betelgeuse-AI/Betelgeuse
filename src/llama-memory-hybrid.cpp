@@ -43,7 +43,8 @@ llama_memory_hybrid::llama_memory_hybrid(
                      bool   host_attn,
                    size_t   host_budget,
                      bool   host_uva,
-                 uint32_t   host_write_rows) :
+                 uint32_t   host_write_rows,
+                 uint32_t   host_kv_format) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -140,6 +141,7 @@ llama_memory_hybrid::llama_memory_hybrid(
         2304*16,
         nvme_path_set ? nvme_path : nullptr,
         nvme_budget,
+        host_kv_format,
     };
     size_t free_before = 0;
     size_t total_vram = 0;

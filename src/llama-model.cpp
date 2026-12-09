@@ -3585,16 +3585,17 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         bool host_attn = false;
                         size_t host_budget = 0;
                         bool host_uva = false;
+                        uint32_t host_kv_format = 0;
                         if (arch == LLM_ARCH_QWEN4EXP && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
                             const char * budget = getenv("BEL_QSA_HOST_MIB");
                             if (budget && *budget) {
                                 const std::string value(budget);
-                                if (value.size() > 3 || value.find_first_not_of("0123456789") != std::string::npos) {
-                                    throw std::runtime_error("BEL_QSA_HOST_MIB must be an integer from 1 to 512");
+                                if (value.size() > 5 || value.find_first_not_of("0123456789") != std::string::npos) {
+                                    throw std::runtime_error("BEL_QSA_HOST_MIB must be an integer from 1 to 8192");
                                 }
                                 const auto mib = std::stoul(value);
-                                if (mib == 0 || mib > 512) {
-                                    throw std::runtime_error("BEL_QSA_HOST_MIB must be an integer from 1 to 512");
+                                if (mib == 0 || mib > 8192) {
+                                    throw std::runtime_error("BEL_QSA_HOST_MIB must be an integer from 1 to 8192");
                                 }
                                 if (!filter_idx || !cparams.flash_attn || !cparams.offload_kqv ||
                                         (!cparams.kv_unified && cparams.n_seq_max > 1) ||
@@ -3641,8 +3642,14 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     else if (strcmp(uva, "1") == 0) host_uva = true;
                                     else throw std::runtime_error("BEL_QSA_HOST_UVA must be 0 or 1");
                                 }
-                                LLAMA_LOG_INFO("%s: experimental QSA host store history=%.2f MiB (budget %lu MiB, %s)\n",
-                                        __func__, bytes/1048576.0, mib, host_uva ? "uva" : "dma");
+                                const char * kvfmt = getenv("BEL_QSA_KV_FORMAT");
+                                if (kvfmt && *kvfmt) {
+                                    if (strcmp(kvfmt, "q4_0") == 0) host_kv_format = 0;
+                                    else if (strcmp(kvfmt, "nvfp4") == 0) host_kv_format = 1;
+                                    else throw std::runtime_error("BEL_QSA_KV_FORMAT must be q4_0 or nvfp4");
+                                }
+                                LLAMA_LOG_INFO("%s: experimental QSA host store history=%.2f MiB (budget %lu MiB, %s, kv=%s)\n",
+                                        __func__, bytes/1048576.0, mib, host_uva ? "uva" : "dma", host_kv_format ? "nvfp4" : "q4_0");
                             }
                         }
                         // sparse attention over a per-token indexer cache, in its own memory type
@@ -3669,7 +3676,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* host_attn         */ host_attn,
                             /* host_budget       */ host_budget,
                             /* host_uva          */ host_uva,
-                            /* host_write_rows   */ cparams.n_ubatch);
+                            /* host_write_rows   */ cparams.n_ubatch,
+                            /* host_kv_format    */ host_kv_format);
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,

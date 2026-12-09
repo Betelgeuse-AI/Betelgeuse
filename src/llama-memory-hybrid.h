@@ -47,7 +47,8 @@ public:
                      bool   host_attn = false,
                      size_t host_budget = 0,
                      bool   host_uva = false,
-                 uint32_t   host_write_rows = 0);
+                 uint32_t   host_write_rows = 0,
+                 uint32_t   host_kv_format = 0);
 
     ~llama_memory_hybrid();
 
