@@ -252,8 +252,8 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             if (flags & TENSOR_SKIP) {
                 const int skip = TENSOR_NOT_REQUIRED | TENSOR_SKIP;
                 create_tensor(tn(t_merged, "weight", il), { n_in, n_a + n_b }, skip | TENSOR_SKIP_IF_VIRTUAL);
-                create_tensor(tn(t_a,      "weight", il), { n_in, n_a },       skip);
-                create_tensor(tn(t_b,      "weight", il), { n_in, n_b },       skip);
+                create_tensor(tn(t_a,      "weight", il), { n_in, n_a },       skip | TENSOR_SKIP_IF_VIRTUAL);
+                create_tensor(tn(t_b,      "weight", il), { n_in, n_b },       skip | TENSOR_SKIP_IF_VIRTUAL);
                 return;
             }
             merged = create_tensor(tn(t_merged, "weight", il), { n_in, n_a + n_b }, flags | TENSOR_NOT_REQUIRED | TENSOR_SKIP_IF_VIRTUAL);
