@@ -519,12 +519,12 @@ static __device__ uint64_t qsa_rank(float score, uint32_t column) {
     return uint64_t(ordered) << 32 | ~column;
 }
 
-static __global__ void qsa_merge(const float * scores, uint64_t * best, int offset, int width) {
+static __global__ void qsa_merge(const float * scores, uint64_t * best, int offset, int width, int stride) {
     constexpr int items = (qsa_pools + qsa_top)/qsa_block;
     using sort = cub::BlockRadixSort<uint64_t, qsa_block, items>;
     __shared__ typename sort::TempStorage storage;
     auto * row_best = best + blockIdx.x*qsa_top;
-    const auto * row_score = scores + blockIdx.x*width;
+    const auto * row_score = scores + blockIdx.x*stride;
     uint64_t keys[items];
 #pragma unroll
     for (int i = 0; i < items; ++i) {
@@ -585,6 +585,106 @@ static __global__ void qsa_selected_cells(
     }
 }
 
+// Tensor-core scoring path for large query batches. Scores come from an
+// FP16 GEMM (cuBLAS) instead of the vector tile kernel; merging and cell
+// expansion reuse the exact kernels above. FP16 rounding of Q and of the
+// dequantized pooled keys can flip near-tie selections relative to the
+// FP32 path; measured agreement is reported in q3.11/q3.12 notes. Any
+// failure before the selected-cells kernel falls back to the legacy path.
+__global__ void qsa_dequant_pooled(const char * k, const int32_t * map, size_t k_nb1, half * out, int n_pool) {
+    const int p = blockIdx.x;
+    if (p >= n_pool) return;
+    const int d = threadIdx.x; // 0..127
+    const auto * row = reinterpret_cast<const block_q4_0 *>(k + size_t(map[p])*k_nb1);
+    const block_q4_0 & b = row[d/32];
+    const int i = d % 32;
+    // ggml Q4_0 packs interleaved halves: byte j holds elements j and j+16.
+    const uint8_t nib = (b.qs[i % 16] >> ((i / 16) * 4)) & 0xF;
+    out[size_t(p)*128 + d] = __float2half(__half2float(b.d) * (int(nib) - 8));
+}
+
+__global__ void qsa_convert_q(const float * q, size_t q_nb1, size_t q_nb2, half * out, int row0, int count) {
+    const int64_t idx = size_t(blockIdx.x)*blockDim.x + threadIdx.x;
+    const int64_t total = int64_t(count)*4*128;
+    if (idx >= total) return;
+    const int d = int(idx % 128);
+    const int qq = int(idx / 128);
+    const char * src = reinterpret_cast<const char *>(q) + size_t(row0 + qq/4)*q_nb2 + size_t(qq % 4)*q_nb1 + d*4;
+    out[idx] = __float2half(*reinterpret_cast<const float *>(src));
+}
+
+__global__ void qsa_score_epilogue(const float * c2, const float * w, size_t w_nb1, const int2 * visible,
+        float * scores, int count, int n_pool) {
+    const int64_t idx = size_t(blockIdx.x)*blockDim.x + threadIdx.x;
+    const int64_t total = int64_t(count)*n_pool;
+    if (idx >= total) return;
+    const int p = int(idx % n_pool);
+    const int q = int(idx / n_pool);
+    float s = 0.0f;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const float v = c2[size_t(p) + size_t(q*4 + h)*n_pool];
+        const float wh = *reinterpret_cast<const float *>(reinterpret_cast<const char *>(w) + size_t(q)*w_nb1 + h*4);
+        s += (v > 0.0f ? v : 0.0f) * wh;
+    }
+    const int2 span = visible[q];
+    scores[idx] = s + (p >= span.x && p < span.y ? 0.0f : -INFINITY);
+}
+
+static bool lightning_indexer_compact_tc(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const auto * q = dst->src[0];
+    const auto * k = dst->src[1];
+    const auto * w = dst->src[2];
+    const auto * visible = static_cast<const int2 *>(dst->src[3]->data);
+    const auto * map     = static_cast<const int32_t *>(dst->src[4]->data);
+    const auto * members = static_cast<const int32_t *>(dst->src[5]->data);
+    const auto * tail    = static_cast<const int32_t *>(dst->src[6]->data);
+    const int n_pool = dst->src[4]->ne[0];
+    const int n_pick = std::min(n_pool, qsa_top);
+    const int n_cell = ggml_get_op_params_i32(dst, 0);
+    const int n_batch = q->ne[2];
+    const int stride = dst->ne[0];
+    const int QB = 128;
+    const auto stream = ctx.stream();
+
+    ggml_cuda_pool_alloc<half> kf(ctx.pool(), int64_t(n_pool)*128);
+    qsa_dequant_pooled<<<n_pool, 128, 0, stream>>>((const char *) k->data, map, k->nb[1], kf.get(), n_pool);
+
+    ggml_cuda_pool_alloc<half> qf(ctx.pool(), int64_t(QB)*4*128);
+    ggml_cuda_pool_alloc<float> c2(ctx.pool(), int64_t(QB)*4*n_pool);
+    ggml_cuda_pool_alloc<float> scores(ctx.pool(), int64_t(QB)*n_pool);
+    ggml_cuda_pool_alloc<uint64_t> best(ctx.pool(), int64_t(QB)*qsa_top);
+
+    cublasHandle_t hc = ctx.cublas_handle();
+    CUBLAS_CHECK(cublasSetStream(hc, stream));
+    const float alpha = 1.0f, beta = 0.0f;
+    for (int row0 = 0; row0 < n_batch; row0 += QB) {
+        const int count = std::min(QB, n_batch - row0);
+        const int64_t qtotal = int64_t(count)*4*128;
+        qsa_convert_q<<<(unsigned int)((qtotal + 255)/256), 256, 0, stream>>>(
+            (const float *) q->data, q->nb[1], q->nb[2], qf.get(), row0, count);
+        // C2 col-major [n_pool, count*4]: C(p,qq) = sum_d Kdeq[p,d] * Q[qq,d]
+        const cublasStatus_t st = cublasGemmEx(hc, CUBLAS_OP_T, CUBLAS_OP_N, n_pool, count*4, 128, &alpha,
+                kf.get(), CUDA_R_16F, 128, qf.get(), CUDA_R_16F, 128, &beta, c2.get(), CUDA_R_32F, n_pool,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            cudaGetLastError();
+            return false;
+        }
+        const int64_t etotal = int64_t(count)*n_pool;
+        qsa_score_epilogue<<<(unsigned int)((etotal + 255)/256), 256, 0, stream>>>(
+            c2.get(), (const float *) w->data, w->nb[1], visible + row0, scores.get(), count, n_pool);
+        for (int pool = 0; pool < n_pool; pool += qsa_pools) {
+            const int width = std::min(qsa_pools, n_pool - pool);
+            qsa_merge<<<count, qsa_block, 0, stream>>>(scores.get() + pool, best.get(), pool, width, n_pool);
+        }
+        qsa_selected_cells<<<count, qsa_block, 0, stream>>>(scores.get(), nullptr, best.get(), members,
+            tail + 3*row0, visible + row0, static_cast<int32_t *>(dst->data) + int64_t(row0)*stride,
+            n_pool, n_pick, n_cell, stride);
+    }
+    return true;
+}
+
 static void lightning_indexer_compact(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const auto * q = dst->src[0];
     const auto * k = dst->src[1];
@@ -598,6 +698,15 @@ static void lightning_indexer_compact(ggml_backend_cuda_context & ctx, ggml_tens
     const int n_cell = ggml_get_op_params_i32(dst, 0);
     const int n_batch = q->ne[2];
     const int stride = dst->ne[0];
+    if (n_batch >= 256 && n_pool >= 4096 && k->type == GGML_TYPE_Q4_0) {
+        try {
+            if (lightning_indexer_compact_tc(ctx, dst)) {
+                return;
+            }
+        } catch (const std::bad_alloc &) {
+            // fall through to the legacy path with smaller workspace
+        }
+    }
     const int batch_tile = std::min(n_batch, qsa_queries);
     const auto stream = ctx.stream();
     ggml_cuda_pool_alloc<float> scores(ctx.pool(), batch_tile*std::min(n_pool, qsa_pools));
@@ -627,7 +736,7 @@ static void lightning_indexer_compact(ggml_backend_cuda_context & ctx, ggml_tens
                 q->nb[1], q->nb[2], q->nb[3], k->nb[1], k->nb[1], 0,
                 w->nb[1], w->nb[2], w->nb[3], 0, 0, 0, 1, map, visible + row, pool, k->ne[1]);
             if (!short_reference) {
-                qsa_merge<<<count, qsa_block, 0, stream>>>(scores.get(), best.get(), pool, width);
+                qsa_merge<<<count, qsa_block, 0, stream>>>(scores.get(), best.get(), pool, width, width);
             }
         }
         if (short_reference) {
