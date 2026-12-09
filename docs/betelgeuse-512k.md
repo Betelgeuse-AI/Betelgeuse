@@ -284,6 +284,32 @@ first, error-searched scale choice). The two formats are not interchanged.
 
 ## Manual populated-context qualification
 
+Consolidated driver (in this repo, uses the consolidated binary):
+`tests/release-qualification/manual_512k.py`. It reports actual
+populated tokens separately from the 524288 capacity, refuses to
+start over a running server, and records prompt/decode throughput,
+draft acceptance, RSS/anon/swap and GPU memory. Run headless, one
+profile at a time, and stop with Ctrl-C if swap activates:
+
+```sh
+# A: ordinary (speculative disabled), classic layer-streamed
+python3 tests/release-qualification/manual_512k.py --profile A --tokens 131072
+# B: adaptive MXFP4 DFlash2 (serial verification)
+python3 tests/release-qualification/manual_512k.py --profile B --tokens 131072
+# C: experimental fast batched DFlash2 (opt-in verifier)
+python3 tests/release-qualification/manual_512k.py --profile C --tokens 131072
+# LONG-B inverted residency at 256K (512K is RAM-infeasible on this quant, q3.14)
+python3 tests/release-qualification/manual_512k.py --profile A --tokens 262144 --resident
+```
+
+Server binary resolution: `$BEL_SERVER`, else `<repo>/build-final/bin/bel-server`.
+Model paths: `$QWEN4_SHARD`, `$QWEN4_PLE`, `$DFLASH2_MODEL`. Record per
+run: populated tokens, prompt tok/s, gen tok/s, draft accepted/total,
+peak RSS/swap (`free -h` + driver JSON), GPU memory, and retrieval of
+the numbered section markers at 10/50/90% depth (ask follow-up chat
+questions against the retained session; exact-extension turns retain
+the prefix, divergent turns replay from snapshot - see Limitations).
+
 Do not skip the headless/RAM check first:
 
 ```sh
@@ -334,11 +360,11 @@ Desired (not yet established) results at 512K: ~30 tok/s ordinary decode,
 - Host-store mode rejects context shift and state save/restore; sequence
   removal and metadata-only copy are supported. Server slot operations that
   need state save/restore will fail in host mode.
-- Multi-turn prompt reuse retains the prefix only for byte-exact token
-  extensions. Any divergence (including normal chat-template re-rendering
-  when it differs from the generated token ids) falls back to full slot
-  clear + re-ingest, because recurrent rollback snapshots cover only the
-  last ubatch (see `research/qwen4/q3.17-multiturn-retention.md`).
+- Multi-turn prompt reuse: exact extensions retain the prefix; divergent
+  turns restore from a recurrent snapshot (ring of 4, every 8192 tokens,
+  `BEL_RECR_SNAP_EVERY`) and replay only from the snapshot position.
+  Divergence older than the retained snapshot window falls back to full
+  slot clear + re-ingest. See `research/qwen4/q3.17-multiturn-retention.md`.
 - Prefill at 512K is quadratic in selection work. The bounded tile removes
   context-sized temporaries, not the underlying prefill compute.
 - In LONG mode a 16K `ubatch 512` host run exceeds the compute reservation
