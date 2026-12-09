@@ -2620,7 +2620,16 @@ private:
         const bool qwen4_dflash2 = spec && model_dft && std::string_view(target_arch) == "qwen4exp" &&
                 llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2;
         spec_dflash2_serial = qwen4_dflash2 && params_base.speculative.qwen4_dflash2_sequential;
-        spec_dflash2_batch = qwen4_dflash2 && allow_dflash2_batch && !spec_dflash2_serial;
+        // the custom batched verifier only engages for pure draft-dflash2;
+        // the supported ngram-mod pairing uses the generic verification loop
+        const bool dflash2_types_pure = std::all_of(params_base.speculative.types.begin(), params_base.speculative.types.end(), [](auto type) {
+            return type == COMMON_SPECULATIVE_TYPE_NONE || type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+        });
+        const bool dflash2_ngram_combo = std::all_of(params_base.speculative.types.begin(), params_base.speculative.types.end(), [](auto type) {
+            return type == COMMON_SPECULATIVE_TYPE_NONE || type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+                   type == COMMON_SPECULATIVE_TYPE_NGRAM_MOD;
+        });
+        spec_dflash2_batch = qwen4_dflash2 && allow_dflash2_batch && !spec_dflash2_serial && dflash2_types_pure;
         {
             const char * env_adapt = std::getenv("BEL_DFLASH2_ADAPTIVE");
             spec_dflash2_adaptive = spec_dflash2_batch && params_base.speculative.dflash2_adaptive &&
@@ -2636,8 +2645,8 @@ private:
         }
         if (spec_dflash2_serial) {
             SRV_INF("%s\n", "Qwen4 DFlash2 uses sequential greedy target verification");
-        } else if (qwen4_dflash2 && !allow_dflash2_batch) {
-            SRV_ERR("%s\n", "Qwen4 DFlash2 requires --spec-type draft-dflash2 without other speculative types");
+        } else if (qwen4_dflash2 && !spec_dflash2_batch && !spec_dflash2_serial && !dflash2_ngram_combo) {
+            SRV_ERR("%s\n", "Qwen4 DFlash2 requires --spec-type draft-dflash2 without other speculative types (ngram-mod pairing allowed, generic verification)");
             return false;
         }
 

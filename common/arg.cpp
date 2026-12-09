@@ -1290,7 +1290,15 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
         const size_t active_speculative_types = std::count_if(ctx_arg.params.speculative.types.begin(), ctx_arg.params.speculative.types.end(),
                                                               [](auto type) { return type != COMMON_SPECULATIVE_TYPE_NONE; });
         if (has_ngram_mod && active_speculative_types > 1) {
-            throw std::invalid_argument("ngram-mod cannot be combined with another speculative decoding method");
+            // ngram-mod runs first in the impl priority order and cheaply
+            // fills rounds the DFlash2 drafter would otherwise spend a
+            // draft forward on; allow exactly that pairing
+            const bool only_dflash2_other = active_speculative_types == 2 &&
+                std::find(ctx_arg.params.speculative.types.begin(), ctx_arg.params.speculative.types.end(),
+                          COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != ctx_arg.params.speculative.types.end();
+            if (!only_dflash2_other) {
+                throw std::invalid_argument("ngram-mod cannot be combined with another speculative decoding method (draft-dflash2 is allowed)");
+            }
         }
         if (ctx_arg.params.usage) {
             common_params_print_usage(ctx_arg);

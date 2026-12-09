@@ -3344,7 +3344,14 @@ common_speculative * common_speculative_init(common_params_speculative & params,
     const size_t active_speculative_types = std::count_if(params.types.begin(), params.types.end(),
                                                           [](auto type) { return type != COMMON_SPECULATIVE_TYPE_NONE; });
     if (has_ngram_mod && active_speculative_types > 1) {
-        throw std::invalid_argument("ngram-mod cannot be combined with another speculative decoding method");
+        // mirrors the CLI validation: ngram-mod + draft-dflash2 is the one
+        // supported pairing (ngram-mod drafts first, DFlash2 fills misses)
+        const bool only_dflash2_other = active_speculative_types == 2 &&
+            std::find(params.types.begin(), params.types.end(),
+                      COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != params.types.end();
+        if (!only_dflash2_other) {
+            throw std::invalid_argument("ngram-mod cannot be combined with another speculative decoding method (draft-dflash2 is allowed)");
+        }
     }
 
     // Compute the implementations to use based on the config and their order of preference

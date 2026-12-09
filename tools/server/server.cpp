@@ -128,8 +128,16 @@ static bool server_prepare_params(common_params & params, server_role_type role_
         }
     }
     if (speculative_method_count > 1) {
-        SRV_ERR("%s", "only one speculative decoding method can be active at a time\n");
-        return false;
+        // ngram-mod + draft-dflash2 is the one supported pairing: the
+        // impl priority order drafts ngram-mod first, DFlash2 fills misses
+        const bool has_ngram_mod = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                                             COMMON_SPECULATIVE_TYPE_NGRAM_MOD) != params.speculative.types.end();
+        const bool has_dflash2 = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                                           COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != params.speculative.types.end();
+        if (!(speculative_method_count == 2 && has_ngram_mod && has_dflash2)) {
+            SRV_ERR("%s", "only one speculative decoding method can be active at a time (ngram-mod + draft-dflash2 allowed)\n");
+            return false;
+        }
     }
 
     if (role_type != SERVER_ROLE_ROUTER) {
