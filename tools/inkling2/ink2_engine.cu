@@ -8595,9 +8595,15 @@ int ink2_engine_main(int argc, char** argv) {
         if (sm86 && !native_gemm) {
             g_native_gemm_fast = true;
             g_native_gemm = TN;
-        } else if (sm86 && native_gemm) {
+        } else if (major >= 7 && native_gemm) {
+            // the packed FP16 WMMA prefill GEMMs need only sm_70; the bf16 variant compiles to an empty body below sm_80
             g_native_gemm_fast = std::strcmp(native_gemm, "fast") == 0;
             g_native_gemm_bf16 = std::strcmp(native_gemm, "bf16") == 0;
+            if (g_native_gemm_bf16 && major < 8) {
+                std::fprintf(stderr, "INK2_NATIVE_GEMM=bf16 needs sm_80 or newer; using fast\n");
+                g_native_gemm_bf16 = false;
+                g_native_gemm_fast = true;
+            }
             g_native_gemm = g_native_gemm_fast || g_native_gemm_bf16 ? TN : std::atoi(native_gemm);
         }
         CK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, 0));
