@@ -270,6 +270,12 @@ Desired (not yet established) results at 512K: ~30 tok/s ordinary decode,
   (1107.58 MiB OOM, measured on Q3.4); use `ubatch 256`. FAST mode at the
   same sizes uses dense tiles and phase-aware 2048 prefill instead.
 - NVMe overflow is correctness-validated but decode-slow under pressure.
+- At 4K context the FAST NVFP4 host path measured 92.2 speculative tok/s
+  vs 104.7 with host storage disabled (acceptance length 3.92 vs 4.55 at
+  equal round latency; see `research/qwen4/q3.7-q2-decode-reproduction.md`).
+  Ordinary decode measured 58.9 vs 62.6 tok/s. LONG-mode decode above
+  32768 cells was not sustained-benchmarked; FAST numbers do not extend
+  to populated 512K prefill.
 - The fast batched DFlash2 verifier arithmetic differs from sequential
   verification on some fixtures. It stays experimental.
 - Inkling2/DSpark is unchanged by this profile and was regression-checked
