@@ -613,22 +613,52 @@ __global__ void qsa_convert_q(const float * q, size_t q_nb1, size_t q_nb2, half 
     out[idx] = __float2half(*reinterpret_cast<const float *>(src));
 }
 
-__global__ void qsa_score_epilogue(const float * c2, const float * w, size_t w_nb1, const int2 * visible,
-        float * scores, int count, int n_pool) {
-    const int64_t idx = size_t(blockIdx.x)*blockDim.x + threadIdx.x;
-    const int64_t total = int64_t(count)*n_pool;
-    if (idx >= total) return;
-    const int p = int(idx % n_pool);
-    const int q = int(idx / n_pool);
-    float s = 0.0f;
-#pragma unroll
-    for (int h = 0; h < 4; ++h) {
-        const float v = c2[size_t(p) + size_t(q*4 + h)*n_pool];
-        const float wh = *reinterpret_cast<const float *>(reinterpret_cast<const char *>(w) + size_t(q)*w_nb1 + h*4);
-        s += (v > 0.0f ? v : 0.0f) * wh;
-    }
+// Fused epilogue + hierarchical merge: one block per query row loops over
+// all pool tiles, computing scores from the GEMM output on the fly and
+// keeping the running top-512 in registers. One launch per query block
+// instead of one per (block x pool tile).
+__global__ void qsa_merge_fused(const float * c2, const float * w, size_t w_nb1, const int2 * visible,
+        uint64_t * best, int n_pool) {
+    constexpr int items = (qsa_pools + qsa_top)/qsa_block;
+    using sort = cub::BlockRadixSort<uint64_t, qsa_block, items>;
+    __shared__ typename sort::TempStorage storage;
+    const int q = blockIdx.x;
+    const int t = threadIdx.x;
     const int2 span = visible[q];
-    scores[idx] = s + (p >= span.x && p < span.y ? 0.0f : -INFINITY);
+    const float * wrow = reinterpret_cast<const float *>(reinterpret_cast<const char *>(w) + size_t(q)*w_nb1);
+    uint64_t mybest[2] = {0, 0};
+    uint64_t keys[items];
+    for (int offset = 0; offset < n_pool; offset += qsa_pools) {
+        const int width = (n_pool - offset < qsa_pools) ? (n_pool - offset) : qsa_pools;
+        keys[0] = mybest[0];
+        keys[1] = mybest[1];
+#pragma unroll
+        for (int i = 2; i < items; ++i) {
+            const int col = t + i*qsa_block - qsa_top;
+            uint64_t key = 0;
+            if (col < width) {
+                const int p = offset + col;
+                float s = 0.0f;
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    const float v = c2[size_t(p) + size_t(q*4 + h)*n_pool];
+                    s += (v > 0.0f ? v : 0.0f) * wrow[h];
+                }
+                s += (p >= span.x && p < span.y ? 0.0f : -INFINITY);
+                key = qsa_rank(s, (uint32_t) p);
+            }
+            keys[i] = key;
+        }
+        sort(storage).SortDescendingBlockedToStriped(keys);
+        mybest[0] = keys[0];
+        mybest[1] = keys[1];
+        __syncthreads();
+    }
+    uint64_t * row_best = best + size_t(q)*qsa_top;
+    row_best[t] = mybest[0];
+    if (t + qsa_block < qsa_top) {
+        row_best[t + qsa_block] = mybest[1];
+    }
 }
 
 static bool lightning_indexer_compact_tc(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -652,7 +682,6 @@ static bool lightning_indexer_compact_tc(ggml_backend_cuda_context & ctx, ggml_t
 
     ggml_cuda_pool_alloc<half> qf(ctx.pool(), int64_t(QB)*4*128);
     ggml_cuda_pool_alloc<float> c2(ctx.pool(), int64_t(QB)*4*n_pool);
-    ggml_cuda_pool_alloc<float> scores(ctx.pool(), int64_t(QB)*n_pool);
     ggml_cuda_pool_alloc<uint64_t> best(ctx.pool(), int64_t(QB)*qsa_top);
 
     cublasHandle_t hc = ctx.cublas_handle();
@@ -671,14 +700,9 @@ static bool lightning_indexer_compact_tc(ggml_backend_cuda_context & ctx, ggml_t
             cudaGetLastError();
             return false;
         }
-        const int64_t etotal = int64_t(count)*n_pool;
-        qsa_score_epilogue<<<(unsigned int)((etotal + 255)/256), 256, 0, stream>>>(
-            c2.get(), (const float *) w->data, w->nb[1], visible + row0, scores.get(), count, n_pool);
-        for (int pool = 0; pool < n_pool; pool += qsa_pools) {
-            const int width = std::min(qsa_pools, n_pool - pool);
-            qsa_merge<<<count, qsa_block, 0, stream>>>(scores.get() + pool, best.get(), pool, width, n_pool);
-        }
-        qsa_selected_cells<<<count, qsa_block, 0, stream>>>(scores.get(), nullptr, best.get(), members,
+        qsa_merge_fused<<<count, qsa_block, 0, stream>>>(
+            c2.get(), (const float *) w->data, w->nb[1], visible + row0, best.get(), n_pool);
+        qsa_selected_cells<<<count, qsa_block, 0, stream>>>(c2.get(), nullptr, best.get(), members,
             tail + 3*row0, visible + row0, static_cast<int32_t *>(dst->data) + int64_t(row0)*stride,
             n_pool, n_pick, n_cell, stride);
     }
