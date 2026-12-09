@@ -459,6 +459,63 @@ static void gemm_vnni512_batch_rows(const Q8Mat & mat, const uint8_t * __restric
 }
 #endif
 
+#if defined(__x86_64__) || defined(_M_X64)
+// AVX2 without VNNI (e.g. Zen 2): x = q + 128 with q in [-127, 127], so sum(w * (x - 128)) = sum(w * q) via maddubs(|w|, sign(q, w)) + madd(1).
+// Exact: a pair is at most 2 * 128 * 127 < 32767 (|w| <= 128, |q| <= 127), bit-identical to gemv_vnni_rows / gemv_scalar_rows.
+__attribute__((target("avx2,fma")))
+static inline __m256i dot32_i8_avx2(__m256i acc, __m256i q, const int8_t * w, __m256i ones16) {
+    const __m256i wv = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w));
+    const __m256i p16 = _mm256_maddubs_epi16(_mm256_abs_epi8(wv), _mm256_sign_epi8(q, wv));
+    return _mm256_add_epi32(acc, _mm256_madd_epi16(p16, ones16));
+}
+
+__attribute__((target("avx2,fma")))
+static void gemv_avx2_rows(const Q8Mat & mat, const uint8_t * __restrict__ x_u8,
+                           const float * __restrict__ bias, const float * __restrict__ res_add,
+                           float * __restrict__ y, int r0, int r1, float act_scale, bool silu) {
+    const int K = mat.cols;
+    const int8_t * W = mat.w.data();
+    const float * rs = mat.scale.data();
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const __m256i bias8 = _mm256_set1_epi8((char) 0x80);
+    auto finish = [&](int r, int32_t dot) {
+        float v = (float) dot * (act_scale * rs[r]) + (bias ? bias[r] : 0.0f);
+        if (silu) v = v / (1.0f + std::exp(-v));
+        y[r] = res_add ? (res_add[r] + v) : v;
+    };
+    int r = r0;
+    for (; r + 3 < r1; r += 4) {
+        const int8_t * w0 = W + (size_t) r * K;
+        __m256i acc0 = _mm256_setzero_si256(), acc1 = _mm256_setzero_si256();
+        __m256i acc2 = _mm256_setzero_si256(), acc3 = _mm256_setzero_si256();
+        for (int k = 0; k < K; k += 32) {
+            const __m256i q = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(x_u8 + k)), bias8);
+            acc0 = dot32_i8_avx2(acc0, q, w0 + k, ones16);
+            acc1 = dot32_i8_avx2(acc1, q, w0 + K + k, ones16);
+            acc2 = dot32_i8_avx2(acc2, q, w0 + 2 * (size_t) K + k, ones16);
+            acc3 = dot32_i8_avx2(acc3, q, w0 + 3 * (size_t) K + k, ones16);
+        }
+        // one reduction tree for the four rows: lanes end as {r0, r1, r2, r3}
+        const __m256i h = _mm256_hadd_epi32(_mm256_hadd_epi32(acc0, acc1), _mm256_hadd_epi32(acc2, acc3));
+        alignas(16) int32_t d[4];
+        _mm_store_si128(reinterpret_cast<__m128i *>(d),
+                        _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1)));
+        for (int i = 0; i < 4; ++i) finish(r + i, d[i]);
+    }
+    for (; r < r1; ++r) {
+        const int8_t * wr = W + (size_t) r * K;
+        __m256i acc = _mm256_setzero_si256();
+        for (int k = 0; k < K; k += 32) {
+            const __m256i q = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(x_u8 + k)), bias8);
+            acc = dot32_i8_avx2(acc, q, wr + k, ones16);
+        }
+        __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+        s4 = _mm_hadd_epi32(s4, s4);
+        finish(r, _mm_cvtsi128_si32(_mm_hadd_epi32(s4, s4)));
+    }
+}
+#endif
+
 static void gemv_scalar_rows(const Q8Mat & mat, const uint8_t * __restrict__ x_u8,
                              const float * __restrict__ bias, const float * __restrict__ res_add,
                              float * __restrict__ y, int r0, int r1, float act_scale, bool silu) {
@@ -664,6 +721,7 @@ struct ConveyorRuntime::Impl {
     I2O2Model pre_m;
     bool use_vnni = false;
     bool use_avx512_vnni = false;
+    bool use_avx2_i8 = false;   // AVX2 int8 dot products when AVX-VNNI is missing
     bool use_avx2_f16c = false;
     std::vector<int> cpu_pins;
 
@@ -744,6 +802,13 @@ struct ConveyorRuntime::Impl {
             gemm_vnni_batch_rows(m, x, b, res, y, r0, r1, sc, silu, T, ld_res, ld_y);
             return;
         }
+        if (use_avx2_i8) {
+            for (int t = 0; t < T; ++t) {
+                gemv_avx2_rows(m, x + (size_t) t * m.cols, b, res ? res + (size_t) t * ld_res : nullptr,
+                               y + (size_t) t * ld_y, r0, r1, sc[t], silu);
+            }
+            return;
+        }
 #endif
         gemm_scalar_batch_rows(m, x, b, res, y, r0, r1, sc, silu, T, ld_res, ld_y);
     }
@@ -758,6 +823,10 @@ struct ConveyorRuntime::Impl {
             }
             if (use_vnni) {
                 gemv_vnni_rows(m, x, b, res, y, r0, r1, sc, silu);
+                return;
+            }
+            if (use_avx2_i8) {
+                gemv_avx2_rows(m, x, b, res, y, r0, r1, sc, silu);
                 return;
             }
 #endif
@@ -1359,6 +1428,8 @@ bool ConveyorRuntime::init(const OracleConfig & cfg, OracleHostIO * io, const fl
                               __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512vnni");
     impl_->use_vnni = __builtin_cpu_supports("avxvnni") && __builtin_cpu_supports("avx2");
     impl_->use_avx2_f16c = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c") && __builtin_cpu_supports("fma");
+    impl_->use_avx2_i8 = !impl_->use_vnni && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    std::fprintf(stderr, "ink2_oracle: int8 GEMV kernel %s\n", impl_->use_vnni ? "avx-vnni" : impl_->use_avx2_i8 ? "avx2" : "scalar");
 #endif
     bool ok = true;
     if (cfg.enable_coda) ok = ok && impl_->coda_m.load(cfg.coda_path, router_bias_12x128 + 6 * ORACLE_NE);
