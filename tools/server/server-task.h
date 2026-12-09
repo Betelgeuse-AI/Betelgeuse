@@ -3,7 +3,10 @@
 #include "common.h"
 #include "llama.h"
 
+#include <cstdio>
+#include <memory>
 #include <string>
+#include <vector>
 #include <unordered_set>
 #include <list>
 #include <map>
@@ -164,6 +167,16 @@ struct task_result_state {
         bool filter_tool_calls = false);
 };
 
+// temp files of a request's pictures (direct Inkling engine), removed when the last task holding them goes
+struct direct_image_files {
+    std::vector<std::string> paths;
+    ~direct_image_files() {
+        for (const auto & p : paths) {
+            std::remove(p.c_str());
+        }
+    }
+};
+
 struct server_task {
     int id = -1; // to be filled by server_queue
 
@@ -191,6 +204,9 @@ struct server_task {
     bool                    cli = false;
     std::string             cli_prompt;
     std::vector<raw_buffer> cli_files;
+
+    // direct Inkling engine: this request's pictures as temp files, one per placeholder, removed with the last task holding them
+    mutable std::shared_ptr<const direct_image_files> direct_images;   // released once the engine has read them
 
     server_task_type type;
 
