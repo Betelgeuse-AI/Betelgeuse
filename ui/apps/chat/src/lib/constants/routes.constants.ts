@@ -20,6 +20,8 @@ export const ROUTES = {
 	CHAT: '/(chat)/chat/[id]',
 	/** Models manager. */
 	MODELS: '/models',
+	/** Server monitor (embeds the /betelgeuse dashboard). */
+	MONITOR: '/monitor',
 	/** Search — mobile-only full-page conversation search. */
 	SEARCH: '/search',
 	/** Settings - a page on a phone, a dialog elsewhere. */

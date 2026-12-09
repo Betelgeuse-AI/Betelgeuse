@@ -13,6 +13,7 @@ import { SidebarAction, ToolSource } from '#lib/enums/index.ts';
 import type { DesktopIconStripItem } from '#lib/types/index.ts';
 
 export { COLLAPSIBLE_TRANSITION_MS } from '@ggml-org/llama-ui/constants';
+import Gauge from '@lucide/svelte/icons/gauge';
 
 /** Delay before a copied affordance resets from its check to the copy icon. */
 export const COPY_FEEDBACK_RESET_MS = 1500;
@@ -180,6 +181,12 @@ export const SIDEBAR_ACTIONS_ITEMS: DesktopIconStripItem[] = [
 
 /** The sidebar's footer: managing the app around the chats. */
 export const SIDEBAR_FOOTER_ITEMS: DesktopIconStripItem[] = [
+	{
+		activeRouteId: ROUTES.MONITOR,
+		icon: Gauge,
+		route: ROUTES.MONITOR,
+		tooltip: 'Monitor'
+	},
 	{
 		action: SidebarAction.MANAGE_MODELS,
 		activeRouteId: ROUTES.MODELS,
