@@ -519,6 +519,7 @@ struct store::impl {
     ggml_cuda_custom_dispatch layer_dispatch{};
     unsigned char * host = nullptr;
     unsigned char * host_uva = nullptr;
+    bool history_allocated = false;
     stats metrics;
     FILE * trace_fp = nullptr;
     uint64_t epoch = 0;
@@ -611,15 +612,8 @@ struct store::impl {
                 throw std::runtime_error(std::string("QSA NVMe file sizing failed: ") + std::strerror(error));
             }
             nvme_fd.reset(direct_fd);
-        } else if (c.uva) {
-            history_pin.allocate(metrics.history_bytes, cudaHostAllocMapped);
-            host = static_cast<unsigned char *>(history_pin.p);
-            cu(cudaHostGetDevicePointer(reinterpret_cast<void **>(&host_uva), host, 0));
-            std::memset(host, 0, metrics.history_bytes);
-        } else {
-            history.resize(metrics.history_bytes, 0);
-            host = history.data();
         }
+        // DMA/UVA history backing: allocated lazily by ensure_history().
         stage.allocate(stage_bytes);
         ptrs.allocate(ptr_bytes);
         q4_cells.allocate(mul(c.tile_rows, sizeof(uint32_t)));
@@ -660,7 +654,25 @@ struct store::impl {
     }
 
     unsigned char * slot_ptr(size_t s) { return static_cast<unsigned char *>(hot.p) + s*block_bytes; }
-    unsigned char * host_ptr(size_t b) { return host + b*block_bytes; }
+    // Host history backing is allocated lazily at the first host-side
+    // touch, so a GPU-authoritative resident prefill session carries no
+    // duplicate host copy in RAM. NVMe mode allocates at construction.
+    void ensure_history() {
+        if (history_allocated) return;
+        history_allocated = true;
+        if (cfg.nvme_path && *cfg.nvme_path) return;
+        if (cfg.uva) {
+            history_pin.allocate(metrics.history_bytes, cudaHostAllocMapped);
+            host = static_cast<unsigned char *>(history_pin.p);
+            cu(cudaHostGetDevicePointer(reinterpret_cast<void **>(&host_uva), host, 0));
+            std::memset(host, 0, metrics.history_bytes);
+        } else {
+            history.assign(metrics.history_bytes, 0);
+            host = history.data();
+        }
+        metrics.history_live = true;
+    }
+    unsigned char * host_ptr(size_t b) { ensure_history(); return host + b*block_bytes; }
     unsigned char * history_ptr(size_t s) { return history_ram.p + s*disk_stride; }
     size_t id(uint32_t layer, uint32_t cell) const {
         if (layer >= cfg.layers || cell >= cfg.cells) throw std::out_of_range("QSA host cell");
@@ -1069,9 +1081,10 @@ bool store::ensure_layer_buffers() {
             goto fallback;
         }
         p.resident_upto.assign(p.cfg.layers, 0);
-        p.host_upto.assign(p.cfg.layers, 0);
+        if (p.host_upto.size() != p.cfg.layers) p.host_upto.assign(p.cfg.layers, 0);
         p.resident_active = true;
         p.resident_ready = true;
+        p.metrics.gpu_resident_bytes = mul(size_t(p.cfg.layers), bytes);
         return true;
     }
 fallback:
@@ -1092,6 +1105,15 @@ void store::flush_resident() {
     auto & p = *pool;
     if (!p.resident_active || p.resident_flushing) return;
     if (!p.resident_dirty()) {
+        // No ownership transfer pending; still release the GPU buffers.
+        // The device sync drains any queued kernels referencing them
+        // (resident graphs carry custom ops, so no CUDA graph can hold
+        // these pointers).
+        cu(cudaDeviceSynchronize());
+        p.resident_bufs.clear();
+        p.resident_active = false;
+        p.resident_ready = false;
+        p.metrics.gpu_resident_bytes = 0;
         for (auto & u : p.resident_upto) u = 0;
         return;
     }
@@ -1124,6 +1146,13 @@ void store::flush_resident() {
         throw;
     }
     p.resident_flushing = false;
+    // Ownership transferred to the host store: release the GPU buffers so
+    // decode placement reclaims the VRAM. The next resident session
+    // reallocates via ensure_layer_buffers() (graph-build gate).
+    p.resident_bufs.clear();
+    p.resident_active = false;
+    p.resident_ready = false;
+    p.metrics.gpu_resident_bytes = 0;
 }
 
 uint32_t store::load_layer(uint32_t layer, uint32_t first_cell, cudaStream_t consumer) {
@@ -1685,7 +1714,7 @@ store::tile store::gather(uint32_t layer, const std::vector<uint32_t> & sorted_c
                 if (s != impl::absent) {
                     ptr[i] = p.slot_ptr(s) + off;
                 } else if (p.cfg.uva) {
-                    ptr[i] = p.host_uva + b*p.block_bytes + off;
+                    ptr[i] = (p.ensure_history(), p.host_uva) + b*p.block_bytes + off;
                     p.metrics.uva_bytes += p.cfg.row_bytes;
                 } else {
                     p.read_history(b, off, staged + cold_base + cold_bytes, p.cfg.row_bytes);

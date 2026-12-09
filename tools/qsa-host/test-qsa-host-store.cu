@@ -491,10 +491,10 @@ void resident_round_trip() {
     qsa_host::config cfg{layers, cells, 4, hot, 24, 1, row_bytes, budget, budget, false};
     cfg.gpu_resident = true;
     qsa_host::store s(cfg);
-    std::vector<unsigned char> history(cells*row_bytes);
-    for (size_t i = 0; i < history.size(); ++i) history[i] = (i*31 + 5)%251;
-    s.seed(0, history.data(), history.size());
+    std::vector<unsigned char> history(cells*row_bytes, 0);
+    check(!s.statistics().history_live); // lazy: no host backing yet
     check(s.ensure_layer_buffers());
+    check(s.statistics().gpu_resident_bytes == size_t(cells)*row_bytes);
     std::vector<unsigned char> row(row_bytes);
     auto append_rows = [&](uint32_t first, uint32_t n, uint8_t base_k, uint8_t base_v) {
         std::vector<unsigned char> kk(size_t(n)*288, 0), vv(size_t(n)*288, 0);
@@ -518,20 +518,27 @@ void resident_round_trip() {
             std::memcpy(history.data() + (first + r)*row_bytes + 288, vv.data() + size_t(r)*288, 288);
         }
     };
-    // Session 1: prefix from host, append on GPU, read triggers the handoff flush.
-    s.load_layer(0, 64, nullptr);
-    append_rows(64, 8, 0xA0, 0xB0);
-    s.read(0, 66, row.data());
-    check(std::memcmp(row.data(), history.data() + 66*row_bytes, row_bytes) == 0);
+    // Session 1: GPU-authoritative from cell 0 (no host backing, no prefix
+    // DMA), append on GPU, read triggers the handoff flush.
+    s.load_layer(0, 0, nullptr);
+    append_rows(0, 8, 0xA0, 0xB0);
+    check(!s.statistics().history_live);
+    s.read(0, 2, row.data());
+    check(s.statistics().history_live); // allocated at handoff
+    check(s.statistics().gpu_resident_bytes == 0); // released after transfer
+    check(std::memcmp(row.data(), history.data() + 2*row_bytes, row_bytes) == 0);
     s.read(0, 10, row.data());
     check(std::memcmp(row.data(), history.data() + 10*row_bytes, row_bytes) == 0);
-    // Session 2: resident invalidated by the flush; reload prefix, append, flush explicitly.
-    s.load_layer(0, 72, nullptr);
-    append_rows(72, 8, 0xC0, 0xD0);
+    // Session 2: buffers reallocated on demand; prefix DMA from host,
+    // append, explicit flush releases again.
+    check(s.ensure_layer_buffers());
+    s.load_layer(0, 8, nullptr);
+    append_rows(8, 8, 0xC0, 0xD0);
     s.flush_resident();
-    s.read(0, 75, row.data());
-    check(std::memcmp(row.data(), history.data() + 75*row_bytes, row_bytes) == 0);
-    check(s.statistics().d2h_writeback_bytes >= 80*row_bytes);
+    check(s.statistics().gpu_resident_bytes == 0);
+    s.read(0, 11, row.data());
+    check(std::memcmp(row.data(), history.data() + 11*row_bytes, row_bytes) == 0);
+    check(s.statistics().d2h_writeback_bytes >= 16*row_bytes);
     printf("resident round-trip=exact writeback-bytes=%llu\n",
            (unsigned long long) s.statistics().d2h_writeback_bytes);
 }

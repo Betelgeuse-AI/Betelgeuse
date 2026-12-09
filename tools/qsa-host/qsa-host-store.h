@@ -156,6 +156,8 @@ struct stats {
     size_t nvme_allocated_bytes = 0;
     size_t gpu_hot_bytes = 0;
     size_t gpu_work_bytes = 0;
+    size_t gpu_resident_bytes = 0; // live GPU-resident history buffers (0 after handoff flush)
+    bool history_live = false;     // host history backing allocated (lazy; see ensure_history)
     uint64_t block_hits = 0;
     uint64_t block_misses = 0;
     uint64_t evictions = 0;
