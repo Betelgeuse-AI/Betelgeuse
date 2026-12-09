@@ -661,6 +661,120 @@ __global__ void qsa_merge_fused(const float * c2, const float * w, size_t w_nb1,
     }
 }
 
+// Verified threshold top-512: sample-guided threshold, single-scan warp
+// compaction into a bounded candidate buffer, exact candidate sort by
+// rank64. Verification: collected count in [512, CAP] (or == visible)
+// implies the threshold is at or below the true 512th score, so the
+// candidate top-512 equals the global top-512. Failures set flags[row]=1
+// and the caller re-runs the fused merge for the slab. The predictor
+// affects performance only, never correctness.
+constexpr int qsa_thresh_cap = 4096;
+
+__device__ __forceinline__ float qsa_score_at(const float * c2, const float * wrow, int q, int p, int n_pool) {
+    float s = 0.0f;
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        const float v = c2[size_t(p) + size_t(q*4 + h)*n_pool];
+        s += (v > 0.0f ? v : 0.0f) * wrow[h];
+    }
+    return s;
+}
+
+__global__ void qsa_thresh_topk(const float * c2, const float * w, size_t w_nb1, const int2 * visible,
+        uint64_t * best, uint64_t * cand, int32_t * flags, int n_pool) {
+    using sort4k = cub::BlockRadixSort<uint64_t, qsa_block, 16>;
+    using sortcap = cub::BlockRadixSort<uint64_t, qsa_block, qsa_thresh_cap/qsa_block>;
+    union SharedU {
+        typename sort4k::TempStorage s4;
+        uint64_t sample[4096];
+        typename sortcap::TempStorage sc;
+    };
+    __shared__ SharedU shu;
+    __shared__ int shared_count;
+    __shared__ int shared_over;
+    __shared__ int shared_ok;
+    const int q = blockIdx.x;
+    const int t = threadIdx.x;
+    const int2 span = visible[q];
+    const int vis = span.y - span.x;
+    uint64_t * row_best = best + size_t(q)*qsa_top;
+    if (vis <= 0) {
+        row_best[t] = 0;
+        if (t + qsa_block < qsa_top) row_best[t + qsa_block] = 0;
+        if (t == 0) flags[q] = 0;
+        return;
+    }
+    const float * wrow = reinterpret_cast<const float *>(reinterpret_cast<const char *>(w) + size_t(q)*w_nb1);
+    const int nsamp = vis < 4096 ? vis : 4096;
+    uint64_t skeys[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int idx = t + i*qsa_block;
+        uint64_t key = 0;
+        if (idx < nsamp) {
+            const int col = span.x + int(int64_t(idx)*vis/nsamp);
+            key = qsa_rank(qsa_score_at(c2, wrow, q, col, n_pool), (uint32_t) col);
+        }
+        skeys[i] = key;
+    }
+    sort4k(shu.s4).SortDescendingBlockedToStriped(skeys);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) shu.sample[t + i*qsa_block] = skeys[i];
+    __syncthreads();
+    if (t == 0) {
+        int k = int(int64_t(1024)*nsamp/vis);
+        k = k < 1 ? 1 : (k > nsamp - 1 ? nsamp - 1 : k);
+        const uint32_t obits = uint32_t(shu.sample[k] >> 32);
+        const uint32_t fbits = (obits & 0x80000000U) ? (obits ^ 0x80000000U) : ~obits;
+        // stash threshold score bits in shared_over-adjacent slot via shared_ok trick:
+        shared_ok = int(fbits);
+        shared_count = 0;
+        shared_over = 0;
+    }
+    __syncthreads();
+    const float tv = __int_as_float(shared_ok);
+    uint64_t * mycand = cand + size_t(q)*qsa_thresh_cap;
+    for (int base = span.x; base < span.y; base += qsa_block) {
+        const int col = base + t;
+        const float s = col < span.y ? qsa_score_at(c2, wrow, q, col, n_pool) : -INFINITY;
+        const bool pred = col < span.y && s >= tv;
+        const unsigned mask = __ballot_sync(0xffffffffu, pred);
+        const int lane = t & 31;
+        const int pop = __popc(mask);
+        if (pop) {
+            __shared__ int warp_base[qsa_block/32];
+            if (lane == 0) warp_base[t >> 5] = atomicAdd(&shared_count, pop);
+            __syncwarp();
+            const int pos = warp_base[t >> 5] + __popc(mask & ((1u << lane) - 1u));
+            if (pred) {
+                if (pos < qsa_thresh_cap) mycand[pos] = qsa_rank(s, (uint32_t) col);
+                else shared_over = 1;
+            }
+        }
+    }
+    __syncthreads();
+    if (t == 0) {
+        shared_ok = (!shared_over && (shared_count >= qsa_top || shared_count == vis)) ? 1 : 0;
+        flags[q] = shared_ok ? 0 : 1;
+    }
+    __syncthreads();
+    if (!shared_ok) {
+        row_best[t] = 0;
+        if (t + qsa_block < qsa_top) row_best[t + qsa_block] = 0;
+        return;
+    }
+    uint64_t keys[qsa_thresh_cap/qsa_block];
+    const int cnt = shared_count < qsa_thresh_cap ? shared_count : qsa_thresh_cap;
+#pragma unroll
+    for (int i = 0; i < qsa_thresh_cap/qsa_block; ++i) {
+        const int idx = t + i*qsa_block;
+        keys[i] = idx < cnt ? mycand[idx] : 0;
+    }
+    sortcap(shu.sc).SortDescendingBlockedToStriped(keys);
+    row_best[t] = keys[0];
+    if (t + qsa_block < qsa_top) row_best[t + qsa_block] = keys[1];
+}
+
 static bool lightning_indexer_compact_tc(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const auto * q = dst->src[0];
     const auto * k = dst->src[1];
@@ -683,6 +797,16 @@ static bool lightning_indexer_compact_tc(ggml_backend_cuda_context & ctx, ggml_t
     ggml_cuda_pool_alloc<half> qf(ctx.pool(), int64_t(QB)*4*128);
     ggml_cuda_pool_alloc<float> c2(ctx.pool(), int64_t(QB)*4*n_pool);
     ggml_cuda_pool_alloc<uint64_t> best(ctx.pool(), int64_t(QB)*qsa_top);
+    static const bool thresh_on = [] {
+        const char * e = std::getenv("BEL_QSA_THRESH_TOPK");
+        return !e || std::strcmp(e, "0") != 0;
+    }();
+    ggml_cuda_pool_alloc<uint64_t> cand(ctx.pool());
+    ggml_cuda_pool_alloc<int32_t> tflags(ctx.pool());
+    if (thresh_on) {
+        cand.alloc(int64_t(QB)*qsa_thresh_cap);
+        tflags.alloc(QB);
+    }
 
     cublasHandle_t hc = ctx.cublas_handle();
     CUBLAS_CHECK(cublasSetStream(hc, stream));
@@ -700,8 +824,22 @@ static bool lightning_indexer_compact_tc(ggml_backend_cuda_context & ctx, ggml_t
             cudaGetLastError();
             return false;
         }
-        qsa_merge_fused<<<count, qsa_block, 0, stream>>>(
-            c2.get(), (const float *) w->data, w->nb[1], visible + row0, best.get(), n_pool);
+        bool need_merge = !thresh_on;
+        if (thresh_on) {
+            qsa_thresh_topk<<<count, qsa_block, 0, stream>>>(
+                c2.get(), (const float *) w->data, w->nb[1], visible + row0, best.get(),
+                cand.get(), tflags.get(), n_pool);
+            static thread_local int32_t flags_h[128];
+            CUDA_CHECK(cudaMemcpyAsync(flags_h, tflags.get(), count*sizeof(int32_t),
+                    cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            need_merge = false;
+            for (int i = 0; i < count; ++i) need_merge = need_merge || flags_h[i] != 0;
+        }
+        if (need_merge) {
+            qsa_merge_fused<<<count, qsa_block, 0, stream>>>(
+                c2.get(), (const float *) w->data, w->nb[1], visible + row0, best.get(), n_pool);
+        }
         qsa_selected_cells<<<count, qsa_block, 0, stream>>>(c2.get(), nullptr, best.get(), members,
             tail + 3*row0, visible + row0, static_cast<int32_t *>(dst->data) + int64_t(row0)*stride,
             n_pool, n_pick, n_cell, stride);
