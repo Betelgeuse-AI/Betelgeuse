@@ -197,6 +197,30 @@ shrinks in proportion to the expert tensor size, which is the main RAM
 lever if the 512K RAM ledger does not fit headless. Re-measure before use:
 quantisation changes expert arithmetic and output tokens.
 
+Launch profile template for a ~14.4 GB quant (**prepared, not measured**
+- no performance or memory behaviour is claimed for this profile until
+the quant is downloaded and the manual qualification below is run):
+
+```sh
+BEL_QSA_HOST_MIB=3072 BEL_QSA_KV_FORMAT=nvfp4 BEL_QSA_HOT_MIB=16 \
+BEL_PREFILL_MIN_TOKENS=32768 BEL_PREFILL_UBATCH=8192 BEL_QSA_GPU_RESIDENT=1 \
+  build/bin/bel-server -m "$SHARD" --ple "$PLE" \
+  --host 127.0.0.1 --port 8080 \
+  -c 524288 -b 256 -ub 256 -np 1 -ngl 99 -fa on -ctk q4_0 -ctv q4_0 -kvu -t 6 \
+  --load-mode none --lazy-mode on --cache-ram 0 --no-warmup --fit off \
+  --n-cpu-moe 30 \
+  -ot 'blk\.25\.ffn_(up|down)_exps\.weight=CPU,per_layer_token_embd\.weight=CPU' \
+  --moe-cache-mib 2048 --moe-cache-cpu-share 0
+```
+
+Rationale (analytical only, q3.14): at ~309 MiB per expert layer the
+30-layer pinned allocation drops by ~3.2 GiB vs UD-IQ4_XS, which is
+what makes ncmoe30 + GPU-resident history fit the 512K RAM/VRAM
+ledgers on paper. Before trusting it: re-derive the pin budget from
+the actual tensor sizes, watch resident allocation success in the log
+(it falls back to classic layer-streamed silently if VRAM is short),
+and complete the same manual qualification as the primary profile.
+
 ## Memory ledger at 524,288 tokens (1 sequence)
 
 Per-token persistent history (10 QSA layers):
