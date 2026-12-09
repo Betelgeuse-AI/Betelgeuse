@@ -218,6 +218,9 @@ public:
         // Dequantize NVFP4 rows to F16 plane layout [256, 2, cap, 2] bytes:
         // per cell K is head0|head1 (1024 B), then the V plane at cap*1024.
         void copy_nvfp4_f16_compact(void * dst, size_t rows, uint32_t cap, cudaStream_t stream);
+        // Dequantize NVFP4 rows into physical cell rows of a dense F16 tile.
+        void copy_nvfp4_f16_dense(void * dst, const uint32_t * cells, size_t rows,
+                uint32_t active_cells, uint32_t cap, cudaStream_t stream);
 
     private:
         friend class store;
@@ -241,6 +244,10 @@ public:
     tile gather(uint32_t layer, const std::vector<uint32_t> & sorted_cells);
     void record_gather_time(uint64_t nanoseconds);
     void select_union_cuda(const int32_t * ids, size_t count, uint32_t cells,
+            cudaStream_t stream, std::vector<uint32_t> & selected);
+    // Bitmap selector for bounded cell counts (cells <= tile_rows): marks ids
+    // on the GPU and copies only the bitmap back. Restored from 23fbb0cd8.
+    void select_union_bitmap_cuda(const int32_t * ids, size_t count, uint32_t cells,
             cudaStream_t stream, std::vector<uint32_t> & selected);
     void clear_q4_cuda(void * dst, uint32_t active_cells, uint32_t cap, cudaStream_t stream);
     void build_mask_cuda(const int32_t * ids, size_t stride, size_t width,

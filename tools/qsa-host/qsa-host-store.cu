@@ -259,16 +259,31 @@ __global__ void quantize_nvfp4_head_rows(const void * src, uint32_t kind, uint32
     if (t < 16) out[128 + t] = scale_bytes[t];
 }
 
+__global__ void mark_selected_cells(const int32_t * ids, uint32_t * bitmap,
+        uint32_t * invalid, size_t count, uint32_t cells) {
+    const size_t i = size_t(blockIdx.x)*blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const int32_t cell = ids[i];
+    if (cell < 0) return;
+    if (uint32_t(cell) >= cells) {
+        atomicOr(invalid, 1u);
+        return;
+    }
+    atomicOr(bitmap + uint32_t(cell)/32, 1u << (uint32_t(cell)%32));
+}
+
 // One block dequantizes one stored cell side (K or V); 256 threads = 256 dims.
+// cells == nullptr writes compact rows; otherwise rows land at physical cells.
 __global__ void dequantize_nvfp4_cells(const uint8_t * packed, uint16_t * dst,
-        uint32_t rows, uint32_t cap) {
+        uint32_t rows, uint32_t cap, const uint32_t * cells) {
     const uint32_t row = blockIdx.x/2;
     const uint32_t side = blockIdx.x % 2; // 0 = K, 1 = V
     if (row >= rows) return;
     const uint32_t t = threadIdx.x;
     static constexpr float mag_val[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
     const uint8_t * src = packed + size_t(row)*576 + size_t(side)*288;
-    uint16_t * plane = dst + size_t(side)*cap*512 + size_t(row)*512;
+    const uint32_t dst_row = cells ? cells[row] : row;
+    uint16_t * plane = dst + size_t(side)*cap*512 + size_t(dst_row)*512;
     for (uint32_t head = 0; head < 2; ++head) {
         const uint8_t * hsrc = src + size_t(head)*144;
         const float s = nvfp4_e4m3_decode_dev(hsrc[128 + t/16]);
@@ -882,7 +897,31 @@ void store::tile::copy_nvfp4_f16_compact(void * dst, size_t rows, uint32_t cap, 
     const auto * packed = static_cast<const uint8_t *>(data(stream));
     cu(cudaMemsetAsync(dst, 0, size_t(cap)*2048, stream));
     dequantize_nvfp4_cells<<<(uint32_t) rows*2, 256, 0, stream>>>(packed,
-            static_cast<uint16_t *>(dst), (uint32_t) rows, cap);
+            static_cast<uint16_t *>(dst), (uint32_t) rows, cap, nullptr);
+    cu(cudaGetLastError());
+}
+
+void store::tile::copy_nvfp4_f16_dense(void * dst, const uint32_t * cells, size_t rows,
+        uint32_t active_cells, uint32_t cap, cudaStream_t stream) {
+    if (!pool || !dst || !cells || !rows || rows > pool->cfg.tile_rows ||
+            active_cells > pool->cfg.cells || cap < active_cells) {
+        throw std::invalid_argument("invalid QSA NVFP4 dense tile copy");
+    }
+    if (pool->cfg.row_bytes != 576) throw std::invalid_argument("QSA NVFP4 dense tile copy requires 576-byte rows");
+    auto * p = pool.get();
+    for (size_t i = 0; i < rows; ++i) {
+        if (cells[i] >= active_cells) throw std::invalid_argument("QSA host NVFP4 cell exceeds active context");
+    }
+    const auto * packed = static_cast<const uint8_t *>(data(stream));
+    const size_t map_bytes = rows*sizeof(uint32_t);
+    if (map_bytes > p->device_ptr_bytes) throw std::invalid_argument("QSA NVFP4 cell map exceeds workspace");
+    std::memcpy(p->q4_cells.p, cells, map_bytes);
+    cu(cudaMemcpyAsync(p->device_ptrs.p, p->q4_cells.p, map_bytes, cudaMemcpyHostToDevice, stream));
+    p->metrics.h2d_metadata_bytes += map_bytes;
+    cu(cudaMemsetAsync(dst, 0, size_t(cap)*2048, stream));
+    dequantize_nvfp4_cells<<<(uint32_t) rows*2, 256, 0, stream>>>(packed,
+            static_cast<uint16_t *>(dst), (uint32_t) rows, cap,
+            static_cast<const uint32_t *>(p->device_ptrs.p));
     cu(cudaGetLastError());
 }
 
@@ -1311,6 +1350,46 @@ void store::select_union_cuda(const int32_t * ids, size_t count, uint32_t cells,
     }
     std::sort(selected.begin(), selected.end());
     selected.erase(std::unique(selected.begin(), selected.end()), selected.end());
+    if (selected.size() > p.cfg.tile_rows) throw std::invalid_argument("QSA selector union exceeds tile workspace");
+}
+
+void store::select_union_bitmap_cuda(const int32_t * ids, size_t count, uint32_t cells,
+        cudaStream_t stream, std::vector<uint32_t> & selected) {
+    auto & p = *pool;
+    if (!ids || !count || !cells || cells > p.cfg.cells || cells > p.cfg.tile_rows || count > UINT32_MAX) {
+        throw std::invalid_argument("invalid QSA device selector list");
+    }
+    p.prepare();
+    const size_t words = (size_t(cells) + 31)/32;
+    const size_t bytes = (words + 1)*sizeof(uint32_t);
+    if (bytes > p.selector_bytes || bytes > p.device_ptr_bytes) throw std::invalid_argument("QSA selector bitmap exceeds workspace");
+    auto * bitmap = static_cast<uint32_t *>(p.device_ptrs.p);
+    auto * invalid = bitmap + words;
+    cu(cudaMemsetAsync(bitmap, 0, bytes, stream));
+    mark_selected_cells<<<(count + 255)/256, 256, 0, stream>>>(ids, bitmap, invalid, count, cells);
+    cu(cudaGetLastError());
+    const auto start = std::chrono::steady_clock::now();
+    cu(cudaMemcpyAsync(p.ptrs.p, bitmap, bytes, cudaMemcpyDeviceToHost, stream));
+    p.sync_stream(stream);
+    p.metrics.d2h_selector_bytes += bytes;
+    p.metrics.selector_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count();
+    const auto * host_words = static_cast<const uint32_t *>(p.ptrs.p);
+    if (host_words[words]) throw std::out_of_range("QSA selector cell exceeds active context");
+    selected.clear();
+    selected.reserve(std::min<size_t>(cells, count));
+    for (uint32_t cell = 0; cell < cells;) {
+        const uint32_t word = host_words[cell/32];
+        uint32_t bits = word & (UINT32_MAX << (cell%32));
+        if (!bits) {
+            cell = (cell/32 + 1)*32;
+            continue;
+        }
+        const uint32_t bit = __builtin_ctz(bits);
+        cell = (cell/32)*32 + bit;
+        if (cell >= cells) break;
+        selected.push_back(cell++);
+    }
     if (selected.size() > p.cfg.tile_rows) throw std::invalid_argument("QSA selector union exceeds tile workspace");
 }
 

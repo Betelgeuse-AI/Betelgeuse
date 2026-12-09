@@ -181,6 +181,30 @@ void test_tile_dequant() {
         for (int i = 0; i < 512; ++i) check(half_to_float(out[cap*512 + r*512 + i]) == __half2float(__float2half(back[i])));
     }
     for (size_t i = 3*512; i < cap*512; ++i) check(out[i] == 0); // zero-filled padding
+    // Bitmap selector + dense physical scatter must reproduce the same rows.
+    {
+        const int32_t ids[] = {40, -1, 3, 9, 3};
+        int32_t * dids = nullptr;
+        check(cudaMalloc(&dids, sizeof(ids)) == cudaSuccess);
+        check(cudaMemcpy(dids, ids, sizeof(ids), cudaMemcpyHostToDevice) == cudaSuccess);
+        std::vector<uint32_t> selected;
+        s.select_union_bitmap_cuda(dids, 5, cells, stream, selected);
+        check((selected == std::vector<uint32_t>{3, 9, 40}));
+        auto tile = s.gather(0, selected);
+        tile.copy_nvfp4_f16_dense(ddst, selected.data(), selected.size(), cells, cap, stream);
+        check(cudaStreamSynchronize(stream) == cudaSuccess);
+        check(cudaMemcpy(out.data(), ddst, out.size()*sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+        check(cudaFree(dids) == cudaSuccess);
+        auto half_to_float = [](uint16_t h) {
+            __half hv = reinterpret_cast<__half &>(h);
+            return __half2float(hv);
+        };
+        for (int r = 0; r < 3; ++r) {
+            const uint32_t c = sel[r];
+            qsa_host::dequantize_nvfp4_row_cpu(packed.data() + c*576, back);
+            for (int i = 0; i < 512; ++i) check(half_to_float(out[c*512 + i]) == __half2float(__float2half(back[i])));
+        }
+    }
     check(cudaFree(ddst) == cudaSuccess);
     check(cudaStreamDestroy(stream) == cudaSuccess);
 }

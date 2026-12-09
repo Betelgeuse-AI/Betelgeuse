@@ -1106,22 +1106,35 @@ static void qwen4_host_gather_cuda(ggml_tensor * dst, void * stream_ptr, void * 
     const size_t stride = ids->ne[0];
     const size_t width = ids->ne[1];
     const auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-    const int32_t kind = qwen4_host_op_param(dst, 2); // 0 = Q4 tile, 1 = mask, 2 = NVFP4 F16 tile
+    // kinds: 0 compact Q4, 1 compact mask, 2 compact NVFP4 F16,
+    //        3 dense Q4, 4 dense mask, 5 dense NVFP4 F16
+    const int32_t kind = qwen4_host_op_param(dst, 2);
     if (kind == 1) {
         store->build_compact_mask_cuda(static_cast<const int32_t *>(ids->data), stride, width,
                 qwen4_host_op_param(dst, 1), dst->ne[0], dst->data, stream);
         return;
     }
-    GGML_ASSERT((kind == 0 && dst->type == GGML_TYPE_Q4_0) || (kind == 2 && dst->type == GGML_TYPE_F16));
+    if (kind == 4) {
+        store->build_mask_cuda(static_cast<const int32_t *>(ids->data), stride, width,
+                qwen4_host_op_param(dst, 1), dst->ne[0], dst->data, stream);
+        return;
+    }
+    GGML_ASSERT((kind == 0 && dst->type == GGML_TYPE_Q4_0) || (kind == 3 && dst->type == GGML_TYPE_Q4_0) ||
+            (kind == 2 && dst->type == GGML_TYPE_F16) || (kind == 5 && dst->type == GGML_TYPE_F16));
     GGML_ASSERT(dst->ne[0] == 256 && dst->ne[1] == 2 && dst->ne[3] == 2);
     const uint32_t cap = dst->ne[2];
     const uint32_t n_cells = qwen4_host_op_param(dst, 1);
     const auto start = std::chrono::steady_clock::now();
     thread_local std::vector<uint32_t> selected;
-    store->select_union_cuda(static_cast<const int32_t *>(ids->data), stride*width, n_cells, stream, selected);
+    const bool dense = kind >= 3;
+    if (dense) {
+        store->select_union_bitmap_cuda(static_cast<const int32_t *>(ids->data), stride*width, n_cells, stream, selected);
+    } else {
+        store->select_union_cuda(static_cast<const int32_t *>(ids->data), stride*width, n_cells, stream, selected);
+    }
     GGML_ASSERT(selected.size() <= cap);
     if (selected.empty()) {
-        if (kind == 2) {
+        if (kind == 2 || kind == 5) {
             GGML_ASSERT(cudaMemsetAsync(dst->data, 0, size_t(cap)*2048, stream) == cudaSuccess);
         } else {
             store->clear_q4_cuda(dst->data, n_cells, cap, stream);
@@ -1130,6 +1143,10 @@ static void qwen4_host_gather_cuda(ggml_tensor * dst, void * stream_ptr, void * 
         auto tile = store->gather(qwen4_host_op_param(dst, 0), selected);
         if (kind == 2) {
             tile.copy_nvfp4_f16_compact(dst->data, selected.size(), cap, stream);
+        } else if (kind == 5) {
+            tile.copy_nvfp4_f16_dense(dst->data, selected.data(), selected.size(), n_cells, cap, stream);
+        } else if (kind == 3) {
+            tile.copy_q4(dst->data, selected.data(), selected.size(), n_cells, cap, stream);
         } else {
             tile.copy_q4_compact(dst->data, selected.size(), cap, stream);
         }
@@ -1149,17 +1166,31 @@ static void qwen4_host_gather(ggml_tensor * dst, int, int, void * userdata) {
     const int64_t n_cells = qwen4_host_op_param(dst, 1);
     const auto * cells = static_cast<const int32_t *>(ids->data);
     const auto start = std::chrono::steady_clock::now();
-    const int32_t kind = qwen4_host_op_param(dst, 2); // 0 = Q4 tile, 1 = mask, 2 = NVFP4 F16 tile
-    const uint32_t selection_cap = kind == 1 ? dst->ne[0] : dst->ne[2];
+    // kinds: 0 compact Q4, 1 compact mask, 2 compact NVFP4 F16,
+    //        3 dense Q4, 4 dense mask, 5 dense NVFP4 F16
+    const int32_t kind = qwen4_host_op_param(dst, 2);
+    const uint32_t selection_cap = (kind == 1 || kind == 4) ? dst->ne[0] : dst->ne[2];
     const auto selection = qsa_host::plan(cells, size_t(stride)*width, n_cells, selection_cap);
-    if (kind == 1) {
+    if (kind == 4) {
+        const size_t cap = dst->ne[0];
+        auto * mask = static_cast<ggml_fp16_t *>(dst->data);
+        std::fill(mask, mask + cap*width, ggml_fp32_to_fp16(-INFINITY));
+        for (int64_t i = 0; i < width; ++i) {
+            for (int64_t j = 0; j < stride; ++j) {
+                const int32_t cell = cells[i*stride + j];
+                if (cell < 0) continue;
+                GGML_ASSERT(cell < n_cells && size_t(cell) < cap);
+                mask[i*cap + cell] = 0;
+            }
+        }
+    } else if (kind == 1) {
         const size_t cap = dst->ne[0];
         auto * mask = static_cast<ggml_fp16_t *>(dst->data);
         std::fill(mask, mask + cap*width, ggml_fp32_to_fp16(-INFINITY));
         for (size_t i = 0; i < selection.local.size(); ++i) {
             if (selection.local[i] >= 0) mask[(i/stride)*cap + selection.local[i]] = 0;
         }
-    } else if (kind == 2) {
+    } else if (kind == 2 || kind == 5) {
         GGML_ASSERT(dst->type == GGML_TYPE_F16 && dst->ne[0] == 256 && dst->ne[1] == 2 && dst->ne[3] == 2);
         const size_t cap = dst->ne[2];
         GGML_ASSERT(selection.cells.size() <= cap);
@@ -1171,15 +1202,16 @@ static void qwen4_host_gather(ggml_tensor * dst, int, int, void * userdata) {
             tile.copy_to_host(raw.data(), raw.size());
             float x[512];
             for (size_t row = 0; row < selection.cells.size(); ++row) {
+                const size_t dst_row = kind == 5 ? selection.cells[row] : row;
                 const uint8_t * stored = raw.data() + row*row_bytes;
                 qsa_host::dequantize_nvfp4_row_cpu(stored, x); // K: both heads
-                for (size_t i = 0; i < 512; ++i) output[row*512 + i] = ggml_fp32_to_fp16(x[i]);
+                for (size_t i = 0; i < 512; ++i) output[dst_row*512 + i] = ggml_fp32_to_fp16(x[i]);
                 qsa_host::dequantize_nvfp4_row_cpu(stored + 288, x); // V: both heads
-                for (size_t i = 0; i < 512; ++i) output[cap*512 + row*512 + i] = ggml_fp32_to_fp16(x[i]);
+                for (size_t i = 0; i < 512; ++i) output[cap*512 + dst_row*512 + i] = ggml_fp32_to_fp16(x[i]);
             }
         }
     } else {
-        GGML_ASSERT(dst->type == GGML_TYPE_Q4_0 && dst->ne[0] == 256 && dst->ne[1] == 2 && dst->ne[3] == 2);
+        GGML_ASSERT((kind == 0 || kind == 3) && dst->type == GGML_TYPE_Q4_0 && dst->ne[0] == 256 && dst->ne[1] == 2 && dst->ne[3] == 2);
         const size_t cap = dst->ne[2];
         GGML_ASSERT(selection.cells.size() <= cap);
         auto * output = static_cast<unsigned char *>(dst->data);
@@ -1189,8 +1221,9 @@ static void qwen4_host_gather(ggml_tensor * dst, int, int, void * userdata) {
             auto tile = store->gather(qwen4_host_op_param(dst, 0), selection.cells);
             tile.copy_to_host(raw.data(), raw.size());
             for (size_t row = 0; row < selection.cells.size(); ++row) {
-                std::memcpy(output + row*288, raw.data() + row*row_bytes, 288);
-                std::memcpy(output + cap*288 + row*288, raw.data() + row*row_bytes + 288, 288);
+                const size_t dst_row = kind == 3 ? selection.cells[row] : row;
+                std::memcpy(output + dst_row*288, raw.data() + row*row_bytes, 288);
+                std::memcpy(output + cap*288 + dst_row*288, raw.data() + row*row_bytes + 288, 288);
             }
         }
     }
@@ -1232,8 +1265,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_tensor * cur;
     if (sel->type == GGML_TYPE_I32) {
 #ifdef GGML_USE_CUDA
-        constexpr int64_t width_max = 16;
-        const int64_t width_tile = std::min<int64_t>(n_tokens, width_max);
+        // FAST dense tiles (512 queries, physical-cell columns, bitmap selector)
+        // for bounded contexts; compact 16-query tiles above that bound keep
+        // workspace independent of context size (LONG profile).
+        const bool dense = mctx_cur->get_n_kv() <= 32768;
+        constexpr int64_t width_max_dense = 512;
+        constexpr int64_t width_max_compact = 16;
+        const int64_t width_tile = std::min<int64_t>(n_tokens, dense ? width_max_dense : width_max_compact);
         constexpr int64_t d = 256;
         constexpr int64_t d_kv = 512;
         auto * store = mctx_hyb->get_host_store();
@@ -1271,7 +1309,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         outputs.reserve((n_tokens + width_tile - 1)/width_tile);
         for (int64_t start = 0; start < n_tokens; start += width_tile) {
             const auto width = std::min<int64_t>(width_tile, n_tokens - start);
-            const auto max_rows = std::min<int64_t>(mctx_cur->get_n_kv(), n_sel*width);
+            const auto max_rows = dense ? mctx_cur->get_n_kv()
+                                        : std::min<int64_t>(mctx_cur->get_n_kv(), n_sel*width);
             const auto cap = GGML_PAD(max_rows, 256);
             auto * ids = ggml_view_2d(ctx0, sel, sel->ne[0], width, sel->nb[1], start*sel->nb[1]);
             ggml_tensor * kv_inputs[] = {ids, stored};
@@ -1283,7 +1322,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                         kv_inputs, 2, qwen4_host_gather, 1, store);
                 kv->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
                 kv->op_params[GGML_INTERNAL_OP_PARAMS + 1] = mctx_cur->get_n_kv();
-                kv->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 2;
+                kv->op_params[GGML_INTERNAL_OP_PARAMS + 2] = dense ? 5 : 2;
                 ggml_cuda_custom_dispatch::set(kv, store->cuda_gather_dispatch());
                 cb(kv, "qsa_host_kv_nvfp4_f16", il);
                 const size_t row_bytes = d*sizeof(ggml_fp16_t); // 512 B per head row
@@ -1294,6 +1333,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                         kv_inputs, 2, qwen4_host_gather, 1, store);
                 kv->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
                 kv->op_params[GGML_INTERNAL_OP_PARAMS + 1] = mctx_cur->get_n_kv();
+                kv->op_params[GGML_INTERNAL_OP_PARAMS + 2] = dense ? 3 : 0;
                 ggml_cuda_custom_dispatch::set(kv, store->cuda_gather_dispatch());
                 cb(kv, "qsa_host_kv_q4", il);
                 const size_t row_bytes = ggml_row_size(GGML_TYPE_Q4_0, d);
@@ -1305,7 +1345,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                     mask_inputs, 1, qwen4_host_gather, 1, store);
             mask->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
             mask->op_params[GGML_INTERNAL_OP_PARAMS + 1] = mctx_cur->get_n_kv();
-            mask->op_params[GGML_INTERNAL_OP_PARAMS + 2] = 1;
+            mask->op_params[GGML_INTERNAL_OP_PARAMS + 2] = dense ? 4 : 1;
             ggml_cuda_custom_dispatch::set(mask, store->cuda_gather_dispatch());
             cb(mask, "qsa_host_mask", il);
             auto * qt = ggml_view_3d(ctx0, q_cur, d, q_cur->ne[1], width, q_cur->nb[1], q_cur->nb[2], start*q_cur->nb[2]);
