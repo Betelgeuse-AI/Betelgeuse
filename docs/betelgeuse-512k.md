@@ -72,7 +72,12 @@ writes back only new rows (no per-tile host admission). Measured at
 greedy continuation token-identical to the compact path. Disable
 with `BEL_QSA_LAYER_STREAM=0`. The indexer uses tensor-core scoring
 for >=256-row batches (selection agreement 82-88% exact rows,
-Jaccard 0.9993+ vs the FP32 reference). Sustained 2000 tok/s to
+Jaccard 0.9993+ vs the FP32 reference), with verified threshold
+top-k selection and fused-merge fallback (exact over the FP16-derived
+scores; `BEL_QSA_THRESH_TOPK=0` disables). At 512K capacity the
+inverted-residency LONG-B variant is RAM-infeasible with the current
+quant (see `research/qwen4/q3.14-final-qualification.md`); use the
+classic profile there. Sustained 2000 tok/s to
 512K remains above the demonstrated SM86 ceiling (~1500-1700 tok/s
 incremental with all components); see
 `research/qwen4/q3.10-layer-streamed-prefill.md`,
