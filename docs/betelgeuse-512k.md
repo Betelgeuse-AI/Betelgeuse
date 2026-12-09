@@ -109,6 +109,13 @@ Notes:
   format comes from `BEL_QSA_KV_FORMAT`, not from `-ctk/-ctv`.
 - `BEL_QSA_HOST_MIB` must cover history + metadata: 2880 MiB + ~55 MiB at
   512K, hence 3072. Accepted range is now 1 to 8192 MiB (was 512).
+- At 512K context use `--moe-cache-mib 1024`, not 2048: context init
+  reserves the compute graph arena after the expert cache allocates,
+  and at 512K the reserve needs ~425 MiB+ of free VRAM. With 2048 MiB
+  cache the reserve fails (`failed to allocate compute pp buffers`);
+  1024 MiB verified to init and serve. The pinned DMA staging also
+  scales with tile size (~310 MiB at 512K; pin budget is computed
+  from it, not fixed).
 - Do not reduce `--n-cpu-moe` to free RAM. Measured at 256K: moving 5 layers
   from CPU to GPU raised upfront GPU weight allocation and the MoE cache
   allocation failed with only 1647 MiB VRAM free. Keep the validated 25

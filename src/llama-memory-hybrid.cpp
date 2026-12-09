@@ -135,9 +135,16 @@ llama_memory_hybrid::llama_memory_hybrid(
         if (!nvme_mib || nvme_mib > 262144) throw std::invalid_argument("BEL_QSA_NVME_MIB must be an integer from 1 to 262144");
         nvme_budget = nvme_mib*mib;
     }
+    // Pin budget must cover the DMA staging buffers, which scale with the
+    // tile row count (at 512K context the tile alone is ~288 MiB, over the
+    // historical fixed 256 MiB budget, which made context init fail).
+    const size_t pin_budget = std::max<size_t>(size_t(256)*mib,
+            size_t(tile_rows) * (k_row_bytes + v_row_bytes) +
+            size_t(hot_blocks) * block_bytes +
+            size_t(tile_rows) * 16 + size_t(64)*mib);
     const qsa_host::config cfg{
         (uint32_t) layer_ids.size(), kv_size, block_rows, hot_blocks, tile_rows, 4,
-        k_row_bytes + v_row_bytes, host_budget, size_t(256)*mib, host_uva,
+        k_row_bytes + v_row_bytes, host_budget, pin_budget, host_uva,
         std::min(kv_size, host_write_rows ? host_write_rows : kv_size),
         2304*16,
         nvme_path_set ? nvme_path : nullptr,
