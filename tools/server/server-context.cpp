@@ -5540,7 +5540,15 @@ private:
 
                                             const int64_t kv_shift = (int64_t) head_p - (int64_t) head_c;
 
-                                            slot.mem.seq_rm (slot.id, head_p, head_c);
+                                            if (!slot.mem.try_seq_rm(slot.id, head_p, head_c)) {
+                                                // cannot shift cached chunks on this memory: clear and re-process
+                                                SLT_WRN(slot, "cache-reuse shift unsupported, clearing slot and re-processing prompt%s\n", "");
+                                                slot.mem.seq_rm(slot.id, -1, -1);
+                                                n_past = 0;
+                                                slot.prompt.tokens.keep_first(0);
+                                                slot.stats.n_prompt_cached = 0;
+                                                break;
+                                            }
                                             slot.mem.seq_add(slot.id, head_c, head_c + n_match, kv_shift);
 
                                             for (size_t i = 0; i < n_match; i++) {
@@ -5709,7 +5717,15 @@ private:
 
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
-                    slot.mem.seq_rm(slot.id, p0, -1);
+                    if (!slot.mem.try_seq_rm(slot.id, p0, -1)) {
+                        // partial truncation unsupported (e.g. hybrid/recurrent
+                        // memory without rollback snapshots): clear the slot and
+                        // re-ingest the prompt from scratch
+                        SLT_WRN(slot, "partial truncate at [%d, end) unsupported, clearing slot and re-processing prompt\n", (int) p0);
+                        slot.mem.seq_rm(slot.id, -1, -1);
+                        slot.prompt.tokens.keep_first(0);
+                        slot.stats.n_prompt_cached = 0;
+                    }
 
                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
                     bool wait_shared = false;
