@@ -1340,9 +1340,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                 kt = ggml_view_3d(ctx0, kv, d, 2, cap, row_bytes, 2*row_bytes, 0);
                 vt = ggml_view_3d(ctx0, kv, d, 2, cap, row_bytes, 2*row_bytes, cap*2*row_bytes);
             }
-            ggml_tensor * mask_inputs[] = {ids};
+            // mask depends on kv so the compact selector runs once per tile
+            ggml_tensor * mask_inputs[] = {ids, kv};
             auto * mask = ggml_custom_4d(ctx0, GGML_TYPE_F16, cap, width, 1, 1,
-                    mask_inputs, 1, qwen4_host_gather, 1, store);
+                    mask_inputs, 2, qwen4_host_gather, 1, store);
             mask->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
             mask->op_params[GGML_INTERNAL_OP_PARAMS + 1] = mctx_cur->get_n_kv();
             mask->op_params[GGML_INTERNAL_OP_PARAMS + 2] = dense ? 4 : 1;

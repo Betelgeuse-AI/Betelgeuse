@@ -372,6 +372,15 @@ struct store::impl {
     size_t ptr_bytes;
     size_t device_ptr_bytes;
     size_t selector_bytes;
+    // Last select_union_cuda result, reused by build_compact_mask_cuda for the
+    // same tile (mask node depends on the kv node in the graph). Key includes
+    // the ids device pointer; mutations invalidate. Single owner thread only.
+    const int32_t * sel_cache_ids = nullptr;
+    size_t sel_cache_count = 0;
+    uint32_t sel_cache_cells = 0;
+    bool sel_cache_valid = false;
+    std::vector<uint32_t> sel_cache_selected;
+    std::vector<int32_t> sel_cache_host_ids;
     int device;
     std::vector<block> directory;
     std::vector<slot> slots;
@@ -934,6 +943,7 @@ void quantize_nvfp4_cuda(const void * src, uint32_t src_kind, uint32_t rows,
 
 void store::seed(uint32_t layer, const void * rows, size_t bytes) {
     auto & p = *pool;
+    p.sel_cache_valid = false;
     const size_t first = p.id(layer, 0);
     if (!rows || bytes != mul(p.cfg.cells, p.cfg.row_bytes)) throw std::invalid_argument("QSA host layer byte count");
     p.prepare();
@@ -977,6 +987,7 @@ void store::seed(uint32_t layer, const void * rows, size_t bytes) {
 
 void store::seq_rm(uint32_t layer, uint32_t p0, uint32_t p1) {
     auto & p = *pool;
+    p.sel_cache_valid = false;
     if (layer >= p.cfg.layers || p0 > p1 || p1 > p.cfg.cells) throw std::out_of_range("QSA host cell");
     if (p0 == p1) return;
     p.prepare(); // waits for the released consumer event, refuses a live tile
@@ -1018,6 +1029,7 @@ void store::prepare_seq_rm(uint32_t layer, uint32_t p0, uint32_t p1) {
 
 void store::seq_cp(uint32_t layer, uint32_t p0, uint32_t p1, uint32_t dst0) {
     auto & p = *pool;
+    p.sel_cache_valid = false;
     if (layer >= p.cfg.layers || p0 > p1 || p1 > p.cfg.cells || dst0 > p.cfg.cells - (p1 - p0)) {
         throw std::out_of_range("QSA host cell");
     }
@@ -1067,6 +1079,7 @@ void store::state_restore(const std::vector<unsigned char> &) {
 
 void store::write(uint32_t layer, uint32_t cell, const void * row) {
     auto & p = *pool;
+    p.sel_cache_valid = false;
     const size_t b = p.id(layer, cell);
     if (!row) throw std::invalid_argument("missing QSA host write row");
     p.prepare();
@@ -1112,6 +1125,7 @@ void store::write(uint32_t layer, uint32_t cell, const void * row) {
 
 void store::write_rows(uint32_t layer, const uint32_t * cells, const void * rows, size_t count) {
     auto & p = *pool;
+    p.sel_cache_valid = false;
     if (layer >= p.cfg.layers || (count && (!cells || !rows)) || count > p.max_write_rows) {
         throw std::invalid_argument("invalid QSA host write batch");
     }
@@ -1351,6 +1365,12 @@ void store::select_union_cuda(const int32_t * ids, size_t count, uint32_t cells,
     std::sort(selected.begin(), selected.end());
     selected.erase(std::unique(selected.begin(), selected.end()), selected.end());
     if (selected.size() > p.cfg.tile_rows) throw std::invalid_argument("QSA selector union exceeds tile workspace");
+    p.sel_cache_ids = ids;
+    p.sel_cache_count = count;
+    p.sel_cache_cells = cells;
+    p.sel_cache_selected = selected;
+    p.sel_cache_host_ids.assign(host_ids, host_ids + count);
+    p.sel_cache_valid = true;
 }
 
 void store::select_union_bitmap_cuda(const int32_t * ids, size_t count, uint32_t cells,
@@ -1423,9 +1443,18 @@ void store::build_compact_mask_cuda(const int32_t * ids, size_t stride, size_t w
     }
     const auto start = std::chrono::steady_clock::now();
     std::vector<uint32_t> selected;
-    select_union_cuda(ids, stride*width, cells, stream, selected);
+    const int32_t * host_ids;
+    const bool cache_hit = p.sel_cache_valid && p.sel_cache_ids == ids &&
+            p.sel_cache_count == stride*width && p.sel_cache_cells == cells;
+    if (cache_hit) {
+        p.prepare(); // same lease wait select_union_cuda would do before stage reuse
+        selected = p.sel_cache_selected;
+        host_ids = p.sel_cache_host_ids.data();
+    } else {
+        select_union_cuda(ids, stride*width, cells, stream, selected);
+        host_ids = static_cast<const int32_t *>(p.ptrs.p);
+    }
     if (selected.size() > cap) throw std::invalid_argument("QSA compact mask capacity exceeded");
-    auto * host_ids = static_cast<const int32_t *>(p.ptrs.p);
     auto * host_mask = static_cast<uint16_t *>(p.stage.p);
     const size_t values = size_t(cap)*width;
     if (values > SIZE_MAX/sizeof(uint16_t) || values*sizeof(uint16_t) > p.stage_bytes) {

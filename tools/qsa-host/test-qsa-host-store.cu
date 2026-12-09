@@ -311,7 +311,8 @@ void selector_padded_stride() {
             check(mask[size_t(q)*cap + c] == (c == q || c == q + 1 ? 0x0000 : 0xfc00));
         }
     }
-    check(s.statistics().d2h_selector_bytes == input.size()*sizeof(int32_t)*2);
+    // kv select + compact mask share one selector transfer via the cache.
+    check(s.statistics().d2h_selector_bytes == input.size()*sizeof(int32_t));
     cu(cudaFree(device_mask));
     cu(cudaFree(device_ids));
     printf("selector padded stride exact width=%u stride=%u ids=%zu\n", width, stride, input.size());
