@@ -266,7 +266,7 @@ VRAM (primary profile, measured parts from the 256K allocation run):
 | Indexer cache at 512K | 720 |
 | Recurrent/context buffers | ~65 |
 | Host-store GPU (hot 16 + work buffers 36.7) | 53 |
-| Graph compute arena (ubatch 256) | ~194 + NVFP4 F16 tile reuse |
+| Graph compute arena (ubatch 256) | ~194 at 256K; larger reserve at 512K (first alloc 425 MiB — use moe-cache 1024 there, see LONG notes) + NVFP4 F16 tile reuse |
 | **Projected total** | **~11060 of 11909 usable** |
 
 DFlash2 adds a measured ~480 MiB process peak delta at 4K. The NVFP4 F16
