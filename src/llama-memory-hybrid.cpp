@@ -101,7 +101,7 @@ llama_memory_hybrid::llama_memory_hybrid(
     const size_t layer_blocks = (size_t(kv_size) + block_rows - 1)/block_rows;
     const size_t total_blocks = layer_blocks*layer_ids.size();
     const size_t block_bytes = size_t(block_rows)* (k_row_bytes + v_row_bytes);
-    const uint32_t tile_rows = (uint32_t) GGML_PAD(std::min<uint64_t>(kv_size, uint64_t(2051)*16), 256);
+    const uint32_t tile_rows = (uint32_t) GGML_PAD(std::min<uint64_t>(kv_size, uint64_t(2051)*32), 256);
     const char * hot_env = std::getenv("BEL_QSA_HOT_MIB");
     size_t hot_budget = 0;
     if (hot_env && *hot_env) {

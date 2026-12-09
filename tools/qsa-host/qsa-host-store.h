@@ -254,6 +254,11 @@ public:
             uint32_t cells, uint32_t cap, void * dst, cudaStream_t stream);
     void build_compact_mask_cuda(const int32_t * ids, size_t stride, size_t width,
             uint32_t cells, uint32_t cap, void * dst, cudaStream_t stream);
+    // GPU-side compact mask via bitmap + word prefix sums. No host transfer
+    // or stream synchronization. Throws std::invalid_argument before any
+    // launch when the bitmap workspace does not fit.
+    void build_compact_mask_bitmap_cuda(const int32_t * ids, size_t stride, size_t width,
+            uint32_t cells, uint32_t cap, void * dst, cudaStream_t stream);
     void set_cuda_gather_callback(cuda_callback callback);
     ggml_cuda_custom_dispatch * cuda_gather_dispatch();
     void set_cuda_quantize_callback(cuda_callback callback);

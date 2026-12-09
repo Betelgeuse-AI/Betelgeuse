@@ -313,6 +313,17 @@ void selector_padded_stride() {
     }
     // kv select + compact mask share one selector transfer via the cache.
     check(s.statistics().d2h_selector_bytes == input.size()*sizeof(int32_t));
+    // GPU bitmap mask must reproduce the identical mask with no transfer.
+    cu(cudaMemset(device_mask, 0xff, size_t(cap)*width*sizeof(uint16_t)));
+    s.build_compact_mask_bitmap_cuda(device_ids, stride, width, cells, cap, device_mask, nullptr);
+    cu(cudaDeviceSynchronize());
+    cu(cudaMemcpy(mask.data(), device_mask, mask.size()*sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    for (uint32_t q = 0; q < width; ++q) {
+        for (uint32_t c = 0; c < cap; ++c) {
+            check(mask[size_t(q)*cap + c] == (c == q || c == q + 1 ? 0x0000 : 0xfc00));
+        }
+    }
+    check(s.statistics().d2h_selector_bytes == input.size()*sizeof(int32_t));
     cu(cudaFree(device_mask));
     cu(cudaFree(device_ids));
     printf("selector padded stride exact width=%u stride=%u ids=%zu\n", width, stride, input.size());

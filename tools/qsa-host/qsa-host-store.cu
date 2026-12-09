@@ -272,6 +272,37 @@ __global__ void mark_selected_cells(const int32_t * ids, uint32_t * bitmap,
     atomicOr(bitmap + uint32_t(cell)/32, 1u << (uint32_t(cell)%32));
 }
 
+__global__ void popcount_words(const uint32_t * bitmap, uint32_t * counts, uint32_t words) {
+    const uint32_t w = blockIdx.x*blockDim.x + threadIdx.x;
+    if (w < words) counts[w] = (uint32_t) __popc(bitmap[w]);
+}
+
+// Single-threaded in-place prefix sum over word popcounts (words <= 16384
+// for the validated cell counts; cost is microseconds next to the sync it
+// replaces). prefix[w] becomes the compact index of word w's first cell.
+__global__ void scan_word_prefix(uint32_t * prefix, uint32_t words) {
+    uint32_t running = 0;
+    for (uint32_t w = 0; w < words; ++w) {
+        const uint32_t c = prefix[w];
+        prefix[w] = running;
+        running += c;
+    }
+}
+
+__global__ void set_mask_from_bitmap(const int32_t * ids, const uint32_t * bitmap,
+        const uint32_t * prefix, uint16_t * mask, size_t stride, size_t width,
+        uint32_t cells, uint32_t cap) {
+    const size_t i = size_t(blockIdx.x)*blockDim.x + threadIdx.x;
+    if (i >= stride*width) return;
+    const int32_t cell = ids[i];
+    if (cell < 0 || uint32_t(cell) >= cells) return;
+    const uint32_t word = uint32_t(cell)/32;
+    const uint32_t bit = uint32_t(cell)%32;
+    const uint32_t below = bit ? ((1u << bit) - 1u) : 0u;
+    const uint32_t local = prefix[word] + (uint32_t) __popc(bitmap[word] & below);
+    mask[(i/stride)*cap + local] = 0;
+}
+
 // One block dequantizes one stored cell side (K or V); 256 threads = 256 dims.
 // cells == nullptr writes compact rows; otherwise rows land at physical cells.
 __global__ void dequantize_nvfp4_cells(const uint8_t * packed, uint16_t * dst,
@@ -1376,7 +1407,7 @@ void store::select_union_cuda(const int32_t * ids, size_t count, uint32_t cells,
 void store::select_union_bitmap_cuda(const int32_t * ids, size_t count, uint32_t cells,
         cudaStream_t stream, std::vector<uint32_t> & selected) {
     auto & p = *pool;
-    if (!ids || !count || !cells || cells > p.cfg.cells || cells > p.cfg.tile_rows || count > UINT32_MAX) {
+    if (!ids || !count || !cells || cells > p.cfg.cells || count > UINT32_MAX) {
         throw std::invalid_argument("invalid QSA device selector list");
     }
     p.prepare();
@@ -1437,7 +1468,7 @@ void store::build_mask_cuda(const int32_t * ids, size_t stride, size_t width,
 void store::build_compact_mask_cuda(const int32_t * ids, size_t stride, size_t width,
         uint32_t cells, uint32_t cap, void * dst, cudaStream_t stream) {
     auto & p = *pool;
-    if (!ids || !stride || !width || width > 16 || !dst || cells > p.cfg.cells ||
+    if (!ids || !stride || !width || width > 32 || !dst || cells > p.cfg.cells ||
             stride*width > p.selector_bytes/sizeof(int32_t) || cap > p.cfg.tile_rows) {
         throw std::invalid_argument("invalid QSA compact mask output");
     }
@@ -1471,6 +1502,31 @@ void store::build_compact_mask_cuda(const int32_t * ids, size_t stride, size_t w
     p.sync_stream(stream);
     p.metrics.selector_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - start).count();
+}
+
+void store::build_compact_mask_bitmap_cuda(const int32_t * ids, size_t stride, size_t width,
+        uint32_t cells, uint32_t cap, void * dst, cudaStream_t stream) {
+    auto & p = *pool;
+    const size_t words = (size_t(cells) + 31)/32;
+    const size_t bytes = (2*words + 1)*sizeof(uint32_t);
+    if (!ids || !stride || !width || width > 32 || !dst || cells > p.cfg.cells ||
+            bytes > p.device_ptr_bytes || cap > p.cfg.tile_rows) {
+        throw std::invalid_argument("invalid QSA compact bitmap mask output");
+    }
+    auto * bitmap = static_cast<uint32_t *>(p.device_ptrs.p);
+    auto * invalid = bitmap + words;
+    auto * prefix = bitmap + words + 1;
+    const size_t total = stride*width;
+    cu(cudaMemsetAsync(bitmap, 0, bytes, stream));
+    mark_selected_cells<<<(total + 255)/256, 256, 0, stream>>>(ids, bitmap, invalid, total, cells);
+    popcount_words<<<(uint32_t(words) + 255)/256, 256, 0, stream>>>(bitmap, prefix, (uint32_t) words);
+    scan_word_prefix<<<1, 1, 0, stream>>>(prefix, (uint32_t) words);
+    auto * mask = reinterpret_cast<uint16_t *>(dst);
+    const size_t values = size_t(cap)*width;
+    fill_half<<<(values + 255)/256, 256, 0, stream>>>(mask, values, 0xfc00);
+    set_mask_from_bitmap<<<(total + 255)/256, 256, 0, stream>>>(ids, bitmap, prefix, mask,
+            stride, width, cells, cap);
+    cu(cudaGetLastError());
 }
 
 void store::set_cuda_gather_callback(cuda_callback callback) {

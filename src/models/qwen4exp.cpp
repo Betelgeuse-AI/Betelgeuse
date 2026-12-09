@@ -1110,8 +1110,13 @@ static void qwen4_host_gather_cuda(ggml_tensor * dst, void * stream_ptr, void * 
     //        3 dense Q4, 4 dense mask, 5 dense NVFP4 F16
     const int32_t kind = qwen4_host_op_param(dst, 2);
     if (kind == 1) {
-        store->build_compact_mask_cuda(static_cast<const int32_t *>(ids->data), stride, width,
-                qwen4_host_op_param(dst, 1), dst->ne[0], dst->data, stream);
+        try {
+            store->build_compact_mask_bitmap_cuda(static_cast<const int32_t *>(ids->data), stride, width,
+                    qwen4_host_op_param(dst, 1), dst->ne[0], dst->data, stream);
+        } catch (const std::invalid_argument &) {
+            store->build_compact_mask_cuda(static_cast<const int32_t *>(ids->data), stride, width,
+                    qwen4_host_op_param(dst, 1), dst->ne[0], dst->data, stream);
+        }
         return;
     }
     if (kind == 4) {
@@ -1130,7 +1135,11 @@ static void qwen4_host_gather_cuda(ggml_tensor * dst, void * stream_ptr, void * 
     if (dense) {
         store->select_union_bitmap_cuda(static_cast<const int32_t *>(ids->data), stride*width, n_cells, stream, selected);
     } else {
-        store->select_union_cuda(static_cast<const int32_t *>(ids->data), stride*width, n_cells, stream, selected);
+        try {
+            store->select_union_bitmap_cuda(static_cast<const int32_t *>(ids->data), stride*width, n_cells, stream, selected);
+        } catch (const std::invalid_argument &) {
+            store->select_union_cuda(static_cast<const int32_t *>(ids->data), stride*width, n_cells, stream, selected);
+        }
     }
     GGML_ASSERT(selected.size() <= cap);
     if (selected.empty()) {
@@ -1266,11 +1275,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     if (sel->type == GGML_TYPE_I32) {
 #ifdef GGML_USE_CUDA
         // FAST dense tiles (512 queries, physical-cell columns, bitmap selector)
-        // for bounded contexts; compact 16-query tiles above that bound keep
+        // for bounded contexts; compact 32-query tiles above that bound keep
         // workspace independent of context size (LONG profile).
         const bool dense = mctx_cur->get_n_kv() <= 32768;
         constexpr int64_t width_max_dense = 512;
-        constexpr int64_t width_max_compact = 16;
+        constexpr int64_t width_max_compact = 32;
         const int64_t width_tile = std::min<int64_t>(n_tokens, dense ? width_max_dense : width_max_compact);
         constexpr int64_t d = 256;
         constexpr int64_t d_kv = 512;
