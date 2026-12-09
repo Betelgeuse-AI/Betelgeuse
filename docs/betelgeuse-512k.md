@@ -245,7 +245,8 @@ RAM (DMA mode, default expert placement, analytical from measured runs):
 | Host-store metadata | 55 |
 | Pinned DMA staging (tile 18.1 + hot cache staging 16 + tables) | 35 |
 | Other process anon (graph staging, library, thread stacks) | ~900 |
-| **Process total** | **~14550** |
+| Recurrent snapshot ring, per slot (4 x 63.1 MiB, `BEL_RECR_SNAP_RING`) | 253 |
+| **Process total** | **~14800** |
 | Headless usable RAM (15770 total - 489 OS) | 15281 |
 | **Headroom before page cache** | **~500-700** |
 
@@ -364,7 +365,9 @@ Desired (not yet established) results at 512K: ~30 tok/s ordinary decode,
   turns restore from a recurrent snapshot (ring of 4, every 8192 tokens,
   `BEL_RECR_SNAP_EVERY`) and replay only from the snapshot position.
   Divergence older than the retained snapshot window falls back to full
-  slot clear + re-ingest. See `research/qwen4/q3.17-multiturn-retention.md`.
+  slot clear + re-ingest. Memory-constrained deployments can cap the ring
+  (e.g. `BEL_RECR_SNAP_EVERY=32768 BEL_RECR_SNAP_RING=2` for ~126 MiB/slot).
+  See `research/qwen4/q3.17-multiturn-retention.md`.
 - Prefill at 512K is quadratic in selection work. The bounded tile removes
   context-sized temporaries, not the underlying prefill compute.
 - In LONG mode a 16K `ubatch 512` host run exceeds the compute reservation

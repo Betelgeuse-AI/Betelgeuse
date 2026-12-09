@@ -5804,10 +5804,27 @@ private:
                         // recurrent snapshot at or before p0 and replay from
                         // there; fall back to a full clear + re-ingest.
                         bool restored = false;
+                        // Prefer the newest snapshot aligned to the ubatch grid:
+                        // replaying from an aligned position reproduces the
+                        // original batch composition (and thus its numerics);
+                        // a misaligned replay can flip near-tie greedy tokens
+                        // even though the restored state is equivalent.
+                        const int32_t ub = std::max<int32_t>(1, (int32_t) llama_n_ubatch(ctx_tgt));
+                        auto snap_it = slot.recr_snaps.rend();
                         for (auto it = slot.recr_snaps.rbegin(); it != slot.recr_snaps.rend(); ++it) {
                             if (it->first > p0) {
                                 continue;
                             }
+                            if (snap_it == slot.recr_snaps.rend()) {
+                                snap_it = it; // newest usable fallback
+                            }
+                            if (it->first % ub == 0) {
+                                snap_it = it; // newest aligned
+                                break;
+                            }
+                        }
+                        if (snap_it != slot.recr_snaps.rend()) {
+                            auto it = snap_it;
                             const llama_pos snap_pos = it->first;
                             const bool attn_ok = llama_attn_seq_rm(ctx_tgt, slot.id, snap_pos, -1);
                             const bool set_ok = attn_ok && llama_recurrent_snapshot_set(ctx_tgt, slot.id, it->second.data(), it->second.size());
@@ -5824,7 +5841,6 @@ private:
                                 }
                                 restored = true;
                             }
-                            break; // only the newest usable snapshot; clear below on failure
                         }
                         if (!restored) {
                             SLT_WRN(slot, "partial truncate at [%d, end) unsupported, clearing slot and re-processing prompt\n", (int) p0);
@@ -6335,13 +6351,29 @@ private:
         }
         const bool crossed = (pnext / every) > (last < 0 ? -1 : last / every);
         const bool at_prompt_end = slot.recr_prompt_end > 0 && pnext == slot.recr_prompt_end;
-        if (!force && !crossed && !at_prompt_end) {
+        // capture at the largest ubatch-aligned position not past the prompt
+        // end: replaying from there reproduces the original batch grid
+        const int32_t ub = std::max<int32_t>(1, (int32_t) llama_n_ubatch(ctx_tgt));
+        const llama_pos prompt_total = slot.task->n_tokens();
+        const llama_pos aligned_target = prompt_total > 0 ? (prompt_total / ub) * ub : -1;
+        const bool at_aligned = aligned_target > 0 && pnext >= aligned_target && last < aligned_target;
+        if (!force && !crossed && !at_prompt_end && !at_aligned) {
+            return;
+        }
+        // suppress near-duplicate captures clustering at turn boundaries:
+        // they evict older (often ubatch-aligned) snapshots from the ring
+        if (!at_prompt_end && !at_aligned && last >= 0 && pnext - last < ub) {
             return;
         }
         std::vector<uint8_t> snap;
         if (llama_recurrent_snapshot_get(ctx_tgt, slot.id, snap)) {
             slot.recr_snaps.emplace_back(pnext, std::move(snap));
-            while (slot.recr_snaps.size() > 4) {
+            static const size_t ring_max = [] {
+                const char * e = std::getenv("BEL_RECR_SNAP_RING");
+                const long v = e ? std::atol(e) : 4;
+                return (size_t) (v > 0 ? v : 4);
+            }();
+            while (slot.recr_snaps.size() > ring_max) {
                 slot.recr_snaps.pop_front();
             }
             SLT_TRC(slot, "recurrent snapshot at %d (%zu bytes, ring %zu)\n",
