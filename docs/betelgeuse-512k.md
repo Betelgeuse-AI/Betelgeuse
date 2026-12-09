@@ -57,6 +57,14 @@ FAST Q4_0/NVFP4 host 1854/1851 tok/s. The remaining gap is exposed
 selector synchronization in the host callback path; see
 `research/qwen4/q3.8-prefill-recovery.md`.
 
+LONG tiles use adaptive width (32..256 queries by populated length,
+union cap bounded at 131328 cells): incremental prefill at 64K
+populated measured 615 tok/s at fixed width 32 and 1199 tok/s
+adaptive. Sustained 2000 tok/s to 512K is not credible on SM86 —
+model compute plus quadratic indexer scoring bound it below that;
+see `research/qwen4/q3.10-layer-streamed-prefill.md` for the
+component ceiling analysis.
+
 ### LONG profile: 512K ordinary decode, NVFP4 historical KV, RAM-first
 
 ```sh
