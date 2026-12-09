@@ -334,6 +334,11 @@ Desired (not yet established) results at 512K: ~30 tok/s ordinary decode,
 - Host-store mode rejects context shift and state save/restore; sequence
   removal and metadata-only copy are supported. Server slot operations that
   need state save/restore will fail in host mode.
+- Multi-turn prompt reuse retains the prefix only for byte-exact token
+  extensions. Any divergence (including normal chat-template re-rendering
+  when it differs from the generated token ids) falls back to full slot
+  clear + re-ingest, because recurrent rollback snapshots cover only the
+  last ubatch (see `research/qwen4/q3.17-multiturn-retention.md`).
 - Prefill at 512K is quadratic in selection work. The bounded tile removes
   context-sized temporaries, not the underlying prefill compute.
 - In LONG mode a 16K `ubatch 512` host run exceeds the compute reservation
