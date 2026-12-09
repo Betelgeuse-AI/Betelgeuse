@@ -51,6 +51,11 @@ Notes: leave `BEL_QSA_HOT_MIB` unset (default 96 MiB) so a 16K history is
 fully GPU-resident; set 16 only to reproduce the offloaded decode number
 (~18 tok/s at 16K, as in Q3.3). CUDA graphs stay enabled. The store write
 batch bound covers the phase-aware 2048 ubatch (minimum 2048 rows).
+Measured under the original Q2.2C configuration (expert cache 3072 MiB,
+cpu-share 0.25, warm protocol): legacy 2303 tok/s prefill at 16K,
+FAST Q4_0/NVFP4 host 1854/1851 tok/s. The remaining gap is exposed
+selector synchronization in the host callback path; see
+`research/qwen4/q3.8-prefill-recovery.md`.
 
 ### LONG profile: 512K ordinary decode, NVFP4 historical KV, RAM-first
 
