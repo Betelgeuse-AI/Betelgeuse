@@ -187,11 +187,24 @@ llama_pos llama_memory_hybrid_idx::mem_idx_stale_pos(llama_seq_id seq_id, llama_
 }
 
 bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
-    prepare_host_seq_rm(seq_id, p0, p1);
-    // same order as llama_memory_hybrid::seq_rm: the recurrent cache can refuse, so try it first
+    // same order as llama_memory_hybrid::seq_rm: the recurrent cache can
+    // refuse, so try it before any host-store mutation
     if (!get_mem_recr()->seq_rm(seq_id, p0, p1)) {
         return false;
     }
+    prepare_host_seq_rm(seq_id, p0, p1);
+
+    if (mem_idx) {
+        const llama_pos stale = mem_idx_stale_pos(seq_id, p0);
+        mem_idx->seq_rm(seq_id, p0, p1);
+        mem_idx_stale_set(seq_id, stale);
+    }
+
+    return get_mem_attn()->seq_rm(seq_id, p0, p1);
+}
+
+bool llama_memory_hybrid_idx::seq_rm_attn_only(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    prepare_host_seq_rm(seq_id, p0, p1);
 
     if (mem_idx) {
         const llama_pos stale = mem_idx_stale_pos(seq_id, p0);

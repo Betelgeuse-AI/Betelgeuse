@@ -15,7 +15,14 @@
 #include <string>
 #include <vector>
 
+#if defined(__has_include) && __has_include(<cuda_runtime.h>)
 #include <cuda_runtime.h>
+#else
+// host-only translation units that include this header transitively
+// (via llama-model.h) only need the declarations to parse
+using cudaEvent_t  = void *;
+using cudaStream_t = void *;
+#endif
 
 struct ggml_tensor;
 struct ggml_context;

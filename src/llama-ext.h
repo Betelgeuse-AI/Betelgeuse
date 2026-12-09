@@ -122,6 +122,19 @@ LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_c
 // Whether this context can save and restore sequence state without losing cache contents.
 LLAMA_API bool llama_state_seq_io_supported(const struct llama_context * ctx);
 
+// Recurrent-only snapshot of one sequence (hybrid contexts): captures the
+// recurrent memory state (including cell positions) without touching the
+// attention KV cache, so a divergent suffix can be rolled back to the
+// snapshot position and replayed. False when the context has no recurrent
+// memory or the snapshot/restore fails (restore failure may leave the
+// recurrent state partially mutated; caller should fall back to a clear).
+LLAMA_API bool llama_recurrent_snapshot_get(struct llama_context * ctx, llama_seq_id seq_id, std::vector<uint8_t> & out);
+LLAMA_API bool llama_recurrent_snapshot_set(struct llama_context * ctx, llama_seq_id seq_id, const uint8_t * data, size_t size);
+
+// Truncate only the attention KV cache of a hybrid context (recurrent state
+// untouched). False when the context is not hybrid.
+LLAMA_API bool llama_attn_seq_rm(struct llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+
 LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory_t mem);
 
 // the backend buffers that a state write of this memory would touch - empty caches report none

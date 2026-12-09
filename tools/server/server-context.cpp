@@ -845,6 +845,10 @@ struct server_slot {
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
+
+    // recurrent-only snapshots for divergent-suffix rollback (pos = tokens processed)
+    std::deque<std::pair<llama_pos, std::vector<uint8_t>>> recr_snaps;
+    llama_pos recr_prompt_end = -1;
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
 
@@ -950,6 +954,8 @@ struct server_slot {
     }
 
     void prompt_clear() {
+        recr_snaps.clear();
+        recr_prompt_end = -1;
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
 
         if (ctx_tgt) {
@@ -5642,6 +5648,13 @@ private:
                                         // restored from a slot file, not guaranteed to load - fall back to full prompt re-processing
                                         SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file\n");
                                         reuse = {};
+                                        if (!slot.recr_snaps.empty()) {
+                                            // a recurrent snapshot may still serve the common
+                                            // prefix; the truncation site below restores it
+                                            // (and falls back to a full clear on failure)
+                                            reuse.n_past   = n_past;
+                                            reuse.pos_next = slot.prompt.tokens.pos_next(n_past);
+                                        }
                                     } else {
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
@@ -5655,8 +5668,15 @@ private:
                                             "https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055");
                                 }
 
+                                const int32_t n_prefix_in = n_past;
                                 pos_next = reuse.pos_next;
                                 n_past   = reuse.n_past;
+                                if (n_past == 0 && !reuse.ckpt && !slot.recr_snaps.empty() && n_prefix_in > 0) {
+                                    // no usable checkpoint: keep the common prefix and let
+                                    // the truncation site restore from a recurrent snapshot
+                                    n_past   = n_prefix_in;
+                                    pos_next = slot.prompt.tokens.pos_next(n_past);
+                                }
                             }
 
                             {
@@ -5718,13 +5738,39 @@ private:
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
                     if (!slot.mem.try_seq_rm(slot.id, p0, -1)) {
-                        // partial truncation unsupported (e.g. hybrid/recurrent
-                        // memory without rollback snapshots): clear the slot and
-                        // re-ingest the prompt from scratch
-                        SLT_WRN(slot, "partial truncate at [%d, end) unsupported, clearing slot and re-processing prompt\n", (int) p0);
-                        slot.mem.seq_rm(slot.id, -1, -1);
-                        slot.prompt.tokens.keep_first(0);
-                        slot.stats.n_prompt_cached = 0;
+                        // Partial truncation unsupported (hybrid/recurrent memory
+                        // without rollback snapshots): restore the newest
+                        // recurrent snapshot at or before p0 and replay from
+                        // there; fall back to a full clear + re-ingest.
+                        bool restored = false;
+                        for (auto it = slot.recr_snaps.rbegin(); it != slot.recr_snaps.rend(); ++it) {
+                            if (it->first > p0) {
+                                continue;
+                            }
+                            const llama_pos snap_pos = it->first;
+                            const bool attn_ok = llama_attn_seq_rm(ctx_tgt, slot.id, snap_pos, -1);
+                            const bool set_ok = attn_ok && llama_recurrent_snapshot_set(ctx_tgt, slot.id, it->second.data(), it->second.size());
+                            if (attn_ok && set_ok) {
+                                if (ctx_dft && !llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, snap_pos, -1)) {
+                                    llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                                }
+                                SLT_WRN(slot, "partial truncate at [%d, end) restored from recurrent snapshot at %d (replay %d tokens)\n",
+                                        (int) p0, (int) snap_pos, (int) (p0 - snap_pos));
+                                slot.prompt.tokens.keep_first(snap_pos);
+                                slot.stats.n_prompt_cached = snap_pos;
+                                while (!slot.recr_snaps.empty() && slot.recr_snaps.back().first > snap_pos) {
+                                    slot.recr_snaps.pop_back();
+                                }
+                                restored = true;
+                            }
+                            break; // only the newest usable snapshot; clear below on failure
+                        }
+                        if (!restored) {
+                            SLT_WRN(slot, "partial truncate at [%d, end) unsupported, clearing slot and re-processing prompt\n", (int) p0);
+                            slot.mem.seq_rm(slot.id, -1, -1);
+                            slot.prompt.tokens.keep_first(0);
+                            slot.stats.n_prompt_cached = 0;
+                        }
                     }
 
                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
@@ -5913,6 +5959,7 @@ private:
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                         slot.state = SLOT_STATE_DONE_PROMPT;
+                        slot.recr_prompt_end = slot.task->n_tokens();
 
                         GGML_ASSERT(batch.size() > 0);
 
@@ -5960,6 +6007,12 @@ private:
                     if (do_checkpoint) {
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
                     }
+
+                    // recurrent snapshot at the same boundary (state after pos_max):
+                    // periodic crossings during prompt processing, plus a forced
+                    // snapshot before the final prompt batch so a turn-boundary
+                    // divergence can replay from at most one batch back
+                    maybe_recr_snapshot(slot, pos_max + 1, slot.state == SLOT_STATE_DONE_PROMPT);
                 }
 
                 if (!slot_batched) {
@@ -6194,6 +6247,47 @@ private:
         return true;
     }
 
+    // Capture a recurrent-only snapshot when the slot crosses a multiple of
+    // BEL_RECR_SNAP_EVERY processed tokens (default 8192, 0 disables) or
+    // reaches the prompt end. Snapshots let a later divergent turn restore
+    // the recurrent state and replay only from the snapshot position
+    // instead of re-ingesting the whole prompt.
+    void maybe_recr_snapshot(server_slot & slot, llama_pos pnext, bool force = false) {
+        static const int64_t every = [] {
+            const char * e = std::getenv("BEL_RECR_SNAP_EVERY");
+            return e ? (int64_t) std::atoll(e) : (int64_t) 8192;
+        }();
+        if (every <= 0 || !ctx_tgt || slot.task == nullptr || slot.task->is_child()) {
+            return;
+        }
+        if (pnext <= 0) {
+            return;
+        }
+        // drop snapshots from an abandoned trajectory (positions ahead of the
+        // current processing point after a clear/re-ingest restart)
+        while (!slot.recr_snaps.empty() && slot.recr_snaps.back().first > pnext) {
+            slot.recr_snaps.pop_back();
+        }
+        const llama_pos last = slot.recr_snaps.empty() ? -1 : slot.recr_snaps.back().first;
+        if (last == pnext) {
+            return;
+        }
+        const bool crossed = (pnext / every) > (last < 0 ? -1 : last / every);
+        const bool at_prompt_end = slot.recr_prompt_end > 0 && pnext == slot.recr_prompt_end;
+        if (!force && !crossed && !at_prompt_end) {
+            return;
+        }
+        std::vector<uint8_t> snap;
+        if (llama_recurrent_snapshot_get(ctx_tgt, slot.id, snap)) {
+            slot.recr_snaps.emplace_back(pnext, std::move(snap));
+            while (slot.recr_snaps.size() > 4) {
+                slot.recr_snaps.pop_front();
+            }
+            SLT_TRC(slot, "recurrent snapshot at %d (%zu bytes, ring %zu)\n",
+                    (int) pnext, slot.recr_snaps.back().second.size(), slot.recr_snaps.size());
+        }
+    }
+
     void post_decode(int32_t n_batch_tokens, int32_t off) {
         // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
@@ -6207,6 +6301,13 @@ private:
                 if (!is_inside_view(i)) {
                     throw std::runtime_error(string_format("speculative batch index %d is not inside the current sub-batch [%d, %d)", i, off, off + n_batch_tokens));
                 }
+            }
+        });
+
+        iterate(slots, [&](server_slot & slot) {
+            if (is_inside_view(slot.i_batch)) {
+                const llama_pos pnext = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1;
+                maybe_recr_snapshot(slot, pnext);
             }
         });
 

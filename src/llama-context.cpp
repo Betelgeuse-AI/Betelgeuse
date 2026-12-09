@@ -8,6 +8,8 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -6311,6 +6313,53 @@ size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, si
     ctx->synchronize();
 
     return ctx->state_seq_set_data(seq_id, src, size, flags);
+}
+
+bool llama_recurrent_snapshot_get(llama_context * ctx, llama_seq_id seq_id, std::vector<uint8_t> & out) {
+    auto * hybrid = dynamic_cast<llama_memory_hybrid *>(ctx->get_memory());
+    if (!hybrid) {
+        return false;
+    }
+    ctx->synchronize();
+    try {
+        llama_io_write_dummy dummy(false);
+        hybrid->get_mem_recr()->state_write(dummy, seq_id, 0);
+        out.assign(dummy.n_bytes(), 0);
+        llama_io_write_host writer(out.data(), out.size());
+        hybrid->get_mem_recr()->state_write(writer, seq_id, 0);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_WARN("%s: recurrent snapshot save failed: %s\n", __func__, err.what());
+        out.clear();
+        return false;
+    }
+    return !out.empty();
+}
+
+bool llama_recurrent_snapshot_set(llama_context * ctx, llama_seq_id seq_id, const uint8_t * data, size_t size) {
+    auto * hybrid = dynamic_cast<llama_memory_hybrid *>(ctx->get_memory());
+    if (!hybrid || !data || !size) {
+        return false;
+    }
+    ctx->synchronize();
+    try {
+        llama_io_read_host reader(data, size);
+        hybrid->get_mem_recr()->state_read(reader, seq_id, 0);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_WARN("%s: recurrent snapshot restore failed: %s\n", __func__, err.what());
+        return false;
+    }
+    return true;
+}
+
+bool llama_attn_seq_rm(llama_context * ctx, llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    if (auto * hidx = dynamic_cast<llama_memory_hybrid_idx *>(ctx->get_memory())) {
+        return hidx->seq_rm_attn_only(seq_id, p0, p1);
+    }
+    auto * hybrid = dynamic_cast<llama_memory_hybrid *>(ctx->get_memory());
+    if (!hybrid) {
+        return false;
+    }
+    return hybrid->get_mem_attn()->seq_rm(seq_id, p0, p1);
 }
 
 size_t llama_state_seq_save_file(llama_context * ctx, const char * filepath, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {
