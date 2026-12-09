@@ -292,12 +292,15 @@ void llama_memory_hybrid::clear(bool data) {
 }
 
 bool llama_memory_hybrid::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
-    prepare_host_seq_rm(seq_id, p0, p1);
-    // Try removing from the recurrent cache first since it may fail. If it does
-    // fail, the cache will not have been mutated.
+    // Try removing from the recurrent cache first since it may fail. If it
+    // does fail, no cache may have been mutated yet: in particular the host
+    // store cell release (prepare_host_seq_rm) invalidates generations and
+    // must only run once the removal is known to proceed. The recurrent
+    // partial-rollback failure paths return before any mutation.
     if (!mem_recr->seq_rm(seq_id, p0, p1)) {
         return false;
     }
+    prepare_host_seq_rm(seq_id, p0, p1);
     return mem_attn->seq_rm(seq_id, p0, p1);
 }
 
