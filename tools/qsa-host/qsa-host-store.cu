@@ -1468,7 +1468,7 @@ void store::build_mask_cuda(const int32_t * ids, size_t stride, size_t width,
 void store::build_compact_mask_cuda(const int32_t * ids, size_t stride, size_t width,
         uint32_t cells, uint32_t cap, void * dst, cudaStream_t stream) {
     auto & p = *pool;
-    if (!ids || !stride || !width || width > 32 || !dst || cells > p.cfg.cells ||
+    if (!ids || !stride || !width || width > 256 || !dst || cells > p.cfg.cells ||
             stride*width > p.selector_bytes/sizeof(int32_t) || cap > p.cfg.tile_rows) {
         throw std::invalid_argument("invalid QSA compact mask output");
     }
@@ -1509,7 +1509,7 @@ void store::build_compact_mask_bitmap_cuda(const int32_t * ids, size_t stride, s
     auto & p = *pool;
     const size_t words = (size_t(cells) + 31)/32;
     const size_t bytes = (2*words + 1)*sizeof(uint32_t);
-    if (!ids || !stride || !width || width > 32 || !dst || cells > p.cfg.cells ||
+    if (!ids || !stride || !width || width > 256 || !dst || cells > p.cfg.cells ||
             bytes > p.device_ptr_bytes || cap > p.cfg.tile_rows) {
         throw std::invalid_argument("invalid QSA compact bitmap mask output");
     }

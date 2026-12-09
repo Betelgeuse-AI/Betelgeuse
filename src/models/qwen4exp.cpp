@@ -1275,11 +1275,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     if (sel->type == GGML_TYPE_I32) {
 #ifdef GGML_USE_CUDA
         // FAST dense tiles (512 queries, physical-cell columns, bitmap selector)
-        // for bounded contexts; compact 32-query tiles above that bound keep
+        // for bounded contexts; adaptive compact tiles above that bound keep
         // workspace independent of context size (LONG profile).
         const bool dense = mctx_cur->get_n_kv() <= 32768;
         constexpr int64_t width_max_dense = 512;
-        constexpr int64_t width_max_compact = 32;
+        // Adaptive compact width: largest power-of-two tile whose padded
+        // union cap stays within 131328 cells (tile tensor <= 256 MiB F16).
+        int64_t width_max_compact = 32;
+        while (width_max_compact < 256 &&
+                GGML_PAD(std::min<int64_t>(mctx_cur->get_n_kv(), 2051*width_max_compact*2), 256) <= 131328) {
+            width_max_compact *= 2;
+        }
         const int64_t width_tile = std::min<int64_t>(n_tokens, dense ? width_max_dense : width_max_compact);
         constexpr int64_t d = 256;
         constexpr int64_t d_kv = 512;
