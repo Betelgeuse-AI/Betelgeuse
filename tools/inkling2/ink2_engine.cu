@@ -2852,6 +2852,13 @@ void vmm_drain_cached() {
     g_vmm_cached.clear();
     g_vmm_cached_bytes = 0;
 }
+// A graph instantiation allocates device memory through the ordinary allocator, which cannot use the cached VMM
+// chunks.  vram_free() counts those chunks as free, so after a prompt the pools can fill up to the margin and leave
+// the margin itself in cached chunks (cudaMemGetInfo near 0): release them first, as dalloc does.
+cudaError_t graph_instantiate(cudaGraphExec_t* exec, cudaGraph_t g) {
+    vmm_drain_cached();
+    return cudaGraphInstantiate(exec, g, 0);
+}
 template <class F> bool vmm_resolve(const char* name, F& f) {
     cudaDriverEntryPointQueryResult q{};
     void* p = nullptr;
@@ -6274,7 +6281,7 @@ void capture_decode_graph() {
     CK(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeRelaxed));
     forward_device();
     CK(cudaStreamEndCapture(cudaStreamPerThread, &g));
-    CK(cudaGraphInstantiate(&E.exec, g, 0));
+    CK(graph_instantiate(&E.exec, g));
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -8136,7 +8143,7 @@ void draft_run(int tok, int p, int skip = -1) {
         CK(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeRelaxed));
         draft_device(-1, width, skip);
         CK(cudaStreamEndCapture(cudaStreamPerThread, &g));
-        CK(cudaGraphInstantiate(&g_draft_exec, g, 0));
+        CK(graph_instantiate(&g_draft_exec, g));
         CK(cudaGraphDestroy(g));
         graph_skip = skip;
     }
@@ -8236,7 +8243,7 @@ void forward_prefill(const int* toks, int T, int pos0, float* all) {
             CK(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeRelaxed));
             forward_prefill_device(T, -1, nullptr);
             CK(cudaStreamEndCapture(cudaStreamPerThread, &g));
-            CK(cudaGraphInstantiate(&x, g, 0));
+            CK(graph_instantiate(&x, g));
             if (small_spec_graph) std::fprintf(stderr, "INK2_VERIFY_GRAPH rows=%d rows_copy=%d captured\n", T, PF.rows_copy);
         }
         CK(cudaGraphLaunch(x, cudaStreamPerThread));
@@ -8386,7 +8393,7 @@ bool verify_run(const int* ids, int T, int pos, int skip, bool copy_logits, int*
             CK(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeRelaxed));
             verify_device(T, copy_logits);
             CK(cudaStreamEndCapture(cudaStreamPerThread, &graph));
-            const cudaError_t result = cudaGraphInstantiate(&g_batch_exec, graph, 0);
+            const cudaError_t result = graph_instantiate(&g_batch_exec, graph);
             CK(cudaGraphDestroy(graph));
             if (result == cudaErrorMemoryAllocation) {
                 (void) cudaGetLastError();
@@ -8984,7 +8991,7 @@ int ink2_engine_main(int argc, char** argv) {
                 CK(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeRelaxed));
                 forward_device();
                 CK(cudaStreamEndCapture(cudaStreamPerThread, &g));
-                CK(cudaGraphInstantiate(&E.exec, g, 0));
+                CK(graph_instantiate(&E.exec, g));
             }
             CK(cudaGraphLaunch(E.exec, cudaStreamPerThread));
         }
