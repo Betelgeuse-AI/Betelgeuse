@@ -827,7 +827,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     const bool compact = mctx_hyb->has_host_attn();
     if (compact && (!cparams.flash_attn || mctx_hyb->get_n_stream() != 1 || kpool != 4 ||
             hparams.indexer_head_size != 128 || hparams.indexer_n_head != 4 || hparams.indexer_top_k != 2048 ||
-            hparams.attn_soft_cap || hparams.f_max_alibi_bias > 0.0f || n_tokens > 4095)) {
+            hparams.attn_soft_cap || hparams.f_max_alibi_bias > 0.0f || n_tokens > 16383)) {
         throw std::runtime_error("BEL_QSA_HOST_MIB requires Qwen4 QSA 4x128/2048, flash attention and one KV stream");
     }
 
