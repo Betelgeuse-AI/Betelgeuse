@@ -23,7 +23,9 @@
 #include <string>
 #include <thread>
 #include <sys/stat.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 #ifdef __linux__
 #include <linux/falloc.h>
 #endif
@@ -439,7 +441,7 @@ struct store::impl {
         std::mutex mutex;
         std::condition_variable complete;
         bool done = false;
-        ssize_t result = -1;
+        int64_t result = -1;
         int error = 0;
     };
 
@@ -553,7 +555,7 @@ struct store::impl {
             metrics.nvme_capacity_bytes = c.nvme_budget;
             const size_t disk_required = mul(blocks - ram_slots_count, disk_stride);
             if (disk_required > c.nvme_budget) throw std::invalid_argument("QSA NVMe budget cannot hold the historical overflow");
-            if (blocks > std::numeric_limits<off_t>::max()/disk_stride) throw std::invalid_argument("QSA NVMe file size overflow");
+            if (blocks > std::numeric_limits<int64_t>::max()/disk_stride) throw std::invalid_argument("QSA NVMe file size overflow");
         } else {
             metrics.ram_history_bytes = metrics.history_bytes;
             if (add(metrics.history_bytes, metrics.host_metadata_bytes) > c.history_budget) {
@@ -587,6 +589,9 @@ struct store::impl {
             history_slots.resize(count);
             history_ram.allocate(metrics.ram_history_bytes);
             io_staging.allocate(disk_stride);
+#ifdef _WIN32
+            throw std::invalid_argument("QSA NVMe overflow is not supported on Windows");
+#else
             const size_t file_bytes = mul(blocks, disk_stride);
             const size_t path_len = std::strlen(c.nvme_path);
             std::string pattern(c.nvme_path, path_len);
@@ -612,6 +617,7 @@ struct store::impl {
                 throw std::runtime_error(std::string("QSA NVMe file sizing failed: ") + std::strerror(error));
             }
             nvme_fd.reset(direct_fd);
+#endif
         }
         // DMA/UVA history backing: allocated lazily by ensure_history().
         stage.allocate(stage_bytes);
@@ -693,6 +699,9 @@ struct store::impl {
             }
             size_t done = 0;
             int error = 0;
+#ifdef _WIN32
+            error = EINVAL;
+#else
             while (done < disk_stride) {
                 const off_t offset = off_t(request->block_id*disk_stride + done);
                 const ssize_t result = pread(nvme_fd.value, request->dst + done, disk_stride - done, offset);
@@ -703,9 +712,10 @@ struct store::impl {
                 }
                 done += size_t(result);
             }
+#endif
             {
                 std::lock_guard<std::mutex> lock(request->mutex);
-                request->result = ssize_t(done);
+                request->result = int64_t(done);
                 request->error = error;
                 request->done = true;
             }
@@ -727,7 +737,7 @@ struct store::impl {
         }
         metrics.nvme_read_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - start).count();
-        if (request.result != ssize_t(disk_stride)) {
+        if (request.result != int64_t(disk_stride)) {
             throw std::runtime_error(std::string("QSA NVMe read failed: ") + std::strerror(request.error));
         }
         metrics.nvme_read_bytes += disk_stride;
@@ -735,6 +745,10 @@ struct store::impl {
     }
 
     void write_disk_block(size_t b, const unsigned char * src) {
+#ifdef _WIN32
+        (void) b; (void) src;
+        throw std::runtime_error("QSA NVMe overflow is not supported on Windows");
+#else
         size_t done = 0;
         const auto start = std::chrono::steady_clock::now();
         while (done < disk_stride) {
@@ -744,6 +758,7 @@ struct store::impl {
             if (result <= 0) throw std::runtime_error(std::string("QSA NVMe write failed: ") + std::strerror(errno));
             done += size_t(result);
         }
+#endif
         metrics.nvme_write_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - start).count();
         metrics.nvme_write_bytes += disk_stride;
@@ -1744,12 +1759,14 @@ store::tile store::gather(uint32_t layer, const std::vector<uint32_t> & sorted_c
 
 stats store::statistics() const {
     stats result = pool->metrics;
+#ifndef _WIN32
     if (pool->nvme_fd.value >= 0) {
         struct stat info = {};
         if (fstat(pool->nvme_fd.value, &info) == 0 && info.st_blocks > 0) {
             result.nvme_allocated_bytes = size_t(info.st_blocks)*512;
         }
     }
+#endif
     return result;
 }
 

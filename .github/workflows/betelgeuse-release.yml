@@ -83,11 +83,8 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: ccache
-        uses: ggml-org/ccache-action@v1.2.24
-        continue-on-error: true
-        with:
-          key: betelgeuse-windows-${{ matrix.backend }}-cuda-${{ matrix.cuda_version }}
+      - name: sccache
+        uses: mozilla-actions/sccache-action@v0.0.4
 
       - name: Set up MSVC x64
         uses: ilammy/msvc-dev-cmd@v1
@@ -122,6 +119,9 @@ jobs:
           -DLLAMA_BUILD_EXAMPLES=OFF
           -DLLAMA_BUILD_UI=OFF
           -DLLAMA_USE_PREBUILT_UI=OFF
+          -DCMAKE_C_COMPILER_LAUNCHER=sccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache
 
       - name: Build server, CLI, monitor and parser test
         shell: pwsh
