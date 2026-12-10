@@ -2317,8 +2317,8 @@ private:
                                         params_base.speculative.types.end(),
                                         COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_base.speculative.types.end();
         const bool has_spec = has_draft || spec_mtp;
-        const char * experimental_batch = std::getenv("BEL_EXPERIMENTAL_DFLASH2_BATCH");
-        const bool allow_dflash2_batch = experimental_batch && std::atoi(experimental_batch) != 0;
+        // resolved once from --spec-verify > BEL_EXPERIMENTAL_DFLASH2_BATCH > sequential (common_params_resolve_bel_env)
+        const bool allow_dflash2_batch = params.speculative.verify_mode == "batched";
         params_base.speculative.qwen4_dflash2_sequential = has_draft && !allow_dflash2_batch &&
             std::all_of(params_base.speculative.types.begin(), params_base.speculative.types.end(), [](auto type) {
                 return type == COMMON_SPECULATIVE_TYPE_NONE || type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;

@@ -855,6 +855,25 @@ llama_context::llama_context(
     //     may need to be backend-dependent
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
 
+    // resolve production configuration once: explicit params > legacy env > defaults
+    bel_prefill_min_tokens = params.prefill_min_tokens > 0 ? params.prefill_min_tokens
+                             : bel_env_int("BEL_PREFILL_MIN_TOKENS", 512);
+    bel_prefill_ubatch     = params.prefill_ubatch > 0 ? params.prefill_ubatch
+                             : bel_env_int("BEL_PREFILL_UBATCH", 0);
+    if (bel_prefill_min_tokens < 0) bel_prefill_min_tokens = 512;
+    if (bel_prefill_ubatch < 0) bel_prefill_ubatch = 0;
+    if (params.cuda_graph_min_free_mib >= 0) {
+        for (uint32_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            auto * dev = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) continue;
+            using set_fn = void (*)(int);
+            auto * reg = ggml_backend_dev_backend_reg(dev);
+            if (auto * fn = reg ? (set_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_set_graph_min_free_mib") : nullptr) {
+                fn(params.cuda_graph_min_free_mib);
+            }
+        }
+    }
+
     t_start_us = model.t_start_us;
     t_load_us  = model.t_load_us;
 
@@ -1224,6 +1243,9 @@ llama_context::llama_context(
             /*.ctx_type  =*/ cparams.ctx_type,
             /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
             /*.no_alloc  =*/ model.no_alloc(),
+            /*.kv_host_mib     =*/ params.kv_host_mib,
+            /*.kv_hot_mib      =*/ params.kv_hot_mib,
+            /*.kv_gpu_resident =*/ params.kv_gpu_resident,
         };
 
         memory.reset(model.create_memory(params_mem, cparams));
@@ -2250,7 +2272,7 @@ void llama_context::layer_inp_dev_alloc() {
             (prefill_gpu_backend || std::any_of(backend_ptrs.begin(), backend_ptrs.end(), [](ggml_backend_t backend) {
                 return ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_GPU;
             }))) {
-        const int ub_cfg = bel_env_int("BEL_PREFILL_UBATCH", 0);
+        const int ub_cfg = bel_prefill_ubatch;
         const uint32_t max_ubatch = std::max<int>(ub_cfg, BEL_PREFILL_UBATCH_MAX_DEFAULT);
         n_rows = std::max(n_rows, std::min(max_ubatch, cparams.n_ctx));
     }
@@ -3013,7 +3035,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify) {
 
     if (prefill_phase_active && n_tokens_all == 1) {
         exit_prefill_phase();
-    } else if (!prefill_phase_active && n_tokens_all >= (uint32_t) bel_env_int("BEL_PREFILL_MIN_TOKENS", 512)) {
+    } else if (!prefill_phase_active && n_tokens_all >= (uint32_t) bel_prefill_min_tokens) {
         enter_prefill_phase((int32_t) n_tokens_all);
     }
 
@@ -5089,7 +5111,7 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
 //
 
 bool llama_context::enter_prefill_phase(int32_t n_prompt_tokens) {
-    const int min_tokens = bel_env_int("BEL_PREFILL_MIN_TOKENS", 512);
+    const int min_tokens = bel_prefill_min_tokens;
     if (prefill_phase_active || n_prompt_tokens < min_tokens || model.no_alloc() || !cparams.causal_attn || cparams.training) {
         return false;
     }
@@ -5099,7 +5121,7 @@ bool llama_context::enter_prefill_phase(int32_t n_prompt_tokens) {
 
     const bool phase_borrow = bel_env_int("BEL_PHASE_PREFILL", 1) != 0;
     const bel_prefill_stream_mode stream_mode = bel_prefill_stream_cfg();
-    const int ub_cfg = bel_env_int("BEL_PREFILL_UBATCH", 0);
+    const int ub_cfg = bel_prefill_ubatch;
     if (!phase_borrow && moe_cache != nullptr) {
         // without releasing decode cache on 12 GiB VRAM there is no room for staging/large ubatch
         return false;
@@ -5697,6 +5719,13 @@ llama_context_params llama_context_default_params() {
         /*.type_v                      =*/ GGML_TYPE_F16,
         /*.moe_cache_size              =*/ 0,
         /*.moe_cache_cpu_share         =*/ 0.0f,
+        /*.kv_host_mib                 =*/ 0,
+        /*.kv_hot_mib                  =*/ 0,
+        /*.kv_gpu_resident             =*/ -1,
+        /*.prefill_min_tokens          =*/ 0,
+        /*.prefill_ubatch              =*/ 0,
+        /*.cuda_graph_min_free_mib     =*/ -1,
+        /*.canonical_arithmetic        =*/ -1,
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,

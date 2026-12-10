@@ -37,17 +37,16 @@ DRAFT="$HOME/Models/Qwen4-35B-A3B-DFlash2-FP4-GGUF/Qwen4-35B-A3B-DFlash2-MXFP4.g
 ### FAST profile (contexts up to 32768 allocated cells)
 
 ```sh
-BEL_QSA_HOST_MIB=256 BEL_QSA_KV_FORMAT=nvfp4 \
-  build/bin/bel-server -m "$SHARD" --ple "$PLE" \
+build/bin/bel-server -m "$SHARD" --ple "$PLE" \
   --host 127.0.0.1 --port 8080 \
-  -c 16384 -b 512 -ub 512 -np 1 -ngl 99 -fa on -ctk q4_0 -ctv q4_0 -kvu -t 6 \
+  -c 16384 -b 512 -ub 512 -np 1 -ngl 99 -fa on -ctk nvfp4 -ctv nvfp4 --kv-host-mib 256 -t 6 \
   --load-mode none --lazy-mode on --cache-ram 0 --no-warmup --fit off \
   --n-cpu-moe 25 \
   -ot 'blk\.25\.ffn_(up|down)_exps\.weight=CPU,per_layer_token_embd\.weight=CPU' \
   --moe-cache-mib 2800 --moe-cache-cpu-share 0
 ```
 
-Notes: leave `BEL_QSA_HOT_MIB` unset (default 96 MiB) so a 16K history is
+Notes: leave `--kv-hot-mib` unset (default 96 MiB) so a 16K history is
 fully GPU-resident; set 16 only to reproduce the offloaded decode number
 (~18 tok/s at 16K, as in Q3.3). CUDA graphs stay enabled. The store write
 batch bound covers the phase-aware 2048 ubatch (minimum 2048 rows).
@@ -60,8 +59,8 @@ selector synchronization in the host callback path; see
 LONG tiles use adaptive width (32..256 queries by populated length,
 union cap bounded at 131328 cells): incremental prefill at 64K
 populated measured 615 tok/s at fixed width 32 and 1199 tok/s
-adaptive. Phase ubatch can be raised with `BEL_PREFILL_UBATCH=4096`
-or `8192` (probe-gated by VRAM after the expert-cache handoff;
+adaptive. Phase ubatch can be raised with `--prefill-ubatch 4096`
+or `--prefill-ubatch 8192` (probe-gated by VRAM after the expert-cache handoff;
 measured +13.5% at 64K for 8192).
 
 For NVFP4 LONG prefill, layer-streamed execution now loads each QSA
@@ -86,16 +85,16 @@ incremental with all components); see
 ### LONG profile: 512K ordinary decode, NVFP4 historical KV, RAM-first
 
 ```sh
-export BEL_PREFILL_MIN_TOKENS=32768   # stay in initial ubatch phase (LONG only)
+--prefill-min-tokens 32768   # stay in initial ubatch phase (LONG only; CLI flag on the launch below)
 ```
 
 ```sh
 
 ```sh
-BEL_QSA_HOST_MIB=3072 BEL_QSA_KV_FORMAT=nvfp4 BEL_QSA_HOT_MIB=16 \
-  build/bin/bel-server -m "$SHARD" --ple "$PLE" \
+build/bin/bel-server -m "$SHARD" --ple "$PLE" \
   --host 127.0.0.1 --port 8080 \
-  -c 524288 -b 256 -ub 256 -np 1 -ngl 99 -fa on -ctk q4_0 -ctv q4_0 -kvu -t 6 \
+  -c 524288 -b 256 -ub 256 -np 1 -ngl 99 -fa on -ctk nvfp4 -ctv nvfp4 \
+  --kv-host-mib 3072 --kv-hot-mib 16 --prefill-min-tokens 32768 -kvu -t 6 \
   --load-mode none --lazy-mode on --cache-ram 0 --no-warmup --fit off \
   --n-cpu-moe 25 \
   -ot 'blk\.25\.ffn_(up|down)_exps\.weight=CPU,per_layer_token_embd\.weight=CPU' \
@@ -104,13 +103,14 @@ BEL_QSA_HOST_MIB=3072 BEL_QSA_KV_FORMAT=nvfp4 BEL_QSA_HOT_MIB=16 \
 
 Notes:
 
-- `-ctk q4_0 -ctv q4_0` is still required with the host store. It selects the
-  indexer cache type and passes the store validation gate. The main K/V row
-  format comes from `BEL_QSA_KV_FORMAT`, not from `-ctk/-ctv`.
-- `BEL_QSA_HOST_MIB` must cover history + metadata: 2880 MiB + ~55 MiB at
+- `-ctk nvfp4 -ctv nvfp4` selects the historical NVFP4 host-backed KV
+  format (E2M1 values, E4M3 block scales). The indexer cache stays Q4_0
+  internally; do not mix (`-ctk nvfp4 -ctv q4_0` is rejected). Legacy
+  `BEL_QSA_KV_FORMAT=nvfp4` with `-ctk q4_0 -ctv q4_0` still works.
+- `--kv-host-mib` must cover history + metadata: 2880 MiB + ~55 MiB at
   512K, hence 3072. Accepted range is now 1 to 8192 MiB (was 512).
 - At 512K context use `--moe-cache-mib 1024`, not 2048, and
-  `BEL_QSA_HOT_MIB=64` (16 MiB holds only ~2912 tokens of packed KV and
+  `--kv-hot-mib 64` (16 MiB holds only ~2912 tokens of packed KV and
   thrashes beyond that; 64 MiB measured +40% batched decode at 8K
   populated, 128 MiB adds ~2% more): context init
   reserves the compute graph arena after the expert cache allocates,
@@ -156,10 +156,11 @@ Add to the 512K command:
 --spec-draft-adaptive
 ```
 
-with environment:
+with CLI options (legacy env equivalents in parentheses):
 
 ```sh
-BEL_EXPERIMENTAL_DFLASH2_BATCH=1 BEL_CANONICAL_ARITHMETIC=0 BEL_CUDA_GRAPH_MIN_FREE_MIB=96
+--spec-verify batched --cuda-graph-min-free-mib 96
+# (BEL_EXPERIMENTAL_DFLASH2_BATCH=1 BEL_CUDA_GRAPH_MIN_FREE_MIB=96)
 ```
 
 The fast batched verifier remains **experimental**. Its arithmetic is not
@@ -172,9 +173,9 @@ Only when RAM is insufficient. Place both variables together; RAM remains
 the first tier and only overflow blocks go to NVMe:
 
 ```sh
-BEL_QSA_HOST_MIB=2048 BEL_QSA_KV_FORMAT=nvfp4 BEL_QSA_HOT_MIB=16 \
 BEL_QSA_NVME_PATH="$PWD/build/qsa-nvme" BEL_QSA_NVME_MIB=4096 \
-  build/bin/bel-server ... # same arguments as the primary profile
+  build/bin/bel-server ... -ctk nvfp4 -ctv nvfp4 --kv-host-mib 2048 --kv-hot-mib 16 \
+  # same arguments as the primary profile (NVMe overflow stays env-only)
 ```
 
 Measured warning: with a forced tiny RAM tier (4 MiB at 4K) decode fell to
@@ -212,11 +213,11 @@ Launch profile template for a ~14.4 GB quant (**prepared, not measured**
 the quant is downloaded and the manual qualification below is run):
 
 ```sh
-BEL_QSA_HOST_MIB=3072 BEL_QSA_KV_FORMAT=nvfp4 BEL_QSA_HOT_MIB=16 \
-BEL_PREFILL_MIN_TOKENS=32768 BEL_PREFILL_UBATCH=8192 BEL_QSA_GPU_RESIDENT=1 \
-  build/bin/bel-server -m "$SHARD" --ple "$PLE" \
+build/bin/bel-server -m "$SHARD" --ple "$PLE" \
   --host 127.0.0.1 --port 8080 \
-  -c 524288 -b 256 -ub 256 -np 1 -ngl 99 -fa on -ctk q4_0 -ctv q4_0 -kvu -t 6 \
+  -c 524288 -b 256 -ub 256 -np 1 -ngl 99 -fa on -ctk nvfp4 -ctv nvfp4 \
+  --kv-host-mib 3072 --kv-hot-mib 16 --prefill-min-tokens 32768 --prefill-ubatch 8192 \
+  --kv-placement gpu-resident -kvu -t 6 \
   --load-mode none --lazy-mode on --cache-ram 0 --no-warmup --fit off \
   --n-cpu-moe 30 \
   -ot 'blk\.25\.ffn_(up|down)_exps\.weight=CPU,per_layer_token_embd\.weight=CPU' \

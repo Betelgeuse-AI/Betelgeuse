@@ -3532,14 +3532,24 @@ static int ggml_cuda_graph_max_cached() {
     return max_cached;
 }
 
+static int32_t ggml_cuda_graph_min_free_mib_override = -1;
+
+void ggml_backend_cuda_set_graph_min_free_mib(int mib) {
+    ggml_cuda_graph_min_free_mib_override = mib;
+}
+
 static size_t ggml_cuda_graph_min_free_vram() {
     // 256 MiB safe default; 96 MiB is the validated RTX 3060 profile under large MoE caches.
-    static const size_t min_free = [] {
+    // Precedence: typed setter (CLI) > legacy env > default 256.
+    static const size_t env_min_free = [] {
         const char * env = getenv("BEL_CUDA_GRAPH_MIN_FREE_MIB");
         const int mib = (env != nullptr && *env != '\0') ? std::max(0, atoi(env)) : 256;
         return (size_t) mib * 1024ULL * 1024ULL;
     }();
-    return min_free;
+    if (ggml_cuda_graph_min_free_mib_override >= 0) {
+        return (size_t) ggml_cuda_graph_min_free_mib_override * 1024ULL * 1024ULL;
+    }
+    return env_min_free;
 }
 
 static void ggml_cuda_graph_instantiate_checked(
@@ -6033,6 +6043,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_copy_stream_record_prefetch") == 0) {
         return (void *)ggml_backend_cuda_copy_stream_record_prefetch;
+    }
+    if (strcmp(name, "ggml_backend_cuda_set_graph_min_free_mib") == 0) {
+        return (void *)ggml_backend_cuda_set_graph_min_free_mib;
     }
     if (strcmp(name, "ggml_backend_cuda_copy_stream_query_prefetch") == 0) {
         return (void *)ggml_backend_cuda_copy_stream_query_prefetch;

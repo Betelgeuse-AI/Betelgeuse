@@ -32,6 +32,7 @@ struct common_arg {
     std::string help;
     bool is_sampling = false; // is current arg a sampling param?
     bool is_spec = false; // is current arg a speculative decoding param?
+    const char * bel_section = nullptr; // optional --help section (Betelgeuse production options)
     bool is_preset_only = false; // is current arg preset-only (not treated as CLI arg)
     void (*handler_void)   (common_params & params) = nullptr;
     void (*handler_string) (common_params & params, const std::string &) = nullptr;
@@ -80,6 +81,7 @@ struct common_arg {
     common_arg & set_examples(std::initializer_list<enum llama_example> examples);
     common_arg & set_excludes(std::initializer_list<enum llama_example> excludes);
     common_arg & set_env(const char * env);
+    common_arg & set_section(const char * section);
     common_arg & set_sampling();
     common_arg & set_spec();
     common_arg & set_preset_only();

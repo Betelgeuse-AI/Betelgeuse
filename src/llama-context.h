@@ -603,6 +603,8 @@ private:
     // phase-aware prefill allocation and async layer streaming
     uint32_t orig_n_batch  = 0;
     uint32_t orig_n_ubatch = 0;
+    int32_t  bel_prefill_min_tokens = 512; // resolved once from params > env > default
+    int32_t  bel_prefill_ubatch     = 0;   // resolved once; 0 = auto
     bool     prefill_phase_active = false;
     bool     prefill_has_snapshot = false;
     llama_moe_cache_snapshot prefill_cache_snapshot;

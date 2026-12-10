@@ -45,7 +45,9 @@ llama_memory_hybrid::llama_memory_hybrid(
                    size_t   host_budget,
                      bool   host_uva,
                  uint32_t   host_write_rows,
-                 uint32_t   host_kv_format) :
+                 uint32_t   host_kv_format,
+                 int32_t    kv_hot_mib,
+                 int32_t    kv_gpu_resident) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -108,7 +110,12 @@ llama_memory_hybrid::llama_memory_hybrid(
     const uint32_t tile_rows = (uint32_t) GGML_PAD(std::min<uint64_t>(kv_size, 131328), 256);
     const char * hot_env = std::getenv("BEL_QSA_HOT_MIB");
     size_t hot_budget = 0;
-    if (hot_env && *hot_env) {
+    if (kv_hot_mib > 0) {
+        if (kv_hot_mib > 512) {
+            throw std::invalid_argument("--kv-hot-mib must be an integer from 1 to 512");
+        }
+        hot_budget = size_t(kv_hot_mib)*mib;
+    } else if (hot_env && *hot_env) {
         const std::string value(hot_env);
         if (value.size() > 3 || value.find_first_not_of("0123456789") != std::string::npos) {
             throw std::invalid_argument("BEL_QSA_HOT_MIB must be an integer from 1 to 512");
@@ -153,7 +160,8 @@ llama_memory_hybrid::llama_memory_hybrid(
         nvme_path_set ? nvme_path : nullptr,
         nvme_budget,
         host_kv_format,
-        [] { const char * e = std::getenv("BEL_QSA_GPU_RESIDENT"); return e && *e && std::strcmp(e, "0") != 0; }(),
+        kv_gpu_resident >= 0 ? (bool) kv_gpu_resident
+                             : [] { const char * e = std::getenv("BEL_QSA_GPU_RESIDENT"); return e && *e && std::strcmp(e, "0") != 0; }(),
     };
     size_t free_before = 0;
     size_t total_vram = 0;

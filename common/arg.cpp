@@ -76,6 +76,11 @@ common_arg & common_arg::set_env(const char * env) {
     return *this;
 }
 
+common_arg & common_arg::set_section(const char * section) {
+    bel_section = section;
+    return *this;
+}
+
 common_arg & common_arg::set_sampling() {
     is_sampling = true;
     return *this;
@@ -289,6 +294,7 @@ const std::vector<ggml_type> kv_cache_types = {
     GGML_TYPE_IQ4_NL,
     GGML_TYPE_Q5_0,
     GGML_TYPE_Q5_1,
+    GGML_TYPE_NVFP4, // public NVFP4 KV: maps to the historical host-backed BasinKV format (see docs/betelgeuse-512k.md)
 };
 
 ggml_type common_parse_kv_cache_type(const std::string & s) {
@@ -1005,9 +1011,11 @@ static void common_params_print_usage(common_params_context & ctx_arg) {
     std::vector<common_arg *> sampling_options;
     std::vector<common_arg *> spec_options;
     std::vector<common_arg *> specific_options;
+    std::map<std::string, std::vector<common_arg *>> section_options;
     for (auto & opt : ctx_arg.options) {
-        // in case multiple LLAMA_EXAMPLE_* are set, we prioritize the LLAMA_EXAMPLE_* matching current example
-        if (opt.is_sampling) {
+        if (opt.bel_section != nullptr) {
+            section_options[opt.bel_section].push_back(&opt);
+        } else if (opt.is_sampling) {
             sampling_options.push_back(&opt);
         } else if (opt.is_spec) {
             spec_options.push_back(&opt);
@@ -1026,6 +1034,14 @@ static void common_params_print_usage(common_params_context & ctx_arg) {
         first = false;
         print_options(options);
     };
+    for (const char * sec : {"model loading", "context and kv cache", "expert offloading",
+                             "prefill optimisation", "speculative decoding", "multimodal inference",
+                             "advanced options"}) {
+        auto it = section_options.find(sec);
+        if (it != section_options.end()) {
+            print_section(sec, it->second);
+        }
+    }
     print_section("common params",           common_options);
     print_section("sampling params",         sampling_options);
     print_section("speculative params",      spec_options);
@@ -2526,7 +2542,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & value) {
             params.cache_type_k = kv_cache_type_from_str(value);
         }
-    ).set_env("LLAMA_ARG_CACHE_TYPE_K"));
+    ).set_env("LLAMA_ARG_CACHE_TYPE_K").set_section("context and kv cache"));
     add_opt(common_arg(
         {"-ctv", "--cache-type-v"}, "TYPE",
         string_format(
@@ -2539,7 +2555,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & value) {
             params.cache_type_v = kv_cache_type_from_str(value);
         }
-    ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
+    ).set_env("LLAMA_ARG_CACHE_TYPE_V").set_section("context and kv cache"));
     add_opt(common_arg(
         {"--hellaswag"},
         "compute HellaSwag score over random tasks from datafile supplied with -f",
@@ -2653,7 +2669,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & value) {
             params.mmproj.path = value;
         }
-    ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ"));
+    ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ").set_section("multimodal inference"));
     add_opt(common_arg(
         {"-mmu", "--mmproj-url"}, "URL",
         "URL to a multimodal projector file. see tools/mtmd/README.md",
@@ -2866,7 +2882,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.moe_cache_size = (size_t) value*1024*1024;
         }
-    ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
+    ).set_env("LLAMA_ARG_MOE_CACHE_MIB").set_section("expert offloading"));
     add_opt(common_arg(
         {"--moe-cache-cpu-share"}, "F",
         string_format("share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: %.2f)", (double) params.moe_cache_cpu_share),
@@ -2877,7 +2893,75 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
             params.moe_cache_cpu_share = share;
         }
-    ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
+    ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE").set_section("expert offloading"));
+    add_opt(common_arg(
+        {"--kv-host-mib"}, "N",
+        "host RAM budget in MiB for the host-backed (BasinKV) KV history on Qwen4 QSA models; enables host-backed KV placement (default: 0 = disabled, or auto-sized for -ctk/-ctv nvfp4). Legacy env: BEL_QSA_HOST_MIB",
+        [](common_params & params, int value) {
+            if (value < 0 || value > 8192) {
+                throw std::invalid_argument("--kv-host-mib must be from 0 to 8192");
+            }
+            params.kv_host_mib = value;
+        }
+    ).set_section("context and kv cache"));
+    add_opt(common_arg(
+        {"--kv-hot-mib"}, "N",
+        "GPU hot KV cache size in MiB for host-backed KV (default: 0 = 96). Legacy env: BEL_QSA_HOT_MIB",
+        [](common_params & params, int value) {
+            if (value < 0 || value > 512) {
+                throw std::invalid_argument("--kv-hot-mib must be from 0 to 512");
+            }
+            params.kv_hot_mib = value;
+        }
+    ).set_section("context and kv cache"));
+    add_opt(common_arg(
+        {"--kv-placement"}, "MODE",
+        "KV placement for host-backed KV: host (default) or gpu-resident (experimental GPU-resident NVFP4 prefill). Legacy env: BEL_QSA_GPU_RESIDENT",
+        [](common_params & params, const std::string & value) {
+            if (value != "host" && value != "gpu-resident") {
+                throw std::invalid_argument("--kv-placement must be 'host' or 'gpu-resident'");
+            }
+            params.kv_placement = value;
+        }
+    ).set_section("context and kv cache"));
+    add_opt(common_arg(
+        {"--prefill-min-tokens"}, "N",
+        "minimum prompt tokens required to enter phase-aware prefill streaming (default: 0 = 512). Legacy env: BEL_PREFILL_MIN_TOKENS",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--prefill-min-tokens must be >= 0");
+            }
+            params.prefill_min_tokens = value;
+        }
+    ).set_section("prefill optimisation"));
+    add_opt(common_arg(
+        {"--prefill-ubatch"}, "N",
+        "phase-aware prefill ubatch; probed against free VRAM at phase entry (default: 0 = auto). Legacy env: BEL_PREFILL_UBATCH / GSQ_PHASE_UBATCH",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("--prefill-ubatch must be >= 0");
+            }
+            params.prefill_ubatch = value;
+        }
+    ).set_section("prefill optimisation"));
+    add_opt(common_arg(
+        {"--cuda-graph-min-free-mib"}, "N",
+        "minimum free VRAM in MiB required to capture CUDA graphs (default: -1 = 256). Legacy env: BEL_CUDA_GRAPH_MIN_FREE_MIB",
+        [](common_params & params, int value) {
+            if (value < -1) {
+                throw std::invalid_argument("--cuda-graph-min-free-mib must be >= 0");
+            }
+            params.cuda_graph_min_free_mib = value;
+        }
+    ).set_section("advanced options"));
+    add_opt(common_arg(
+        {"--canonical-arithmetic"},
+        {"--no-canonical-arithmetic"},
+        "canonical arithmetic mode (reserved: no kernel consumer in this tree; accepted for compatibility with canonical-arithmetic builds)",
+        [](common_params & params, bool value) {
+            params.canonical_arithmetic = value ? 1 : 0;
+        }
+    ).set_section("advanced options"));
     add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
@@ -3144,7 +3228,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & value) {
             params.model.path = value;
         }
-    ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_EXPORT_LORA, LLAMA_EXAMPLE_DOWNLOAD, LLAMA_EXAMPLE_TOKENIZE}).set_env("LLAMA_ARG_MODEL"));
+    ).set_examples({LLAMA_EXAMPLE_COMMON, LLAMA_EXAMPLE_EXPORT_LORA, LLAMA_EXAMPLE_DOWNLOAD, LLAMA_EXAMPLE_TOKENIZE}).set_env("LLAMA_ARG_MODEL").set_section("model loading"));
     add_opt(common_arg(
         {"--ple", "--shard"}, "FNAME,...",
         "extra GGUF shards for the model, comma separated; may be given more than once\n"
@@ -4277,6 +4361,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         ),
         [](common_params & params, const std::string & value) {
             params.speculative.draft.cache_type_k = kv_cache_type_from_str(value);
+            params.speculative.draft.cache_type_k_set = true;
         }
     ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_K"));
     add_opt(common_arg(
@@ -4290,6 +4375,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         ),
         [](common_params & params, const std::string & value) {
             params.speculative.draft.cache_type_v = kv_cache_type_from_str(value);
+            params.speculative.draft.cache_type_v_set = true;
         }
     ).set_env("LLAMA_ARG_SPEC_DRAFT_CACHE_TYPE_V"));
     add_opt(common_arg(
@@ -4326,6 +4412,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.n_max = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
+    add_opt(common_arg(
+        {"--spec-verify"}, "MODE",
+        "draft verification mode for DFlash2: batched (verify the whole draft in one target batch) or sequential (default). Legacy env: BEL_EXPERIMENTAL_DFLASH2_BATCH=1",
+        [](common_params & params, const std::string & value) {
+            if (value != "batched" && value != "sequential") {
+                throw std::invalid_argument("--spec-verify must be 'batched' or 'sequential'");
+            }
+            params.speculative.verify_mode = value;
+        }
+    ).set_spec().set_section("speculative decoding").set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
         {"--spec-draft-n-min"}, "N",
         string_format("minimum number of draft tokens to use for speculative decoding (default: %d)", params.speculative.draft.n_min),

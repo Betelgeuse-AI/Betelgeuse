@@ -3586,37 +3586,65 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         size_t host_budget = 0;
                         bool host_uva = false;
                         uint32_t host_kv_format = 0;
+                        // Public NVFP4 KV (-ctk/-ctv nvfp4) maps to the historical BasinKV
+                        // host store with E2M1/E4M3 rows; the indexer stays Q4_0 internally.
+                        // This is NOT ggml's NVFP4 weight format.
+                        const bool want_nvfp4 = params.type_k == GGML_TYPE_NVFP4 || params.type_v == GGML_TYPE_NVFP4;
+                        if (want_nvfp4 && params.type_k != params.type_v) {
+                            throw std::runtime_error("mixed KV formats not supported: -ctk and -ctv must both be nvfp4 (host-backed) or both q4_0");
+                        }
+                        if (want_nvfp4 && !(arch == LLM_ARCH_QWEN4EXP && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && needs_mem_idx)) {
+                            throw std::runtime_error("NVFP4 KV requires a Qwen4 QSA main context (host-backed placement)");
+                        }
+                        const ggml_type eff_type_k = want_nvfp4 ? GGML_TYPE_Q4_0 : params.type_k;
+                        const ggml_type eff_type_v = want_nvfp4 ? GGML_TYPE_Q4_0 : params.type_v;
+                        int32_t host_gpu_resident = params.kv_gpu_resident;
                         if (arch == LLM_ARCH_QWEN4EXP && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT) {
-                            const char * budget = getenv("BEL_QSA_HOST_MIB");
-                            if (budget && *budget) {
-                                const std::string value(budget);
-                                if (value.size() > 5 || value.find_first_not_of("0123456789") != std::string::npos) {
-                                    throw std::runtime_error("BEL_QSA_HOST_MIB must be an integer from 1 to 8192");
+                            uint64_t mib = params.kv_host_mib > 0 ? (uint64_t) params.kv_host_mib : 0;
+                            if (mib == 0 && !want_nvfp4) {
+                                const char * budget = getenv("BEL_QSA_HOST_MIB");
+                                if (budget && *budget) {
+                                    const std::string value(budget);
+                                    if (value.size() > 5 || value.find_first_not_of("0123456789") != std::string::npos ||
+                                            std::stoul(value) == 0 || std::stoul(value) > 8192) {
+                                        throw std::runtime_error("BEL_QSA_HOST_MIB/--kv-host-mib must be an integer from 1 to 8192");
+                                    }
+                                    mib = std::stoul(value);
                                 }
-                                const auto mib = std::stoul(value);
-                                if (mib == 0 || mib > 8192) {
-                                    throw std::runtime_error("BEL_QSA_HOST_MIB must be an integer from 1 to 8192");
-                                }
+                            }
+                            if (mib > 8192) {
+                                throw std::runtime_error("--kv-host-mib must be an integer from 1 to 8192");
+                            }
+                            if (mib > 0 || want_nvfp4) {
                                 if (!filter_idx || !cparams.flash_attn || !cparams.offload_kqv ||
                                         (!cparams.kv_unified && cparams.n_seq_max > 1) ||
-                                        params.type_k != GGML_TYPE_Q4_0 || params.type_v != GGML_TYPE_Q4_0 || hparams.n_swa != 0 ||
+                                        eff_type_k != GGML_TYPE_Q4_0 || eff_type_v != GGML_TYPE_Q4_0 || hparams.n_swa != 0 ||
                                         hparams.indexer_kpool != 4 || hparams.indexer_top_k != 2048 ||
                                         hparams.indexer_head_size != 128 || hparams.indexer_n_head != 4) {
-                                    throw std::runtime_error("BEL_QSA_HOST_MIB requires native Qwen4 QSA, one KV stream, flash attention and Q4_0 K/V");
+                                    throw std::runtime_error(want_nvfp4
+                                        ? "NVFP4 host KV requires native Qwen4 QSA, one KV stream (use -kvu or -np 1), flash attention, GPU KV offload and Q4_0 indexer"
+                                        : "host-backed KV (--kv-host-mib/BEL_QSA_HOST_MIB) requires native Qwen4 QSA, one KV stream, flash attention and Q4_0 K/V");
                                 }
                                 uint64_t per_cell = 0;
                                 for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
                                     if (!filter_attn(il)) continue;
                                     if (hparams.n_embd_head_k(il) != 256 || hparams.n_embd_head_v(il) != 256 ||
                                             hparams.n_head_kv(il) != 2 || hparams.dsv4_compress_ratios[il] != 4) {
-                                        throw std::runtime_error("BEL_QSA_HOST_MIB requires Qwen4 256-wide, 2-head KV and 4-cell pools");
+                                        throw std::runtime_error("host-backed KV requires Qwen4 256-wide, 2-head KV and 4-cell pools");
                                     }
                                     if (strcmp(ggml_backend_dev_name(dev_layer(il)), "CUDA0") != 0) {
-                                        throw std::runtime_error("BEL_QSA_HOST_MIB requires CUDA0 for all QSA layers");
+                                        throw std::runtime_error("host-backed KV requires CUDA0 for all QSA layers");
                                     }
                                     per_cell += 2*ggml_row_size(GGML_TYPE_Q4_0, 512);
                                 }
                                 const uint64_t bytes = per_cell*cparams.n_ctx_seq;
+                                if (mib == 0) {
+                                    // auto-size for -ctk nvfp4: KV bytes + store metadata (~5% + 64 MiB headroom)
+                                    mib = ((bytes * 21 / 20) >> 20) + 64;
+                                    if (mib > 8192) {
+                                        throw std::runtime_error(format("NVFP4 host K/V needs %llu bytes, over the 8192 MiB maximum; use a smaller context", (unsigned long long) bytes));
+                                    }
+                                }
                                 const char * nvme_path = getenv("BEL_QSA_NVME_PATH");
                                 const char * nvme_mib_env = getenv("BEL_QSA_NVME_MIB");
                                 const bool nvme_path_set = nvme_path && *nvme_path;
@@ -3631,8 +3659,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                         throw std::runtime_error("BEL_QSA_NVME_MIB must be an integer from 1 to 262144");
                                     }
                                 }
-                                if (bytes > (uint64_t(mib) << 20) && !nvme_budget_set) {
-                                    throw std::runtime_error(format("QSA host K/V needs %llu bytes, over the %lu MiB history budget", (unsigned long long) bytes, mib));
+                                if (bytes > (mib << 20) && !nvme_budget_set) {
+                                    throw std::runtime_error(format("QSA host K/V needs %llu bytes, over the %lu MiB history budget (increase --kv-host-mib)", (unsigned long long) bytes, (unsigned long) mib));
                                 }
                                 host_attn = true;
                                 host_budget = size_t(mib) << 20;
@@ -3643,21 +3671,31 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     else throw std::runtime_error("BEL_QSA_HOST_UVA must be 0 or 1");
                                 }
                                 const char * kvfmt = getenv("BEL_QSA_KV_FORMAT");
-                                if (kvfmt && *kvfmt) {
+                                if (want_nvfp4) {
+                                    if (kvfmt && *kvfmt && strcmp(kvfmt, "nvfp4") != 0) {
+                                        throw std::runtime_error("-ctk/-ctv nvfp4 conflicts with BEL_QSA_KV_FORMAT=\"" + std::string(kvfmt) + "\" (unset it or use nvfp4)");
+                                    }
+                                    host_kv_format = 1;
+                                } else if (kvfmt && *kvfmt) {
                                     if (strcmp(kvfmt, "q4_0") == 0) host_kv_format = 0;
                                     else if (strcmp(kvfmt, "nvfp4") == 0) host_kv_format = 1;
                                     else throw std::runtime_error("BEL_QSA_KV_FORMAT must be q4_0 or nvfp4");
                                 }
-                                LLAMA_LOG_INFO("%s: experimental QSA host store history=%.2f MiB (budget %lu MiB, %s, kv=%s)\n",
-                                        __func__, bytes/1048576.0, mib, host_uva ? "uva" : "dma", host_kv_format ? "nvfp4" : "q4_0");
+                                if (host_gpu_resident < 0) {
+                                    const char * gr = getenv("BEL_QSA_GPU_RESIDENT");
+                                    host_gpu_resident = (gr && *gr && strcmp(gr, "0") != 0) ? 1 : 0;
+                                }
+                                LLAMA_LOG_INFO("%s: QSA host store history=%.2f MiB (budget %lu MiB, %s, placement=%s, kv=%s)\n",
+                                        __func__, bytes/1048576.0, (unsigned long) mib, host_uva ? "uva" : "dma",
+                                        host_gpu_resident ? "gpu-resident" : "host", host_kv_format ? "nvfp4" : "q4_0");
                             }
                         }
                         // sparse attention over a per-token indexer cache, in its own memory type
                         res = new llama_memory_hybrid_idx(
                             /* model             */ *this,
                             /* no_alloc          */ params.no_alloc,
-                            /* attn_type_k       */ params.type_k,
-                            /* attn_type_v       */ params.type_v,
+                            /* attn_type_k       */ eff_type_k,
+                            /* attn_type_v       */ eff_type_v,
                             /* attn_v_trans      */ !cparams.flash_attn,
                             /* attn_kv_size      */ cparams.n_ctx_seq,
                             /* attn_n_swa        */ hparams.n_swa,
@@ -3677,7 +3715,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* host_budget       */ host_budget,
                             /* host_uva          */ host_uva,
                             /* host_write_rows   */ std::max<uint32_t>(cparams.n_ubatch, 8192),
-                            /* host_kv_format    */ host_kv_format);
+                            /* host_kv_format    */ host_kv_format,
+                            /* kv_hot_mib        */ params.kv_hot_mib,
+                            /* kv_gpu_resident   */ host_gpu_resident);
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,

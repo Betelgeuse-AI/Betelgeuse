@@ -426,6 +426,15 @@ extern "C" {
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
 
+        // Betelgeuse production configuration (0/-1 = unset: legacy BEL_* env vars, then defaults, are consulted)
+        int32_t kv_host_mib;              // QSA host-backed KV history budget in MiB, 0 = unset
+        int32_t kv_hot_mib;               // QSA GPU hot KV cache in MiB, 0 = unset (default 96)
+        int32_t kv_gpu_resident;          // QSA placement: -1 unset, 0 = host-backed (default), 1 = GPU-resident prefill [EXPERIMENTAL]
+        int32_t prefill_min_tokens;       // prompt tokens required to enter phase-aware prefill, 0 = unset (default 512)
+        int32_t prefill_ubatch;           // phase-aware prefill ubatch, 0 = auto (largest fitting probe)
+        int32_t cuda_graph_min_free_mib;  // min free VRAM MiB required to capture CUDA graphs, -1 = unset (default 256)
+        int32_t canonical_arithmetic;     // -1 unset, 0 off, 1 on (reserved: no kernel consumer in this tree)
+
         // Abort callback
         // if it returns true, execution of llama_decode() will be aborted
         // currently works only with CPU execution

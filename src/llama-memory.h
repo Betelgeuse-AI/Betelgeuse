@@ -29,6 +29,11 @@ struct llama_memory_params {
 
     // only simulate the memory allocations
     bool no_alloc;
+
+    // Betelgeuse QSA host-store configuration (0/-1 = unset)
+    int32_t kv_host_mib = 0;
+    int32_t kv_hot_mib = 0;
+    int32_t kv_gpu_resident = -1;
 };
 
 // the tensor contexts and backend buffers of a memory instance

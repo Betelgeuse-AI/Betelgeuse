@@ -365,6 +365,8 @@ struct common_params_speculative_draft {
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    bool cache_type_k_set = false;          // explicitly set via -ctkd (for BF16 DFlash2 default)
+    bool cache_type_v_set = false;          // explicitly set via -ctvd
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
@@ -421,6 +423,7 @@ struct common_params_speculative {
     // the snapshots are reserved for every enabled drafter, not only the
     // draft-model ones (n-gram drafting rejects constantly).
     uint32_t rs_seq_override = 0;   // --rs-seq: 0 = derive from the drafter
+    std::string verify_mode;        // --spec-verify: "" unset | "batched" | "sequential"
     bool qwen4_dflash2_sequential = false;
     bool dflash2_adaptive = true;
 
@@ -657,6 +660,15 @@ struct common_params {
 
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+
+    // Betelgeuse production configuration (0/-1/empty = unset: CLI > legacy env > default)
+    int32_t kv_host_mib            = 0;   // --kv-host-mib: QSA host KV history budget MiB
+    int32_t kv_hot_mib             = 0;   // --kv-hot-mib: QSA GPU hot KV cache MiB
+    std::string kv_placement;             // --kv-placement: "" unset | "host" | "gpu-resident"
+    int32_t prefill_min_tokens     = 0;   // --prefill-min-tokens
+    int32_t prefill_ubatch         = 0;   // --prefill-ubatch (0 = auto)
+    int32_t cuda_graph_min_free_mib = -1; // --cuda-graph-min-free-mib
+    int32_t canonical_arithmetic   = -1;  // --canonical-arithmetic / --no-canonical-arithmetic
 
     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
@@ -1086,6 +1098,10 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
 
 struct llama_model_params   common_model_params_to_llama  (      common_params & params);
 struct llama_context_params common_context_params_to_llama(const common_params & params);
+
+// Resolve Betelgeuse production options once: explicit CLI > legacy BEL_*/GSQ_* env > defaults.
+// Emits deprecation warnings for env-derived values and a startup configuration summary.
+void common_params_resolve_bel_env(common_params & params);
 
 // apply --fit to mparams and cparams, no-op if params.fit_params is false
 void common_fit_apply(common_params & params, struct llama_model_params & mparams, struct llama_context_params & cparams);

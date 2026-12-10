@@ -1523,6 +1523,7 @@ static void common_batch_set_zero_state(common_batch & batch, const llama_model 
 }
 
 common_init_result_ptr common_init_from_params(common_params & params, bool model_only) {
+    common_params_resolve_bel_env(params);
     common_init_result_ptr res(new common_init_result(params, model_only));
 
     llama_model * model = res->model();
@@ -1846,6 +1847,154 @@ struct llama_model * common_model_load(const std::vector<std::string> & paths, c
     return llama_model_load_from_splits(c_paths.data(), c_paths.size(), mparams);
 }
 
+void common_params_resolve_bel_env(common_params & params) {
+    auto env_str = [](const char * name) -> const char * {
+        const char * e = std::getenv(name);
+        return (e != nullptr && *e != '\0') ? e : nullptr;
+    };
+    auto from_env = [&](const char * env_name, const char * cli_name, const std::string & value, bool cli_set) {
+        if (cli_set) {
+            LOG_WRN("%s: ignoring legacy environment variable %s=%s (explicit %s takes precedence)\n", __func__, env_name, value.c_str(), cli_name);
+        } else {
+            LOG_WRN("%s is deprecated, use %s (value '%s' from environment)\n", env_name, cli_name, value.c_str());
+        }
+    };
+    auto parse_int_env = [&](const char * env_name, const char * cli_name) -> int {
+        const std::string v = env_str(env_name);
+        return std::stoi(v);
+    };
+    (void) parse_int_env;
+
+    if (params.kv_host_mib < 0 || params.kv_host_mib > 8192) {
+        throw std::invalid_argument("--kv-host-mib must be from 0 to 8192");
+    }
+    if (params.kv_host_mib == 0) {
+        if (const char * e = env_str("BEL_QSA_HOST_MIB")) {
+            const int v = std::stoi(e);
+            if (v < 1 || v > 8192) throw std::invalid_argument("BEL_QSA_HOST_MIB must be an integer from 1 to 8192");
+            params.kv_host_mib = v;
+            from_env("BEL_QSA_HOST_MIB", "--kv-host-mib", e, false);
+        }
+    } else if (const char * e = env_str("BEL_QSA_HOST_MIB")) {
+        from_env("BEL_QSA_HOST_MIB", "--kv-host-mib", e, true);
+    }
+
+    if (params.kv_hot_mib < 0 || params.kv_hot_mib > 512) {
+        throw std::invalid_argument("--kv-hot-mib must be from 0 to 512");
+    }
+    if (params.kv_hot_mib == 0) {
+        if (const char * e = env_str("BEL_QSA_HOT_MIB")) {
+            const int v = std::stoi(e);
+            if (v < 1 || v > 512) throw std::invalid_argument("BEL_QSA_HOT_MIB must be an integer from 1 to 512");
+            params.kv_hot_mib = v;
+            from_env("BEL_QSA_HOT_MIB", "--kv-hot-mib", e, false);
+        }
+    } else if (const char * e = env_str("BEL_QSA_HOT_MIB")) {
+        from_env("BEL_QSA_HOT_MIB", "--kv-hot-mib", e, true);
+    }
+
+    if (params.kv_placement.empty()) {
+        if (const char * e = env_str("BEL_QSA_GPU_RESIDENT")) {
+            params.kv_placement = std::atoi(e) != 0 ? "gpu-resident" : "host";
+            from_env("BEL_QSA_GPU_RESIDENT", "--kv-placement", e, false);
+        }
+    } else if (const char * e = env_str("BEL_QSA_GPU_RESIDENT")) {
+        from_env("BEL_QSA_GPU_RESIDENT", "--kv-placement", e, true);
+    }
+
+    if (params.prefill_min_tokens == 0) {
+        if (const char * e = env_str("BEL_PREFILL_MIN_TOKENS")) {
+            const int v = std::stoi(e);
+            if (v < 0) throw std::invalid_argument("BEL_PREFILL_MIN_TOKENS must be >= 0");
+            params.prefill_min_tokens = v;
+            from_env("BEL_PREFILL_MIN_TOKENS", "--prefill-min-tokens", e, false);
+        }
+    } else if (const char * e = env_str("BEL_PREFILL_MIN_TOKENS")) {
+        from_env("BEL_PREFILL_MIN_TOKENS", "--prefill-min-tokens", e, true);
+    }
+
+    if (params.prefill_ubatch == 0) {
+        if (const char * e = env_str("GSQ_PHASE_UBATCH")) {
+            params.prefill_ubatch = std::stoi(e);
+            from_env("GSQ_PHASE_UBATCH", "--prefill-ubatch", e, false);
+        } else if (const char * e2 = env_str("BEL_PREFILL_UBATCH")) {
+            params.prefill_ubatch = std::stoi(e2);
+            from_env("BEL_PREFILL_UBATCH", "--prefill-ubatch", e2, false);
+        }
+    } else if (const char * e = env_str("GSQ_PHASE_UBATCH")) {
+        from_env("GSQ_PHASE_UBATCH", "--prefill-ubatch", e, true);
+    } else if (const char * e = env_str("BEL_PREFILL_UBATCH")) {
+        from_env("BEL_PREFILL_UBATCH", "--prefill-ubatch", e, true);
+    }
+    if (params.prefill_ubatch < 0) {
+        throw std::invalid_argument("--prefill-ubatch must be >= 0");
+    }
+
+    if (params.cuda_graph_min_free_mib < 0) {
+        if (const char * e = env_str("BEL_CUDA_GRAPH_MIN_FREE_MIB")) {
+            params.cuda_graph_min_free_mib = std::max(0, std::stoi(e));
+            from_env("BEL_CUDA_GRAPH_MIN_FREE_MIB", "--cuda-graph-min-free-mib", e, false);
+        }
+    } else if (const char * e = env_str("BEL_CUDA_GRAPH_MIN_FREE_MIB")) {
+        from_env("BEL_CUDA_GRAPH_MIN_FREE_MIB", "--cuda-graph-min-free-mib", e, true);
+    }
+
+    if (params.canonical_arithmetic < 0) {
+        if (const char * e = env_str("BEL_CANONICAL_ARITHMETIC")) {
+            params.canonical_arithmetic = std::atoi(e) != 0 ? 1 : 0;
+            from_env("BEL_CANONICAL_ARITHMETIC", "--canonical-arithmetic/--no-canonical-arithmetic", e, false);
+        }
+    } else if (const char * e = env_str("BEL_CANONICAL_ARITHMETIC")) {
+        from_env("BEL_CANONICAL_ARITHMETIC", "--canonical-arithmetic/--no-canonical-arithmetic", e, true);
+    }
+
+    if (params.speculative.verify_mode.empty()) {
+        if (const char * e = env_str("BEL_EXPERIMENTAL_DFLASH2_BATCH")) {
+            params.speculative.verify_mode = std::atoi(e) != 0 ? "batched" : "sequential";
+            from_env("BEL_EXPERIMENTAL_DFLASH2_BATCH", "--spec-verify", e, false);
+        }
+    } else if (const char * e = env_str("BEL_EXPERIMENTAL_DFLASH2_BATCH")) {
+        from_env("BEL_EXPERIMENTAL_DFLASH2_BATCH", "--spec-verify", e, true);
+    }
+    if (!params.speculative.verify_mode.empty() &&
+            params.speculative.verify_mode != "batched" && params.speculative.verify_mode != "sequential") {
+        throw std::invalid_argument("--spec-verify must be 'batched' or 'sequential'");
+    }
+
+    // public NVFP4 KV: both K and V, host-backed placement by default
+    const bool nv_k = params.cache_type_k == GGML_TYPE_NVFP4;
+    const bool nv_v = params.cache_type_v == GGML_TYPE_NVFP4;
+    if (nv_k != nv_v) {
+        throw std::invalid_argument("mixed KV cache types: -ctk nvfp4 requires -ctv nvfp4 (and vice versa); NVFP4 KV is host-backed with a Q4_0 indexer");
+    }
+    if (nv_k && params.kv_placement.empty()) {
+        params.kv_placement = "host";
+    }
+    if (params.kv_placement == "gpu-resident" && !nv_k && params.kv_host_mib == 0) {
+        throw std::invalid_argument("--kv-placement gpu-resident requires host-backed KV (--kv-host-mib or -ctk nvfp4)");
+    }
+
+    // validated DFlash2 draft KV default: BF16 unless explicitly set
+    if (params.speculative.draft.cache_type_k == GGML_TYPE_NVFP4 || params.speculative.draft.cache_type_v == GGML_TYPE_NVFP4) {
+        throw std::invalid_argument("NVFP4 draft KV is not supported; use -ctkd bf16 -ctvd bf16");
+    }
+    const bool has_dflash2 = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                                       COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) != params.speculative.types.end();
+    if (has_dflash2) {
+        if (!params.speculative.draft.cache_type_k_set) params.speculative.draft.cache_type_k = GGML_TYPE_BF16;
+        if (!params.speculative.draft.cache_type_v_set) params.speculative.draft.cache_type_v = GGML_TYPE_BF16;
+    }
+
+    LOG_INF("bel config: ctx=%d kv=%s/%s placement=%s host_mib=%d hot_mib=%d expert_cache_mib=%zu prefill_min=%d prefill_ubatch=%d graph_min_free_mib=%d verify=%s\n",
+            params.n_ctx, ggml_type_name(params.cache_type_k), ggml_type_name(params.cache_type_v),
+            params.kv_placement.empty() ? "host" : params.kv_placement.c_str(),
+            params.kv_host_mib, params.kv_hot_mib, params.moe_cache_size / (1024 * 1024),
+            params.prefill_min_tokens > 0 ? params.prefill_min_tokens : 512,
+            params.prefill_ubatch,
+            params.cuda_graph_min_free_mib >= 0 ? params.cuda_graph_min_free_mib : 256,
+            params.speculative.verify_mode.empty() ? "sequential" : params.speculative.verify_mode.c_str());
+}
+
 struct llama_context_params common_context_params_to_llama(const common_params & params) {
     auto cparams = llama_context_default_params();
 
@@ -1891,6 +2040,14 @@ struct llama_context_params common_context_params_to_llama(const common_params &
 
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+
+    cparams.kv_host_mib             = params.kv_host_mib;
+    cparams.kv_hot_mib              = params.kv_hot_mib;
+    cparams.kv_gpu_resident         = params.kv_placement == "gpu-resident" ? 1 : (params.kv_placement == "host" ? 0 : -1);
+    cparams.prefill_min_tokens      = params.prefill_min_tokens;
+    cparams.prefill_ubatch          = params.prefill_ubatch;
+    cparams.cuda_graph_min_free_mib = params.cuda_graph_min_free_mib;
+    cparams.canonical_arithmetic    = params.canonical_arithmetic;
 
     return cparams;
 }
