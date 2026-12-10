@@ -116,8 +116,10 @@ def main() -> int:
         copy_runtime_libraries(stage, build_bin)
         shutil.copy2(root / "README.md", stage / "README.md")
         shutil.copy2(root / "LICENSE", stage / "LICENSE")
-        release_notes = root / "RELEASE_NOTES-0.9.0.md"
-        shutil.copy2(release_notes if release_notes.exists() else root / "RELEASE_NOTES.md", stage / "RELEASE_NOTES.md")
+        versioned_notes = root / f"RELEASE_NOTES-{args.version}.md"
+        legacy_notes = root / "RELEASE_NOTES-0.9.0.md"
+        release_notes = versioned_notes if versioned_notes.exists() else (legacy_notes if legacy_notes.exists() else root / "RELEASE_NOTES.md")
+        shutil.copy2(release_notes, stage / "RELEASE_NOTES.md")
         shutil.copy2(root / "tools/inkling2/LICENSE.Strata", stage / "LICENSE.Strata")
         shutil.copy2(root / "tools/inkling2/CONTRIBUTING.md", stage / "CONTRIBUTING-Inkling.md")
         shutil.copy2(root / "vendor/cpp-httplib/LICENSE", stage / "LICENSE.cpp-httplib")

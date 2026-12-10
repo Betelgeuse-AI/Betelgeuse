@@ -6,6 +6,10 @@ on:
       version:
         required: true
         type: string
+      cuda_arch:
+        required: false
+        type: string
+        default: "86"
 
 permissions:
   contents: read
@@ -29,9 +33,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: betelgeuse-linux-cuda13-${{ github.sha }}
+          key: betelgeuse-linux-cuda13-a${{ inputs.cuda_arch }}-${{ github.sha }}
           restore-keys: |
-            betelgeuse-linux-cuda13-
+            betelgeuse-linux-cuda13-a${{ inputs.cuda_arch }}-
 
       - name: Expose CUDA driver stub to the linker
         run: |
@@ -51,8 +55,8 @@ jobs:
             -DGGML_CUDA=ON \
             -DGGML_CUDA_FA=ON \
             -DGGML_CUDA_GRAPHS=ON \
-            -DGGML_CUDA_ARCHITECTURES=86 \
-            -DCMAKE_CUDA_ARCHITECTURES=86 \
+            -DGGML_CUDA_ARCHITECTURES=${{ inputs.cuda_arch }} \
+            -DCMAKE_CUDA_ARCHITECTURES=${{ inputs.cuda_arch }} \
             -DGGML_NATIVE=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
@@ -75,7 +79,7 @@ jobs:
       - name: Upload compiled files
         uses: actions/upload-artifact@v4
         with:
-          name: betelgeuse-linux-x86_64-cuda13-build
+          name: betelgeuse-linux-x86_64-cuda13-build-a${{ inputs.cuda_arch }}
           path: build/bin/
           if-no-files-found: error
           retention-days: 7

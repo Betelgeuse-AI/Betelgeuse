@@ -1,39 +1,58 @@
-name: Betelgeuse v0.9.0 release
+name: Betelgeuse Release
 
 on:
   push:
     tags:
-      - "v0.9.0"
+      - "v*.*.*"
   workflow_dispatch:
     inputs:
       version:
         description: Product version to compile and package
         required: true
-        default: "0.9.0"
+        default: "0.10.0"
         type: string
 
 permissions:
   contents: read
   actions: read
 
+env:
+  BETELGEUSE_VERSION: ${{ github.event_name == 'push' && replace(github.ref_name, 'v', '') || inputs.version }}
+
 jobs:
   build-linux:
     uses: ./.github/workflows/betelgeuse-build.yml
     with:
-      version: ${{ github.event_name == 'push' && '0.9.0' || inputs.version }}
+      version: ${{ env.BETELGEUSE_VERSION }}
+      cuda_arch: "86"
 
   test-linux:
     needs: build-linux
     uses: ./.github/workflows/betelgeuse-test.yml
     with:
-      version: ${{ github.event_name == 'push' && '0.9.0' || inputs.version }}
+      version: ${{ env.BETELGEUSE_VERSION }}
+      cuda_arch: "86"
 
   package-linux:
     needs: test-linux
     uses: ./.github/workflows/betelgeuse-package.yml
     secrets: inherit
     with:
-      version: ${{ github.event_name == 'push' && '0.9.0' || inputs.version }}
+      version: ${{ env.BETELGEUSE_VERSION }}
+      cuda_arch: "86"
+
+  # Tier 2: compile-only coverage for additional architectures (never blocks publication).
+  build-linux-extra:
+    name: Linux extra arch SM${{ matrix.arch }} (compile-only)
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ["75", "80", "89", "90", "100", "120"]
+    uses: ./.github/workflows/betelgeuse-build.yml
+    with:
+      version: ${{ env.BETELGEUSE_VERSION }}
+      cuda_arch: ${{ matrix.arch }}
 
   package-windows:
     name: Windows ${{ matrix.backend }} / CUDA ${{ matrix.cuda_version }}
@@ -76,7 +95,7 @@ jobs:
         run: >-
           cmake -S . -B build -G Ninja
           -DCMAKE_BUILD_TYPE=Release
-          -DBETELGEUSE_VERSION="${{ github.event_name == 'push' && '0.9.0' || inputs.version }}"
+          -DBETELGEUSE_VERSION="${{ env.BETELGEUSE_VERSION }}"
           -DLLAMA_BUILD_IS_DEV=OFF
           -DGGML_CUDA=ON
           -DGGML_CUDA_FA=ON
@@ -162,7 +181,7 @@ jobs:
           Write-Output "=== staged DLLs in $Bin ==="
           (Get-ChildItem $Bin -Filter *.dll | Select-Object -ExpandProperty Name) -join ', '
 
-          $Version = if ('${{ github.event_name }}' -eq 'push') { '0.9.0' } else { '${{ inputs.version }}' }
+          $Version = $env:BETELGEUSE_VERSION
           $ServerVersion = (& (Join-Path $Bin 'bel-server.exe') --version 2>&1 | Out-String)
           if ($LASTEXITCODE -ne 0 -or $ServerVersion -notmatch "version: $([regex]::Escape($Version)) ") { throw "bel-server version check failed (exit $LASTEXITCODE): $ServerVersion" }
           $CliVersion = (& (Join-Path $Bin 'bel-cli.exe') --version 2>&1 | Out-String)
@@ -175,20 +194,20 @@ jobs:
       - name: Package and test extracted archive
         shell: pwsh
         run: |
-          $Version = if ('${{ github.event_name }}' -eq 'push') { '0.9.0' } else { '${{ inputs.version }}' }
+          $Version = $env:BETELGEUSE_VERSION
           & .\scripts\release\package_windows.ps1 -BuildDir build -OutputDir release `
             -Version $Version -Commit '${{ github.sha }}' -Backend '${{ matrix.backend }}'
 
       - name: Upload Windows package
         uses: actions/upload-artifact@v4
         with:
-          name: betelgeuse-v${{ github.event_name == 'push' && '0.9.0' || inputs.version }}-windows-${{ matrix.backend }}-release
+          name: betelgeuse-v${{ env.BETELGEUSE_VERSION }}-windows-${{ matrix.backend }}-release
           path: release/*.zip
           if-no-files-found: error
           retention-days: 30
 
   publish:
-    if: ${{ startsWith(github.ref, 'refs/tags/v0.9.0') }}
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     needs: [package-linux, package-windows]
     runs-on: ubuntu-24.04
     permissions:
@@ -201,13 +220,13 @@ jobs:
       - name: Download Linux release artifact
         uses: actions/download-artifact@v4
         with:
-          name: betelgeuse-v0.9.0-linux-cuda13-release
+          name: betelgeuse-v${{ env.BETELGEUSE_VERSION }}-linux-cuda13-release
           path: release
 
       - name: Download Windows release artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: betelgeuse-v0.9.0-windows-*-release
+          pattern: betelgeuse-v${{ env.BETELGEUSE_VERSION }}-windows-*-release
           path: release
           merge-multiple: true
 
@@ -215,9 +234,9 @@ jobs:
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
         run: |
-          test -f release/betelgeuse-0.9.0-linux-x86_64-cuda13.tar.gz
-          test -f release/betelgeuse-0.9.0-windows-x86_64-cuda12.zip
-          test -f release/betelgeuse-0.9.0-windows-x86_64-cuda13.zip
+          test -f "release/betelgeuse-$BETELGEUSE_VERSION-linux-x86_64-cuda13.tar.gz"
+          test -f "release/betelgeuse-$BETELGEUSE_VERSION-windows-x86_64-cuda12.zip"
+          test -f "release/betelgeuse-$BETELGEUSE_VERSION-windows-x86_64-cuda13.zip"
           rm -f release/latest.json release/betelgeuse-feed*.json \
             release/install-manifest.txt release/SHA256SUMS.txt release/SHA256SUMS.txt.minisig
           if [ -n "$MINISIGN_SECRET_KEY" ]; then
@@ -228,7 +247,7 @@ jobs:
             echo "MINISIGN_SECRET_KEY=$RUNNER_TEMP/minisign.key" >> "$GITHUB_ENV"
           fi
           python3 scripts/release/manifests.py --release-dir release \
-            --version 0.9.0 --commit '${{ github.sha }}'
+            --version "$BETELGEUSE_VERSION" --commit '${{ github.sha }}''
           (cd release && sha256sum --check SHA256SUMS.txt)
           python3 - <<'PY'
           import json
@@ -241,32 +260,21 @@ jobs:
           PY
 
       - name: Load release notes
-        id: notes
         run: |
-          {
-            echo 'body<<RELEASE_NOTES_EOF'
-            cat RELEASE_NOTES-0.9.0.md
-            echo RELEASE_NOTES_EOF
-          } >> "$GITHUB_OUTPUT"
+          if [ -f "RELEASE_NOTES-$BETELGEUSE_VERSION.md" ]; then
+            cp "RELEASE_NOTES-$BETELGEUSE_VERSION.md" "$RUNNER_TEMP/release-notes.md"
+          else
+            printf 'Betelgeuse v%s\n' "$BETELGEUSE_VERSION" > "$RUNNER_TEMP/release-notes.md"
+          fi
 
-      - name: Remove previous release (re-release)
+      - name: Create or update GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release delete v0.9.0 --yes || true
-
-      - name: Create public GitHub release (legacy action)
-        id: create_release
-        uses: ggml-org/action-create-release@v1
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        with:
-          tag_name: v0.9.0
-          release_name: Betelgeuse v0.9.0
-          draft: false
-          prerelease: false
-          body: ${{ steps.notes.outputs.body }}
-
-      - name: Upload release assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload v0.9.0 release/* --clobber
+        run: |
+          TAG="v$BETELGEUSE_VERSION"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/* --clobber
+          else
+            gh release create "$TAG" --title "Betelgeuse v$BETELGEUSE_VERSION | Beyond Inkling" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" release/*
+          fi

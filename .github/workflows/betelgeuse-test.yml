@@ -6,6 +6,10 @@ on:
       version:
         required: true
         type: string
+      cuda_arch:
+        required: false
+        type: string
+        default: "86"
 
 permissions:
   contents: read
@@ -30,7 +34,7 @@ jobs:
       - name: Download compiled files
         uses: actions/download-artifact@v4
         with:
-          name: betelgeuse-linux-x86_64-cuda13-build
+          name: betelgeuse-linux-x86_64-cuda13-build-a${{ inputs.cuda_arch }}
           path: build/bin
 
       - name: Restore executable permissions
