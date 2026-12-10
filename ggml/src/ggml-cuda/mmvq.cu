@@ -191,7 +191,7 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_pascal_older(gg
 static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_turing_plus(ggml_type type) {
     switch (type) {
         case GGML_TYPE_IQ2_S:   return 7;
-        case GGML_TYPE_IQ3_S:   return 0; // Q3.21: few-row MMQ wins for IQ3_S at ncols=1 on SM86 (ordinary +8%)
+        case GGML_TYPE_IQ3_S:   return 0; // Q3.22: few-row MMQ from ncols=1. NOTE: raising this to 15 (microbench MMVQ optimum for ncols 2..15) corrupts ordinary output via the fused-MMVQ gate/up path - do not raise without fixing that path.
         case GGML_TYPE_IQ3_XXS: return 7;
         case GGML_TYPE_MXFP4:   return 7;
         case GGML_TYPE_NVFP4:   return 8;
@@ -297,6 +297,12 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
 
 // Host function: returns the max batch size for the current arch+type at runtime.
 int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
+    if (type == GGML_TYPE_IQ3_S) {
+        static const int ov = []() { const char * e = getenv("GSQ_IQ3S_MAXBATCH"); return e ? atoi(e) : -1; }();
+        if (ov >= 0) {
+            return ov;
+        }
+    }
     // NVIDIA: P100, Volta, Ada Lovelace, and Blackwell always use MMVQ for MUL_MAT_ID.
     if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
         cc = ggml_cuda_highest_compiled_arch(cc);
