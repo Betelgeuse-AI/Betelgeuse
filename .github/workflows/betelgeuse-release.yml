@@ -16,29 +16,40 @@ permissions:
   contents: read
   actions: read
 
-env:
-  BETELGEUSE_VERSION: ${{ github.event_name == 'push' && replace(github.ref_name, 'v', '') || inputs.version }}
-
 jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - id: v
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          fi
+
   build-linux:
+    needs: resolve
     uses: ./.github/workflows/betelgeuse-build.yml
     with:
-      version: ${{ env.BETELGEUSE_VERSION }}
+      version: ${{ needs.resolve.outputs.version }}
       cuda_arch: "86"
 
   test-linux:
-    needs: build-linux
+    needs: [build-linux, resolve]
     uses: ./.github/workflows/betelgeuse-test.yml
     with:
-      version: ${{ env.BETELGEUSE_VERSION }}
+      version: ${{ needs.resolve.outputs.version }}
       cuda_arch: "86"
 
   package-linux:
-    needs: test-linux
+    needs: [test-linux, resolve]
     uses: ./.github/workflows/betelgeuse-package.yml
     secrets: inherit
     with:
-      version: ${{ env.BETELGEUSE_VERSION }}
+      version: ${{ needs.resolve.outputs.version }}
       cuda_arch: "86"
 
   # Tier 2: compile-only coverage for additional architectures (never blocks publication).
@@ -49,13 +60,17 @@ jobs:
       fail-fast: false
       matrix:
         arch: ["75", "80", "89", "90", "100", "120"]
+    needs: resolve
     uses: ./.github/workflows/betelgeuse-build.yml
     with:
-      version: ${{ env.BETELGEUSE_VERSION }}
+      version: ${{ needs.resolve.outputs.version }}
       cuda_arch: ${{ matrix.arch }}
 
   package-windows:
     name: Windows ${{ matrix.backend }} / CUDA ${{ matrix.cuda_version }}
+    needs: resolve
+    env:
+      BETELGEUSE_VERSION: ${{ needs.resolve.outputs.version }}
     runs-on: windows-2022
     strategy:
       fail-fast: false
@@ -208,7 +223,9 @@ jobs:
 
   publish:
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-    needs: [package-linux, package-windows]
+    needs: [package-linux, package-windows, resolve]
+    env:
+      BETELGEUSE_VERSION: ${{ needs.resolve.outputs.version }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
