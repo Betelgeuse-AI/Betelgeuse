@@ -2586,6 +2586,15 @@ private:
             SRV_WRN("%s", "speculative decoding not supported by this context\n");
         }
 
+        // FULL rollback needs full-state checkpoints; if this context cannot
+        // save state (host-backed QSA), speculation would crash mid-inference
+        // on the first partial rejection - reject the configuration here
+        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
+                params_base.speculative.has_dft() && !llama_state_seq_io_supported(ctx_tgt)) {
+            SRV_ERR("%s", "speculative decoding requires recurrent rollback snapshots or state save/restore, neither available in this configuration\n");
+            return false;
+        }
+
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
             SRV_TRC("%s", "speculative decoding will use checkpoints\n");
         }
@@ -5216,7 +5225,8 @@ private:
                     return;
                 }
 
-                const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+                const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
+                    llama_state_seq_io_supported(ctx_tgt);
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
                 const int n_draft_max = slot.get_n_draft_max();
@@ -5351,8 +5361,9 @@ private:
 
             if (!draft.empty()) {
                 const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                   (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt));
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_tgt))) &&
+                    llama_state_seq_io_supported(ctx_tgt);
 
                 const bool use_ckpt_dft =
                    (ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && draft.size() > llama_n_rs_seq(ctx_dft));
@@ -6102,11 +6113,9 @@ private:
                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
                     }
 
-                    // recurrent snapshot at the same boundary (state after pos_max):
-                    // periodic crossings during prompt processing, plus a forced
-                    // snapshot before the final prompt batch so a turn-boundary
-                    // divergence can replay from at most one batch back
-                    maybe_recr_snapshot(slot, pos_max + 1, slot.state == SLOT_STATE_DONE_PROMPT);
+                    // recurrent snapshots are captured in post_decode (after the
+                    // batch completes) to avoid synchronizing the whole queued
+                    // prompt pipeline here
                 }
 
                 if (!slot_batched) {
@@ -6587,8 +6596,9 @@ private:
 
             // Bounded replay trims the state in place and keeps the accepted sampler history.
             const bool use_ckpt_tgt =
-                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+                (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt))) &&
+                llama_state_seq_io_supported(ctx_tgt);
 
             // verify and try to accept the draft
             {

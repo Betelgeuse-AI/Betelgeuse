@@ -432,7 +432,31 @@ struct common_params_speculative {
         if (!enabled) {
             return 0u;
         }
-        const uint32_t auto_n = draft.n_max > 0 ? draft.n_max : (ngram_simple.size_m > 1 ? ngram_simple.size_m : 0u);
+        // rollback window must cover the largest draft any enabled type can
+        // produce, or partial acceptance falls into the full-state
+        // checkpoint path (unsupported on host-backed QSA)
+        auto has = [&](common_speculative_type t) {
+            return std::find(types.begin(), types.end(), t) != types.end();
+        };
+        uint32_t auto_n = 0;
+        if (draft.n_max > 0) {
+            auto_n = std::max(auto_n, (uint32_t) draft.n_max);
+        }
+        if (has(COMMON_SPECULATIVE_TYPE_NGRAM_MOD)) {
+            auto_n = std::max(auto_n, (uint32_t) ngram_mod.n_max);
+        }
+        if (has(COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE)) {
+            auto_n = std::max(auto_n, (uint32_t) ngram_simple.size_m);
+        }
+        if (has(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K)) {
+            auto_n = std::max(auto_n, (uint32_t) ngram_map_k.size_m);
+        }
+        if (has(COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V)) {
+            auto_n = std::max(auto_n, (uint32_t) ngram_map_k4v.size_m);
+        }
+        if (has(COMMON_SPECULATIVE_TYPE_NGRAM_CACHE)) {
+            auto_n = std::max(auto_n, 8u); // fixed draft length in create_state_ngram_cache
+        }
         return rs_seq_override > 0 ? rs_seq_override : auto_n;
     }
 };
