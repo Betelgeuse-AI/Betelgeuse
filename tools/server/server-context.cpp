@@ -7143,6 +7143,33 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             }
             auto owned = std::make_shared<direct_image_files>();
             for (const auto & f : files) {
+#ifdef _WIN32
+                HANDLE h = INVALID_HANDLE_VALUE;
+                std::string path;
+                std::random_device rd;
+                for (int attempt = 0; attempt < 32 && h == INVALID_HANDLE_VALUE; ++attempt) {
+                    path = (std::filesystem::temp_directory_path() /
+                            ("bel-img-" + std::to_string(rd()))).string();
+                    h = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                    FILE_ATTRIBUTE_TEMPORARY, nullptr);
+                }
+                if (h == INVALID_HANDLE_VALUE) {
+                    throw std::runtime_error("cannot create a temporary image file");
+                }
+                owned->paths.push_back(path);
+                size_t done = 0;
+                while (done < f.size()) {
+                    DWORD w = 0;
+                    const BOOL ok = WriteFile(h, f.data() + done,
+                            (DWORD) std::min<size_t>(f.size() - done, 0x7fffffff), &w, nullptr);
+                    if (!ok || w == 0) {
+                        CloseHandle(h);
+                        throw std::runtime_error("cannot write a temporary image file");
+                    }
+                    done += (size_t) w;
+                }
+                CloseHandle(h);
+#else
                 std::string path = (std::filesystem::temp_directory_path() / "bel-img-XXXXXX").string();
                 const int fd = mkstemp(path.data());   // unique, 0600, never follows a planted link
                 if (fd < 0) {
@@ -7159,6 +7186,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
                     done += (size_t) w;
                 }
                 close(fd);
+#endif
             }
             direct_images = std::move(owned);
         } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
