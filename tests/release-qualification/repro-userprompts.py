@@ -92,7 +92,7 @@ def chat(port, tag, proc, label, text, n=128):
     r = req(port, "v1/chat/completions", {"messages": [{"role": "user", "content": text}],
               "max_tokens": n, "temperature": 0, "seed": 42})
     t = r.get("timings", {})
-    content = r["choices"][0]["message"]["content"]
+    content = r["choices"][0]["message"]["content"] or ("[reasoning] " + r["choices"][0]["message"].get("reasoning_content", ""))
     rss, swap = proc_mem(proc.pid); sw1 = vmswap()
     print(f"[{tag}] {label}: decode={t.get('predicted_per_second', -1):.2f} tok/s prefill={t.get('prompt_per_second', -1):.0f} "
           f"draft={t.get('draft_n',0)}/{t.get('draft_n_accepted',0)} free={gpu_free()}MiB rss={rss} pswap={swap}MiB "
@@ -128,8 +128,8 @@ elif mode == "basin1m":
     proc, port = start("basin1m", 1048576, 1024, True, 0, host_mib="6144", ub="256")
     if proc:
         try:
-            mandela8k(port, "basin1m", proc, 32)
-            chat(port, "basin1m", proc, "rust-chat32", RUST, 32)
+            mandela8k(port, "basin1m", proc, 128)
+            chat(port, "basin1m", proc, "rust-chat128", RUST, 128)
         finally: stop(proc)
 elif mode == "gpukv512":
     proc, port = start("gpukv512", 524288, 0, False, 256, ub="256")
