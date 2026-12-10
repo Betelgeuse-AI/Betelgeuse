@@ -11,6 +11,11 @@ on:
         required: true
         default: "0.10.0"
         type: string
+      publish_linux:
+        description: Publish a Linux-only release (Windows assets are added by the tag run)
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -237,6 +242,45 @@ jobs:
           path: release/*.zip
           if-no-files-found: error
           retention-days: 30
+
+  # Manual Linux-only publish (cloud-side): used while Windows packages are still building.
+  publish-linux:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_linux }}
+    needs: [package-linux, resolve]
+    env:
+      BETELGEUSE_VERSION: ${{ needs.resolve.outputs.version }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Check out release files
+        uses: actions/checkout@v4
+        with:
+          ref: v${{ needs.resolve.outputs.version }}
+
+      - name: Download Linux release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: betelgeuse-v${{ env.BETELGEUSE_VERSION }}-linux-cuda13-release
+          path: release
+
+      - name: Create or update GitHub release (Linux assets)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v$BETELGEUSE_VERSION"
+          if [ ! -f "RELEASE_NOTES-$BETELGEUSE_VERSION.md" ]; then
+            echo "Betelgeuse v$BETELGEUSE_VERSION | Beyond Inkling" > "$RUNNER_TEMP/release-notes.md"
+          else
+            cp "RELEASE_NOTES-$BETELGEUSE_VERSION.md" "$RUNNER_TEMP/release-notes.md"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/* --clobber
+          else
+            gh release create "$TAG" --title "Betelgeuse v$BETELGEUSE_VERSION | Beyond Inkling" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" release/*
+          fi
 
   publish:
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
