@@ -260,17 +260,28 @@ RAM (DMA mode, default expert placement, analytical from measured runs):
 | Headless usable RAM (15770 total - 489 OS) | 15281 |
 | **Headroom before page cache** | **~500-700** |
 
-VRAM (primary profile, measured parts from the 256K allocation run):
+VRAM (primary profile at 512K capacity, cache 1024 + hot 64, measured
+allocation lines; live sum 10697 MiB):
 
 | Item | MiB |
 | --- | ---: |
-| GPU model weights | 7975 |
-| MoE expert cache (`--moe-cache-mib 2048`) | 2048 |
-| Indexer cache at 512K | 720 |
-| Recurrent/context buffers | ~65 |
-| Host-store GPU (hot 16 + work buffers 36.7) | 53 |
-| Graph compute arena (ubatch 256) | ~194 at 256K; larger reserve at 512K (first alloc 425 MiB — use moe-cache 1024 there, see LONG notes) + NVFP4 F16 tile reuse |
-| **Projected total** | **~11060 of 11909 usable** |
+| GPU model weights (target) | 7975.6 |
+| MoE expert cache (`--moe-cache-mib 1024`) | 1023.8 |
+| Indexer cache at 512K | 720.0 |
+| Graph compute reserve (target) | 424.8 |
+| Host-store GPU (hot 64 + work buffers) | 213.8 |
+| Draft weights | 200.6 |
+| Recurrent state (rs_replay, width 7) | 63.1 |
+| Draft graph reserve | 63.9 |
+| Draft KV (BF16, 2304-cell sliding ring) | 11.3 |
+| CUDA context, loaded cubins, cuBLAS handles, ggml pool high-water retention (residual, measured) | ~835 at listen, ~1200 after first requests |
+| **Measured process total** | **11532 at listen, 11589 after first completion (of 11909 usable)** |
+
+1536 MiB expert cache fails at draft reserve and 2048 at target
+reserve; 1280 MiB inits but leaves only ~90 MiB free - 1024 MiB is
+the validated size at 512K. Recurrent rollback snapshots
+(`rs_replay`): 91.6 MiB at width 16, 172.2 MiB at width 64
+(ngram-mod default), vs 63.1 MiB without speculation.
 
 DFlash2 adds a measured ~480 MiB process peak delta at 4K. The NVFP4 F16
 dequant tile is bounded by the query tile (<=16 rows, cap 33024 cells =
