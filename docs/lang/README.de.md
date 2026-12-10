@@ -22,7 +22,7 @@ Betelgeuse ist eine C++-Inferenz-Engine auf Basis von llama.cpp, abgestimmt dara
 ## Models
 
 <details open>
-<summary><img src="../../assets/icon-qwen4.svg" width="20" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b> (GGUF)</summary>
+<summary><img src="../../assets/qwen.svg" width="20" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b> (GGUF)</summary>
 
 Empfohlen: **UD-IQ4_XS** von [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (20,5 GB + 11,5 GB Shards), entworfen von [Sagittarius-A](https://huggingface.co/Betelgeuse-AI/sagittarius-a) (unser DFlash2-MXFP4-Draft, 212 MB). Auch GSQ-RCO-IQ3_XXS läuft. Validiert auf RTX 3060 12 GB + 16 GB RAM: schnellstes Short-Context-Profil (Legacy, Expert-Cache 4096 MiB) und 512K-BasinKV-Profil (Cache 2560 MiB, Hot-KV 64 MiB). GPU-residentes KV bei 512K+ passt nicht in 12 GB – nutze host-seitiges NVFP4-KV.
 

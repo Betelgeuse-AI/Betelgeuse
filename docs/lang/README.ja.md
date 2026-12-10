@@ -22,7 +22,7 @@ Betelgeuse は llama.cpp ベースの C++ 推論エンジンで、コンシュ�
 ## Models
 
 <details open>
-<summary><img src="../../assets/icon-qwen4.svg" width="20" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b>（GGUF）</summary>
+<summary><img src="../../assets/qwen.svg" width="20" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b>（GGUF）</summary>
 
 推奨：[unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) の **UD-IQ4_XS**（20.5 GB + 11.5 GB シャード）、ドラフトは [Sagittarius-A](https://huggingface.co/Betelgeuse-AI/sagittarius-a)（DFlash2 MXFP4、212 MB）。GSQ-RCO IQ3_XXS も動作します。RTX 3060 12 GB + 16 GB RAM で検証済み：最速の短コンテキスト構成（legacy、エキスパートキャッシュ 4096 MiB）と 512K BasinKV 構成（キャッシュ 2560 MiB、ホット KV 64 MiB）。12 GB では 512K 以上の GPU 常駐 KV は入りません——ホスト側 NVFP4 KV を使ってください。
 
