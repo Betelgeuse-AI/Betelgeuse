@@ -16,6 +16,11 @@ on:
         required: false
         default: false
         type: boolean
+      source_run_id:
+        description: Run ID to reuse the Linux package artifact from (publish_linux only)
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -36,6 +41,7 @@ jobs:
           fi
 
   build-linux:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_linux) }}
     needs: resolve
     uses: ./.github/workflows/betelgeuse-build.yml
     with:
@@ -43,6 +49,7 @@ jobs:
       cuda_arch: "86"
 
   test-linux:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_linux) }}
     needs: [build-linux, resolve]
     uses: ./.github/workflows/betelgeuse-test.yml
     with:
@@ -50,6 +57,7 @@ jobs:
       cuda_arch: "86"
 
   package-linux:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_linux) }}
     needs: [test-linux, resolve]
     uses: ./.github/workflows/betelgeuse-package.yml
     secrets: inherit
@@ -60,6 +68,7 @@ jobs:
   # Tier 2: compile-only coverage for additional architectures (never blocks publication).
   build-linux-extra:
     name: Linux extra arch SM${{ matrix.arch }} (compile-only)
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_linux) }}
     strategy:
       fail-fast: false
       matrix:
@@ -71,6 +80,7 @@ jobs:
       cuda_arch: ${{ matrix.arch }}
 
   package-windows:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_linux) }}
     name: Windows ${{ matrix.backend }} / CUDA ${{ matrix.cuda_version }}
     needs: resolve
     env:
@@ -246,7 +256,7 @@ jobs:
   # Manual Linux-only publish (cloud-side): used while Windows packages are still building.
   publish-linux:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_linux }}
-    needs: [package-linux, resolve]
+    needs: resolve
     env:
       BETELGEUSE_VERSION: ${{ needs.resolve.outputs.version }}
     runs-on: ubuntu-24.04
@@ -259,11 +269,13 @@ jobs:
         with:
           ref: v${{ needs.resolve.outputs.version }}
 
-      - name: Download Linux release artifact
+      - name: Download Linux release artifact (from previous run, no rebuild)
         uses: actions/download-artifact@v4
         with:
           name: betelgeuse-v${{ env.BETELGEUSE_VERSION }}-linux-cuda13-release
           path: release
+          run-id: ${{ inputs.source_run_id }}
+          github-token: ${{ github.token }}
 
       - name: Create or update GitHub release (Linux assets)
         env:
