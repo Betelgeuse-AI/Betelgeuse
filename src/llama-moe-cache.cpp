@@ -21,7 +21,7 @@
 #include <unordered_map>
 #include <vector>
 
-#if defined(__x86_64__) || defined(_M_X64)
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
 #include <immintrin.h>
 #endif
 
@@ -449,7 +449,7 @@ struct moe_q4o3_oracle {
             }
         }
         std::fclose(fp);
-#if defined(__x86_64__) || defined(_M_X64)
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
         use_avx_vnni = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("avxvnni") && __builtin_cpu_supports("fma");
 #endif
         LLAMA_LOG_INFO("llama_moe_cache: loaded Q4O3 oracle '%s' (heads=%u, lead_k=%d, d_in=%d, tau=%.2f, avx_vnni=%d)\n",
@@ -457,7 +457,7 @@ struct moe_q4o3_oracle {
         return true;
     }
 
-#if defined(__x86_64__) || defined(_M_X64)
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
     __attribute__((target("avx2,avxvnni,fma")))
     static inline int32_t hsum_epi32(__m256i v) {
         const __m128i lo = _mm256_castsi256_si128(v);
@@ -576,7 +576,7 @@ struct moe_q4o3_oracle {
             dyn_u8.resize((size_t) n_tokens * d_in);
             u8_ptr = dyn_u8.data();
         }
-#if defined(__x86_64__) || defined(_M_X64)
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
         if (use_avx_vnni) {
             for (int t = 0; t < n_tokens; ++t) {
                 act_sc[t] = quant_rmsnorm_u8_avx2(cur_f32 + (size_t) t * d_in, u8_ptr + (size_t) t * d_in, d_in);
