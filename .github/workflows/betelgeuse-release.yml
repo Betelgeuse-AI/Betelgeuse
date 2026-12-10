@@ -88,6 +88,9 @@ jobs:
         shell: pwsh
         run: choco install ccache --yes --no-progress
 
+      - name: sccache (C++ reuse from previous runs)
+        uses: mozilla-actions/sccache-action@v0.0.4
+
       - name: Cache ccache directory
         uses: actions/cache@v4
         with:
@@ -131,8 +134,8 @@ jobs:
           -DLLAMA_BUILD_EXAMPLES=OFF
           -DLLAMA_BUILD_UI=OFF
           -DLLAMA_USE_PREBUILT_UI=OFF
-          -DCMAKE_C_COMPILER_LAUNCHER=ccache
-          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DCMAKE_C_COMPILER_LAUNCHER=sccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
           -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
 
