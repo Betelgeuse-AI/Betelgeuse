@@ -25,6 +25,9 @@
 #include <sys/stat.h>
 #ifndef _WIN32
 #include <unistd.h>
+#else
+#include <io.h>
+#include <malloc.h>
 #endif
 #ifdef __linux__
 #include <linux/falloc.h>
@@ -78,18 +81,37 @@ struct aligned_buffer {
     size_t size = 0;
     void allocate(size_t n) {
         void * value = nullptr;
+#ifdef _WIN32
+        value = _aligned_malloc(n, 4096);
+        if (value == nullptr) throw std::bad_alloc();
+#else
         if (posix_memalign(&value, 4096, n) != 0) throw std::bad_alloc();
+#endif
         p = static_cast<unsigned char *>(value);
         size = n;
         std::memset(p, 0, n);
     }
-    ~aligned_buffer() { std::free(p); }
+    ~aligned_buffer() {
+#ifdef _WIN32
+        _aligned_free(p);
+#else
+        std::free(p);
+#endif
+    }
 };
+
+inline int qsa_close_fd(int fd) {
+#ifdef _WIN32
+    return _close(fd);
+#else
+    return close(fd);
+#endif
+}
 
 struct file_descriptor {
     int value = -1;
-    void reset(int fd) { if (value >= 0) close(value); value = fd; }
-    ~file_descriptor() { if (value >= 0) close(value); }
+    void reset(int fd) { if (value >= 0) qsa_close_fd(value); value = fd; }
+    ~file_descriptor() { if (value >= 0) qsa_close_fd(value); }
 };
 
 struct events {
@@ -758,12 +780,12 @@ struct store::impl {
             if (result <= 0) throw std::runtime_error(std::string("QSA NVMe write failed: ") + std::strerror(errno));
             done += size_t(result);
         }
-#endif
         metrics.nvme_write_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - start).count();
         metrics.nvme_write_bytes += disk_stride;
         ++metrics.nvme_write_ops;
         if (last_read_block == b) last_read_block = absent;
+#endif
     }
 
     void punch_disk_block(size_t b) {
