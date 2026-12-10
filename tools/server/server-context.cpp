@@ -2645,6 +2645,8 @@ private:
         }
         if (spec_dflash2_serial) {
             SRV_INF("%s\n", "Qwen4 DFlash2 uses sequential greedy target verification");
+        } else if (spec_dflash2_batch) {
+            SRV_INF("%s\n", "Qwen4 DFlash2 uses fast batched target verification (experimental)");
         } else if (qwen4_dflash2 && !spec_dflash2_batch && !spec_dflash2_serial && !dflash2_ngram_combo) {
             SRV_ERR("%s\n", "Qwen4 DFlash2 requires --spec-type draft-dflash2 without other speculative types (ngram-mod pairing allowed, generic verification)");
             return false;
@@ -3915,6 +3917,12 @@ private:
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+        // full-state checkpoints need state save/restore support; host-backed
+        // QSA does not implement it (recurrent snapshots are a separate,
+        // supported mechanism and are unaffected)
+        if (!llama_state_seq_io_supported(ctx_tgt) || (ctx_dft && !llama_state_seq_io_supported(ctx_dft))) {
+            return;
+        }
         const int id_task = slot.task->id;
 
         // evict checkpoints within min-step of a previous checkpoint, unless they were
