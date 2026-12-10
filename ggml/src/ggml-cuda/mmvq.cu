@@ -191,7 +191,7 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_pascal_older(gg
 static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_turing_plus(ggml_type type) {
     switch (type) {
         case GGML_TYPE_IQ2_S:   return 7;
-        case GGML_TYPE_IQ3_S:   return 6;
+        case GGML_TYPE_IQ3_S:   return 0; // Q3.21: few-row MMQ wins for IQ3_S at ncols=1 on SM86 (ordinary +8%)
         case GGML_TYPE_IQ3_XXS: return 7;
         case GGML_TYPE_MXFP4:   return 7;
         case GGML_TYPE_NVFP4:   return 8;

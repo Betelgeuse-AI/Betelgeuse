@@ -74,7 +74,7 @@ def start(tag, ctx, cache, share, spec, basin=False):
     for k in list(env):
         if k.startswith('BEL_') or k.startswith('INK2'): del env[k]
     env.update(BEL_CANONICAL_ARITHMETIC="0", BEL_CUDA_GRAPH_MIN_FREE_MIB="96",
-               BEL_PHASE_PREFILL="1", BEL_PREFILL_STREAM="complete", BEL_PREFILL_UBATCH="0",
+               BEL_PHASE_PREFILL="1", BEL_PREFILL_STREAM="complete", BEL_PREFILL_UBATCH=os.environ.get("GSQ_PHASE_UBATCH","0"),
                BEL_PLE_DIRECT_CONV="1", BEL_MMQ_Q8_CACHE="1", BEL_CONCAT_TILED="1", BEL_QSA_NO_GATE_CONT="1")
     if spec:
         env["BEL_EXPERIMENTAL_DFLASH2_BATCH"] = "1"
@@ -147,16 +147,16 @@ def q22c(cache=3072, share=0.25):
                 print("LOG:", line.strip()[:160], flush=True)
     finally: stop(proc)
 
-def decode(cache=2800):
+def decode(cache=2800, share=0):
     # ordinary (no spec), ctx4096 (Q2.3 protocol)
-    proc, port, _ = start("ord", 4096, cache, 0, False)
+    proc, port, _ = start("ord", 4096, cache, share, False)
     try:
         code_ids = req(port, "tokenize", {"content": CODE})["tokens"]
         r, t = completion(port, code_ids, 128)
         report("ord", proc, "code128 ordinary", t, r["content"])
     finally: stop(proc)
     # adaptive batched DFlash2
-    proc, port, _ = start("spec", 4096, cache, 0, True)
+    proc, port, _ = start("spec", 4096, cache, share, True)
     try:
         ids = build_tokens(port, 1024)
         r, t = completion(port, ids, 128)
@@ -166,8 +166,8 @@ def decode(cache=2800):
         report("spec", proc, "code adaptive128", t, r["content"])
     finally: stop(proc)
 
-def basin(cache=1024):
-    proc, port, _ = start(f"basin512k-c{cache}", 524288, cache, 0, True, basin=True)
+def basin(cache=1024, share=0):
+    proc, port, _ = start(f"basin512k-c{cache}", 524288, cache, share, True, basin=True)
     try:
         ids = build_tokens(port, 8000)
         r, t = completion(port, ids, 96)
@@ -179,6 +179,6 @@ if memavail() < 8000:
     print(f"ABORT low MemAvailable {memavail()}MiB", flush=True); raise SystemExit(2)
 if mode == "smoke": smoke()
 elif mode == "q22c": q22c(int(sys.argv[2]) if len(sys.argv) > 2 else 3072, sys.argv[3] if len(sys.argv) > 3 else 0.25)
-elif mode == "decode": decode(int(sys.argv[2]) if len(sys.argv)>2 else 2800)
-elif mode == "basin": basin(int(sys.argv[2]) if len(sys.argv)>2 else 1024)
+elif mode == "decode": decode(int(sys.argv[2]) if len(sys.argv)>2 else 2800, sys.argv[3] if len(sys.argv)>3 else 0)
+elif mode == "basin": basin(int(sys.argv[2]) if len(sys.argv)>2 else 1024, sys.argv[3] if len(sys.argv)>3 else 0)
 print("DONE", mode, flush=True)
