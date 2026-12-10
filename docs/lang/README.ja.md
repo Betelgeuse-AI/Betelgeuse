@@ -37,7 +37,7 @@ betelgeuse serve qwen4-35b-a3b
 </details>
 
 <details>
-<summary><img src="../../assets/icon-inkling.svg" width="20" alt="" align="middle"> &nbsp;<b>Inkling 2 Mini</b>（ネイティブ safetensors）</summary>
+<summary><img src="../../assets/icon-inkling.png" height="20" alt="" align="middle"> &nbsp;<b>Inkling 2 Mini</b>（ネイティブ safetensors）</summary>
 
 元の混合精度チェックポイント（[thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)、Apache-2.0）をネイティブ実行——元のルーティングを保持し、ルーティングされた全エキスパートを評価します。任意のアクセラレーション用サイドカー：[ルーティングオラクル](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-Routing-Oracle)、[MLA 潜在射影](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-MLA)（実験的）、[低ビット DSpark ドラフタ](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-DSpark)。ネイティブエンジンは Linux CUDA SM86 のみです。
 

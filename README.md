@@ -44,7 +44,7 @@ betelgeuse serve qwen4-35b-a3b
 </details>
 
 <details>
-<summary><img src="assets/icon-inkling.svg" width="20" alt="" align="middle"> &nbsp;<b>Inkling 2 Mini</b> (native safetensors)</summary>
+<summary><img src="assets/icon-inkling.png" height="20" alt="" align="middle"> &nbsp;<b>Inkling 2 Mini</b> (native safetensors)</summary>
 
 The original mixed-precision checkpoint ([thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini), Apache-2.0) runs natively — original routing preserved, all routed experts evaluated. Optional acceleration sidecars: [routing oracle](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-Routing-Oracle), [MLA latent projection](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-MLA) (experimental), [low-bit DSpark drafter](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-DSpark). Linux CUDA SM86 only for the native engine.
 

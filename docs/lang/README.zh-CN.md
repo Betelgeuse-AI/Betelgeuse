@@ -37,7 +37,7 @@ betelgeuse serve qwen4-35b-a3b
 </details>
 
 <details>
-<summary><img src="../../assets/icon-inkling.svg" width="20" alt="" align="middle"> &nbsp;<b>Inkling 2 Mini</b>（原生 safetensors）</summary>
+<summary><img src="../../assets/icon-inkling.png" height="20" alt="" align="middle"> &nbsp;<b>Inkling 2 Mini</b>（原生 safetensors）</summary>
 
 原始混合精度检查点（[thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)，Apache-2.0）原生运行——保留原始路由、评估所有被路由专家。可选加速侧挂：[路由 oracle](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-Routing-Oracle)、[MLA 潜向量投影](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-MLA)（实验性）、[低比特 DSpark 草稿](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-DSpark)。原生引擎仅支持 Linux CUDA SM86。
 
