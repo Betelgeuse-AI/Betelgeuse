@@ -2586,14 +2586,6 @@ private:
             SRV_WRN("%s", "speculative decoding not supported by this context\n");
         }
 
-        // FULL rollback needs full-state checkpoints; if this context cannot
-        // save state (host-backed QSA), speculation would crash mid-inference
-        // on the first partial rejection - reject the configuration here
-        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL &&
-                params_base.speculative.has_dft() && !llama_state_seq_io_supported(ctx_tgt)) {
-            SRV_ERR("%s", "speculative decoding requires recurrent rollback snapshots or state save/restore, neither available in this configuration\n");
-            return false;
-        }
 
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
             SRV_TRC("%s", "speculative decoding will use checkpoints\n");
@@ -2658,6 +2650,18 @@ private:
             SRV_INF("%s\n", "Qwen4 DFlash2 uses fast batched target verification (experimental)");
         } else if (qwen4_dflash2 && !spec_dflash2_batch && !spec_dflash2_serial && !dflash2_ngram_combo) {
             SRV_ERR("%s\n", "Qwen4 DFlash2 requires --spec-type draft-dflash2 without other speculative types (ngram-mod pairing allowed, generic verification)");
+            return false;
+        }
+
+        // FULL rollback needs full-state checkpoints; if this context cannot
+        // save state (host-backed QSA), generic speculation would crash
+        // mid-inference on the first partial rejection - reject here instead.
+        // (The custom DFlash2 serial/batched paths do not use seq_rm rollback.)
+        const bool any_spec_type = std::any_of(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+                [](auto t) { return t != COMMON_SPECULATIVE_TYPE_NONE; });
+        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL && !spec_dflash2_serial && !spec_dflash2_batch &&
+                any_spec_type && !llama_state_seq_io_supported(ctx_tgt)) {
+            SRV_ERR("%s", "speculative decoding requires recurrent rollback snapshots or state save/restore, neither available in this configuration\n");
             return false;
         }
 
