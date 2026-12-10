@@ -54,6 +54,20 @@ LATENT_FILES = [
 DSPARK_FILES = [
     ("mtp.safetensors", "fe7eefe52aff44f17af89ff9fd995f9e3973d997203a465e9b81d9f185618f6f"),
 ]
+SAGITTARIUS_REPO = "Betelgeuse-AI/sagittarius-a"
+SAGITTARIUS_FILE = "Qwen4-35B-A3B-DFlash2-MXFP4.gguf"
+SAGITTARIUS_SIZE = 221253280
+SAGITTARIUS_SHA256 = "98f618f2a6a0483f091bf52c821af20cecca4f6077b85152c9fc5141f96dff68"
+QWEN4_SHARD1 = "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+QWEN4_SHARD2 = "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
+QWEN4_ALIASES = {"qwen4-35b-a3b", "qwen4", "qwen4-35b"}
+QWEN4_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
+QWEN4_REPO_FILES = [
+    "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+    "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+]
+INKLING_ALIASES = {"inkling-2-mini", "inkling2", "inkling-2", "inkling"}
+
 CONFIG_NAME = "config.json"
 
 
@@ -495,9 +509,213 @@ def runtime_env(hw: dict, config: dict, use_oracle: bool) -> dict:
     return env
 
 
+def qwen4_home() -> Path:
+    return data_home() / "models" / "qwen4-35b-a3b"
+
+
+def sagittarius_home() -> Path:
+    return data_home() / "models" / "sagittarius-a"
+
+
+def find_qwen4_shard() -> Path | None:
+    candidates = [
+        qwen4_home() / QWEN4_SHARD1,
+        Path.home() / "Models/Qwen4-35B-A3B-GGUF" / QWEN4_SHARD1,
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c
+    gsq_dir = Path.home() / "Models/Qwen4-35B-A3B-GSQ-RCO-GGUF"
+    if gsq_dir.is_dir():
+        for c in sorted(gsq_dir.glob("Qwen4-35B-A3B-GSQ-RCO-*-00001-of-00002.gguf")):
+            return c
+    return None
+
+
+def find_sagittarius() -> Path | None:
+    for c in (sagittarius_home() / SAGITTARIUS_FILE,
+              Path.home() / f"Models/Qwen4-35B-A3B-DFlash2-FP4-GGUF/{SAGITTARIUS_FILE}"):
+        if c.is_file():
+            return c
+    return None
+
+
+def pull_hf_files(repo: str, revision: str, paths: list[str], dest: Path) -> Path:
+    """Download specific files from a HF repo (checksums taken from the snapshot metadata)."""
+    encoded_repo = "/".join(urllib.parse.quote(part, safe="") for part in repo.split("/"))
+    encoded_revision = urllib.parse.quote(revision, safe="")
+    try:
+        snapshot = _hf_json(f"{HF}/api/models/{encoded_repo}/revision/{encoded_revision}?blobs=true")
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        fail(f"could not resolve Hugging Face repository {repo}@{revision}: {exc}")
+    commit = snapshot.get("sha") or revision
+    by_path = {item.get("rfilename"): item for item in snapshot.get("siblings") or [] if isinstance(item, dict)}
+    dest.mkdir(parents=True, exist_ok=True)
+    first = None
+    for name in paths:
+        item = by_path.get(name)
+        if item is None:
+            fail(f"required file {name!r} is missing from {repo}@{revision}")
+        lfs = item.get("lfs") or {}
+        digest = lfs.get("sha256") if isinstance(lfs, dict) else None
+        if not digest:
+            fail(f"{name} in {repo} has no LFS checksum; refusing unverified download")
+        size = int(item.get("size") or 0)
+        base = name.rsplit("/", 1)[-1]
+        encoded_path = "/".join(urllib.parse.quote(part, safe="") for part in name.split("/"))
+        url = f"{HF}/{encoded_repo}/resolve/{urllib.parse.quote(commit, safe='')}/{encoded_path}?download=true"
+        target = dest / base
+        if verified(target, size, digest):
+            say(f"  {base}: already present")
+        else:
+            say(f"  {base}:")
+            download(url, target, size, digest, base)
+        if first is None:
+            first = target
+    assert first is not None
+    return first
+
+
+def auto_config(hw: dict, model_path: Path) -> dict:
+    """VRAM/RAM-based allocation for GGUF runs (validated on RTX 3060 12 GiB)."""
+    gpu = hw.get("gpu") or {}
+    vram = int(gpu.get("vram_mib") or 0)
+    name = model_path.name.lower()
+    if "ud-iq4_xs" in name:
+        weights_est = 8000
+    elif "gsq" in name:
+        weights_est = 6100
+    else:
+        weights_est = 7000
+    if vram:
+        cache = max(0, min(4096, ((vram - weights_est - 1536) // 256) * 256))
+    else:
+        cache = 2800
+    return {"vram_mib": vram, "weights_est_mib": weights_est, "expert_cache_mib": cache, "context": 4096}
+
+
+def pull_sagittarius() -> Path | None:
+    existing = find_sagittarius()
+    if existing is not None and verified(existing, SAGITTARIUS_SIZE, SAGITTARIUS_SHA256):
+        say(f"  {SAGITTARIUS_FILE}: already present")
+        return existing
+    try:
+        resources = resolve_hf_snapshot(SAGITTARIUS_REPO, "main", [(SAGITTARIUS_FILE, SAGITTARIUS_SHA256)])
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        warn(f"could not resolve {SAGITTARIUS_REPO}: {exc}; continuing without the draft")
+        return existing
+    say("Pulling Sagittarius-A Qwen4 DFlash2 draft")
+    sagittarius_home().mkdir(parents=True, exist_ok=True)
+    for name, resource in resources.items():
+        target = sagittarius_home() / name
+        if not verified(target, resource.size, resource.digest):
+            download(resource.url, target, resource.size, resource.digest, name)
+    return find_sagittarius()
+
+
+def download_gguf_repo(repo: str, revision: str, dest: Path) -> Path:
+    """Download every .gguf (except mmproj) in a Hugging Face repo; return the main shard."""
+    encoded_repo = "/".join(urllib.parse.quote(part, safe="") for part in repo.split("/"))
+    encoded_revision = urllib.parse.quote(revision, safe="")
+    try:
+        snapshot = _hf_json(f"{HF}/api/models/{encoded_repo}/revision/{encoded_revision}?blobs=true")
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        fail(f"could not resolve Hugging Face repository {repo}@{revision}: {exc}")
+    commit = snapshot.get("sha") or revision
+    files = []
+    for item in snapshot.get("siblings") or []:
+        name = item.get("rfilename") or ""
+        base = name.rsplit("/", 1)[-1]
+        if name.endswith(".gguf") and not base.startswith("mmproj"):
+            files.append(item)
+    if not files:
+        fail(f"no .gguf files found in {repo}@{revision}")
+    dest.mkdir(parents=True, exist_ok=True)
+    downloaded = []
+    for item in files:
+        name = item["rfilename"]
+        base = name.rsplit("/", 1)[-1]
+        lfs = item.get("lfs") or {}
+        digest = lfs.get("sha256") if isinstance(lfs, dict) else None
+        if not digest:
+            fail(f"{name} in {repo} has no LFS checksum; refusing unverified download")
+        size = int(item.get("size") or 0)
+        encoded_path = "/".join(urllib.parse.quote(part, safe="") for part in name.split("/"))
+        url = f"{HF}/{encoded_repo}/resolve/{urllib.parse.quote(commit, safe='')}/{encoded_path}?download=true"
+        target = dest / base
+        if verified(target, size, digest):
+            say(f"  {base}: already present")
+        else:
+            say(f"  {base}:")
+            download(url, target, size, digest, base)
+        downloaded.append(target)
+    downloaded.sort(key=lambda t: (0 if "00001-of-" in t.name else 1, t.name))
+    return downloaded[0]
+
+
+def resolve_target(what: str, config: dict, path_arg: str | None = None) -> tuple[str, Path, Path | None]:
+    """Resolve a model argument to (kind, model_path, draft_path)."""
+    name = (what or "").strip()
+    if name.lower() in INKLING_ALIASES:
+        model = find_model(path_arg, config)
+        if model is None:
+            fail("inkling-2-mini is not installed; run: betelgeuse pull inkling-2-mini", 5)
+        return ("inkling", model, None)
+    if name.lower() in QWEN4_ALIASES:
+        shard = find_qwen4_shard()
+        if shard is None:
+            fail("qwen4-35b-a3b GGUF not found; run: betelgeuse pull qwen4-35b-a3b --repo <hf-repository> "
+                 "or place UD-IQ4_XS shards in ~/Models/Qwen4-35B-A3B-GGUF", 5)
+        return ("qwen4", shard, find_sagittarius())
+    path = Path(name).expanduser()
+    if path.is_file() and path.suffix == ".gguf":
+        draft = find_sagittarius() if "qwen4" in path.name.lower() else None
+        return ("gguf", path, draft)
+    if path.is_dir():
+        ggufs = sorted(path.glob("*.gguf"))
+        ggufs = [g for g in ggufs if not g.name.startswith("mmproj")]
+        if ggufs:
+            ggufs.sort(key=lambda t: (0 if "00001-of-" in t.name else 1, t.name))
+            return ("gguf", ggufs[0], find_sagittarius())
+        model = find_model(str(path), config)
+        if model is not None:
+            return ("inkling", model, None)
+        fail(f"no .gguf model found in {path}", 5)
+    if "/" in name and " " not in name:
+        dest = data_home() / "models" / name.rsplit("/", 1)[-1]
+        main_shard = download_gguf_repo(name, "main", dest)
+        return ("gguf", main_shard, find_sagittarius())
+    fail(f"unknown model {what}; supported: qwen4-35b-a3b, inkling-2-mini, a local .gguf path, or <hf-repository>")
+
+
+def cmd_pull_qwen4(args: argparse.Namespace) -> None:
+    dest = Path(args.dir).expanduser() if getattr(args, "dir", None) else qwen4_home()
+    repo = getattr(args, "repo", None)
+    if repo:
+        say(f"Pulling Qwen4 GGUF from {repo} into {dest}")
+        if repo == QWEN4_REPO:
+            pull_hf_files(repo, args.revision, QWEN4_REPO_FILES, dest)
+        else:
+            download_gguf_repo(repo, args.revision, dest)
+    else:
+        local = find_qwen4_shard()
+        if local is not None and not str(local).startswith(str(dest)):
+            say(f"Qwen4 GGUF already present at {local} (no download needed)")
+        else:
+            say(f"Pulling Qwen4-35B-A3B UD-IQ4_XS from {QWEN4_REPO} into {dest}")
+            pull_hf_files(QWEN4_REPO, args.revision, QWEN4_REPO_FILES, dest)
+    if not getattr(args, "no_draft", False):
+        pull_sagittarius()
+    say("Done. Run: betelgeuse run qwen4-35b-a3b")
+
+
 def cmd_pull(args: argparse.Namespace) -> None:
+    if (args.what or "").lower() in QWEN4_ALIASES or getattr(args, "repo", None):
+        if (args.what or "").lower() in QWEN4_ALIASES:
+            cmd_pull_qwen4(args)
+            return
     if args.what != "inkling-2-mini":
-        fail(f"unknown model {args.what}; supported: inkling-2-mini")
+        fail(f"unknown model {args.what}; supported: qwen4-35b-a3b, inkling-2-mini")
     destination = Path(args.dir).expanduser() if args.dir else model_home()
     destination.mkdir(parents=True, exist_ok=True)
     try:
@@ -561,6 +779,13 @@ def cmd_list(args: argparse.Namespace) -> None:
         say(f"  inkling-2-mini  installed  {model}")
     else:
         say("  inkling-2-mini  not installed  (run: betelgeuse pull inkling-2-mini)")
+    shard = find_qwen4_shard()
+    if shard:
+        say(f"  qwen4-35b-a3b  installed  {shard}")
+    else:
+        say("  qwen4-35b-a3b  not installed  (run: betelgeuse pull qwen4-35b-a3b --repo <hf-repository>)")
+    draft = find_sagittarius()
+    say(f"  sagittarius-a (Qwen4 DFlash2 draft)  {'installed  ' + str(draft) if draft else 'not installed  (run: betelgeuse pull qwen4-35b-a3b)'}")
     hw = hardware()
     enabled, reason = oracle_state(hw, config)
     say("Oracle")
@@ -568,8 +793,20 @@ def cmd_list(args: argparse.Namespace) -> None:
 
 
 def cmd_info(args: argparse.Namespace) -> None:
+    if (args.what or "").lower() in QWEN4_ALIASES:
+        hw = hardware()
+        shard = find_qwen4_shard()
+        draft = find_sagittarius()
+        say("qwen4-35b-a3b")
+        say(f"  Local path:    {shard or 'not installed (betelgeuse pull qwen4-35b-a3b --repo <hf-repository>)'}")
+        say(f"  Draft:         {draft or 'not installed (Sagittarius-A, Betelgeuse-AI/sagittarius-a)'}")
+        say("  Formats:       GGUF (UD-IQ4_XS validated; GSQ-RCO also runs)")
+        say("  GPU:           " + hw['gpu'].get('name', 'none detected') + f" (SM {hw['gpu'].get('compute_cap', '?')})")
+        say("  Context:       up to 524288 with BasinKV host-backed KV (validated); GPU-resident KV does not fit 512K on 12 GiB")
+        say("  Acceleration:  DFlash2 draft (Sagittarius-A), NVFP4 host KV, phase-aware prefill")
+        return
     if args.what != "inkling-2-mini":
-        fail(f"unknown model {args.what}; supported: inkling-2-mini")
+        fail(f"unknown model {args.what}; supported: qwen4-35b-a3b, inkling-2-mini")
     config = load_config()
     hw = hardware()
     model = find_model(args.path, config)
@@ -720,6 +957,175 @@ def cmd_serve(args: argparse.Namespace, config: dict, hw: dict, use_oracle: bool
     say(f"Server log: {log_path}")
 
 
+def cmd_models(args: argparse.Namespace) -> None:
+    config = load_config()
+    say("Supported models")
+    model = find_model(None, config)
+    say(f"  inkling-2-mini    native safetensors (bel-inkling2/bel-cli)  {'installed: ' + str(model) if model else 'not installed - betelgeuse pull inkling-2-mini'}")
+    shard = find_qwen4_shard()
+    say(f"  qwen4-35b-a3b     GGUF (bel-server/bel-cli, BasinKV + DFlash2)  {'installed: ' + str(shard) if shard else 'not installed - betelgeuse pull qwen4-35b-a3b --repo <hf-repository>'}")
+    draft = find_sagittarius()
+    say(f"  sagittarius-a     Qwen4 DFlash2 draft (Betelgeuse-AI/sagittarius-a)  {'installed: ' + str(draft) if draft else 'not installed'}")
+    say("  <path.gguf>       any local GGUF via betelgeuse run/serve <path>")
+    say("  <org/repo>        any Hugging Face GGUF repository via betelgeuse pull/run/serve <org/repo>")
+
+
+def gguf_extra_args(model: Path, draft: Path | None, qwen4: bool) -> list[str]:
+    argv: list[str] = []
+    shard2_name = model.name.replace("00001-of-00002", "00002-of-00002")
+    shard2 = model.with_name(shard2_name)
+    if shard2.is_file() and shard2 != model:
+        argv += ["--ple", str(shard2)]
+    if qwen4 and draft is not None:
+        argv += ["--spec-type", "draft-dflash2", "-md", str(draft), "-ngld", "99",
+                 "-ctkd", "bf16", "-ctvd", "bf16", "--spec-draft-n-ubatch", "64",
+                 "--spec-draft-n-max", "7", "--spec-draft-n-min", "1", "--spec-draft-p-min", "0",
+                 "--spec-draft-adaptive", "--spec-verify", "batched"]
+    return argv
+
+
+def cmd_run_gguf(args: argparse.Namespace, hw: dict, model: Path, draft: Path | None, qwen4: bool) -> None:
+    plan = auto_config(hw, model)
+    ctx = args.context or plan["context"]
+    threads = choose_threads(hw, args.threads or 0)
+    argv = [str(find_binary("bel-cli")), "-m", str(model), "-c", str(ctx), "-t", str(threads),
+            "-fa", "on", "-ctk", "q4_0", "-ctv", "q4_0"]
+    if qwen4:
+        # best measured legacy profile (no BasinKV): large expert cache + phase ubatch 4096
+        argv += ["-b", "512", "-ub", "512", "--moe-cache-mib", str(plan["expert_cache_mib"]),
+                 "--moe-cache-cpu-share", "0", "--prefill-min-tokens", "4096", "--prefill-ubatch", "2048",
+                 "--n-cpu-moe", "25", "-ot", r"blk\.25\.ffn_(up|down)_exps\.weight=CPU,per_layer_token_embd\.weight=CPU"]
+        say(f"Auto allocator: VRAM {plan['vram_mib']} MiB, weights est. {plan['weights_est_mib']} MiB -> expert cache {plan['expert_cache_mib']} MiB, ctx {ctx}")
+    argv += gguf_extra_args(model, draft, qwen4)
+    if getattr(args, "prompt", None):
+        argv += ["-p", args.prompt]
+    if getattr(args, "one_shot", False):
+        argv += ["-st", "-n", str(args.max_tokens or 512)]
+    elif getattr(args, "max_tokens", 0):
+        argv += ["-n", str(args.max_tokens)]
+    if getattr(args, "no_display_prompt", False):
+        argv += ["--no-display-prompt"]
+    if getattr(args, "extra", None):
+        argv += args.extra
+    say(f"Model: {model.name}  Context: {ctx}  Threads: {threads}  Draft: {'Sagittarius-A' if draft else 'none'}")
+    raise SystemExit(subprocess.run(argv).returncode)
+
+
+def cmd_serve_gguf(args: argparse.Namespace, hw: dict, model: Path, draft: Path | None, qwen4: bool, config: dict) -> None:
+    plan = auto_config(hw, model)
+    ctx = args.context or (4096 if qwen4 else 8192)
+    threads = choose_threads(hw, args.threads or 0)
+    host = getattr(args, "host", None) or config.get("host", "127.0.0.1")
+    port = getattr(args, "port", 0) or config.get("port", 8080)
+    argv = [str(find_binary("bel-server")), "-m", str(model), "-c", str(ctx), "-t", str(threads),
+            "--host", host, "--port", str(port), "-fa", "on", "-ctk", "q4_0", "-ctv", "q4_0"]
+    if qwen4:
+        # best measured legacy profile (no BasinKV); see betelgeuse -dev for the 512K BasinKV launch
+        argv += ["-b", "512", "-ub", "512", "--moe-cache-mib", str(plan["expert_cache_mib"]),
+                 "--moe-cache-cpu-share", "0", "--prefill-min-tokens", "4096", "--prefill-ubatch", "2048",
+                 "--n-cpu-moe", "25", "-ot", r"blk\.25\.ffn_(up|down)_exps\.weight=CPU,per_layer_token_embd\.weight=CPU",
+                 "--load-mode", "none", "--lazy-mode", "on", "--cache-ram", "0", "--no-warmup"]
+        say(f"Auto allocator: VRAM {plan['vram_mib']} MiB, weights est. {plan['weights_est_mib']} MiB -> expert cache {plan['expert_cache_mib']} MiB, ctx {ctx}")
+    argv += gguf_extra_args(model, draft, qwen4)
+    if getattr(args, "no_webui", False):
+        argv.append("--no-webui")
+    if getattr(args, "extra", None):
+        argv += args.extra
+    say(f"Model: {model.name}  Context: {ctx}  Threads: {threads}  Draft: {'Sagittarius-A' if draft else 'none'}")
+    say(f"Starting API on http://{host}:{port}/ ... (Ctrl-C to stop)")
+    raise SystemExit(subprocess.run(argv).returncode)
+
+
+def cmd_launch(args: argparse.Namespace) -> None:
+    hw = hardware()
+    gpu = hw.get("gpu") or {}
+    say("BETELGEUSE")
+    say("Local inference engine")
+    say("")
+    say(f"GPU       {gpu.get('name', 'none detected')}")
+    say(f"VRAM      {(gpu.get('vram_mib', 0) / 1024):.0f} GiB")
+    say(f"RAM       {hw.get('ram_gib', 0):.0f} GiB")
+    say(f"Backend   {'CUDA' if gpu else 'CPU'}")
+    plan = auto_config(hw, Path(QWEN4_SHARD1))
+    say(f"Auto      VRAM {plan['vram_mib']} MiB -> Qwen4 expert cache {plan['expert_cache_mib']} MiB, ctx {plan['context']}")
+    config = load_config()
+
+    def ask(prompt: str) -> str:
+        try:
+            return input(prompt).strip()
+        except EOFError:
+            fail("no input available (interactive terminal required)", 2)
+
+    say("")
+    say("Select a model")
+    say("  1  Qwen4-35B-A3B            (validated on RTX 3060)")
+    say("  2  Inkling 2 Mini")
+    say("  3  Browse downloaded models")
+    say("  4  Load a local GGUF")
+    say("  5  Load from Hugging Face")
+    choice = ask("> ")
+    what = ""
+    if choice == "1":
+        what = "qwen4-35b-a3b"
+        kind, model_path, draft_path = resolve_target(what, config)
+    elif choice == "2":
+        what = "inkling-2-mini"
+        kind, model_path, draft_path = resolve_target(what, config)
+    elif choice == "3":
+        found: list[Path] = []
+        for root in (data_home() / "models", Path.home() / "Models"):
+            if root.is_dir():
+                found += sorted(root.rglob("*.gguf"))[:50]
+        if not found:
+            fail("no downloaded GGUF models found", 5)
+        for i, f in enumerate(found, 1):
+            say(f"  {i}  {f}")
+        pick = ask("Model number> ")
+        try:
+            model_path = found[int(pick) - 1]
+        except (ValueError, IndexError):
+            fail(f"invalid selection {pick!r}", 2)
+        draft_path = find_sagittarius()
+        kind = "gguf"
+        what = str(model_path)
+    elif choice == "4":
+        p = ask("Local GGUF path> ")
+        kind, model_path, draft_path = resolve_target(p, config)
+        what = p
+    elif choice == "5":
+        repo = ask("Hugging Face repository (org/name)> ")
+        kind, model_path, draft_path = resolve_target(repo, config)
+        what = repo
+    else:
+        fail(f"invalid selection {choice!r}", 2)
+
+    say("")
+    say("Mode")
+    say("  1  Chat")
+    say("  2  OpenAI-compatible server")
+    mode = ask("> ")
+    if kind == "inkling":
+        ns = argparse.Namespace(command="run" if mode != "2" else "serve", what="inkling-2-mini", path=None,
+                                prompt=None, one_shot=False, max_tokens=0, context=0, threads=0,
+                                no_oracle=False, no_display_prompt=False, no_webui=False,
+                                host=None, port=0, set_values=[], extra=[])
+        use_oracle, reason = oracle_state(hw, config)
+        say(f"Oracle: {reason}")
+        if mode == "2":
+            cmd_serve(ns, config, hw, use_oracle, model_path)
+        else:
+            cmd_run(ns, config, hw, use_oracle, model_path)
+        return
+    qwen4 = kind == "qwen4" or "qwen4" in model_path.name.lower()
+    if mode == "2":
+        ns = argparse.Namespace(context=0, threads=0, host=None, port=0, no_webui=False, extra=[])
+        cmd_serve_gguf(ns, hw, model_path, draft_path, qwen4, config)
+    else:
+        ns = argparse.Namespace(context=0, threads=0, prompt=None, one_shot=False, max_tokens=0,
+                                no_display_prompt=False, extra=[])
+        cmd_run_gguf(ns, hw, model_path, draft_path, qwen4)
+
+
 def cmd_update(args: argparse.Namespace) -> None:
     installer = install_root() / "install.sh"
     if installer.is_file():
@@ -744,6 +1150,8 @@ def build_parser() -> argparse.ArgumentParser:
     pull.add_argument("--no-oracle", action="store_true")
     pull.add_argument("--no-latent", action="store_true", help="skip the MLA latent projection")
     pull.add_argument("--no-dspark", action="store_true", help="skip the low-bit DSpark drafter")
+    pull.add_argument("--repo", help="Hugging Face repository for qwen4-35b-a3b (org/name)")
+    pull.add_argument("--no-draft", action="store_true", help="skip the Sagittarius-A Qwen4 draft")
     pull.set_defaults(func=cmd_pull)
 
     listing = sub.add_parser("list", help="show installed models")
@@ -759,7 +1167,7 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--path", help="check a specific model directory")
     doctor.set_defaults(func=cmd_doctor)
 
-    run = sub.add_parser("run", help="interactive terminal chat with inkling-2-mini")
+    run = sub.add_parser("run", help="interactive terminal chat (model alias, .gguf path, or HF repository)")
     run.add_argument("what", nargs="?", default="inkling-2-mini")
     run.add_argument("--path", help="model directory")
     run.add_argument("--prompt", help="start with this prompt")
@@ -784,6 +1192,13 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--set", dest="set_values", action="append", default=[], metavar="KEY=VALUE")
     serve.set_defaults(func=cmd_serve)
 
+    models = sub.add_parser("models", help="list supported models and installed status")
+    models.add_argument("--path", help="check a specific model directory")
+    models.set_defaults(func=lambda a: cmd_models(a))
+
+    launch = sub.add_parser("launch", help="interactive model selection")
+    launch.set_defaults(func=lambda a: cmd_launch(a))
+
     update = sub.add_parser("update", help="update Betelgeuse to the latest release")
     update.add_argument("--check", action="store_true", help="only check for an update")
     update.set_defaults(func=cmd_update)
@@ -791,12 +1206,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] in ("-dev", "--dev"):
+        binary = find_binary("bel-server")
+        os.execv(str(binary), ["bel-server"] + sys.argv[2:])
     parser = build_parser()
     args, unknown = parser.parse_known_args()
     args.extra = unknown
-    if args.command not in ("pull", "list", "info", "doctor", "update"):
-        if args.what != "inkling-2-mini":
-            fail(f"unknown model {args.what}; supported: inkling-2-mini")
     config = load_config()
     if getattr(args, "verbose", False):
         config["verbose"] = True
@@ -807,19 +1222,24 @@ def main() -> None:
         (config.setdefault("overrides", {}))[key] = value
     if getattr(args, "set_values", []):
         save_config(config)
-    if args.command in ("pull", "list", "info", "doctor", "update"):
+    if args.command in ("pull", "models", "list", "info", "doctor", "update", "launch"):
         args.func(args)
         return
     hw = hardware()
-    model = find_model(getattr(args, "path", None), config)
-    if model is None:
-        fail("inkling-2-mini is not installed; run: betelgeuse pull inkling-2-mini", 5)
+    kind, model_path, draft_path = resolve_target(getattr(args, "what", ""), config, getattr(args, "path", None))
+    if kind != "inkling":
+        qwen4 = kind == "qwen4" or "qwen4" in model_path.name.lower()
+        if args.command == "serve":
+            cmd_serve_gguf(args, hw, model_path, draft_path, qwen4, config)
+        else:
+            cmd_run_gguf(args, hw, model_path, draft_path, qwen4)
+        return
     use_oracle, reason = oracle_state(hw, config)
     if getattr(args, "no_oracle", False):
         use_oracle = False
         reason = "disabled by --no-oracle"
     say(f"Oracle: {reason}")
-    args.func(args, config, hw, use_oracle, model)
+    args.func(args, config, hw, use_oracle, model_path)
 
 
 if __name__ == "__main__":
