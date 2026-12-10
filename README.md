@@ -22,6 +22,8 @@ High-performance local inference on the hardware you already own.</p>
   <a href="https://huggingface.co/Betelgeuse-AI"><img src="https://img.shields.io/badge/Hugging%20Face-Betelgeuse--AI-EDAA43" alt="Betelgeuse-AI on Hugging Face"></a>
 </p>
 
+<p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
+
 Betelgeuse is a C++ inference engine based on llama.cpp, tuned to squeeze real throughput and very long context out of consumer GPUs. It runs Qwen4 GGUF models with host-backed NVFP4 KV cache (BasinKV) at up to 512K context on a 12 GB card, and Inkling 2 Mini natively from its original safetensors checkpoint — no conversion, no extra quantisation of target weights.
 
 ## Models
