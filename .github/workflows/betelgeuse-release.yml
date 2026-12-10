@@ -70,6 +70,7 @@ jobs:
     needs: resolve
     env:
       BETELGEUSE_VERSION: ${{ needs.resolve.outputs.version }}
+      CCACHE_MAXSIZE: 5G
     runs-on: windows-2022
     strategy:
       fail-fast: false
@@ -83,8 +84,17 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: sccache
-        uses: mozilla-actions/sccache-action@v0.0.4
+      - name: Install ccache
+        shell: pwsh
+        run: choco install ccache --yes --no-progress
+
+      - name: Cache ccache directory
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\ccache
+          key: betelgeuse-windows-${{ matrix.backend }}-cuda${{ matrix.cuda_version }}-${{ hashFiles('src/**/*.cpp', 'src/**/*.cu', 'src/**/*.h', 'common/**/*.cpp', 'common/**/*.h', 'ggml/src/**/*.cpp', 'ggml/src/**/*.cu', 'ggml/src/**/*.cuh', 'ggml/src/**/*.h', 'tools/server/**/*.cpp', 'tools/qsa-host/**', 'CMakeLists.txt') }}
+          restore-keys: |
+            betelgeuse-windows-${{ matrix.backend }}-cuda${{ matrix.cuda_version }}-
 
       - name: Set up MSVC x64
         uses: ilammy/msvc-dev-cmd@v1
@@ -103,6 +113,8 @@ jobs:
 
       - name: Configure GGUF CUDA build
         shell: pwsh
+        env:
+          CCACHE_DIR: ${{ runner.temp }}\ccache
         run: >-
           cmake -S . -B build -G Ninja
           -DCMAKE_BUILD_TYPE=Release
@@ -119,12 +131,15 @@ jobs:
           -DLLAMA_BUILD_EXAMPLES=OFF
           -DLLAMA_BUILD_UI=OFF
           -DLLAMA_USE_PREBUILT_UI=OFF
-          -DCMAKE_C_COMPILER_LAUNCHER=sccache
-          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
-          -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+          -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
 
       - name: Build server, CLI, monitor and parser test
         shell: pwsh
+        env:
+          CCACHE_DIR: ${{ runner.temp }}\ccache
         run: cmake --build build --config Release --parallel 4 --target bel-server bel-cli bel-monitor test-arg-parser
 
       - name: Run Windows smoke checks
