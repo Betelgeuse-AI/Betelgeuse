@@ -109,7 +109,10 @@ Notes:
   format comes from `BEL_QSA_KV_FORMAT`, not from `-ctk/-ctv`.
 - `BEL_QSA_HOST_MIB` must cover history + metadata: 2880 MiB + ~55 MiB at
   512K, hence 3072. Accepted range is now 1 to 8192 MiB (was 512).
-- At 512K context use `--moe-cache-mib 1024`, not 2048: context init
+- At 512K context use `--moe-cache-mib 1024`, not 2048, and
+  `BEL_QSA_HOT_MIB=64` (16 MiB holds only ~2912 tokens of packed KV and
+  thrashes beyond that; 64 MiB measured +40% batched decode at 8K
+  populated, 128 MiB adds ~2% more): context init
   reserves the compute graph arena after the expert cache allocates,
   and at 512K the reserve needs ~425 MiB+ of free VRAM. With 2048 MiB
   cache the reserve fails (`failed to allocate compute pp buffers`);

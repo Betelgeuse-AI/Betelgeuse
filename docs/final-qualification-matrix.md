@@ -25,6 +25,9 @@ documented limitation; UNTESTED = not executed in this environment.
 | Verifier rejection paths | partial acceptance exercised (24/27, 24/48); repeated-rejection prompt coherent | PASS |
 | Stochastic spec | temp 0.8 smoke coherent; distribution-level equivalence not established - batched stays opt-in | PARTIAL |
 | Adaptive decode @8K host | serial/adaptive 27 tok/s (all drafts accepted - serial verification over host KV is gather-bound ~260 ms/round); batched 98 tok/s same trajectory. Not expert-cache related (2048 cache also 26) | PASS (diagnosed) |
+| Hot-cache sizing | @8K populated: hot16 batched 98 tok/s, hot64 137, hot128 140 (ordinary 28/51.8); 64 MiB recommended at 512K (+48 MiB vs 439 MiB headroom) | PASS |
+| MXFP4 loader warning | ftype-guess switch lacked MXFP4 case; mapped silently, warning gone | PASS |
+| 512K short session | first prefill 1300 serial / 545 batched tok/s (cold capture), steady gen equal to 16K; state-error spam fixed via io-support gate | PASS |
 | Q2 matched reproduction | B host-off spec 105.5 (hist 104.65), ord 62.5 (62.59); C NVFP4 spec 91.6 (92.15), ord 58.8 (58.93); AL identical (4.548/3.917) | PASS |
 | 512K init fixes | pin budget from tile geometry; tile_rows capped 131328 (frees ~440 MiB); moe-cache 1024 at 512K; 40K-token prefill at 512K ctx = 1507 tok/s blended | PASS |
 | Legacy prefill reproduction | 2252 tok/s @15841 tokens (historical 2303 @16384, Q2.2C config) | PASS (within protocol tolerance) |

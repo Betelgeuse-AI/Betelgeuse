@@ -28,7 +28,7 @@ def run(tag, extra, env_extra):
     env = os.environ.copy()
     for k in list(env):
         if k.startswith('BEL_') or k.startswith('INK2'): del env[k]
-    env.update(BEL_QSA_HOST_MIB="1024", BEL_QSA_KV_FORMAT="nvfp4", BEL_QSA_HOT_MIB="16",
+    env.update(BEL_QSA_HOST_MIB="1024", BEL_QSA_KV_FORMAT="nvfp4", BEL_QSA_HOT_MIB=os.environ.get("HOTMIB","16"),
                BEL_CANONICAL_ARITHMETIC="0")
     env.update(env_extra)
     logp = OUT / f"decodeprof-{tag}.log"
