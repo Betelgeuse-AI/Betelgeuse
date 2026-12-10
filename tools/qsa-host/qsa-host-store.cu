@@ -27,8 +27,19 @@
 #include <unistd.h>
 #else
 #include <io.h>
+#include <intrin.h>
 #include <malloc.h>
 #endif
+
+inline int qsa_ctz(uint32_t x) {
+#ifdef _WIN32
+    unsigned long idx = 0;
+    _BitScanForward(&idx, x);
+    return (int) idx;
+#else
+    return __builtin_ctz(x);
+#endif
+}
 #ifdef __linux__
 #include <linux/falloc.h>
 #endif
@@ -1862,7 +1873,7 @@ void store::select_union_bitmap_cuda(const int32_t * ids, size_t count, uint32_t
             cell = (cell/32 + 1)*32;
             continue;
         }
-        const uint32_t bit = __builtin_ctz(bits);
+        const uint32_t bit = (uint32_t) qsa_ctz(bits);
         cell = (cell/32)*32 + bit;
         if (cell >= cells) break;
         selected.push_back(cell++);
