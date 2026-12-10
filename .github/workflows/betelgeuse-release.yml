@@ -337,7 +337,7 @@ jobs:
             echo "MINISIGN_SECRET_KEY=$RUNNER_TEMP/minisign.key" >> "$GITHUB_ENV"
           fi
           python3 scripts/release/manifests.py --release-dir release \
-            --version "$BETELGEUSE_VERSION" --commit '${{ github.sha }}''
+            --version "$BETELGEUSE_VERSION" --commit '${{ github.sha }}'
           (cd release && sha256sum --check SHA256SUMS.txt)
           python3 - <<'PY'
           import json
