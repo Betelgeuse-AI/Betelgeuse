@@ -92,4 +92,14 @@ for item in bin lib licenses build-info.json README.md LICENSE RELEASE_NOTES.md 
     fi
 done
 echo "Installed Betelgeuse $VERSION ($BACKEND) in $INSTALL_DIR"
-echo "Run: $INSTALL_DIR/bin/bel-server --help"
+echo "Run: $INSTALL_DIR/bin/betelgeuse models"
+case ":$PATH:" in
+    *":$INSTALL_DIR/bin:"*) ;;
+    *)
+        case "$(basename -- "${SHELL:-sh}")" in
+            fish) echo "Add to PATH (fish): fish_add_path $INSTALL_DIR/bin" ;;
+            zsh)  echo "Add to PATH (zsh): export PATH=\"$INSTALL_DIR/bin:$PATH\" && echo 'export PATH=\"$INSTALL_DIR/bin:$PATH\"' >> ~/.zshrc" ;;
+            *)    echo "Add to PATH (bash): export PATH=\"$INSTALL_DIR/bin:$PATH\" && echo 'export PATH=\"$INSTALL_DIR/bin:$PATH\"' >> ~/.bashrc" ;;
+        esac
+        ;;
+esac

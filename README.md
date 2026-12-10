@@ -1,142 +1,124 @@
-<h1 align="center">Betelgeuse <sub><i>Alpha-Orionis</i></sub></h1>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/betelgeuse-brand-dark.svg">
+    <img src="assets/betelgeuse-brand-light.svg" alt="Betelgeuse star" width="190">
+  </picture>
+</p>
 
-![Betelgeuse: a deep-red block star with an amber core](assets/betelgeuse.svg)
+<h1 align="center">B E T E L G E U S E</h1>
+<p align="center"><sub>α ORIONIS · LOCAL INFERENCE ENGINE</sub></p>
 
-> Native inference for Inkling 2 Mini and GGUF models, designed for consumer hardware.
+<p align="center"><b>More context. Less hardware. Extra Performance.</b><br>
+High-performance local inference on the hardware you already own.</p>
 
-Betelgeuse is a C++ inference engine based on llama.cpp. Its native Inkling engine runs the original
-mixed NVFP4, MXFP8 and BF16 checkpoint without GGUF conversion or additional target-weight
-quantisation. The engine preserves model routing and evaluates all routed experts.
+<p align="center">
+  <a href="#models">Models</a> · <a href="#install">Install</a> · <a href="#performance">Performance</a> · <a href="#hardware">Hardware</a> · <a href="#api">API</a> · <a href="#documentation">Documentation</a>
+</p>
 
-## Install and start
+<p align="center">
+  <a href="https://github.com/Betelgeuse-AI/Betelgeuse/releases/latest"><img src="https://img.shields.io/github/v/release/Betelgeuse-AI/Betelgeuse?label=release&color=B91C2E" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-success" alt="MIT licence"></a>
+  <img src="https://img.shields.io/badge/Linux%20x86--64-CUDA%20SM86-981E32" alt="Linux x86-64 CUDA SM86">
+  <a href="https://huggingface.co/Betelgeuse-AI"><img src="https://img.shields.io/badge/Hugging%20Face-Betelgeuse--AI-EDAA43" alt="Betelgeuse-AI on Hugging Face"></a>
+</p>
 
-### Linux
+Betelgeuse is a C++ inference engine based on llama.cpp, tuned to squeeze real throughput and very long context out of consumer GPUs. It runs Qwen4 GGUF models with host-backed NVFP4 KV cache (BasinKV) at up to 512K context on a 12 GB card, and Inkling 2 Mini natively from its original safetensors checkpoint — no conversion, no extra quantisation of target weights.
 
-The v0.9.0 Linux archive targets x86-64 NVIDIA SM86. Install it for the current user:
+## Models
+
+<details open>
+<summary><img src="assets/icon-qwen4.svg" width="20" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b> (GGUF)</summary>
+
+Recommended: **UD-IQ4_XS** from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (20.5 GB + 11.5 GB shards), drafted by [Sagittarius-A](https://huggingface.co/Betelgeuse-AI/sagittarius-a) (our DFlash2 MXFP4 draft, 212 MB). Also runs GSQ-RCO IQ3_XXS builds. Validated on RTX 3060 12 GB + 16 GB RAM: fastest short-context profile (legacy, expert cache 4096 MiB) and 512K BasinKV profile (expert cache 2560 MiB, hot KV 64 MiB). GPU-resident KV at 512K+ does not fit 12 GB — use host-backed NVFP4 KV.
 
 ```sh
-curl -fsSL https://github.com/Betelgeuse-AI/Betelgeuse/releases/download/v0.9.0/install.sh -o install.sh
-sh install.sh
-export PATH="$HOME/.local/opt/betelgeuse/bin:$PATH"
+betelgeuse pull qwen4-35b-a3b
+betelgeuse run qwen4-35b-a3b
+betelgeuse serve qwen4-35b-a3b
 ```
 
-Download Inkling 2 Mini and start a chat:
+[Sizes, configurations and launch commands](docs/models.md#qwen4-35b-a3b-gguf) · [512K manual](docs/betelgeuse-512k.md)
+
+</details>
+
+<details>
+<summary><img src="assets/icon-inkling.svg" width="20" alt="" align="middle"> &nbsp;<b>Inkling 2 Mini</b> (native safetensors)</summary>
+
+The original mixed-precision checkpoint ([thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini), Apache-2.0) runs natively — original routing preserved, all routed experts evaluated. Optional acceleration sidecars: [routing oracle](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-Routing-Oracle), [MLA latent projection](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-MLA) (experimental), [low-bit DSpark drafter](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-DSpark). Linux CUDA SM86 only for the native engine.
 
 ```sh
 betelgeuse pull inkling-2-mini
 betelgeuse run inkling-2-mini
-```
-
-`betelgeuse pull` also fetches the acceleration stack automatically (routing oracle,
-MLA latent projection, low-bit DSpark drafter). The Hugging Face repositories are:
-
-- Target checkpoint: [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
-- Routing oracle: [Betelgeuse-AI/Inkling-2-Mini-Routing-Oracle](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-Routing-Oracle)
-- MLA latent projection: [Betelgeuse-AI/Inkling-2-Mini-MLA](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-MLA)
-- Low-bit DSpark drafter: [Betelgeuse-AI/Inkling-2-Mini-DSpark](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-DSpark)
-
-To start the OpenAI-compatible server and embedded dashboard:
-
-```sh
 betelgeuse serve inkling-2-mini
 ```
 
-The server listens on `http://127.0.0.1:8080`; the dashboard is at `http://127.0.0.1:8080/betelgeuse`.
-For direct use, the binaries are `bel-server` and `bel-cli`.
+[Model catalogue](docs/models.md#inkling-2-mini-native-safetensors) · [Engine guide](docs/betelgeuse.md)
 
-### Windows
+</details>
 
-The v0.9.0 Windows CUDA packages are standard GGUF builds. Native Inkling safetensors execution is
-not included in the Windows build. Install from PowerShell without administrator rights:
+<details>
+<summary><b>Any GGUF model</b></summary>
 
-```powershell
-Invoke-WebRequest https://github.com/Betelgeuse-AI/Betelgeuse/releases/download/v0.9.0/install.ps1 `
-  -OutFile "$env:TEMP\betelgeuse-install.ps1"
-powershell -ExecutionPolicy Bypass -File "$env:TEMP\betelgeuse-install.ps1"
+Local files and Hugging Face repositories work directly — Betelgeuse adds its acceleration only where the architecture matches, and never downloads Inkling-specific sidecars for other models:
+
+```sh
+betelgeuse run <local-model.gguf>
+betelgeuse serve <org/hf-repository>
+betelgeuse -dev -m <model.gguf> ...   # raw bel-server passthrough
 ```
 
-The installer selects a compatible CUDA package automatically, or choose CUDA 12/13 with
-`--backend cuda12` or `--backend cuda13`. The packages include required CUDA runtime DLLs; an NVIDIA
-display driver is still required. See [installation](docs/installation.md) for overrides and
-checksums.
+Not every upstream llama.cpp model is validated. See [supported models](docs/models.md).
 
-For a GGUF model already on disk, start the packaged server from PowerShell:
+</details>
 
-```powershell
-& "$env:LOCALAPPDATA\Programs\Betelgeuse\bin\bel-server.exe" `
-  -m C:\Models\model.gguf -c 8192 --host 127.0.0.1 --port 8080
+## Install
+
+Linux (x86-64, NVIDIA SM86, driver 580+). No sudo needed; models and config live outside the install directory and survive upgrades.
+
+```sh
+curl -fsSL https://github.com/Betelgeuse-AI/Betelgeuse/releases/latest/download/install.sh -o install.sh && sh install.sh
 ```
 
-## Supported models and hardware
+Pin a version instead: replace `latest` with a tag, e.g. `releases/download/v0.9.0/install.sh`, or pass `--version 0.9.0` to the installer. Then add the bin directory to your PATH (the installer prints the exact line for your shell):
 
-| Build | Model formats | Validation |
-| --- | --- | --- |
-| Linux x86-64, CUDA 13, SM86 | Native Inkling safetensors and GGUF | Native Inkling validated on RTX 3060 12 GB; GGUF build included |
-| Windows x86-64, CUDA 12/13 | GGUF | Native MSVC/NVCC compile and package checks; runtime GPU validation depends on user hardware |
+- bash/zsh: `export PATH="$HOME/.local/opt/betelgeuse/bin:$PATH"`
+- fish: `fish_add_path $HOME/.local/opt/betelgeuse/bin`
 
-The primary native Inkling target is an NVIDIA Ampere SM86 GPU, 16 GB system RAM, and an AVX2 CPU.
-The CPU routing oracle has the best performance with AVX-VNNI. Windows support in this release is
-for GGUF; the native Inkling engine and Oracle are Linux-only. Other model/backend combinations
-must be checked independently. Do not assume an upstream llama.cpp model is supported just because
-it can be loaded by a GGUF build.
+Windows: GGUF packages via `install.ps1` from the release page (native Inkling execution is Linux-only). Source builds: [Building from source](docs/build.md).
+
+## Running and serving models
+
+```sh
+betelgeuse models        # supported models + installed status
+betelgeuse pull <model>  # download model (+ draft/sidecars where applicable)
+betelgeuse run <model>   # terminal chat
+betelgeuse serve <model> # OpenAI-compatible server + dashboard on 127.0.0.1:8080
+betelgeuse launch        # interactive picker (detects GPU/RAM, auto-allocates)
+betelgeuse -dev <flags>  # raw bel-server passthrough
+```
+
+`betelgeuse launch` detects your GPU/VRAM/RAM, shows compatible configurations first (validated recommendations vs estimates), and asks Chat or Server. Direct commands stay scriptable. Raw engine access remains available as `bel-server` / `bel-cli`.
 
 ## Performance
 
-The v0.8.0 figures below are the complete validated release measurements. Hardware: Linux x86-64,
-RTX 3060 12 GB, Intel Core i5-12400 and 16 GB single-channel DDR4. Decode was greedy and
-non-speculative.
+Measured on the reference system — RTX 3060 12 GB, i5-12400, 16 GB single-channel DDR4 — greedy decoding unless stated. Prefill, ordinary decode and speculative throughput are different quantities; configurations are labelled, not mixed.
 
-### v0.8.0 historical results
+<p align="center"><img src="assets/perf-qwen4.svg" alt="Qwen4 performance highlights: prefill 2325 tok/s, batched coding up to 195 tok/s" width="760"></p>
 
-| Workload | Oracle enabled | Oracle disabled |
-| --- | ---: | ---: |
-| LRU cache with TTL | 48.30 tok/s | 43.35 tok/s |
-| Directed cycle detection | 47.82 tok/s | 43.99 tok/s |
-| Race-condition reasoning | 49.99 tok/s | 46.25 tok/s |
-| Token-bucket rate limiter | 48.42 tok/s | 43.76 tok/s |
-| Serializability reasoning | 48.43 tok/s | 44.14 tok/s |
-| **Median** | **48.42 tok/s** | 43.99 tok/s |
-| Mean | 48.59 tok/s | 44.50 tok/s |
-| Peak | **49.99 tok/s** | 46.25 tok/s |
-| Coherent 16K source review, 128 generated | 47.05 tok/s | 44.70 tok/s |
+| Workload | Result | Config |
+| --- | ---: | --- |
+| Qwen4 prefill @16K | **2325 tok/s** | legacy, phase ubatch 4096 (cold/warm varies) |
+| Qwen4 prefill @8K, 512K BasinKV | 2033 tok/s warm | `--prefill-min-tokens 4096 --prefill-ubatch 4096` |
+| Qwen4 ordinary decode | 69.1 tok/s | legacy cache 4096 |
+| Qwen4 batched DFlash2 coding | 195.3 tok/s peak (~190 sustained) | legacy cache 4096 |
+| Qwen4 BasinKV decode @8K populated | 128.9 tok/s | 512K capacity, cache 2560 MiB |
+| Inkling 2 Mini (native, oracle) | 48.4 tok/s median | v0.8.0 validated suite |
 
-| Prompt/startup measurement | Oracle enabled | Oracle disabled |
-| --- | ---: | ---: |
-| Server ready | 36.4 s | 39.6 s |
-| Cold uncached 16K prefill | 949.4 tok/s | 833.6 tok/s |
-| Cold first request, including arena setup | 33.2 s | 32.9 s |
-| Warm uncached 16K prefill | 1,244.8 tok/s | 1,246.9 tok/s |
-| Peak process RSS | 13,086.7 MiB | 13,137.2 MiB |
-| Peak GPU memory | 11,832 MiB | 11,832 MiB |
+512K is a validated *capacity* with BasinKV host-backed KV; populated generation is validated to 64K (UD target). Full tables with provenance: [Benchmarks](docs/benchmarks.md).
 
-Full v0.8.0 results and output hashes are in the
-[validation report](tools/inkling2/benchmarks/v0.8.0-release-validation/RESULTS.md).
+## Dashboard and terminal monitor
 
-### v0.9.0 spot check
-
-| Configuration | Generation speed |
-| --- | ---: |
-| v0.8.0 Oracle | 48.42 tok/s |
-| v0.9.0 Oracle | 49.11 tok/s |
-
-Hardware: RTX 3060 12 GB. Build: Release, CUDA 13.3, SM86, FlashAttention, CUDA graphs and native
-CPU tuning. The v0.9.0 result is one 512-token rate-limiter task. The complete benchmark suite and
-16K test have not been rerun, so this spot check is not a full performance regression analysis.
-
-## GUI and terminal monitor
-
-Start `bel-server` and open `/betelgeuse` on the same host. The `bel-monitor` program connects to a
-running server and displays live telemetry without loading another model:
-
-```sh
-bel-monitor
-```
-
-On a default Windows install:
-
-```powershell
-& "$env:LOCALAPPDATA\Programs\Betelgeuse\bin\bel-monitor.exe"
-```
+Start the server and open `/betelgeuse`; `bel-monitor` attaches to running servers for live telemetry without loading a second model.
 
 ### Interface preview
 
@@ -146,49 +128,63 @@ On a default Windows install:
 
 <sub>These previews use illustrative demo telemetry from the supplied interface references. Their sample values are not benchmark results.</sub>
 
-The monitor finds Betelgeuse servers started by the current user. Use `--url URL` only to select a
-remote or otherwise undiscovered endpoint.
+The monitor finds Betelgeuse servers started by the current user. Use `--url URL` only to select a remote or otherwise undiscovered endpoint.
 
 See [GUI and TUI](docs/gui-tui.md) for remote connections, API keys and controls.
 
+## Hardware
+
+| Supported hardware | Guide |
+| --- | --- |
+| NVIDIA GeForce RTX 20 / 30 / 40 / 50 series | [Hardware compatibility](docs/hardware.md) |
+| Other llama.cpp backends (Vulkan, Metal, SYCL, CPU) | Generic GGUF path; Betelgeuse Qwen4/Inkling speedups (BasinKV, NVFP4, native Inkling) are NVIDIA-validated, SM86 reference |
+
+Validated minimums: 12 GiB VRAM, 16 GB RAM, driver 580+. See [hardware](docs/hardware.md).
+
+## API
+
+The server is OpenAI-compatible and binds to `127.0.0.1` by default.
+
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Write a rust fibonacci function."}],"max_tokens":256,"temperature":0}'
+```
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="local")
+r = client.chat.completions.create(
+    model="qwen4-35b-a3b",
+    messages=[{"role": "user", "content": "Write a rust fibonacci function."}],
+    temperature=0, max_tokens=256)
+print(r.choices[0].message.content)
+```
+
+Coding agents (OpenCode, Continue, etc.) point at the same base URL with any API key. Capabilities such as tool calling depend on the model/template — see [server docs](tools/server/README.md) and [speculative decoding](docs/speculative.md) notes. Remote binding (`--host 0.0.0.0`) and `--api-key` are documented in [GUI/TUI](docs/gui-tui.md); don't expose an unauthenticated server beyond localhost.
+
 ## Documentation
 
-- [Installation and model downloads](docs/installation.md)
-- [MLA and sparse latent attention](docs/mla.md)
-- [ngram-mod speculative decoding](docs/ngram-mod.md)
-- [Oracle configuration and benchmarks](docs/oracle.md)
+- [Installation and upgrades](docs/installation.md)
+- [Supported models](docs/models.md)
+- [Qwen4 and 512K BasinKV](docs/betelgeuse-512k.md)
+- [Inkling 2 Mini engine guide](docs/betelgeuse.md)
+- [NVFP4 KV and host store](tools/qsa-host/README.md)
+- [Speculative decoding (DFlash2, DSpark, ngram-mod)](docs/speculative.md)
+- [MLA](docs/mla.md) · [Routing oracle](docs/oracle.md) · [ngram-mod](docs/ngram-mod.md)
+- [Hardware compatibility](docs/hardware.md)
+- [Server and API](tools/server/README.md)
 - [Dashboard and terminal monitor](docs/gui-tui.md)
-- [Full engine guide and environment settings](docs/betelgeuse.md)
+- [Benchmarks](docs/benchmarks.md)
+- [Building from source](docs/build.md) · [Troubleshooting](docs/troubleshooting.md)
 
-## Limitations
+## Contributing, credits and licence
 
-- MLA/CISA is experimental. The documented 262K profile uses six latent visits and two native
-  attention visits; its historical retrieval result was 5/5 at 25.6 tok/s. It does not meet the
-  45-50 tok/s goal. Other ranks, bases and sparse modes are not interchangeable with its cache.
-- Native Inkling is validated on Linux CUDA SM86. Windows packages in this release support GGUF;
-  native Inkling, Oracle and its safetensors checkpoint path are not enabled there.
-- Oracle and ngram-mod are optional startup choices. Speculative methods cannot be combined.
-- Direct Inkling server mode does not support tool-call or structured-output sampling requests.
-- Image input and a CPU-resident image projector are not included.
-- The old DeepSeek-V4.1-Flash and Alpha-Orionis-XS model bundles are deprecated and unvalidated.
-- The complete v0.9.0 performance suite and 16K test have not been rerun.
+Betelgeuse is built on [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT) — see [AUTHORS](AUTHORS) and third-party notices in each release archive. Native Inkling components come from Strata lineage; provenance is kept in `tools/inkling2/LICENSE.Strata` and `tools/inkling2/CONTRIBUTING.md`. Target model weights remain under their own licences (Qwen, Thinking Machines Lab).
 
-## Release and compatibility notes
+Contributions welcome: keep changes scoped, don't regress validated profiles, and add tests for CLI/config changes. AI-generated code is allowed; the submitting user owns every line (see [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md)).
 
-Betelgeuse v0.9.0 adds native ngram-mod, live telemetry, the embedded dashboard, `bel-monitor`,
-Hugging Face repository/revision resolution fixes, and CUDA 12/13 Windows GGUF packages where
-release CI passes. See [release notes](RELEASE_NOTES-0.9.0.md) and the detailed documentation above.
-
-v0.7-era DeepSeek-V4.1-Flash (1017) and Alpha-Orionis-XS model integrations are deprecated. Their
-bundles, flags and memory settings are not supported by v0.9.0. The llama.cpp C API and standard GGUF
-path remain available; compatibility of individual community GGUF models is not guaranteed.
-
-## License
-
-Betelgeuse and llama.cpp are distributed under the MIT License. See [LICENSE](LICENSE),
-[AUTHORS](AUTHORS), and the third-party notices included with each release archive. The native
-Inkling components retain the provenance and notices in `tools/inkling2/LICENSE.Strata` and
-`tools/inkling2/CONTRIBUTING.md`.
+Licence: MIT — see [LICENSE](LICENSE).
 
 ## Star history
 

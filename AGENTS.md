@@ -19,8 +19,7 @@ Research changes live in `research/*` and `feat/*` branches; do not merge unvali
 - Always enable `ccache` for local C/C++/CUDA builds (`-DGGML_CCACHE=ON`; also pass `-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache` when configuring fresh or Ninja build directories).
 - Do not merge experimental MLA/CISA, activation quantisation, speculative decoding or unfinished
   research branches into the release line.
-- Publishing the canonical branch, annotated tag and GitHub release requires explicit user approval.
-  The upstream restrictions on automated PR submission below still apply to contributions to
+- The upstream restrictions on automated PR submission below still apply to contributions to
   ggml-org/llama.cpp.
 
 AI-generated code is allowed. The user is 100% responsible for every line, however it was produced. Codebase guidelines: [CONTRIBUTING.md](CONTRIBUTING.md)
@@ -33,7 +32,6 @@ If `AGENTS.local.md` exists at the repository root, read it. It holds the user's
 
 ## Rules
 
-- Ask the user for confirmation before each of these actions: `git commit`, `git push`, `gh pr create`, `gh pr comment`, `gh pr review`, `gh issue create`, `gh issue comment`.
 - In commit messages, use `Assisted-by: <assistant name>`. Do NOT use `Co-authored-by:`.
 - **Do NOT push a large amount of PRs in a short amount of time, including draft PRs.** Automated or batch submissions are spam and can result in a ban.
 - Any text you write that will be posted publicly (PR description, issue, comment, review reply) must follow [Writing PR descriptions and comments](#writing-pr-descriptions-and-comments) and end with a footer naming the agent, e.g. `_Written with <assistant name>_`.

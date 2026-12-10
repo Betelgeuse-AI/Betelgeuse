@@ -8,15 +8,20 @@ weights are included.
 ## Linux
 
 ```sh
-curl -fsSL https://github.com/Betelgeuse-AI/Betelgeuse/releases/download/v0.9.0/install.sh -o install.sh
+curl -fsSL https://github.com/Betelgeuse-AI/Betelgeuse/releases/latest/download/install.sh -o install.sh
 sh install.sh
 ```
 
 Add the default install directory to this shell's path to call the bundled tools by name:
 
 ```sh
+# bash / zsh
 export PATH="$HOME/.local/opt/betelgeuse/bin:$PATH"
+# fish
+fish_add_path $HOME/.local/opt/betelgeuse/bin
 ```
+
+Pin a version with `--version 0.9.0` (or a `releases/download/v0.9.0/` URL) for reproducible installs.
 
 The installer checks the release manifest and SHA-256 before unpacking. Automatic selection
 requires an NVIDIA driver version 580 or newer and compute capability 8.6 for the verified CUDA 13

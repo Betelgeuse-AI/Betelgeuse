@@ -1,46 +1,69 @@
-# Obtaining and quantizing models
+# Supported models
 
-The [Hugging Face](https://huggingface.co) platform hosts [thousands of models](https://huggingface.co/models?library=gguf&sort=trending) compatible with `llama.cpp`:
+Betelgeuse is model-agnostic at the CLI (`betelgeuse run|serve <alias|path|hf-repository>`)
+but validated end-to-end only for the two model families below. Other GGUF models load
+through the standard llama.cpp path without Betelgeuse acceleration guarantees.
 
-- [Trending](https://huggingface.co/models?library=gguf&sort=trending)
+## Qwen4-35B-A3B (GGUF)
 
-You can use any `llama.cpp`-compatible model from [Hugging Face](https://huggingface.co/) using this CLI argument: `-hf <user>/<model>[:quant]`. For example:
+| Variant | Source | Size | Status |
+| --- | --- | --- | --- |
+| UD-IQ4_XS (recommended) | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`UD-IQ4_XS/`) | 20.5 GB + 11.5 GB shards | Validated (legacy + BasinKV) |
+| GSQ-RCO IQ3_XXS | [ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | 15.5 GB shard 1 (+ shard 2) | Runs; shard 2 (PLE table) pending upstream — UD PLE shard is used locally, see limitations |
+| Sagittarius-A draft (DFlash2, MXFP4) | [Betelgeuse-AI/sagittarius-a](https://huggingface.co/Betelgeuse-AI/sagittarius-a) | 212 MB | Validated draft for the above targets |
+
+Validated hardware: RTX 3060 12 GiB, i5-12400, 16 GB single-channel DDR4.
+Validated configurations:
+
+- Legacy (fastest short-context): `-c 4096`, expert cache 4096 MiB, phase ubatch 4096.
+  Prefill 2325 tok/s @16K; ordinary decode 69.1 tok/s; batched DFlash2 coding 195.3 tok/s peak.
+- BasinKV 512K capacity: `-c 524288`, `-ctk nvfp4 -ctv nvfp4`, `--kv-host-mib 3072`,
+  `--kv-hot-mib 64`, expert cache 2560 MiB. Prefill 2033 tok/s @8K populated (warm, phase ubatch 4096);
+  decode 128.9 tok/s clean run @8K. See [betelgeuse-512k.md](betelgeuse-512k.md) for the full launch.
+- GPU-resident Q4_0 KV at 512K/1M does **not** fit a 12 GiB card with these weights (measured OOM);
+  use host-backed BasinKV at 256K and above.
+
+Known limitation: GSQ-RCO target generation degenerates above 32K populated tokens on the
+BasinKV LONG path (legacy path and UD target are coherent at the same sizes). Under investigation;
+do not rely on GSQ LONG generation until fixed. Speculative decoding is not claimed bitwise-identical
+to ordinary greedy in batched-verifier mode.
 
 ```sh
-llama cli -hf ggml-org/gemma-3-1b-it-GGUF
+betelgeuse pull qwen4-35b-a3b        # UD-IQ4_XS + Sagittarius-A draft
+betelgeuse run qwen4-35b-a3b
+betelgeuse serve qwen4-35b-a3b
+betelgeuse -dev -m <model.gguf> ...  # raw bel-server passthrough
 ```
 
-You can use the same CLI invocation to download from other sites, by pointing the `MODEL_ENDPOINT` environment variable to an endpoint compatible with the Hugging Face API.
-`llama.cpp` can also run models you have downloaded locally to your filesystem.
+## Inkling 2 Mini (native safetensors)
 
-After downloading a model, use the CLI tools to run it locally - see below.
+| Component | Source |
+| --- | --- |
+| Target checkpoint | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (Apache-2.0) |
+| Routing oracle | [Betelgeuse-AI/Inkling-2-Mini-Routing-Oracle](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-Routing-Oracle) |
+| MLA latent projection | [Betelgeuse-AI/Inkling-2-Mini-MLA](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-MLA) |
+| Low-bit DSpark drafter | [Betelgeuse-AI/Inkling-2-Mini-DSpark](https://huggingface.co/Betelgeuse-AI/Inkling-2-Mini-DSpark) |
 
-`llama.cpp` requires the model to be stored in the [GGUF](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) file format. Models in other data formats can be converted to GGUF using the `convert_*.py` Python scripts in this repo.
-To learn more about model quantization, [read this documentation](../tools/quantize/README.md)
-
-The Hugging Face platform provides a variety of online tools for converting, quantizing and hosting models with `llama.cpp`:
-
-- Use the [GGUF-my-repo space](https://huggingface.co/spaces/ggml-org/gguf-my-repo) to convert to GGUF format and quantize model weights to smaller sizes
-- Use the [GGUF-my-LoRA space](https://huggingface.co/spaces/ggml-org/gguf-my-lora) to convert LoRA adapters to GGUF format (more info: https://github.com/ggml-org/llama.cpp/discussions/10123)
-- Use the [GGUF-editor space](https://huggingface.co/spaces/CISCai/gguf-editor) to edit GGUF meta data in the browser (more info: https://github.com/ggml-org/llama.cpp/discussions/9268)
-- Use the [Inference Endpoints](https://ui.endpoints.huggingface.co/) to directly host `llama.cpp` in the cloud (more info: https://github.com/ggml-org/llama.cpp/discussions/9669)
-
-## Exporting per-layer embeddings separately
-
-For models with a per-layer embedding (PLE) table, export the backbone and table from the same checkpoint:
+Native execution (`bel-inkling2` / `bel-cli` safetensors path) on Linux x86-64 CUDA SM86.
+Release-validated context: 16896 (see [benchmarks](benchmarks.md)); MLA/CISA 262K profile is
+experimental. `betelgeuse pull inkling-2-mini` fetches the target plus oracle/MLA/DSpark
+sidecars (skippable with `--no-oracle`/`--no-latent`/`--no-dspark`). These sidecars are
+Inkling-specific and are never downloaded for Qwen4 or generic GGUF models.
 
 ```sh
-python3 convert_hf_to_gguf.py /path/to/model --no-ple --outfile model-no-ple.gguf
-python3 convert_hf_to_gguf.py /path/to/model --ple-only --outfile model-ple.gguf
-llama-cli -m model-no-ple.gguf --shard model-ple.gguf
+betelgeuse pull inkling-2-mini
+betelgeuse run inkling-2-mini
+betelgeuse serve inkling-2-mini
 ```
 
-`--no-ple` excludes only `per_layer_token_embd.weight` and keeps the PLE metadata and projection weights. `--ple-only` exports only that table, without a tokenizer. Each export supports `--outtype`, so the table and backbone can use different precisions. Default output names start with `no-ple-` and `ple-` respectively.
+## Generic GGUF and Hugging Face repositories
 
-These modes are mutually exclusive and require a model with a PLE table, such as Qwen3.8 Flash Next or Gemma 4. They cannot be combined with vocabulary, multimodal projector, MTP-only, or DSpark-only export. `--no-ple` can be combined with `--no-mtp`.
+```sh
+betelgeuse run <local-model.gguf>
+betelgeuse serve <org/hf-repository>   # downloads GGUF files first (skips mmproj)
+betelgeuse run <org/hf-repository>
+```
 
-`--ple` is an alias for `--shard`. Extra shards can be comma separated or supplied with repeated options, for example `-m backbone.gguf --shard /fast/ple.gguf,/other/token-embd.gguf`. Paths may be on different drives. Tensor names must be unique across all files, except for the PLE case below.
-
-A numbered backbone is auto-discovered and checked as usual; explicitly supplied paths outside that numbered set are appended as extra shards. Their split numbering is ignored, and the loader uses the actual combined tensor count. Paths already in the discovered set are loaded once. If the main filename does not follow the numbered naming scheme, an explicit backbone list must still match its declared split count and order.
-
-If an extra shard holds only `per_layer_token_embd.weight`, it replaces the PLE table of the model. If the model already has the table, the extra shard overrides it. A backbone split that holds only that tensor is skipped, and it can be absent from disk. This lets one PLE file be shared across quants and releases, for example `-m model-Q4_K_M-00001-of-00003.gguf --shard /fast/ple-Q8_0.gguf`.
+Standard llama.cpp GGUF loading applies; Betelgeuse acceleration features (BasinKV, DFlash2
+drafts, phase-aware prefill) activate only where the architecture and options match.
+Unsupported models fail at load with the underlying engine's error.

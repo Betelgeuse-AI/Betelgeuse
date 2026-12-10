@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 292" width="760" height="292" role="img" aria-label="Qwen4 performance highlights">
+<defs><linearGradient id="bar" x1="0" y1="0" x2="1" y2="0"><stop offset="0%" stop-color="#981e32"/><stop offset="100%" stop-color="#ff8a3d"/></linearGradient></defs>
+<rect width="760" height="292" rx="16" fill="#0a0e1a"/>
+<rect x="0.75" y="0.75" width="758.5" height="290.5" rx="16" fill="none" stroke="#2a3a5f" stroke-width="1.5"/>
+<text x="28" y="34" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="17" font-weight="700" fill="#ffd9a0">Qwen4 on RTX 3060 12 GB</text>
+<text x="28" y="54" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="12" fill="#8fa3c8">i5-12400 - 16 GB DDR4 - greedy, temperature 0</text>
+<text x="28" y="76" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13.5" fill="#d7dee8">Prefill (legacy, 16K)</text>
+<rect x="28" y="84" width="514" height="18" rx="4" fill="#e0243c"/>
+<text x="552" y="98" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#ffd9a0">2,325 tok/s</text>
+<text x="28" y="128" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13.5" fill="#d7dee8">Prefill (BasinKV 512K, 8K warm)</text>
+<rect x="28" y="136" width="449" height="18" rx="4" fill="#ff7a3d"/>
+<text x="487" y="150" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#ffd9a0">2,033 tok/s</text>
+<text x="28" y="180" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13.5" fill="#d7dee8">Batched coding UD -> GSQ</text>
+<rect x="28" y="188" width="43" height="18" rx="4" fill="#ffb03a"/>
+<text x="81" y="202" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#ffd9a0">151 -> 195 tok/s</text>
+<text x="28" y="232" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13.5" fill="#d7dee8">Ordinary decode UD -> GSQ</text>
+<rect x="28" y="240" width="15" height="18" rx="4" fill="#ffd27a"/>
+<text x="53" y="254" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13" font-weight="700" fill="#ffd9a0">63 -> 69 tok/s</text>
+</svg>
