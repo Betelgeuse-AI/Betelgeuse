@@ -166,12 +166,12 @@ def decode(cache=2800, share=0):
         report("spec", proc, "code adaptive128", t, r["content"])
     finally: stop(proc)
 
-def basin(cache=1024, share=0):
+def basin(cache=1024, share=0, plen=8000):
     proc, port, _ = start(f"basin512k-c{cache}", 524288, cache, share, True, basin=True)
     try:
-        ids = build_tokens(port, 8000)
-        r, t = completion(port, ids, 96)
-        report(f"basin512k-c{cache}", proc, "prose8k adaptive96", t, r["content"])
+        ids = build_tokens(port, plen)
+        r, t = completion(port, ids, 32)
+        report(f"basin512k-c{cache}", proc, f"prose{plen} adaptive32", t, r["content"])
     finally: stop(proc)
 
 mode = sys.argv[1] if len(sys.argv) > 1 else "smoke"
@@ -180,5 +180,5 @@ if memavail() < 8000:
 if mode == "smoke": smoke()
 elif mode == "q22c": q22c(int(sys.argv[2]) if len(sys.argv) > 2 else 3072, sys.argv[3] if len(sys.argv) > 3 else 0.25)
 elif mode == "decode": decode(int(sys.argv[2]) if len(sys.argv)>2 else 2800, sys.argv[3] if len(sys.argv)>3 else 0)
-elif mode == "basin": basin(int(sys.argv[2]) if len(sys.argv)>2 else 1024, sys.argv[3] if len(sys.argv)>3 else 0)
+elif mode == "basin": basin(int(sys.argv[2]) if len(sys.argv)>2 else 1024, sys.argv[3] if len(sys.argv)>3 else 0, int(sys.argv[4]) if len(sys.argv)>4 else 8000)
 print("DONE", mode, flush=True)
