@@ -87,6 +87,8 @@ See:
 
 [DFlash2](https://inco.ai/blog/dflash2/) adds a local convolution to the DFlash layers and a _candidate selector_ on the block.
 
+Betelgeuse's validated Qwen4-35B-A3B draft checkpoint is published as [Sagittarius-A](https://huggingface.co/Betelgeuse-AI/sagittarius-a) (MXFP4 GGUF, 212 MiB): download `Qwen4-35B-A3B-DFlash2-MXFP4.gguf` from there and pass it with `-md`, e.g. `--spec-type draft-dflash2 -md Qwen4-35B-A3B-DFlash2-MXFP4.gguf -ngld 99 -ctkd bf16 -ctvd bf16 --spec-draft-adaptive --spec-verify batched`.
+
 DFlash2 drafts convert like DFlash drafts, with `--target-model-dir`:
 
 ```bash
