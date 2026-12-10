@@ -1852,7 +1852,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     }
 
     ggml_tensor * fill_slots = nullptr;
-    const auto & dev = pimpl->devices[pimpl->layers[il].ig];
+    const auto & dev = pimpl->devices[pimpl->groups[pimpl->layers[il].ig].id];
     int32_t max_overlap = (pimpl->overlap_enabled && dev.copy_set != nullptr) ? 8 : 0;
     if (max_overlap > 0 && dev.overlap_max_batch != nullptr) {
         for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
