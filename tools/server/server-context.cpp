@@ -53,7 +53,9 @@
 #include <utility>
 #include <fstream>
 #include <cctype>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 #include <sstream>
 #include <cstdint>
 
