@@ -24,6 +24,9 @@ documented limitation; UNTESTED = not executed in this environment.
 | Verifier greedy parity | ordinary = serial = batched = adaptive at widths 1/4/8, prose + code prompts | PASS |
 | Verifier rejection paths | partial acceptance exercised (24/27, 24/48); repeated-rejection prompt coherent | PASS |
 | Stochastic spec | temp 0.8 smoke coherent; distribution-level equivalence not established - batched stays opt-in | PARTIAL |
+| Adaptive decode @8K host | serial/adaptive 27 tok/s (all drafts accepted - serial verification over host KV is gather-bound ~260 ms/round); batched 98 tok/s same trajectory. Not expert-cache related (2048 cache also 26) | PASS (diagnosed) |
+| Q2 matched reproduction | B host-off spec 105.5 (hist 104.65), ord 62.5 (62.59); C NVFP4 spec 91.6 (92.15), ord 58.8 (58.93); AL identical (4.548/3.917) | PASS |
+| 512K init fixes | pin budget from tile geometry; tile_rows capped 131328 (frees ~440 MiB); moe-cache 1024 at 512K; 40K-token prefill at 512K ctx = 1507 tok/s blended | PASS |
 | Legacy prefill reproduction | 2252 tok/s @15841 tokens (historical 2303 @16384, Q2.2C config) | PASS (within protocol tolerance) |
 | DFlash2 batched coding | 148.6 tok/s (historical peak 151.48), trajectory = ordinary | PASS |
 | ngram-mod coding | 126.2 tok/s vs ordinary 59.5, trajectory = ordinary | PASS |
