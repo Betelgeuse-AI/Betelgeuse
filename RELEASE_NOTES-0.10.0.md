@@ -59,6 +59,8 @@ Betelgeuse grows from an Inkling-only engine into a model-agnostic local inferen
 
 Thank you to @Dhruvgera, @mstrent and @voznyiarsen for their contributions, and to the llama.cpp maintainers and upstreams noted below.
 
+> Note on v0.9.0: the v0.9.0 GitHub release was reversed (deleted) after manual workflow re-runs exposed a publish-stage bug (the release was deleted before creation, which then failed on a missing token), so its assets are no longer downloadable. v0.10.0 supersedes it; the v0.9.0 tag remains in history for reference.
+
 ## Limitations
 
 - 512K/1M are allocation capacities; populated long-context generation is validated to 64K (UD target). GSQ-RCO generation above 32K on the BasinKV LONG path currently degenerates — under investigation; the authentic GSQ PLE shard (shard 2) is also still pending upstream (UD PLE shard used locally).

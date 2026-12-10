@@ -55,7 +55,6 @@ jobs:
   # Tier 2: compile-only coverage for additional architectures (never blocks publication).
   build-linux-extra:
     name: Linux extra arch SM${{ matrix.arch }} (compile-only)
-    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
