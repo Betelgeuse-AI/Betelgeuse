@@ -191,7 +191,7 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_pascal_older(gg
 static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_turing_plus(ggml_type type) {
     switch (type) {
         case GGML_TYPE_IQ2_S:   return 7;
-        case GGML_TYPE_IQ3_S:   return 0; // Q3.22: few-row MMQ from ncols=1. NOTE: raising this to 15 (microbench MMVQ optimum for ncols 2..15) corrupts ordinary output via the fused-MMVQ gate/up path - do not raise without fixing that path.
+        case GGML_TYPE_IQ3_S:   return 0; // Q3.23: few-row MMQ from ncols=1 (fused path coherent in server); ncols 2..6 blocked by guard in mmq-few.cu (few kernel corrupts UP there, bench-diverge vs CPU)
         case GGML_TYPE_IQ3_XXS: return 7;
         case GGML_TYPE_MXFP4:   return 7;
         case GGML_TYPE_NVFP4:   return 8;

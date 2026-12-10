@@ -1917,7 +1917,17 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     }
     const bool fp4       = !ids && mmq_few_use_fp4(src0->type, prec_requested, cc);
     const int  min_ncols = ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0], ids != nullptr, fp4);
-    if (min_ncols == 0 || ncols < min_ncols || ncols > MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS) {
+    if (min_ncols == 0 || ncols > MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS) {
+        return false;
+    }
+    if (ncols < min_ncols) {
+        return false;
+    }
+    // Q3.23: IQ3_S few-row MMQ corrupts the UP tensor at ncols 2..6
+    // (bench-diverge vs CPU reference: tokens=2 up sum -2.82 vs CPU -5.13).
+    // Block that range regardless of the configured min_ncols; ncols==1 and
+    // ncols>=7 are unaffected (bench-verified vs CPU).
+    if (ids != nullptr && src0->type == GGML_TYPE_IQ3_S && ncols >= 2 && ncols < 7) {
         return false;
     }
     // MUL_MAT_ID: the pairs are built in shared memory
