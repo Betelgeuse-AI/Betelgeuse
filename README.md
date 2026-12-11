@@ -12,7 +12,7 @@
 High-performance local inference on the hardware you already own.</p>
 
 <p align="center">
-  <a href="#models">Models</a> · <a href="#install">Install</a> · <a href="#performance">Performance</a> · <a href="#hardware">Hardware</a> · <a href="#api">API</a> · <a href="#documentation">Documentation</a>
+  <a href="#models">Models</a> · <a href="#install">Install</a> · <a href="#performance">Performance</a> · <a href="#hardware">Hardware</a> · <a href="#api">API</a> · <a href="#documentation">Documentation</a> · <a href="#support-betelgeuse">Support</a>
 </p>
 
 <p align="center">
@@ -20,6 +20,7 @@ High-performance local inference on the hardware you already own.</p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-success" alt="MIT licence"></a>
   <img src="https://img.shields.io/badge/Linux%20x86--64-CUDA%20SM86-981E32" alt="Linux x86-64 CUDA SM86">
   <a href="https://huggingface.co/Betelgeuse-AI"><img src="https://img.shields.io/badge/Hugging%20Face-Betelgeuse--AI-EDAA43" alt="Betelgeuse-AI on Hugging Face"></a>
+  <a href="https://buymeacoffee.com/zyxciss"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=000" alt="Support Betelgeuse on Buy Me a Coffee"></a>
 </p>
 
 <p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
@@ -179,6 +180,12 @@ Coding agents (OpenCode, Continue, etc.) point at the same base URL with any API
 - [Dashboard and terminal monitor](docs/gui-tui.md)
 - [Benchmarks](docs/benchmarks.md)
 - [Building from source](docs/build.md) · [Troubleshooting](docs/troubleshooting.md)
+
+## Support Betelgeuse
+
+**Help keep Betelgeuse open to everyone.** A coffee helps fund development and testing on more hardware.
+
+<a href="https://buymeacoffee.com/zyxciss"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee: support Betelgeuse" height="48"></a>
 
 ## Contributing, credits and licence
 
