@@ -8,7 +8,7 @@ model=${BEL_MODEL_PREFIX:-"$HOME/Models/Qwen4-35B-A3B-GGUF/Qwen4-35B-A3B-UD-IQ4_
 server=${BEL_SERVER:-"$lab/build/bin/bel-server"}
 lock="$data/qwen4-execution-reset/locks/benchmark.lock"
 layout=${BEL_EXPERT_LAYOUT:-"$lab/fit"}
-unset BEL_EXPERT_LAYOUT BEL_QSA_DIRECT BEL_QSA_ROTATIONS BEL_EXPERT_PULL BEL_QWEN4_ORACLE BEL_QWEN4_TRACE
+unset BEL_EXPERT_LAYOUT BEL_QSA_DIRECT BEL_QSA_ROTATIONS BEL_EXPERT_PULL BEL_QWEN4_ORACLE BEL_QWEN4_TRACE BEL_QSA_NO_LAYER_BUFS
 opts=(-c 32768 --kv-host-mib 512 -ot 'per_layer_token_embd.weight=CPU')
 case "${1:-}" in
     managed|pull)
@@ -29,10 +29,12 @@ case "${1:-}" in
     astra-long)
         # Route-pipeline banks on host-backed history. Direct NVFP4 is limited to
         # 32768 cells, so it stays off here; the 8200 MiB bank setting resolves to
-        # 1260 slots per ten-layer bank (1000 permanent + 260 dynamic).
+        # 1260 slots per ten-layer bank (1000 permanent + 260 dynamic). The
+        # whole-layer QSA buffers (2 x 288 MiB at 512K) do not fit next to the
+        # banks, so the DMA staging path is used instead.
         [[ -r "$layout" && $(stat -c %s "$layout") == 10240 ]] || { echo "Missing or invalid layout $layout" >&2; exit 1; }
-        export BEL_EXPERT_LAYOUT="$layout" BEL_QSA_ROTATIONS=1
-        opts=(-c 524288 -b 256 -ub 256 --kv-host-mib 3072 --kv-hot-mib 64 --moe-cache-mib 8200
+        export BEL_EXPERT_LAYOUT="$layout" BEL_QSA_ROTATIONS=1 BEL_QSA_NO_LAYER_BUFS=1
+        opts=(-c 524288 -b 256 -ub 256 --kv-host-mib 3072 --kv-hot-mib 16 --moe-cache-mib 8200
               --prefill-min-tokens 32768 -kvu -ot 'blk\.25\.ffn_(up|down)_exps\.weight=CPU,per_layer_token_embd\.weight=CPU')
         ;;
     *) echo "Usage: $0 managed|pull|reference|long|long-test|astra-long" >&2; exit 2 ;;

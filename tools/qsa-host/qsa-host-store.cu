@@ -1141,6 +1141,12 @@ void store::tile::copy_nvfp4_f16_dense(void * dst, const uint32_t * cells, size_
 bool store::ensure_layer_buffers() {
     auto & p = *pool;
     if (p.cfg.direct) return false;
+    // At large contexts the whole-layer buffers (2 x cells x row_bytes) can exceed
+    // the free device memory next to the expert banks; the DMA staging path below
+    // remains correct without them.
+    if (const char * gate = std::getenv("BEL_QSA_NO_LAYER_BUFS")) {
+        if (gate[0] == '1' && gate[1] == '\0') return false;
+    }
     if (p.layer_bufs_ready || p.resident_ready) return true;
     if (p.cfg.gpu_resident) {
         const size_t bytes = mul(p.cfg.cells, p.cfg.row_bytes);

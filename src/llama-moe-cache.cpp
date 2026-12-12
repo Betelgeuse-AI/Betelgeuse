@@ -31,6 +31,15 @@
 #include <immintrin.h>
 #endif
 
+#ifdef __has_include
+    #if __has_include(<unistd.h>)
+        #include <unistd.h>
+        #if defined(_POSIX_MAPPED_FILES)
+            #include <sys/mman.h>
+        #endif
+    #endif
+#endif
+
 namespace {
 
 // ClassLRU: one LRU list per frequency class, over the experts of a group of layers
@@ -1291,6 +1300,32 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("%s: layers %d-%d, %d permanent, %d dynamic slots\n",
                     __func__, g.layers.front(), g.layers.back(), fixed, g.n_slots - fixed);
         }
+#ifdef _POSIX_MAPPED_FILES
+        // Packing copied every expert out of the lazy mapping: permanent experts are
+        // on the device and cold experts are in pinned backing, and slot fills read
+        // the backing. Release the mapped pages so they do not compete with history
+        // growth; the mapping stays valid and any later read refaults from the file.
+        const char * reclaim = std::getenv("BEL_EXPERT_LAYOUT_RECLAIM");
+        if (!reclaim || std::strcmp(reclaim, "0") != 0) {
+            for (auto & d : devices) {
+                ggml_backend_synchronize(d.backend);
+            }
+            const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+            size_t dropped = 0;
+            for (group & g : groups) {
+                for (int32_t il : g.layers) {
+                    for (const ggml_tensor * w : layers[il].experts) {
+                        const uintptr_t beg = (uintptr_t) w->data & ~(page - 1);
+                        const uintptr_t end = ((uintptr_t) w->data + ggml_nbytes(w) + page - 1) & ~(page - 1);
+                        if (end > beg && madvise((void *) beg, end - beg, MADV_DONTNEED) == 0) {
+                            dropped += end - beg;
+                        }
+                    }
+                }
+            }
+            LLAMA_LOG_INFO("%s: released %.2f MiB of mapped expert pages\n", __func__, dropped/1048576.0);
+        }
+#endif
     }
 
     // the device that caches layer il
@@ -1941,11 +1976,20 @@ struct llama_moe_cache::impl {
 
             for (const entry & e : items) {
                 const layer & l = layers[e.il];
+                // fixed layout: permanent experts were already placed by init_layout
+                // of this instance, and cold experts come from pinned backing
+                const int32_t cold_index = fixed_layout ? l.host_index[e.expert] : e.expert;
+                if (cold_index < 0) {
+                    continue;
+                }
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     const ggml_tensor * w = l.experts[ip];
                     ggml_tensor * bank    = g.banks[ip];
                     const size_t esz      = w->nb[2];
-                    set_fn(d.backend, bank, (const uint8_t *) w->data + e.expert * esz, e.slot * esz, esz);
+                    const uint8_t * src   = fixed_layout ?
+                        (const uint8_t *) ggml_backend_buffer_get_base(l.backing[ip].get()) + cold_index*esz :
+                        (const uint8_t *) w->data + e.expert * esz;
+                    set_fn(d.backend, bank, src, e.slot * esz, esz);
                     for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                         if (ggml_tensor * sbank = g.scale_banks[ip][k]) {
                             const int64_t rows  = g.scale_rows[ip][k];
