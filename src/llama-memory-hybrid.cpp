@@ -56,7 +56,11 @@ llama_memory_hybrid::llama_memory_hybrid(
         type_k,
         type_v,
         v_trans,
-        offload && !host_attn,
+        // Host history has a one-cell placeholder. Its buffer also places the FWHT rotations.
+        offload && (!host_attn || [] {
+            const char * v = std::getenv("BEL_QSA_ROTATIONS");
+            return v && std::strcmp(v, "1") == 0;
+        }()),
         unified,
         kv_size,
         n_seq_max,
@@ -152,6 +156,13 @@ llama_memory_hybrid::llama_memory_hybrid(
             size_t(tile_rows) * (k_row_bytes + v_row_bytes) +
             size_t(hot_blocks) * block_bytes +
             size_t(tile_rows) * 16 + size_t(64)*mib);
+    const char * direct_env = std::getenv("BEL_QSA_DIRECT");
+    const bool direct = direct_env && std::strcmp(direct_env, "1") == 0 && host_kv_format == qsa_host::KV_NVFP4 &&
+            model.arch == LLM_ARCH_QWEN4EXP && model.n_devices() == 1 && offload && n_seq_max == 1 &&
+            !host_uva && !nvme_path_set && kv_size <= 32768 && hot_blocks == total_blocks;
+    if (direct) {
+        LLAMA_LOG_INFO("%s: direct NVFP4 history (%u physical cells per layer)\n", __func__, kv_size);
+    }
     const qsa_host::config cfg{
         (uint32_t) layer_ids.size(), kv_size, block_rows, hot_blocks, tile_rows, 4,
         k_row_bytes + v_row_bytes, host_budget, pin_budget, host_uva,
@@ -162,6 +173,7 @@ llama_memory_hybrid::llama_memory_hybrid(
         host_kv_format,
         kv_gpu_resident >= 0 ? (bool) kv_gpu_resident
                              : [] { const char * e = std::getenv("BEL_QSA_GPU_RESIDENT"); return e && *e && std::strcmp(e, "0") != 0; }(),
+        direct,
     };
     size_t free_before = 0;
     size_t total_vram = 0;
@@ -173,7 +185,8 @@ llama_memory_hybrid::llama_memory_hybrid(
     const size_t rows_bytes = size_t(tile_rows)*(k_row_bytes + v_row_bytes);
     const size_t descriptor_bytes = size_t(tile_rows)*sizeof(void *);
     const size_t write_bytes = size_t(std::min(kv_size, host_write_rows ? host_write_rows : kv_size))*(k_row_bytes + v_row_bytes);
-    const size_t device_required = hot_bytes + rows_bytes + descriptor_bytes + write_bytes + (host_uva ? 0 : rows_bytes);
+    const size_t device_required = direct ? hot_bytes + ((kv_size + 31)/32 + 1)*sizeof(uint32_t) :
+            hot_bytes + rows_bytes + descriptor_bytes + write_bytes + (host_uva ? 0 : rows_bytes);
     if (device_required > free_before) {
         throw std::runtime_error(format("QSA host store needs %.2f MiB of CUDA memory but only %.2f MiB is free",
                 device_required/(1024.0*1024.0), free_before/(1024.0*1024.0)));
@@ -183,12 +196,12 @@ llama_memory_hybrid::llama_memory_hybrid(
     for (uint32_t i = 0; i < layer_ids.size(); ++i) host_layer_map[layer_ids[i]] = i;
     mem_attn->set_host_store(host_store.get());
     const auto stats = host_store->statistics();
-    LLAMA_LOG_INFO("%s: QSA host store mode=%s history=%.2f MiB RAM-history=%.2f MiB metadata=%.2f MiB NVMe-capacity=%.2f MiB pinned=%.2f MiB GPU-hot=%.2f MiB GPU-work=%.2f MiB hot-budget=%s available-before=%.2f/%.2f MiB\n",
-            __func__, host_uva ? "uva" : (nvme_path_set ? "dma+nvme" : "dma"), stats.history_bytes/(1024.0*1024.0),
+    LLAMA_LOG_INFO("%s: QSA host store mode=%s history=%.2f MiB RAM-history=%.2f MiB metadata=%.2f MiB NVMe-capacity=%.2f MiB pinned=%.2f MiB GPU-hot=%.2f MiB GPU-work=%.2f MiB hot-budget=%zuMiB available-before=%.2f/%.2f MiB\n",
+            __func__, direct ? "direct" : host_uva ? "uva" : (nvme_path_set ? "dma+nvme" : "dma"), stats.history_bytes/(1024.0*1024.0),
             stats.ram_history_bytes/(1024.0*1024.0), stats.host_metadata_bytes/(1024.0*1024.0),
             stats.nvme_capacity_bytes/(1024.0*1024.0),
             stats.pinned_bytes/(1024.0*1024.0), stats.gpu_hot_bytes/(1024.0*1024.0), stats.gpu_work_bytes/(1024.0*1024.0),
-            hot_budget ? hot_env : "default-96MiB", free_before/(1024.0*1024.0), total_vram/(1024.0*1024.0));
+            effective_hot_budget/mib, free_before/(1024.0*1024.0), total_vram/(1024.0*1024.0));
 #else
     GGML_UNUSED(host_budget);
     GGML_UNUSED(host_uva);

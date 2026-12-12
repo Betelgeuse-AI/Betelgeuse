@@ -95,6 +95,7 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    bool has_fixed_layout() const;
     llama_moe_cache_snapshot export_snapshot() const;
     void restore_snapshot(const llama_moe_cache_snapshot & snap);
 

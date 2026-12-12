@@ -33,6 +33,7 @@ struct config {
     size_t nvme_budget = 0;
     uint32_t kv_format = 0; // 0 = Q4_0 rows, 1 = NVFP4 rows (same 576 B/cell)
     bool gpu_resident = false; // persistent per-layer GPU history during layer-streamed prefill
+    bool direct = false; // GPU owns all physical NVFP4 cells
 };
 
 // Historical KV row formats. Both pack one cell (K+V, 2 heads x 256 dims) into
@@ -286,6 +287,13 @@ public:
             uint16_t * mask, cudaStream_t stream, int mode);
     void writeback_layer_rows(uint32_t layer, const int64_t * cells, uint32_t rows,
             cudaStream_t stream);
+    bool direct() const;
+    void append_direct(uint32_t layer, const void * k, const void * v, const int64_t * ki, const int64_t * vi,
+            uint32_t rows, cudaStream_t stream);
+    void gather_direct(uint32_t layer, const int32_t * ids, size_t count, uint32_t cells, uint32_t cap,
+            void * dst, cudaStream_t stream);
+    void set_cuda_append_callback(cuda_callback callback);
+    ggml_cuda_custom_dispatch * cuda_append_dispatch();
     void set_cuda_gather_callback(cuda_callback callback);
     ggml_cuda_custom_dispatch * cuda_gather_dispatch();
     void set_cuda_quantize_callback(cuda_callback callback);

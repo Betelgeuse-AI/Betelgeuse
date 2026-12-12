@@ -355,9 +355,13 @@ __global__ void expand_bitmap(const uint32_t * bitmap, const uint32_t * prefix, 
 
 // Copy fresh K/V scratch rows into their physical cells of a layer buffer.
 __global__ void append_rows_kernel(const uint8_t * kk, const uint8_t * vv, const int64_t * cells,
-        uint8_t * buf, uint32_t rows) {
+        uint8_t * buf, uint32_t rows, uint32_t limit, const int64_t * v_cells = nullptr) {
     const uint32_t row = blockIdx.x;
     if (row >= rows) return;
+    if (uint64_t(cells[row]) >= limit || (v_cells && cells[row] != v_cells[row])) {
+        __trap();
+        return;
+    }
     uint8_t * dst = buf + size_t(cells[row])*576;
     const auto * krow = kk + size_t(row)*288;
     const auto * vrow = vv + size_t(row)*288;
@@ -390,7 +394,8 @@ __global__ void remap_layer_rows(const int32_t * ids, const uint32_t * bitmap, c
 // cells == nullptr writes compact rows; otherwise rows land at physical cells.
 __global__ void dequantize_nvfp4_cells(const uint8_t * packed, uint16_t * dst,
         uint32_t rows, uint32_t cap, const uint32_t * dst_cells,
-        const uint32_t * src_cells = nullptr, uint32_t cell_limit = 0) {
+        const uint32_t * src_cells = nullptr, uint32_t cell_limit = 0,
+        const uint32_t * selected = nullptr) {
     const uint32_t row = blockIdx.x/2;
     const uint32_t side = blockIdx.x % 2; // 0 = K, 1 = V
     if (row >= rows) return;
@@ -398,7 +403,8 @@ __global__ void dequantize_nvfp4_cells(const uint8_t * packed, uint16_t * dst,
     static constexpr float mag_val[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
     const uint32_t dst_row = dst_cells ? dst_cells[row] : row;
     const uint32_t src_row = src_cells ? src_cells[row] : row;
-    if (cell_limit && src_row >= cell_limit) {
+    if (selected && selected[(cell_limit + 31)/32]) __trap();
+    if ((cell_limit && src_row >= cell_limit) || (selected && !(selected[src_row/32] & (1u << (src_row%32))))) {
         // Stale union entry beyond the current tile count: never referenced
         // by kv_rows, but must not read out of bounds. Emit zeros.
         uint16_t * plane0 = dst + size_t(side)*cap*512 + size_t(dst_row)*512;
@@ -549,6 +555,7 @@ struct store::impl {
                                : static_cast<unsigned char *>(layer_bufs[layer_slot].p);
     }
     events sync;
+    ggml_cuda_custom_dispatch append_dispatch{};
     ggml_cuda_custom_dispatch gather_dispatch{};
     ggml_cuda_custom_dispatch quantize_dispatch{};
     ggml_cuda_custom_dispatch layer_dispatch{};
@@ -595,6 +602,10 @@ struct store::impl {
                 throw std::invalid_argument("QSA host history budget exceeded");
             }
         }
+        if (c.direct && (c.kv_format != KV_NVFP4 || c.row_bytes != 576 || c.hot_blocks != blocks ||
+                c.cells > 32768 || c.uva || use_nvme || c.tile_rows < c.cells)) {
+            throw std::invalid_argument("invalid direct NVFP4 geometry");
+        }
         const size_t rows_bytes = mul(c.row_bytes, c.tile_rows);
         const size_t write_bytes = mul(c.row_bytes, max_write_rows);
         device_ptr_bytes = mul(c.tile_rows, sizeof(void *));
@@ -611,6 +622,15 @@ struct store::impl {
             int mapped = 0;
             cu(cudaDeviceGetAttribute(&mapped, cudaDevAttrCanMapHostMemory, device));
             if (!mapped) throw std::runtime_error("QSA host UVA unavailable");
+        }
+        if (c.direct) {
+            metrics.ram_history_bytes = metrics.host_metadata_bytes = metrics.pinned_bytes = 0;
+            metrics.gpu_work_bytes = mul((c.cells + 31)/32 + 1, sizeof(uint32_t));
+            hot.allocate(metrics.gpu_hot_bytes);
+            device_ptrs.allocate(metrics.gpu_work_bytes);
+            cu(cudaMemset(hot.p, 0, metrics.gpu_hot_bytes));
+            cu(cudaDeviceSynchronize());
+            return;
         }
         sync.allocate();
         directory.resize(blocks);
@@ -916,7 +936,13 @@ struct store::impl {
         if (count) std::fwrite(cells, sizeof(uint32_t), count, trace_fp);
     }
 
+    uint8_t * direct_layer(uint32_t layer) {
+        if (!cfg.direct || layer >= cfg.layers) throw std::out_of_range("direct NVFP4 layer");
+        return slot_ptr(size_t(layer)*blocks_per_layer);
+    }
+
     void prepare() {
+        if (cfg.direct) throw std::logic_error("host paging is unavailable for direct NVFP4");
         cu(cudaSetDevice(device));
         if (failed) throw std::runtime_error("QSA host store failed");
         if (live) throw std::logic_error("QSA host tile still leased");
@@ -1114,6 +1140,7 @@ void store::tile::copy_nvfp4_f16_dense(void * dst, const uint32_t * cells, size_
 
 bool store::ensure_layer_buffers() {
     auto & p = *pool;
+    if (p.cfg.direct) return false;
     if (p.layer_bufs_ready || p.resident_ready) return true;
     if (p.cfg.gpu_resident) {
         const size_t bytes = mul(p.cfg.cells, p.cfg.row_bytes);
@@ -1274,7 +1301,7 @@ void store::append_layer_rows(const void * kk, const void * vv, const int64_t * 
     cu(cudaStreamWaitEvent(s, p.sync.ready, 0));
     append_rows_kernel<<<(rows), 256, 0, s>>>(
         static_cast<const uint8_t *>(kk), static_cast<const uint8_t *>(vv), cells,
-        p.active_layer_buf(), rows);
+        p.active_layer_buf(), rows, p.cfg.cells);
     cu(cudaGetLastError());
     if (!stream) cu(cudaStreamSynchronize(s));
     if (p.resident_active) {
@@ -1454,6 +1481,13 @@ void store::seq_rm(uint32_t layer, uint32_t p0, uint32_t p1) {
     p.sel_cache_valid = false;
     if (layer >= p.cfg.layers || p0 > p1 || p1 > p.cfg.cells) throw std::out_of_range("QSA host cell");
     if (p0 == p1) return;
+    if (p.cfg.direct) {
+        cu(cudaSetDevice(p.device));
+        cu(cudaDeviceSynchronize());
+        cu(cudaMemset(p.direct_layer(layer) + size_t(p0)*576, 0, size_t(p1 - p0)*576));
+        cu(cudaDeviceSynchronize());
+        return;
+    }
     p.prepare(); // waits for the released consumer event, refuses a live tile
     if (p.resident_active) { p.resident_upto[layer] = 0; p.host_upto[layer] = 0; }
     p.record('R', layer, nullptr, 0, p0, p1);
@@ -1482,7 +1516,7 @@ void store::seq_rm(uint32_t layer, uint32_t p0, uint32_t p1) {
 void store::prepare_seq_rm(uint32_t layer, uint32_t p0, uint32_t p1) {
     auto & p = *pool;
     if (layer >= p.cfg.layers || p0 > p1 || p1 > p.cfg.cells) throw std::out_of_range("QSA host cell");
-    if (p0 == p1) return;
+    if (p0 == p1 || p.cfg.direct) return;
     p.prepare();
     const size_t first = p.id(layer, p0);
     const size_t last = p.id(layer, p1 - 1);
@@ -1691,6 +1725,12 @@ void store::read(uint32_t layer, uint32_t cell, void * row) {
     auto & p = *pool;
     const size_t b = p.id(layer, cell);
     if (!row) throw std::invalid_argument("missing QSA host read row");
+    if (p.cfg.direct) {
+        cu(cudaSetDevice(p.device));
+        cu(cudaDeviceSynchronize());
+        cu(cudaMemcpy(row, p.direct_layer(layer) + size_t(cell)*576, 576, cudaMemcpyDeviceToHost));
+        return;
+    }
     p.prepare();
     try {
         if (const size_t s = p.hit(b); s != impl::absent) p.flush_slot(s);
@@ -1966,9 +2006,44 @@ void store::build_compact_mask_bitmap_cuda(const int32_t * ids, size_t stride, s
     cu(cudaGetLastError());
 }
 
+bool store::direct() const {
+    return pool->cfg.direct;
+}
+
+void store::append_direct(uint32_t layer, const void * k, const void * v, const int64_t * ki, const int64_t * vi,
+        uint32_t rows, cudaStream_t stream) {
+    if (!k || !v || !ki || !vi || !rows || rows > pool->cfg.cells) throw std::invalid_argument("invalid direct NVFP4 append");
+    auto * base = pool->direct_layer(layer);
+    append_rows_kernel<<<rows, 256, 0, stream>>>(static_cast<const uint8_t *>(k), static_cast<const uint8_t *>(v),
+            ki, base, rows, pool->cfg.cells, vi);
+    cu(cudaGetLastError());
+}
+
+void store::gather_direct(uint32_t layer, const int32_t * ids, size_t count, uint32_t cells, uint32_t cap,
+        void * dst, cudaStream_t stream) {
+    if (!ids || !count || count > INT32_MAX || !dst || !cells || cells > pool->cfg.cells || cap < cells ||
+            cap > pool->cfg.tile_rows) throw std::invalid_argument("invalid direct NVFP4 gather");
+    auto * base = pool->direct_layer(layer);
+    auto * bitmap = static_cast<uint32_t *>(pool->device_ptrs.p);
+    const uint32_t words = (cells + 31)/32;
+    cu(cudaMemsetAsync(bitmap, 0, (words + 1)*sizeof(uint32_t), stream));
+    mark_selected_cells<<<(count + 255)/256, 256, 0, stream>>>(ids, bitmap, bitmap + words, count, cells);
+    dequantize_nvfp4_cells<<<cap*2, 256, 0, stream>>>(base, static_cast<uint16_t *>(dst), cap, cap, nullptr, nullptr, cells, bitmap);
+    cu(cudaGetLastError());
+}
+
+void store::set_cuda_append_callback(cuda_callback callback) {
+    if (!direct() || !callback) throw std::invalid_argument("invalid direct NVFP4 append callback");
+    pool->append_dispatch = {callback, this, true};
+}
+
+ggml_cuda_custom_dispatch * store::cuda_append_dispatch() {
+    return &pool->append_dispatch;
+}
+
 void store::set_cuda_gather_callback(cuda_callback callback) {
     if (!callback) throw std::invalid_argument("missing QSA host CUDA gather callback");
-    pool->gather_dispatch = {callback, this, false};
+    pool->gather_dispatch = {callback, this, direct()};
 }
 
 ggml_cuda_custom_dispatch * store::cuda_gather_dispatch() {
@@ -1977,7 +2052,7 @@ ggml_cuda_custom_dispatch * store::cuda_gather_dispatch() {
 
 void store::set_cuda_quantize_callback(cuda_callback callback) {
     if (!callback) throw std::invalid_argument("missing QSA host CUDA quantize callback");
-    pool->quantize_dispatch = {callback, this, false};
+    pool->quantize_dispatch = {callback, this, direct()};
 }
 
 ggml_cuda_custom_dispatch * store::cuda_quantize_dispatch() {

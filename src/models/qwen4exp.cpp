@@ -315,8 +315,10 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         }
 
         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
-        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
-        create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
+        const char * layout = std::getenv("BEL_EXPERT_LAYOUT");
+        const int expert_flags = layout && *layout ? flags | TENSOR_READ_LAZY : flags;
+        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, expert_flags);
+        create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, expert_flags);
 
         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
         layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", il), { n_embd, n_ff_shexp }, flags);
@@ -1098,6 +1100,19 @@ static void qwen4_host_quantize_cuda(ggml_tensor * dst, void * stream_ptr, void 
             reinterpret_cast<cudaStream_t>(stream_ptr));
 }
 
+static void qwen4_direct_append_cuda(ggml_tensor * dst, void * stream_ptr, void * userdata) {
+    auto * store = static_cast<qsa_host::store *>(userdata);
+    const auto * k = dst->src[0];
+    const auto * v = dst->src[1];
+    const auto * ki = dst->src[2];
+    const auto * vi = dst->src[3];
+    GGML_ASSERT(k->type == GGML_TYPE_Q4_0 && v->type == k->type && k->ne[0] == 512 && ggml_are_same_shape(k, v));
+    GGML_ASSERT(ki->type == GGML_TYPE_I64 && vi->type == ki->type && ggml_nelements(ki) == k->ne[1] && ggml_nelements(vi) == k->ne[1]);
+    GGML_ASSERT(ggml_is_contiguous(k) && ggml_is_contiguous(v) && ggml_is_contiguous(ki) && ggml_is_contiguous(vi));
+    store->append_direct(qwen4_host_op_param(dst, 0), k->data, v->data, static_cast<const int64_t *>(ki->data),
+            static_cast<const int64_t *>(vi->data), k->ne[1], reinterpret_cast<cudaStream_t>(stream_ptr));
+}
+
 static void qwen4_host_gather_cuda(ggml_tensor * dst, void * stream_ptr, void * userdata) {
     const auto * ids = dst->src[0];
     auto * store = static_cast<qsa_host::store *>(userdata);
@@ -1126,6 +1141,12 @@ static void qwen4_host_gather_cuda(ggml_tensor * dst, void * stream_ptr, void * 
     }
     GGML_ASSERT((kind == 0 && dst->type == GGML_TYPE_Q4_0) || (kind == 3 && dst->type == GGML_TYPE_Q4_0) ||
             (kind == 2 && dst->type == GGML_TYPE_F16) || (kind == 5 && dst->type == GGML_TYPE_F16));
+    if (store->direct()) {
+        GGML_ASSERT(kind == 5 && dst->ne[0] == 512 && dst->ne[1] == 1 && dst->ne[3] == 2);
+        store->gather_direct(qwen4_host_op_param(dst, 0), static_cast<const int32_t *>(ids->data), stride*width,
+                qwen4_host_op_param(dst, 1), dst->ne[2], dst->data, stream);
+        return;
+    }
     GGML_ASSERT(dst->ne[0] == 256 && dst->ne[1] == 2 && dst->ne[3] == 2);
     const uint32_t cap = dst->ne[2];
     const uint32_t n_cells = qwen4_host_op_param(dst, 1);
@@ -1449,6 +1470,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             ggml_tensor * writes[] = {kk, vv, inp->get_k_idxs(), inp->get_v_idxs()};
             stored = ggml_custom_4d(ctx0, GGML_TYPE_I32, 1, 1, 1, 1, writes, 4, qwen4_host_store, 1, store);
             stored->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
+            if (store->direct()) {
+                store->set_cuda_append_callback(qwen4_direct_append_cuda);
+                ggml_cuda_custom_dispatch::set(stored, store->cuda_append_dispatch());
+            }
             cb(stored, "qsa_host_stored", il);
             ggml_build_forward_expand(gf, stored);
         }
@@ -1499,7 +1524,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                 ggml_tensor * kv_inputs[] = {ids, stored};
                 ggml_tensor * kv;
                 if (nvfp4) {
-                    kv = ggml_custom_4d(ctx0, GGML_TYPE_F16, d, 2, cap, 2,
+                    kv = ggml_custom_4d(ctx0, GGML_TYPE_F16, store->direct() ? d_kv : d, store->direct() ? 1 : 2, cap, 2,
                             kv_inputs, 2, qwen4_host_gather, 1, store);
                     kv->op_params[GGML_INTERNAL_OP_PARAMS] = store_layer;
                     kv->op_params[GGML_INTERNAL_OP_PARAMS + 1] = mctx_cur->get_n_kv();

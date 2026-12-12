@@ -1315,6 +1315,10 @@ llama_context::llama_context(
             LLAMA_LOG_INFO("%s: pipeline parallelism enabled\n", __func__);
         }
 
+        const char * layout = std::getenv("BEL_EXPERT_LAYOUT");
+        if (model.arch == LLM_ARCH_QWEN4EXP && layout && *layout && !cparams.moe_cache_size) {
+            throw std::runtime_error("BEL_EXPERT_LAYOUT requires --moe-cache-mib");
+        }
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
@@ -5119,6 +5123,9 @@ bool llama_context::enter_prefill_phase(int32_t n_prompt_tokens) {
         return false;
     }
 
+    if (moe_cache && moe_cache->has_fixed_layout()) {
+        return false;
+    }
     const bool phase_borrow = bel_env_int("BEL_PHASE_PREFILL", 1) != 0;
     const bel_prefill_stream_mode stream_mode = bel_prefill_stream_cfg();
     const int ub_cfg = bel_prefill_ubatch;
