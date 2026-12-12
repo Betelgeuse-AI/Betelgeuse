@@ -26,7 +26,16 @@ case "${1:-}" in
         opts=(-c "$size" -b 256 -ub 256 --kv-host-mib 3072 --kv-hot-mib 64 --moe-cache-mib 1024
               --prefill-min-tokens 32768 -kvu -ot 'blk\.25\.ffn_(up|down)_exps\.weight=CPU,per_layer_token_embd\.weight=CPU')
         ;;
-    *) echo "Usage: $0 managed|pull|reference|long|long-test" >&2; exit 2 ;;
+    astra-long)
+        # Route-pipeline banks on host-backed history. Direct NVFP4 is limited to
+        # 32768 cells, so it stays off here; the 8200 MiB bank setting resolves to
+        # 1260 slots per ten-layer bank (1000 permanent + 260 dynamic).
+        [[ -r "$layout" && $(stat -c %s "$layout") == 10240 ]] || { echo "Missing or invalid layout $layout" >&2; exit 1; }
+        export BEL_EXPERT_LAYOUT="$layout" BEL_QSA_ROTATIONS=1
+        opts=(-c 524288 -b 256 -ub 256 --kv-host-mib 3072 --kv-hot-mib 64 --moe-cache-mib 8200
+              --prefill-min-tokens 32768 -kvu -ot 'blk\.25\.ffn_(up|down)_exps\.weight=CPU,per_layer_token_embd\.weight=CPU')
+        ;;
+    *) echo "Usage: $0 managed|pull|reference|long|long-test|astra-long" >&2; exit 2 ;;
 esac
 exec 9>"$lock"
 flock -n 9 || { echo 'Benchmark lock busy' >&2; exit 1; }

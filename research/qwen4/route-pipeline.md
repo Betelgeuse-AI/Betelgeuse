@@ -80,6 +80,10 @@ Start with 131072 and 262144 before final qualification. The client requires exa
 2. Profile managed MMVQ, vocabulary projection, recurrent kernels and transfer overlap separately on the two saved paths. Try device frequency-aware eviction with concurrent miss copies before replacing the CPU scheduler.
 3. For long history, re-budget the bank against indexer and tile workspaces and measure headless RAM before ingestion. Do not apply the short direct profile at 512K.
 
+Post-qualification follow-up (Pi failure causes, rebuilt-binary parity, qual2 run,
+512K memory ledger and the `astra-long` profile) is recorded in
+`route-pipeline-qualification.md`.
+
 ## Transfer sensitivity
 
 The $L/ceiling helper timed decode through full logits on forced inputs. A diagnostic permutation put the union of the first 32 observed top-k sets in permanent slots. Across that entire window, including setup, stock achieved 42.26, managed 59.58, future-informed managed 60.65 and future-informed GPU pull 63.74 forwards/s. The latter median step was equivalent to 65.69/s. All three variants matched all 97 native logit hashes with callbacks off. The observer affects arithmetic, so this is a favorable-placement experiment without a verified zero-miss count. It is neither an attainable online policy nor a hardware ceiling. Across all 96 steps managed reached 62.03 vs stock 48.29. Further substantial gains need faster execution of the resident work as well. The standalone all-output helper exhausted VRAM at ubatch 2048; the Pi server uses a smaller output reservation.
