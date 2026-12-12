@@ -189,3 +189,7 @@ Handoff (in order):
    need fresh calibration and paired Pi runs.
 4. Keep direct NVFP4 off above 32768 cells and keep ubatch 256 for long contexts.
    NVMe history overflow is an emergency fallback only, not a decode path.
+
+512K integration follow-up (mapped-page reclaim, layer-buffer gate, allocation-only
+524288 startup measurements and host-backed Pi run) is recorded in
+`route-pipeline-512k.md`.
