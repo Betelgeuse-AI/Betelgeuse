@@ -713,6 +713,12 @@ struct llama_moe_cache::impl {
         int32_t  overlap_max_tokens = 1;
         uint32_t cpu_acc = 0;                 // fraction of a miss carried over to the next plan, in 1/65536
         int32_t n_used = 0;                   // experts selected per token by the graph, set by build_lookup
+        uint64_t telemetry_token_refs = 0;
+        uint64_t telemetry_hits = 0;
+        uint64_t telemetry_misses = 0;
+        uint64_t telemetry_cpu_misses = 0;
+        uint64_t telemetry_h2d_bytes = 0;
+        uint64_t telemetry_exposed_wait_us = 0;
         std::vector<ggml_tensor *> experts;   // host expert tensors, in the order of the banks
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
         int32_t oracle_head = -1;
@@ -794,6 +800,7 @@ struct llama_moe_cache::impl {
 
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
+    bool telemetry_enabled = false;
 
     // slot maps in host memory
     ggml_context_ptr ctx_host;
@@ -805,6 +812,7 @@ struct llama_moe_cache::impl {
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
+        telemetry_enabled = std::getenv("BEL_EXEC_TELEMETRY_JSONL") != nullptr && *std::getenv("BEL_EXEC_TELEMETRY_JSONL") != '\0';
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -1200,6 +1208,30 @@ struct llama_moe_cache::impl {
             pf_thread.join();
         }
         log_stats();
+        if (telemetry_enabled) {
+            const char * path = std::getenv("BEL_EXEC_TELEMETRY_JSONL");
+            FILE * output = path != nullptr ? std::fopen(path, "a") : nullptr;
+            if (output != nullptr) {
+                std::fprintf(output, "{\"record_type\":\"expert_cache_summary\",\"scope\":\"cache_instance\",\"layers\":[");
+                bool first = true;
+                for (size_t il = 0; il < layers.size(); ++il) {
+                    const layer & l = layers[il];
+                    if (l.telemetry_token_refs == 0) continue;
+                    std::fprintf(output, "%s{\"layer\":%zu,\"token_refs\":%llu,\"hits\":%llu,\"misses\":%llu,\"misses_per_token\":%.9f,\"cpu_misses\":%llu,\"h2d_bytes\":%llu,\"exposed_transfer_wait_us\":%llu}",
+                        first ? "" : ",", il,
+                        (unsigned long long) l.telemetry_token_refs,
+                        (unsigned long long) l.telemetry_hits,
+                        (unsigned long long) l.telemetry_misses,
+                        (double) l.telemetry_misses / l.telemetry_token_refs,
+                        (unsigned long long) l.telemetry_cpu_misses,
+                        (unsigned long long) l.telemetry_h2d_bytes,
+                        (unsigned long long) l.telemetry_exposed_wait_us);
+                    first = false;
+                }
+                std::fprintf(output, "]}\n");
+                std::fclose(output);
+            }
+        }
         if (trace != nullptr) {
             fclose(trace);
         }
@@ -1459,7 +1491,14 @@ struct llama_moe_cache::impl {
             const device & d = devices[groups[l.ig].id];
             GGML_ASSERT(backend == d.backend);
             if (l.has_fills && d.wait_copy != nullptr) {
-                d.wait_copy(backend);
+                if (telemetry_enabled) {
+                    const auto wait_start = std::chrono::steady_clock::now();
+                    d.wait_copy(backend);
+                    l.telemetry_exposed_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - wait_start).count();
+                } else {
+                    d.wait_copy(backend);
+                }
             }
             ggml_backend_tensor_set_async(backend, dst, l.slot_map_fill->data, 0, ggml_nbytes(l.slot_map_fill));
             return true;
@@ -1596,6 +1635,13 @@ struct llama_moe_cache::impl {
         st.misses += fills.size() + cpu.size();
         st.cpu    += cpu.size();
         st.bytes  += bytes;
+        if (telemetry_enabled) {
+            l.telemetry_token_refs += n_tokens;
+            l.telemetry_hits += n_hit;
+            l.telemetry_misses += fills.size() + cpu.size();
+            l.telemetry_cpu_misses += cpu.size();
+            l.telemetry_h2d_bytes += bytes;
+        }
 
         const size_t n_exp = (size_t) l.slot_map->ne[1];
         if (overlap) {

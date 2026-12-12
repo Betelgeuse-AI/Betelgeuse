@@ -179,6 +179,7 @@ struct direct_image_files {
 
 struct server_task {
     int id = -1; // to be filled by server_queue
+    int64_t t_arrival_us = ggml_time_us();
 
     // TODO @ngxson : remove this field and implement a mapping task_id -> idx in the response_reader
     size_t index = 0; // used when there are multiple prompts (batch request)

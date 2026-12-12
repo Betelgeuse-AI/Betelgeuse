@@ -89,17 +89,57 @@ static json server_host_memory() {
 #elif defined(__linux__)
     std::ifstream input("/proc/meminfo");
     std::string key, unit;
-    uint64_t value = 0, total_kb = 0, available_kb = 0;
+    uint64_t value = 0, total_kb = 0, available_kb = 0, swap_total_kb = 0, swap_free_kb = 0;
     while (input >> key >> value >> unit) {
         if (key == "MemTotal:") total_kb = value;
         else if (key == "MemAvailable:") available_kb = value;
-        if (total_kb && available_kb) break;
+        else if (key == "SwapTotal:") swap_total_kb = value;
+        else if (key == "SwapFree:") swap_free_kb = value;
+        if (total_kb && available_kb && swap_total_kb && swap_free_kb) break;
     }
     if (!total_kb) return {{"available", false}};
     const uint64_t total = total_kb * 1024;
     const uint64_t available = std::min(available_kb, total_kb) * 1024;
+    uint64_t swap_in_pages = 0, swap_out_pages = 0;
+    bool have_swap_in = false, have_swap_out = false;
+    std::ifstream vmstat("/proc/vmstat");
+    while (vmstat >> key >> value) {
+        if (key == "pswpin") {
+            swap_in_pages = value;
+            have_swap_in = true;
+        } else if (key == "pswpout") {
+            swap_out_pages = value;
+            have_swap_out = true;
+        }
+    }
     return {{"available", true}, {"used_bytes", total - available},
-            {"total_bytes", total}, {"available_bytes", available}};
+            {"total_bytes", total}, {"available_bytes", available},
+            {"swap_used_bytes", (swap_total_kb - std::min(swap_total_kb, swap_free_kb)) * 1024},
+            {"swap_total_bytes", swap_total_kb * 1024},
+            {"swap_io_counters_available", have_swap_in && have_swap_out},
+            {"swap_in_pages_since_boot", swap_in_pages},
+            {"swap_out_pages_since_boot", swap_out_pages}};
+#else
+    return {{"available", false}};
+#endif
+}
+
+static json server_process_memory() {
+#if defined(__linux__)
+    std::ifstream input("/proc/self/status");
+    std::string line, key, unit;
+    uint64_t value = 0;
+    json result = {{"available", false}};
+    while (std::getline(input, line)) {
+        std::istringstream row(line);
+        if (!(row >> key >> value >> unit)) continue;
+        if (key == "VmRSS:") result["rss_bytes"] = value * 1024;
+        else if (key == "VmHWM:") result["high_water_rss_bytes"] = value * 1024;
+        else if (key == "VmSwap:") result["swap_bytes"] = value * 1024;
+        else if (key == "VmLck:") result["locked_bytes"] = value * 1024;
+    }
+    if (result.contains("rss_bytes")) result["available"] = true;
+    return result;
 #else
     return {{"available", false}};
 #endif
@@ -1007,6 +1047,13 @@ struct server_slot {
 
     server_slot_stats stats;
 
+    int64_t t_first_generated_us = 0;
+    std::vector<int64_t> t_gen_window_ends_us;
+    size_t n_stream_token_events = 0;
+    json telemetry_memory_start = json::object();
+    json telemetry_samples = json::array();
+    bool telemetry_enabled = false;
+
     // accepted tokens per draft position
     // not in server_slot_stats to avoid copying to every task result
     std::vector<uint64_t> n_accepted_per_pos;
@@ -1055,6 +1102,12 @@ struct server_slot {
         spec_adapt_draft_us_sum = 0;
         spec_adapt_rem_us_sum = 0;
         generated_tokens.clear();
+        t_first_generated_us = 0;
+        t_gen_window_ends_us.clear();
+        n_stream_token_events = 0;
+        telemetry_memory_start = json::object();
+        telemetry_samples = json::array();
+        telemetry_enabled = false;
         generated_token_probs.clear();
         json_schema = json();
 
@@ -3120,6 +3173,10 @@ private:
             slot.task = std::make_unique<const server_task>(std::move(task));
             slot.state = SLOT_STATE_STARTED;
             slot.stats.update_prompt_start();
+            slot.telemetry_enabled = std::getenv("BEL_EXEC_TELEMETRY_JSONL") != nullptr && *std::getenv("BEL_EXEC_TELEMETRY_JSONL") != '\0';
+            if (slot.telemetry_enabled) {
+                slot.telemetry_memory_start = {{"host", server_host_memory()}, {"process", server_process_memory()}, {"gpu", server_gpu_memory()}};
+            }
             n_empty_consecutive = 0;
             return true;
         }
@@ -3284,6 +3341,10 @@ private:
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
         slot.task = std::make_unique<const server_task>(std::move(task));
+        slot.telemetry_enabled = std::getenv("BEL_EXEC_TELEMETRY_JSONL") != nullptr && *std::getenv("BEL_EXEC_TELEMETRY_JSONL") != '\0';
+        if (slot.telemetry_enabled) {
+            slot.telemetry_memory_start = {{"host", server_host_memory()}, {"process", server_process_memory()}, {"gpu", server_gpu_memory()}};
+        }
 
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -3323,6 +3384,24 @@ private:
     }
 
     bool process_token(completion_token_output & result, server_slot & slot) {
+        if (slot.telemetry_enabled) {
+            const int64_t t_generated_us = ggml_time_us();
+            if (slot.stats.n_gen == 1) {
+                slot.t_first_generated_us = t_generated_us;
+            }
+            if (slot.stats.n_gen > 0 && slot.stats.n_gen % 32 == 0) {
+                slot.t_gen_window_ends_us.push_back(t_generated_us);
+                const json gpu_memory = server_gpu_memory();
+                slot.telemetry_samples.push_back({
+                    {"monotonic_us", t_generated_us},
+                    {"host", server_host_memory()},
+                    {"process", server_process_memory()},
+                    {"gpu", gpu_memory},
+                    {"cpu_utilization_percent", server_cpu_load()},
+                    {"gpu_sensors", server_gpu_sensors(gpu_memory)},
+                });
+            }
+        }
         // remember which tokens were sampled - used for repetition penalties during sampling
         const std::string token_str = result.text_to_send;
         slot.sampled = result.tok;
@@ -3364,6 +3443,7 @@ private:
 
             slot.add_token(result);
             if (slot.task->params.stream) {
+                ++slot.n_stream_token_events;
                 send_partial_response(slot, result, false);
             }
         }
@@ -3595,7 +3675,7 @@ private:
                             slot.stop == STOP_TYPE_LIMIT ? "limit" : "none";
         const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
-        recent_requests.push_back({
+        json record = {
             {"finished_at_ms",               now_ms},
             {"task_id",                      slot.task->id},
             {"slot_id",                      slot.id},
@@ -3609,9 +3689,63 @@ private:
             {"generation_ms",                st.t_gen_ms()},
             {"prompt_tokens_per_second",     st.n_prompt_tps()},
             {"generation_tokens_per_second", st.n_gen_tps()},
-        });
+        };
+        if (slot.telemetry_enabled) {
+            std::vector<double> window_tps;
+            int64_t window_start_us = st.t_prompt_last;
+            for (const int64_t window_end_us : slot.t_gen_window_ends_us) {
+                if (window_end_us > window_start_us) {
+                    window_tps.push_back(32000000.0 / (window_end_us - window_start_us));
+                }
+                window_start_us = window_end_us;
+            }
+            std::vector<double> sorted_window_tps = window_tps;
+            std::sort(sorted_window_tps.begin(), sorted_window_tps.end());
+            double median_window_tps = 0.0;
+            double p10_window_tps = 0.0;
+            if (!sorted_window_tps.empty()) {
+                const size_t mid = sorted_window_tps.size() / 2;
+                median_window_tps = sorted_window_tps.size() % 2 ? sorted_window_tps[mid] : (sorted_window_tps[mid - 1] + sorted_window_tps[mid]) * 0.5;
+                p10_window_tps = sorted_window_tps[(sorted_window_tps.size() - 1) / 10];
+            }
+            const int64_t t_complete_us = ggml_time_us();
+            record["execution_telemetry"] = {
+                {"request_arrival_monotonic_us", slot.task->t_arrival_us},
+                {"slot_start_monotonic_us", st.t_start},
+                {"prefill_complete_monotonic_us", st.t_prompt_last},
+                {"decode_start_monotonic_us", st.t_prompt_last},
+                {"first_generated_token_monotonic_us", slot.t_first_generated_us},
+                {"decode_complete_monotonic_us", st.t_gen_last},
+                {"request_complete_monotonic_us", t_complete_us},
+                {"arrival_to_first_token_ms", slot.t_first_generated_us > slot.task->t_arrival_us ?
+                    json((slot.t_first_generated_us - slot.task->t_arrival_us) / 1000.0) : json(nullptr)},
+                {"queue_delay_ms", st.t_start > slot.task->t_arrival_us ? (st.t_start - slot.task->t_arrival_us) / 1000.0 : 0.0},
+                {"generated_tokens", st.n_gen},
+                {"stream_token_events_enqueued", slot.n_stream_token_events},
+                {"client_received_sse_chunks", nullptr},
+                {"stream_measurement_note", "client receipt needs client-side timestamps; SSE chunks can contain multiple token events"},
+                {"evaluated_prompt_tokens", st.n_prompt_processed},
+                {"reused_prefix_tokens", st.n_prompt_cached},
+                {"generation_window_tokens", 32},
+                {"generation_window_tokens_per_second", window_tps},
+                {"generation_window_median_tokens_per_second", median_window_tps},
+                {"generation_window_p10_tokens_per_second", p10_window_tps},
+                {"memory_start", slot.telemetry_memory_start},
+                {"memory_end", {{"host", server_host_memory()}, {"process", server_process_memory()}, {"gpu", server_gpu_memory()}}},
+                {"resource_samples", slot.telemetry_samples},
+            };
+        }
+        recent_requests.push_back(record);
         while (recent_requests.size() > n_recent_requests_max) {
             recent_requests.pop_front();
+        }
+        if (slot.telemetry_enabled) {
+            std::ofstream output(std::getenv("BEL_EXEC_TELEMETRY_JSONL"), std::ios::app);
+            if (output) {
+                output << record.dump() << '\n';
+            } else {
+                SRV_ERR("failed to append execution telemetry to %s\n", std::getenv("BEL_EXEC_TELEMETRY_JSONL"));
+            }
         }
     }
 
@@ -7201,6 +7335,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
 
         for (size_t i = 0; i < inputs.size(); i++) {
             server_task task = server_task(type);
+            task.t_arrival_us = req.arrival_monotonic_us > 0 ? req.arrival_monotonic_us : ggml_time_us();
 
             task.id = rd.get_new_id();
 

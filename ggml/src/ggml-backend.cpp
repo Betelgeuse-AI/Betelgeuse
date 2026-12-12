@@ -14,6 +14,7 @@
 #include "ggml-impl.h"
 
 #include <assert.h>
+#include <chrono>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -815,7 +816,31 @@ enum ggml_status ggml_backend_graph_compute(ggml_backend_t backend, struct ggml_
 
 enum ggml_status ggml_backend_graph_compute_async(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     GGML_ASSERT(backend);
-    return backend->iface.graph_compute(backend, cgraph);
+    const char * profile_path = std::getenv("BEL_EXEC_CPU_GRAPH_LOG");
+    size_t moe_nodes = 0;
+    if (profile_path != NULL && profile_path[0] != '\0' &&
+            ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            moe_nodes += cgraph->nodes[i]->op == GGML_OP_MUL_MAT_ID;
+        }
+    }
+    const auto start = moe_nodes > 0 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const enum ggml_status status = backend->iface.graph_compute(backend, cgraph);
+    if (moe_nodes > 0) {
+        const auto end = std::chrono::steady_clock::now();
+        const int64_t start_us = std::chrono::duration_cast<std::chrono::microseconds>(start.time_since_epoch()).count();
+        const int64_t end_us = std::chrono::duration_cast<std::chrono::microseconds>(end.time_since_epoch()).count();
+        const uint64_t elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            end - start).count();
+        FILE * output = fopen(profile_path, "a");
+        if (output != NULL) {
+            fprintf(output, "{\"backend\":\"%s\",\"start_monotonic_us\":%lld,\"end_monotonic_us\":%lld,\"moe_graph_wall_us\":%llu,\"moe_nodes\":%zu,\"graph_nodes\":%d}\n",
+                ggml_backend_name(backend), (long long) start_us, (long long) end_us,
+                (unsigned long long) elapsed_us, moe_nodes, cgraph->n_nodes);
+            fclose(output);
+        }
+    }
+    return status;
 }
 
 bool ggml_backend_supports_op(ggml_backend_t backend, const struct ggml_tensor * op) {

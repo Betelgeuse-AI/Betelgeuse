@@ -3,6 +3,7 @@
 #include "server-http.h"
 #include "server-common.h"
 #include "ui.h"
+#include "ggml.h"
 
 #include <cpp-httplib/httplib.h>
 
@@ -823,6 +824,7 @@ void server_http_context::get(const std::string & path, const server_http_contex
             {},
             req.is_connection_closed
         });
+        request->arrival_monotonic_us = ggml_time_us();
         server_http_res_ptr response = handler(*request);
         process_handler_response(std::move(request), response, res);
     };
@@ -874,6 +876,7 @@ void server_http_context::post(const std::string & path, const server_http_conte
             std::move(files),
             req.is_connection_closed
         });
+        request->arrival_monotonic_us = ggml_time_us();
         server_http_res_ptr response = handler(*request);
         process_handler_response(std::move(request), response, res);
     };
@@ -926,6 +929,7 @@ void server_http_context::ws(const std::string & path, const server_http_context
             {},
             should_stop
         };
+        request.arrival_monotonic_us = ggml_time_us();
         handler(request, conn);
     };
     for (const auto & srv : pimpl->servers) {
@@ -945,6 +949,7 @@ void server_http_context::del(const std::string & path, const server_http_contex
             {},
             req.is_connection_closed
         });
+        request->arrival_monotonic_us = ggml_time_us();
         server_http_res_ptr response = handler(*request);
         process_handler_response(std::move(request), response, res);
     };
@@ -1103,6 +1108,7 @@ void server_http_context::register_gcp_compat() const {
                         payload.dump(),
                         {},
                         req.should_stop,
+                        req.arrival_monotonic_us,
                     };
 
                     server_http_res_ptr internal_res = handlers.at(dispatch_path)(internal_req);
