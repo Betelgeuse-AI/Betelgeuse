@@ -8,6 +8,7 @@
 #include "llama-impl.h"
 #include "moe_pager.h"
 #include "llama-memory.h"
+#include "llama-memory-governor.h"
 #include "llama-moe-cache.h"
 
 #include "ggml-cpp.h"
@@ -225,6 +226,7 @@ struct llama_context {
     bool enter_prefill_phase(int32_t n_prompt_tokens);
     void exit_prefill_phase();
     bool in_prefill_phase() const { return prefill_phase_active; }
+    bel_memory_ledger get_memory_ledger() const { return mem_governor.last_ledger(); }
 
     //
     // training
@@ -631,6 +633,10 @@ private:
 
 
     std::vector<std::pair<ggml_backend_t, ggml_backend_set_n_threads_t>> set_n_threads_fns;
+
+    // unified GPU/KV/expert memory governor and ledger
+    bel_memory_governor mem_governor;
+    void governor_ensure_batch(uint32_t n_tokens_all);
 
     // pointers and buffer types used for the compute buffer of each backend
     std::vector<ggml_backend_t>             backend_ptrs;

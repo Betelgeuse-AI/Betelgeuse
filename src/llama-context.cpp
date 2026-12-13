@@ -10,6 +10,7 @@
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
 #include "llama-memory-hybrid-idx.h"
+#include "llama-memory-governor.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -1337,7 +1338,29 @@ llama_context::llama_context(
             }
         }
 
+        const size_t gov_reserve = params.cuda_graph_min_free_mib > 0
+            ? (size_t(params.cuda_graph_min_free_mib) << 20)
+            : (size_t(std::max(64, bel_env_int("BEL_MEM_RESERVE_MIB", 256))) << 20);
+        const uint32_t kv_step = (uint32_t) std::max(256, bel_env_int("BEL_QSA_KV_STEP_CELLS", 8192));
+        mem_governor.init(gov_reserve, kv_step);
+
         sched_reserve();
+
+        if (mem_governor.is_enabled() || (moe_cache && moe_cache->has_split_banks())) {
+            size_t gpu_idx = SIZE_MAX;
+            for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+                const auto dt = ggml_backend_dev_type(ggml_backend_get_device(backend_ptrs[i]));
+                if (dt == GGML_BACKEND_DEVICE_TYPE_GPU || dt == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                    gpu_idx = i;
+                    break;
+                }
+            }
+            if (gpu_idx != SIZE_MAX) {
+                ggml_backend_dev_t gdev = ggml_backend_get_device(backend_ptrs[gpu_idx]);
+                const size_t sched_sz = model.no_alloc() ? 0 : ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[gpu_idx]);
+                mem_governor.log_ledger(mem_governor.snapshot(model, memory.get(), moe_cache.get(), gdev, sched_sz, "init"));
+            }
+        }
 
         if (!cparams.flash_attn) {
             if (ggml_is_quantized(params.type_v)) {
@@ -3042,6 +3065,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify) {
     } else if (!prefill_phase_active && n_tokens_all >= (uint32_t) bel_prefill_min_tokens) {
         enter_prefill_phase((int32_t) n_tokens_all);
     }
+
+    governor_ensure_batch(n_tokens_all);
 
     if (output_all) {
         // require that all tokens are output
@@ -5113,6 +5138,50 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
 //
 // perf
 //
+
+void llama_context::governor_ensure_batch(uint32_t n_tokens_all) {
+    if (model.no_alloc() || !memory) {
+        return;
+    }
+    const bool has_split = moe_cache && moe_cache->has_split_banks();
+    if (!mem_governor.is_enabled() && !has_split) {
+        return;
+    }
+    size_t gpu_idx = SIZE_MAX;
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        if (backend_ptrs[i] == prefill_gpu_backend ||
+            (!prefill_gpu_backend && ggml_backend_dev_type(ggml_backend_get_device(backend_ptrs[i])) == GGML_BACKEND_DEVICE_TYPE_GPU)) {
+            gpu_idx = i;
+            break;
+        }
+    }
+    if (gpu_idx == SIZE_MAX) {
+        return;
+    }
+    auto * hyb = dynamic_cast<llama_memory_hybrid *>(memory.get());
+    const uint32_t used_max = hyb ? hyb->get_used_max_p1() : 0;
+    const uint32_t needed_cells = used_max + n_tokens_all;
+    ggml_backend_dev_t gdev = ggml_backend_get_device(backend_ptrs[gpu_idx]);
+    const size_t sched_sz = sched ? ggml_backend_sched_get_buffer_size(sched.get(), backend_ptrs[gpu_idx]) : 0;
+    const auto act = mem_governor.ensure_for_batch(
+            model, memory.get(), moe_cache.get(), gdev, sched_sz, needed_cells, used_max, n_tokens_all,
+            [this]() { synchronize(); });
+    if (act.cap_ubatch < cparams.n_ubatch) {
+        LLAMA_LOG_WARN("%s: capping prefill ubatch %u -> %u for dynamic expert bank capacity (%d slots/group)\n",
+                __func__, cparams.n_ubatch, std::max<uint32_t>(1, act.cap_ubatch), moe_cache->dyn_slots_per_group());
+        cparams.n_ubatch = std::max<uint32_t>(1, act.cap_ubatch);
+        invalidate_graph_cache(true);
+        sched.reset();
+        sched_params_cur = {};
+        sched_need_reserve = true;
+    }
+    if (act.need_re_reserve) {
+        invalidate_graph_cache(true);
+        sched.reset();
+        sched_params_cur = {};
+        sched_need_reserve = true;
+    }
+}
 
 bool llama_context::enter_prefill_phase(int32_t n_prompt_tokens) {
     const int min_tokens = bel_prefill_min_tokens;

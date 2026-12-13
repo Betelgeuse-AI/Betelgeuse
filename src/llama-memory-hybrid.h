@@ -96,6 +96,8 @@ public:
     qsa_host::store * get_host_store() const;
     uint32_t get_host_store_layer(int32_t il) const;
     void prepare_host_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+    uint32_t get_used_max_p1() const { return mem_attn ? mem_attn->get_used_max_p1() : 0; }
+    uint32_t get_kv_size() const { return mem_attn ? mem_attn->get_size() : 0; }
 
 private:
     const llama_hparams & hparams;

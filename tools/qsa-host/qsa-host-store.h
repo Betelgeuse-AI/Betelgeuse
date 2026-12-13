@@ -297,6 +297,7 @@ public:
     uint32_t direct_max_cells() const;
     bool direct_uses_vmm() const;
     size_t estimate_grow_direct_bytes(uint32_t target_cells) const;
+    size_t estimate_overflow_work_bytes() const;
     bool grow_direct(uint32_t target_cells, cudaStream_t stream = nullptr);
     void transition_direct_to_host(size_t hot_vram_budget, uint32_t populated_cells);
     void append_direct(uint32_t layer, const void * k, const void * v, const int64_t * ki, const int64_t * vi,

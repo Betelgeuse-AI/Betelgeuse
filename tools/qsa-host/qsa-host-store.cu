@@ -2414,6 +2414,13 @@ size_t store::estimate_grow_direct_bytes(uint32_t target_cells) const {
     return pool->hot_direct.estimate_grow_bytes(target_cells);
 }
 
+size_t store::estimate_overflow_work_bytes() const {
+    const auto & p = *pool;
+    const size_t rows_bytes = mul(p.cfg.row_bytes, p.cfg.tile_rows);
+    const size_t write_bytes = mul(p.cfg.row_bytes, p.max_write_rows);
+    return add(add(mul(rows_bytes, 2), write_bytes), p.block_bytes);
+}
+
 bool store::grow_direct(uint32_t target_cells, cudaStream_t stream) {
     auto & p = *pool;
     if (!p.cfg.direct) throw std::logic_error("grow_direct called outside direct mode");

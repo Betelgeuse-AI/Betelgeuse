@@ -1432,6 +1432,14 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
     return result;
 }
 
+uint32_t llama_kv_cache::get_used_max_p1() const {
+    uint32_t res = 0;
+    for (const auto & cells : v_cells) {
+        res = std::max(res, cells.used_max_p1());
+    }
+    return res;
+}
+
 uint32_t llama_kv_cache::get_n_kv_slices(const llama_ubatch & ubatch) {
     if (ubatch.n_seqs_unq == 1) {
         return 1;
