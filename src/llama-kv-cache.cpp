@@ -1440,6 +1440,20 @@ uint32_t llama_kv_cache::get_used_max_p1() const {
     return res;
 }
 
+std::vector<uint8_t> llama_kv_cache::get_cell_occupancy() const {
+    const uint32_t n = get_used_max_p1();
+    std::vector<uint8_t> occ(n, 0);
+    for (const auto & cells : v_cells) {
+        const uint32_t lim = std::min(n, cells.size());
+        for (uint32_t i = 0; i < lim; ++i) {
+            if (!cells.is_empty(i)) {
+                occ[i] = 1;
+            }
+        }
+    }
+    return occ;
+}
+
 uint32_t llama_kv_cache::get_n_kv_slices(const llama_ubatch & ubatch) {
     if (ubatch.n_seqs_unq == 1) {
         return 1;

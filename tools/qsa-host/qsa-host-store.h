@@ -199,6 +199,8 @@ struct stats {
     uint32_t direct_mapped_cells = 0;
     bool direct_vmm = false;
     bool overflowed = false;
+    uint64_t migrated_valid_cells = 0;
+    uint64_t migrated_partial_blocks = 0;
 };
 
 struct selection {
@@ -299,7 +301,10 @@ public:
     size_t estimate_grow_direct_bytes(uint32_t target_cells) const;
     size_t estimate_overflow_work_bytes() const;
     bool grow_direct(uint32_t target_cells, cudaStream_t stream = nullptr);
-    void transition_direct_to_host(size_t hot_vram_budget, uint32_t populated_cells);
+    void transition_direct_to_host(size_t hot_vram_budget, uint32_t populated_cells,
+            const uint8_t * authoritative_valid = nullptr, size_t authoritative_len = 0);
+    uint8_t cell_state(uint32_t layer, uint32_t cell) const;
+    uint64_t cell_hash(uint32_t layer, uint32_t cell) const;
     void append_direct(uint32_t layer, const void * k, const void * v, const int64_t * ki, const int64_t * vi,
             uint32_t rows, cudaStream_t stream);
     void gather_direct(uint32_t layer, const int32_t * ids, size_t count, uint32_t cells, uint32_t cap,

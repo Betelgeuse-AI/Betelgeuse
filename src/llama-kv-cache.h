@@ -200,6 +200,7 @@ public:
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
     uint32_t get_used_max_p1() const;
+    std::vector<uint8_t> get_cell_occupancy() const;
 
     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
     // the ubatch splits into n_slices groups of tokens with one sequence each

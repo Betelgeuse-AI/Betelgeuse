@@ -369,14 +369,52 @@ void test_long_direct_growth_and_overflow() {
     s.read(0, 40000, row_buf);
     for (auto b : row_buf) check(b == 0);
 
-    // Verify GPU-to-host overflow preserves live cells (17 on layer 0, 8191 on layer 1) bit-exact.
+    // Partial block (cells 3000 valid, 3001 removed, 3002..3015 unwritten) plus legitimate all-zero cell 32.
+    {
+        uint8_t * zbuf = nullptr;
+        int64_t * zki = nullptr;
+        check(cudaMalloc(&zbuf, 3*576) == cudaSuccess);
+        check(cudaMalloc(&zki, 3*sizeof(int64_t)) == cudaSuccess);
+        const int64_t zcells[3] = { 3000, 3001, 32 };
+        std::vector<uint8_t> hkv(3*288, 0);
+        std::memcpy(hkv.data(), packed.data() + 0*576, 288);
+        std::memcpy(hkv.data() + 288, packed.data() + 1*576, 288);
+        check(cudaMemcpy(zbuf, hkv.data(), 3*288, cudaMemcpyHostToDevice) == cudaSuccess);
+        std::memcpy(hkv.data(), packed.data() + 0*576 + 288, 288);
+        std::memcpy(hkv.data() + 288, packed.data() + 1*576 + 288, 288);
+        check(cudaMemcpy(zbuf + 3*288, hkv.data(), 3*288, cudaMemcpyHostToDevice) == cudaSuccess);
+        check(cudaMemcpy(zki, zcells, sizeof(zcells), cudaMemcpyHostToDevice) == cudaSuccess);
+        s.append_direct(0, zbuf, zbuf + 3*288, zki, zki, 3, stream);
+        check(cudaStreamSynchronize(stream) == cudaSuccess);
+        check(cudaFree(zki) == cudaSuccess);
+        check(cudaFree(zbuf) == cudaSuccess);
+        s.seq_rm(0, 3001, 3002);
+        check(s.cell_state(0, 3000) == 1);
+        check(s.cell_state(0, 3001) == 2);
+        check(s.cell_state(0, 3002) == 0);
+        check(s.cell_state(0, 32) == 1);
+    }
+
+    // Verify GPU-to-host overflow preserves authoritative cell validity (not payload-derived).
     s.transition_direct_to_host(size_t(16) << 20, 42000);
     check(!s.direct());
     check(s.statistics().overflowed);
+    check(s.statistics().migrated_partial_blocks >= 4);
+    check(s.cell_state(0, 17) == 1 && s.cell_state(0, 16) == 0 && s.cell_state(0, 18) == 0);
+    check(s.cell_state(0, 3000) == 1 && s.cell_state(0, 3001) == 2 && s.cell_state(0, 3002) == 0);
+    check(s.cell_state(0, 32) == 1 && s.cell_state(0, 33) == 0);
+    check(s.cell_state(0, 40000) == 2 && s.cell_state(0, 41000) == 2);
+    check(s.cell_state(1, 8191) == 1 && s.cell_state(1, 8190) == 0);
     s.read(0, 17, row_buf);
     check(std::memcmp(row_buf, packed.data() + 0*576, 576) == 0);
+    s.read(0, 32, row_buf);
+    for (auto b : row_buf) check(b == 0);
     s.read(1, 8191, row_buf);
     check(std::memcmp(row_buf, packed.data() + 3*576, 576) == 0);
+    const uint64_t reuses_before = s.statistics().cell_reuses;
+    s.write(0, 3001, packed.data() + 0*576);
+    check(s.statistics().cell_reuses == reuses_before + 1);
+    check(s.cell_state(0, 3001) == 1);
 
     check(cudaFree(dmask) == cudaSuccess);
     check(cudaFree(dkv) == cudaSuccess);
