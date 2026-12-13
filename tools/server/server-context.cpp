@@ -6564,9 +6564,12 @@ private:
         });
 
         iterate(slots, [&](server_slot & slot) {
-            if (is_inside_view(slot.i_batch)) {
+            if (is_inside_view(slot.i_batch) ||
+                (slot.state == SLOT_STATE_PROCESSING_PROMPT && slot.prompt.n_tokens() > 0)) {
                 const llama_pos pnext = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) + 1;
-                maybe_recr_snapshot(slot, pnext);
+                if (pnext > 0) {
+                    maybe_recr_snapshot(slot, pnext);
+                }
             }
         });
 

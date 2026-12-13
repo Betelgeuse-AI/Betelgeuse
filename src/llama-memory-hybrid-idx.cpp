@@ -628,7 +628,8 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_bre
 }
 
 void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
-    if (host_attn) throw std::logic_error("QSA host-backed KV state save is not implemented");
+    const bool partial_non_swa = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && get_mem_attn()->get_swa_type() == LLAMA_SWA_TYPE_NONE;
+    if (host_attn && !partial_non_swa) throw std::logic_error("QSA host-backed KV state save is not implemented");
     llama_memory_hybrid::state_write(io, seq_id, flags);
 
     // [TAG_HYBRID_IDX_STATE] the indexer section goes last, so it is a pure suffix: an old reader stops early instead of misparsing it
@@ -638,7 +639,8 @@ void llama_memory_hybrid_idx::state_write(llama_io_write_i & io, llama_seq_id se
 }
 
 void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    if (host_attn) throw std::logic_error("QSA host-backed KV state restore is not implemented");
+    const bool partial_non_swa = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && get_mem_attn()->get_swa_type() == LLAMA_SWA_TYPE_NONE;
+    if (host_attn && !partial_non_swa) throw std::logic_error("QSA host-backed KV state restore is not implemented");
     // note: repeats llama_memory_hybrid::state_read
     // the indexer needs the attention cache's cells, and a half-failed restore must leave all three caches alike
 
