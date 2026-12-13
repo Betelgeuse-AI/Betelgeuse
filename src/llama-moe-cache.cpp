@@ -489,6 +489,7 @@ struct llama_moe_cache::impl {
         mutable size_t tier1_admits = 0;
         mutable size_t tier1_protected_hits = 0;
         size_t tier1_protected = 0;
+        int tier1_admit_after = 2;
         mutable std::vector<uint8_t> tier1_count; // per-expert miss counts for probationary admission
 
         // opt-in transfer timing (BEL_EXPERT_BACKING_TIMING=1): aggregates only, no per-fill logging
@@ -525,6 +526,7 @@ struct llama_moe_cache::impl {
             return tier1_base + (size_t) s*expert_bytes + proj_off[ip];
         }
         void touch(int32_t s) const {
+            if ((size_t) s < tier1_protected) return;
             if (s == tier1_tail) return;
             if (tier1_prev[s] >= 0) tier1_next[tier1_prev[s]] = tier1_next[s];
             else tier1_head = tier1_next[s];
@@ -1421,13 +1423,34 @@ struct llama_moe_cache::impl {
                         sel_back.tier1_ev[s] = ev;
 #endif
                     }
-                    sel_back.tier1_head = 0;
-                    sel_back.tier1_tail = (int32_t) cap_slots - 1;
+                    // Segmented Tier-1: a protected static segment seeded by layout rank
+                    // (never evicted) plus a probationary LRU segment whose slots are
+                    // the only victims. BEL_EXPERT_TIER1_PROTECTED_PCT (default 75).
+                    int protected_pct = 75;
+                    if (const char * pp = std::getenv("BEL_EXPERT_TIER1_PROTECTED_PCT"); pp && *pp) {
+                        protected_pct = std::clamp(std::atoi(pp), 0, 100);
+                    }
+                    if (const char * aa = std::getenv("BEL_EXPERT_TIER1_ADMIT_AFTER"); aa && *aa) {
+                        sel_back.tier1_admit_after = std::clamp(std::atoi(aa), 0, 255);
+                    }
+                    sel_back.tier1_protected = cap_slots*(size_t) protected_pct/100;
+                    sel_back.tier1_count.assign(40*256, 0);
+                    // build the probationary chain over [protected, cap_slots) only
+                    for (size_t s = sel_back.tier1_protected; s < cap_slots; ++s) {
+                        sel_back.tier1_prev[s] = s > sel_back.tier1_protected ? (int32_t) s - 1 : -1;
+                        sel_back.tier1_next[s] = s + 1 < cap_slots ? (int32_t) s + 1 : -1;
+                    }
+                    if (sel_back.tier1_protected < cap_slots) {
+                        sel_back.tier1_head = (int32_t) sel_back.tier1_protected;
+                        sel_back.tier1_tail = (int32_t) cap_slots - 1;
+                    } else {
+                        sel_back.tier1_head = sel_back.tier1_tail = -1;
+                    }
 
-                    // Pre-warm Tier-1 with the hottest cold experts ordered by layout rank.
+                    // Pre-warm the protected segment with the hottest cold experts by layout rank.
                     size_t slot = 0;
-                    for (int32_t rank = hot; rank < 256 && slot < cap_slots; ++rank) {
-                        for (int32_t il = 0; il < 40 && slot < cap_slots; ++il) {
+                    for (int32_t rank = hot; rank < 256 && slot < sel_back.tier1_protected; ++rank) {
+                        for (int32_t il = 0; il < 40 && slot < sel_back.tier1_protected; ++il) {
                             const int32_t e = layout_order[il*256 + rank];
                             const layer & l = layers[il];
                             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
@@ -1838,6 +1861,9 @@ struct llama_moe_cache::impl {
             if (ts >= 0) {
                 sel_back.touch(ts);
                 sel_back.tier1_hits++;
+                if ((size_t) ts < sel_back.tier1_protected) {
+                    sel_back.tier1_protected_hits++;
+                }
                 const uint64_t te0 = tm ? sel_back.tm_now_ns() : 0;
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     const size_t esz = sel_back.proj_bytes[ip];
@@ -1850,8 +1876,20 @@ struct llama_moe_cache::impl {
                 goto upload_scales;
             }
             sel_back.tier1_misses++;
-            if (use_copy_stream) {
+            bool admit = false;
+            if (use_copy_stream && sel_back.tier1_protected < sel_back.tier1_slots && !sel_back.tier1_count.empty()) {
+                uint8_t & cnt = sel_back.tier1_count[key];
+                if (cnt < 255) {
+                    cnt++;
+                }
+                admit = sel_back.tier1_admit_after > 0 && cnt >= (uint8_t) sel_back.tier1_admit_after;
+                if (admit) {
+                    cnt = 0;
+                }
+            }
+            if (admit) {
                 ts = sel_back.victim();
+                sel_back.tier1_admits++;
                 const uint64_t tw0 = tm ? sel_back.tm_now_ns() : 0;
                 sel_back.wait_slot(d, sel_back.tier1_ev[ts], sel_back.tier1_busy[ts]);
                 tm_seg(sel_back.tm_wait_ns, tw0);
@@ -2214,9 +2252,10 @@ struct llama_moe_cache::impl {
         }
         if (fixed_layout && backing_mode != cold_backing_mode::PIN) {
             if (backing_mode == cold_backing_mode::TIER1) {
-                LLAMA_LOG_INFO("llama_moe_cache: tier1: budget = %.2f MiB (%zu slots), hits = %zu, misses = %zu, evictions = %zu\n",
+                LLAMA_LOG_INFO("llama_moe_cache: tier1: budget = %.2f MiB (%zu slots), hits = %zu, misses = %zu, evictions = %zu, admits = %zu, protected_hits = %zu, protected_slots = %zu\n",
                     sel_back.tier1_slots*sel_back.expert_bytes/1048576.0, sel_back.tier1_slots,
-                    sel_back.tier1_hits, sel_back.tier1_misses, sel_back.tier1_evicts);
+                    sel_back.tier1_hits, sel_back.tier1_misses, sel_back.tier1_evicts,
+                    sel_back.tier1_admits, sel_back.tier1_protected_hits, sel_back.tier1_protected);
             }
             LLAMA_LOG_INFO("llama_moe_cache: staging: slots = %zu (%.2f MiB), copies = %zu, sync_waits = %zu\n",
                 sel_back.stage_slots, sel_back.stage_slots*sel_back.expert_bytes/1048576.0,
