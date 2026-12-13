@@ -119,7 +119,8 @@ public:
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
                        bool   is_indexer = false,
-                       bool   host_backed = false);
+                       bool   host_backed = false,
+                       bool   dummy_storage = false);
 
     ~llama_kv_cache() = default;
 

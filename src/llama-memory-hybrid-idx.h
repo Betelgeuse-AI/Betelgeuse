@@ -78,7 +78,7 @@ public:
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
-    bool supports_state_io() const override { return !host_attn; }
+    bool supports_state_io() const override { return !host_attn && !compact_idx; }
 
     // state write/load
 
@@ -93,6 +93,8 @@ public:
 
     // The model's indexer pool size.
     bool has_host_attn() const { return host_attn; }
+    bool is_compact_idx() const { return compact_idx; }
+    uint32_t get_raw_version() const;
 
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
 
@@ -124,7 +126,9 @@ public:
     void mem_idx_stale_clear() { mem_idx_stale.fill(POS_CLEAN); }
 
 private:
+    friend class llama_memory_hybrid_idx_context;
     const bool host_attn;
+    const bool compact_idx;
 
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
     // seq_id < 0 drops the whole context, as the caches themselves do on a failed restore
@@ -135,6 +139,11 @@ private:
     llama_hparams hparams_idx;
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
+
+    struct compact_store;
+    std::unique_ptr<compact_store> compact;
+    ggml_tensor * compact_get_raw(int32_t il) const;
+    ggml_tensor * compact_get_pooled(int32_t il) const;
 
     // unique_ptr because kpool_layout is incomplete here
     std::unique_ptr<kpool_layout> kpool_lay;
@@ -152,6 +161,7 @@ class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
 public:
     class kpool_access {
     public:
+        ggml_tensor * store_raw_k(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
@@ -161,6 +171,7 @@ public:
         friend class llama_memory_hybrid_idx_context;
 
         kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+        kpool_access(ggml_context * ctx, ggml_tensor * raw, ggml_tensor * pooled);
 
         ggml_context * ctx;
         ggml_tensor  * key_gate;
@@ -207,6 +218,8 @@ public:
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
     uint32_t get_n_stream() const;
     bool has_host_attn() const { return mem && mem->has_host_attn(); }
+    bool is_compact_idx() const { return mem && mem->is_compact_idx(); }
+    uint32_t get_raw_version() const { return mem ? mem->get_raw_version() : 0; }
     qsa_host::store * get_host_store() const;
     uint32_t get_host_store_layer(int32_t il) const;
 
@@ -218,7 +231,8 @@ public:
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr, ggml_tensor * pool_visible = nullptr) const;
+                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr, ggml_tensor * pool_visible = nullptr,
+                         const ggml_tensor * k_idxs = nullptr, ggml_tensor * raw_k_idxs = nullptr) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;

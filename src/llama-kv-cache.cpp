@@ -85,7 +85,8 @@ llama_kv_cache::llama_kv_cache(
     const  layer_share_cb & share,
                const char * name_tag,
                      bool   is_indexer,
-                     bool   host_backed) :
+                     bool   host_backed,
+                     bool   dummy_storage) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     host_backed(host_backed),
@@ -105,7 +106,7 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
-    const uint32_t storage_cells = host_backed ? 1 : kv_size;
+    const uint32_t storage_cells = (host_backed || dummy_storage) ? 1 : kv_size;
 
     const uint32_t n_layer = hparams.n_layer_all;
 

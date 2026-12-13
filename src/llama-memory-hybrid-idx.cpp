@@ -8,9 +8,345 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <stdexcept>
 #include <type_traits>
+
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
+
+namespace {
+
+struct compact_mmap {
+    uint8_t * p = nullptr;
+    size_t size = 0;
+
+    void allocate(size_t n) {
+        reset();
+        if (n == 0) {
+            return;
+        }
+#ifndef _WIN32
+        int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+        flags |= MAP_NORESERVE;
+#endif
+        void * ptr = mmap(nullptr, n, PROT_READ | PROT_WRITE, flags, -1, 0);
+        if (ptr == MAP_FAILED) {
+            throw std::bad_alloc();
+        }
+        p = static_cast<uint8_t *>(ptr);
+        size = n;
+#else
+        p = static_cast<uint8_t *>(std::calloc(1, n));
+        if (!p) {
+            throw std::bad_alloc();
+        }
+        size = n;
+#endif
+    }
+
+    void reset() {
+        if (p) {
+#ifndef _WIN32
+            munmap(p, size);
+#else
+            std::free(p);
+#endif
+        }
+        p = nullptr;
+        size = 0;
+    }
+
+    ~compact_mmap() { reset(); }
+};
+
+bool compact_idx_enabled(const llama_model & model, ggml_type type_k, const llama_memory_i::layer_filter_cb & filter_idx) {
+    if (!filter_idx || model.arch != LLM_ARCH_QWEN4EXP) {
+        return false;
+    }
+    if (model.hparams.indexer_kpool != 4 || model.hparams.indexer_head_size != 128 || type_k != GGML_TYPE_Q4_0) {
+        return false;
+    }
+    const char * env = std::getenv("BEL_QSA_COMPACT_IDX");
+    return !env || std::strcmp(env, "0") != 0;
+}
+
+} // namespace
+
+struct llama_memory_hybrid_idx::compact_store {
+    static constexpr uint32_t pad_pool_slots = 1024;
+
+    struct layer_entry {
+        int32_t il = -1;
+        ggml_backend_buffer_type_t buft = nullptr;
+        ggml_tensor * pooled = nullptr;
+        ggml_tensor * raw    = nullptr;
+        compact_mmap  raw_host;
+    };
+
+    const uint32_t kpool;
+    const int64_t  idx_dim;
+    const size_t   row_bytes;
+    const uint32_t kv_size;
+    const uint32_t n_stream;
+    const uint32_t n_cells;
+    const uint32_t n_pool_max;
+    const uint32_t dummy_pool_slot;
+    const uint32_t n_pool_cap;
+    const bool     no_alloc;
+
+    std::vector<layer_entry> layers;
+    std::unordered_map<int32_t, size_t> il_to_layer;
+
+    std::unique_ptr<llama_memory_bufs> pooled_bufs;
+    std::unique_ptr<llama_memory_bufs> raw_bufs;
+
+    uint32_t raw_data_cap = 0;
+    uint32_t raw_cap      = 0;
+    uint32_t raw_version  = 1;
+
+    // persistent pooled slot ownership keyed by global representative cell
+    std::vector<int32_t>  rep_to_slot;
+    std::vector<uint32_t> live_reps;
+    std::vector<uint32_t> rep_mark;
+    uint32_t              rep_mark_gen = 0;
+    std::vector<int32_t>  free_pool_slots;
+
+    // bounded GPU raw ring + lazy host mirror
+    std::vector<int32_t>  cell_to_raw;
+    std::vector<int32_t>  raw_to_cell;
+    std::vector<uint8_t>  raw_dirty;
+    std::vector<uint32_t> raw_pin_gen;
+    std::vector<uint32_t> in_cell_gen;
+    uint32_t              in_cell_cur = 0;
+    uint32_t              raw_pin_cur = 0;
+    uint32_t              raw_cursor  = 0;
+    uint32_t              n_dirty     = 0;
+
+    std::vector<uint8_t> d2h_buf;
+    std::vector<uint8_t> h2d_buf;
+
+    compact_store(
+            const llama_model & model,
+            const llama_hparams & hparams_idx,
+            bool no_alloc,
+            uint32_t kv_size,
+            uint32_t n_stream,
+            bool offload,
+            const layer_filter_cb & filter_idx) :
+        kpool(model.hparams.indexer_kpool),
+        idx_dim(model.hparams.indexer_head_size),
+        row_bytes(ggml_row_size(GGML_TYPE_Q4_0, idx_dim)),
+        kv_size(kv_size),
+        n_stream(n_stream),
+        n_cells(kv_size*n_stream),
+        n_pool_max((kv_size/kpool)*n_stream),
+        dummy_pool_slot(n_pool_max + pad_pool_slots),
+        n_pool_cap(dummy_pool_slot + 1),
+        no_alloc(no_alloc),
+        pooled_bufs(std::make_unique<llama_memory_bufs>(no_alloc)) {
+        const uint32_t n_layer = hparams_idx.n_layer_all;
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            if (!hparams_idx.has_kv(il) || (filter_idx && !filter_idx(il))) {
+                continue;
+            }
+            ggml_backend_buffer_type_t buft = offload
+                ? ggml_backend_dev_buffer_type(model.dev_layer(il))
+                : ggml_backend_cpu_buffer_type();
+            il_to_layer[(int32_t) il] = layers.size();
+            layers.push_back({ (int32_t) il, buft, nullptr, nullptr, {} });
+        }
+
+        alloc_pooled();
+        alloc_raw(std::min<uint32_t>(n_cells, 4096));
+
+        if (!no_alloc) {
+            for (auto & l : layers) {
+                l.raw_host.allocate((size_t) n_cells*row_bytes);
+            }
+        }
+
+        rep_to_slot.assign(n_cells, -1);
+        rep_mark.assign(n_cells, 0);
+        free_pool_slots.resize(n_pool_max);
+        for (uint32_t i = 0; i < n_pool_max; ++i) {
+            free_pool_slots[i] = (int32_t) (n_pool_max - 1 - i);
+        }
+        in_cell_gen.assign(n_cells, 0);
+
+        double pooled_mib = 0.0;
+        for (const auto & item : pooled_bufs->memory_breakdown()) {
+            pooled_mib += item.second / 1048576.0;
+        }
+        double raw_mib = 0.0;
+        for (const auto & item : raw_bufs->memory_breakdown()) {
+            raw_mib += item.second / 1048576.0;
+        }
+        const double host_mib = (double) layers.size() * n_cells * row_bytes / 1048576.0;
+        LLAMA_LOG_INFO("%s: compact pooled indexer: GPU = %.2f MiB (pooled %.2f + raw ring %.2f), host raw = %.2f MiB (lazy)\n",
+                __func__, pooled_mib + raw_mib, pooled_mib, raw_mib, host_mib);
+    }
+
+    void alloc_pooled() {
+        std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_map;
+        auto ctx_for = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+            auto it = ctx_map.find(buft);
+            if (it == ctx_map.end()) {
+                ggml_init_params params = {
+                    /*.mem_size   =*/ (size_t) layers.size()*2*ggml_tensor_overhead(),
+                    /*.mem_buffer =*/ nullptr,
+                    /*.no_alloc   =*/ true,
+                };
+                ggml_context * ctx = ggml_init(params);
+                if (!ctx) throw std::runtime_error("failed to create compact pooled indexer ctx");
+                ctx_map.emplace(buft, ctx);
+                return ctx;
+            }
+            return it->second.get();
+        };
+        for (auto & l : layers) {
+            l.pooled = ggml_new_tensor_2d(ctx_for(l.buft), GGML_TYPE_Q4_0, idx_dim, n_pool_cap);
+            ggml_format_name(l.pooled, "compact_idx_pooled_l%d", l.il);
+        }
+        for (auto & [buft, ctx] : ctx_map) {
+            ggml_backend_buffer_t buf = pooled_bufs->emplace(std::move(ctx), buft, "QSA pooled idx");
+            if (!no_alloc) {
+                ggml_backend_buffer_clear(buf, 0);
+            }
+        }
+    }
+
+    void alloc_raw(uint32_t new_data_cap) {
+        raw_data_cap = std::max<uint32_t>(new_data_cap, 1);
+        raw_cap      = raw_data_cap + 1; // last slot stays zeroed for padded gathers
+        raw_bufs     = std::make_unique<llama_memory_bufs>(no_alloc);
+
+        std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_map;
+        auto ctx_for = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+            auto it = ctx_map.find(buft);
+            if (it == ctx_map.end()) {
+                ggml_init_params params = {
+                    /*.mem_size   =*/ (size_t) layers.size()*2*ggml_tensor_overhead(),
+                    /*.mem_buffer =*/ nullptr,
+                    /*.no_alloc   =*/ true,
+                };
+                ggml_context * ctx = ggml_init(params);
+                if (!ctx) throw std::runtime_error("failed to create compact raw indexer ctx");
+                ctx_map.emplace(buft, ctx);
+                return ctx;
+            }
+            return it->second.get();
+        };
+        for (auto & l : layers) {
+            l.raw = ggml_new_tensor_2d(ctx_for(l.buft), GGML_TYPE_Q4_0, idx_dim, raw_cap);
+            ggml_format_name(l.raw, "compact_idx_raw_l%d", l.il);
+        }
+        for (auto & [buft, ctx] : ctx_map) {
+            ggml_backend_buffer_t buf = raw_bufs->emplace(std::move(ctx), buft, "QSA raw idx ring");
+            if (!no_alloc) {
+                ggml_backend_buffer_clear(buf, 0);
+            }
+        }
+
+        cell_to_raw.assign(n_cells, -1);
+        raw_to_cell.assign(raw_data_cap, -1);
+        raw_dirty.assign(raw_data_cap, 0);
+        raw_pin_gen.assign(raw_data_cap, 0);
+        raw_pin_cur = 0;
+        raw_cursor  = 0;
+        n_dirty     = 0;
+        ++raw_version;
+    }
+
+    void flush_dirty_raw() {
+        if (n_dirty == 0 || no_alloc) {
+            n_dirty = 0;
+            return;
+        }
+        uint32_t min_d = raw_data_cap;
+        uint32_t max_d = 0;
+        for (uint32_t r = 0; r < raw_data_cap; ++r) {
+            if (raw_dirty[r]) {
+                if (r < min_d) min_d = r;
+                if (r > max_d) max_d = r;
+            }
+        }
+        if (min_d > max_d) {
+            n_dirty = 0;
+            return;
+        }
+        const uint32_t count = max_d - min_d + 1;
+        d2h_buf.resize((size_t) count*row_bytes);
+        for (auto & l : layers) {
+            ggml_backend_tensor_get(l.raw, d2h_buf.data(), (size_t) min_d*row_bytes, (size_t) count*row_bytes);
+            for (uint32_t r = min_d; r <= max_d; ++r) {
+                if (!raw_dirty[r]) continue;
+                const int32_t c = raw_to_cell[r];
+                if (c >= 0) {
+                    std::memcpy(l.raw_host.p + (size_t) c*row_bytes,
+                            d2h_buf.data() + (size_t) (r - min_d)*row_bytes, row_bytes);
+                }
+            }
+        }
+        std::fill(raw_dirty.begin() + min_d, raw_dirty.begin() + max_d + 1, 0);
+        n_dirty = 0;
+    }
+
+    void grow_raw(uint32_t need) {
+        flush_dirty_raw();
+        const uint32_t grown = std::min(n_cells, std::max(need, raw_data_cap*2));
+        alloc_raw(grown);
+    }
+
+    uint32_t alloc_raw_slot() {
+        for (uint32_t step = 0; step < raw_data_cap; ++step) {
+            const uint32_t r = (raw_cursor + step) % raw_data_cap;
+            if (raw_pin_gen[r] == raw_pin_cur) {
+                continue;
+            }
+            if (raw_dirty[r]) {
+                flush_dirty_raw();
+            }
+            if (raw_to_cell[r] >= 0) {
+                cell_to_raw[raw_to_cell[r]] = -1;
+                raw_to_cell[r] = -1;
+            }
+            raw_cursor = (r + 1) % raw_data_cap;
+            return r;
+        }
+        GGML_ABORT("compact raw indexer ring exhausted");
+    }
+
+    void clear(bool data) {
+        std::fill(rep_to_slot.begin(), rep_to_slot.end(), -1);
+        live_reps.clear();
+        free_pool_slots.resize(n_pool_max);
+        for (uint32_t i = 0; i < n_pool_max; ++i) {
+            free_pool_slots[i] = (int32_t) (n_pool_max - 1 - i);
+        }
+        std::fill(cell_to_raw.begin(), cell_to_raw.end(), -1);
+        std::fill(raw_to_cell.begin(), raw_to_cell.end(), -1);
+        std::fill(raw_dirty.begin(), raw_dirty.end(), 0);
+        raw_cursor = 0;
+        n_dirty = 0;
+        if (data && !no_alloc) {
+            for (const auto & [ctx, buf] : *pooled_bufs) {
+                GGML_UNUSED(ctx);
+                ggml_backend_buffer_clear(buf.get(), 0);
+            }
+            for (const auto & [ctx, buf] : *raw_bufs) {
+                GGML_UNUSED(ctx);
+                ggml_backend_buffer_clear(buf.get(), 0);
+            }
+        }
+    }
+
+    void sync_pools(const kpool_layout & lay);
+};
 
 //
 // llama_memory_hybrid_idx
@@ -55,6 +391,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         n_seq_max, n_rs_seq, rs_replay, offload, unified,
         filter_attn, filter_recr, host_attn, host_budget, host_uva, host_write_rows, host_kv_format, kv_hot_mib, kv_gpu_resident),
     host_attn(host_attn),
+    compact_idx(compact_idx_enabled(model, type_k, filter_idx)),
     hparams_idx(model.hparams),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
@@ -71,13 +408,15 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
         hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
 
-        LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells\n", __func__, kv_size);
+        LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells%s\n", __func__, kv_size, compact_idx ? " (compact pooled)" : "");
 
         return new llama_kv_cache(
             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
-            nullptr, filter_idx, nullptr, nullptr, "idx_");
-    }()) {}
+            nullptr, filter_idx, nullptr, nullptr, "idx_", false, false, compact_idx);
+    }()),
+    compact(compact_idx ? std::make_unique<compact_store>(
+        model, hparams_idx, no_alloc, kv_size, mem_idx->get_n_stream(), offload, filter_idx) : nullptr) {}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
@@ -158,6 +497,9 @@ void llama_memory_hybrid_idx::clear(bool data) {
     if (mem_idx) {
         mem_idx->clear(data);
         mem_idx_stale_set(-1, 0);
+    }
+    if (compact) {
+        compact->clear(data);
     }
 }
 
@@ -269,7 +611,14 @@ void llama_memory_hybrid_idx::seq_div(llama_seq_id seq_id, llama_pos p0, llama_p
 std::map<ggml_backend_buffer_type_t, size_t> llama_memory_hybrid_idx::memory_breakdown() const {
     std::map<ggml_backend_buffer_type_t, size_t> mb = llama_memory_hybrid::memory_breakdown();
 
-    if (mem_idx) {
+    if (compact) {
+        for (const auto & buft_size : compact->pooled_bufs->memory_breakdown()) {
+            mb[buft_size.first] += buft_size.second;
+        }
+        for (const auto & buft_size : compact->raw_bufs->memory_breakdown()) {
+            mb[buft_size.first] += buft_size.second;
+        }
+    } else if (mem_idx) {
         for (const auto & buft_size : mem_idx->memory_breakdown()) {
             mb[buft_size.first] += buft_size.second;
         }
@@ -343,6 +692,20 @@ llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {
     return mem_idx.get();
 }
 
+uint32_t llama_memory_hybrid_idx::get_raw_version() const {
+    return compact ? compact->raw_version : 0;
+}
+
+ggml_tensor * llama_memory_hybrid_idx::compact_get_raw(int32_t il) const {
+    GGML_ASSERT(compact != nullptr);
+    return compact->layers[compact->il_to_layer.at(il)].raw;
+}
+
+ggml_tensor * llama_memory_hybrid_idx::compact_get_pooled(int32_t il) const {
+    GGML_ASSERT(compact != nullptr);
+    return compact->layers[compact->il_to_layer.at(il)].pooled;
+}
+
 //
 // llama_memory_hybrid_idx_context
 //
@@ -375,6 +738,50 @@ struct llama_memory_hybrid_idx::kpool_layout {
 
     uint32_t n_pool_real = 0;
 };
+
+void llama_memory_hybrid_idx::compact_store::sync_pools(const kpool_layout & lay) {
+    if (++rep_mark_gen == 0) {
+        std::fill(rep_mark.begin(), rep_mark.end(), 0);
+        rep_mark_gen = 1;
+    }
+    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        const auto & sq = lay.seqs[s];
+        const uint32_t base = sq.strm*kv_size;
+        for (uint32_t j : sq.pools) {
+            const uint32_t rep = base + sq.cells[j + kpool - 1].second;
+            rep_mark[rep] = rep_mark_gen;
+        }
+    }
+    size_t keep = 0;
+    for (size_t i = 0; i < live_reps.size(); ++i) {
+        const uint32_t rep = live_reps[i];
+        if (rep_mark[rep] == rep_mark_gen) {
+            live_reps[keep++] = rep;
+        } else {
+            const int32_t slot = rep_to_slot[rep];
+            if (slot >= 0) {
+                free_pool_slots.push_back(slot);
+                rep_to_slot[rep] = -1;
+            }
+        }
+    }
+    live_reps.resize(keep);
+
+    for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+        const auto & sq = lay.seqs[s];
+        const uint32_t base = sq.strm*kv_size;
+        for (uint32_t j : sq.pools) {
+            const uint32_t rep = base + sq.cells[j + kpool - 1].second;
+            if (rep_to_slot[rep] < 0) {
+                GGML_ASSERT(!free_pool_slots.empty());
+                const int32_t slot = free_pool_slots.back();
+                free_pool_slots.pop_back();
+                rep_to_slot[rep] = slot;
+                live_reps.push_back(rep);
+            }
+        }
+    }
+}
 
 // Which pools of the layout the current ubatch must re-pool, in the layout's pool order.
 struct llama_memory_hybrid_idx_context::kpool_state {
@@ -593,6 +1000,15 @@ bool llama_memory_hybrid_idx_context::apply() {
         }
         kpool_build_state(get_ubatch());
         i_kpool  = i_cur;
+
+        if (mem->compact != nullptr) {
+            auto & cmp = *mem->compact;
+            cmp.sync_pools(mem->kpool_layout_get());
+            const uint32_t need = get_ubatch().n_tokens + mem->get_kpool()*kpool_cur().n_new + 64;
+            if (need > cmp.raw_data_cap && need <= cmp.n_cells) {
+                cmp.grow_raw(need);
+            }
+        }
     }
 
     return res;
@@ -635,6 +1051,14 @@ llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, 
     pooled   = ggml_view_2d(ctx, k, n_embd, n_cells, k->nb[1], ggml_row_size(k->type, n_tok));
 }
 
+llama_memory_hybrid_idx_context::kpool_access::kpool_access(
+        ggml_context * ctx, ggml_tensor * raw, ggml_tensor * pooled) :
+    ctx(ctx), key_gate(raw), pooled(pooled) {}
+
+ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::store_raw_k(ggml_tensor * values, ggml_tensor * idxs) const {
+    return ggml_set_rows(ctx, key_gate, values, idxs);
+}
+
 ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_key_gate(ggml_tensor * idxs) const {
     return ggml_get_rows(ctx, key_gate, idxs);
 }
@@ -651,6 +1075,9 @@ llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::g
         ggml_context * ctx, int32_t il, int64_t n_embd) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
 
+    if (mem->is_compact_idx()) {
+        return kpool_access(ctx, mem->compact_get_raw(il), mem->compact_get_pooled(il));
+    }
     return kpool_access(ctx, mem->get_mem_idx()->get_k_storage(il), n_embd);
 }
 
@@ -787,7 +1214,8 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
 
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, ggml_tensor * pool_visible) const {
+        const llama_ubatch * ubatch, ggml_tensor * new_pool_pos, ggml_tensor * pool_visible,
+        const ggml_tensor * k_idxs, ggml_tensor * raw_k_idxs) const {
     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells->buffer));
     GGML_ASSERT(ggml_backend_buffer_is_host(pool_idxs->buffer));
@@ -900,8 +1328,69 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
 
     // the reps of all pools, the padded new entries must not write them
+    auto * cmp = mem->compact.get();
     const int64_t n_cells = (int64_t) kv_size*n_stream_kv;
-    std::vector<uint8_t> is_rep(n_new_g > n_new ? n_cells : 0, 0);
+    std::vector<uint8_t> is_rep(cmp == nullptr && n_new_g > n_new ? n_cells : 0, 0);
+
+    std::vector<uint32_t> pending_dirty;
+    std::vector<std::pair<int32_t, int32_t>> raw_reloads; // {global_cell, raw_slot}
+    if (cmp != nullptr) {
+        GGML_ASSERT(k_idxs != nullptr && raw_k_idxs != nullptr);
+        GGML_ASSERT(ggml_backend_buffer_is_host(k_idxs->buffer) && ggml_backend_buffer_is_host(raw_k_idxs->buffer));
+        GGML_ASSERT(k_idxs->ne[0] == (int64_t) n_tokens && raw_k_idxs->ne[0] == (int64_t) n_tokens);
+        cmp->sync_pools(lay);
+
+        if (++cmp->raw_pin_cur == 0) {
+            std::fill(cmp->raw_pin_gen.begin(), cmp->raw_pin_gen.end(), 0);
+            cmp->raw_pin_cur = 1;
+        }
+        if (++cmp->in_cell_cur == 0) {
+            std::fill(cmp->in_cell_gen.begin(), cmp->in_cell_gen.end(), 0);
+            cmp->in_cell_cur = 1;
+        }
+
+        const int64_t * in_cells = (const int64_t *) k_idxs->data;
+        for (uint32_t t = 0; t < n_tokens; ++t) {
+            GGML_ASSERT(in_cells[t] >= 0 && in_cells[t] < n_cells);
+            cmp->in_cell_gen[(uint32_t) in_cells[t]] = cmp->in_cell_cur;
+        }
+        // Pin existing raw ring entries needed by new pools before allocating incoming slots.
+        uint32_t ip_scan = 0;
+        for (llama_seq_id s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            const auto & sq = lay.seqs[s];
+            for (size_t pi = 0; pi < sq.pools.size(); ++pi, ++ip_scan) {
+                if (st.is_new[ip_scan] != st.generation) continue;
+                const uint32_t j = sq.pools[pi];
+                for (uint32_t k = 0; k < kpool; ++k) {
+                    const uint32_t m = (uint32_t) gcell(sq, sq.cells[j + k].second);
+                    if (cmp->in_cell_gen[m] != cmp->in_cell_cur) {
+                        const int32_t r = cmp->cell_to_raw[m];
+                        if (r >= 0) cmp->raw_pin_gen[r] = cmp->raw_pin_cur;
+                    }
+                }
+            }
+        }
+        int64_t * raw_out = (int64_t *) raw_k_idxs->data;
+        pending_dirty.reserve(n_tokens);
+        for (uint32_t t = 0; t < n_tokens; ++t) {
+            const uint32_t c = (uint32_t) in_cells[t];
+            const int32_t old_r = cmp->cell_to_raw[c];
+            if (old_r >= 0) {
+                if (cmp->raw_dirty[old_r]) {
+                    cmp->raw_dirty[old_r] = 0;
+                    --cmp->n_dirty;
+                }
+                cmp->raw_to_cell[old_r] = -1;
+                cmp->cell_to_raw[c] = -1;
+            }
+            const uint32_t r_t = cmp->alloc_raw_slot();
+            cmp->cell_to_raw[c] = (int32_t) r_t;
+            cmp->raw_to_cell[r_t] = (int32_t) c;
+            cmp->raw_pin_gen[r_t] = cmp->raw_pin_cur;
+            pending_dirty.push_back(r_t);
+            raw_out[t] = (int64_t) r_t;
+        }
+    }
 
     uint32_t i_new  = 0;
     uint32_t ip_all = 0;
@@ -914,16 +1403,34 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
             // The pooled key lives in the last member's row.
             const uint32_t rep = sq.cells[j + kpool - 1].second;
+            const int64_t grep = gcell(sq, rep);
             if (!is_rep.empty()) {
-                is_rep[gcell(sq, rep)] = 1;
+                is_rep[grep] = 1;
             }
 
             if (st.is_new[ip_all] == st.generation) {
                 GGML_ASSERT(i_new < n_new);
-                for (uint32_t k = 0; k < kpool; ++k) {
-                    nidx[(size_t) i_new*kpool + k] = (int32_t) gcell(sq, sq.cells[j + k].second);
+                if (cmp != nullptr) {
+                    for (uint32_t k = 0; k < kpool; ++k) {
+                        const uint32_t m = (uint32_t) gcell(sq, sq.cells[j + k].second);
+                        int32_t r_m = cmp->cell_to_raw[m];
+                        if (r_m < 0) {
+                            r_m = (int32_t) cmp->alloc_raw_slot();
+                            cmp->cell_to_raw[m] = r_m;
+                            cmp->raw_to_cell[r_m] = (int32_t) m;
+                            cmp->raw_pin_gen[r_m] = cmp->raw_pin_cur;
+                            raw_reloads.emplace_back((int32_t) m, r_m);
+                        }
+                        nidx[(size_t) i_new*kpool + k] = r_m;
+                    }
+                    nrep[i_new] = cmp->rep_to_slot[grep];
+                    GGML_ASSERT(nrep[i_new] >= 0);
+                } else {
+                    for (uint32_t k = 0; k < kpool; ++k) {
+                        nidx[(size_t) i_new*kpool + k] = (int32_t) gcell(sq, sq.cells[j + k].second);
+                    }
+                    nrep[i_new] = grep;
                 }
-                nrep[i_new] = gcell(sq, rep);
                 if (npos != nullptr) {
                     // a pooled key is rotated to the M-RoPE position of its first member
                     const uint32_t c = sq.cells[j].second;
@@ -943,7 +1450,12 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             const uint32_t ip = (uint32_t) pool_end.size();
             GGML_ASSERT(ip + 1 < n_pool);
 
-            pcell[ip] = (int32_t) gcell(sq, rep);
+            if (cmp != nullptr) {
+                pcell[ip] = cmp->rep_to_slot[grep];
+                GGML_ASSERT(pcell[ip] >= 0);
+            } else {
+                pcell[ip] = (int32_t) grep;
+            }
             for (uint32_t k = 0; k < kpool; ++k) {
                 pidx[(size_t) ip*kpool + k] = (int32_t) sq.cells[j + k].second;
             }
@@ -954,25 +1466,62 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     GGML_ASSERT(i_new == n_new);
     GGML_ASSERT(ip_all == st.n_pool_real && pool_end.size() == st.n_pool_ub);
 
+    if (cmp != nullptr && !raw_reloads.empty() && !cmp->no_alloc) {
+        std::sort(raw_reloads.begin(), raw_reloads.end(),
+            [](const auto & a, const auto & b) { return a.second < b.second; });
+        cmp->h2d_buf.resize(raw_reloads.size()*cmp->row_bytes);
+        for (auto & l : cmp->layers) {
+            for (size_t i = 0; i < raw_reloads.size(); ++i) {
+                std::memcpy(cmp->h2d_buf.data() + i*cmp->row_bytes,
+                        l.raw_host.p + (size_t) raw_reloads[i].first*cmp->row_bytes, cmp->row_bytes);
+            }
+            for (size_t i = 0; i < raw_reloads.size(); ) {
+                size_t j = i + 1;
+                while (j < raw_reloads.size() && raw_reloads[j].second == raw_reloads[j - 1].second + 1) ++j;
+                ggml_backend_tensor_set(l.raw, cmp->h2d_buf.data() + i*cmp->row_bytes,
+                        (size_t) raw_reloads[i].second*cmp->row_bytes, (j - i)*cmp->row_bytes);
+                i = j;
+            }
+        }
+    }
+    if (cmp != nullptr) {
+        for (uint32_t r : pending_dirty) {
+            if (!cmp->raw_dirty[r]) {
+                cmp->raw_dirty[r] = 1;
+                ++cmp->n_dirty;
+            }
+        }
+    }
+
     // Padded entries re-pool cells whose pooled slot is never read: only the reps of complete pools are read.
     // Each entry takes its own cell, entries sharing one would write it from several threads in the scatter.
     if (n_new_g > n_new) {
-        int64_t pad_cell = 0;
-        for (uint32_t i = n_new; i < n_new_g; ++i, ++pad_cell) {
-            while (pad_cell < n_cells && is_rep[pad_cell]) {
-                ++pad_cell;
+        if (cmp != nullptr) {
+            GGML_ASSERT(n_new_g - n_new <= cmp->pad_pool_slots);
+            for (uint32_t i = n_new; i < n_new_g; ++i) {
+                for (uint32_t k = 0; k < kpool; ++k) {
+                    nidx[(size_t) i*kpool + k] = (int32_t) cmp->raw_data_cap;
+                }
+                nrep[i] = (int64_t) (cmp->n_pool_max + (i - n_new));
             }
-            GGML_ASSERT(pad_cell < n_cells);
-            for (uint32_t k = 0; k < kpool; ++k) {
-                nidx[(size_t) i*kpool + k] = (int32_t) pad_cell;
+        } else {
+            int64_t pad_cell = 0;
+            for (uint32_t i = n_new; i < n_new_g; ++i, ++pad_cell) {
+                while (pad_cell < n_cells && is_rep[pad_cell]) {
+                    ++pad_cell;
+                }
+                GGML_ASSERT(pad_cell < n_cells);
+                for (uint32_t k = 0; k < kpool; ++k) {
+                    nidx[(size_t) i*kpool + k] = (int32_t) pad_cell;
+                }
+                nrep[i] = pad_cell;
             }
-            nrep[i] = pad_cell;
         }
     }
 
     const uint32_t n_pool_real = (uint32_t) pool_end.size();
     for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
-        pcell[ip] = (int32_t) dummy_cell; // pool_cells always addresses the K storage
+        pcell[ip] = cmp != nullptr ? (int32_t) cmp->dummy_pool_slot : (int32_t) dummy_cell; // pool_cells always addresses valid storage
         for (uint32_t k = 0; k < kpool; ++k) {
             pidx[(size_t) ip*kpool + k] = sentinel;
         }

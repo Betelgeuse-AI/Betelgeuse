@@ -26,13 +26,14 @@ static std::vector<T> read_tensor(ggml_tensor * t) {
     return result;
 }
 
-static int test_selector(ggml_backend_t backend, int pools, int rows, int mode) {
+static int test_selector(ggml_backend_t backend, int pools, int rows, int mode, bool compact_k = false) {
     const int cells = pools*4;
+    const int k_rows = compact_k ? pools + 17 : cells;
     const int top = std::min(pools, 512);
     auto * ctx = ggml_init({4 << 20, nullptr, true});
     auto * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 4, rows);
     auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, rows);
-    auto * k = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, 128, cells);
+    auto * k = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, 128, k_rows);
     auto * maps = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, pools);
     auto * members = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, pools);
     auto * tails = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 3, rows);
@@ -52,12 +53,12 @@ static int test_selector(ggml_backend_t backend, int pools, int rows, int mode) 
     check(buf != nullptr);
     std::mt19937 gen(42);
     std::normal_distribution<float> normal;
-    std::vector<float> qf(128*4*rows), kf(128*cells), wf(4*rows, 1/std::sqrt(128.0f));
+    std::vector<float> qf(128*4*rows), kf(128*k_rows), wf(4*rows, 1/std::sqrt(128.0f));
     for (auto & x : qf) x = normal(gen);
     for (auto & x : kf) x = mode == 1 ? 0 : normal(gen);
     if (mode == 2) {
         std::fill(qf.begin(), qf.end(), INFINITY);
-        std::fill(kf.begin(), kf.begin() + 128*cells/2, 1.0f);
+        std::fill(kf.begin(), kf.begin() + 128*k_rows/2, 1.0f);
     }
     if (mode == 3) {
         std::fill(kf.begin(), kf.end(), 0.0f);
@@ -65,11 +66,17 @@ static int test_selector(ggml_backend_t backend, int pools, int rows, int mode) 
         std::fill(qf.begin(), qf.end(), 1.0f);
     }
     std::vector<unsigned char> q4(ggml_nbytes(k));
-    ggml_quantize_chunk(GGML_TYPE_Q4_0, kf.data(), q4.data(), 0, cells, 128, nullptr);
-    std::vector<int32_t> ordered(cells), reps(pools), tail(rows*3), limits(rows*2);
+    ggml_quantize_chunk(GGML_TYPE_Q4_0, kf.data(), q4.data(), 0, k_rows, 128, nullptr);
+    std::vector<int32_t> ordered(cells), reps(pools), kslots(k_rows), tail(rows*3), limits(rows*2);
     std::iota(ordered.begin(), ordered.end(), 0);
+    std::iota(kslots.begin(), kslots.end(), 0);
     if (mode == 0) std::shuffle(ordered.begin(), ordered.end(), gen);
-    for (int i = 0; i < pools; ++i) reps[i] = ordered[4*i + 3];
+    if (compact_k) {
+        std::shuffle(kslots.begin(), kslots.end(), gen);
+        for (int i = 0; i < pools; ++i) reps[i] = kslots[i];
+    } else {
+        for (int i = 0; i < pools; ++i) reps[i] = ordered[4*i + 3];
+    }
     std::vector<ggml_fp16_t> m(rows*pools, ggml_fp32_to_fp16(-INFINITY));
     for (int i = 0; i < rows; ++i) {
         int begin = 0;
@@ -136,10 +143,12 @@ int main() {
     for (int pools : {64, 512, 576, 1024, 1088, 4096, 4160}) {
         for (int queries : {1, 2, 7, 8, 64, 73}) {
             for (int mode = 0; mode < 4; ++mode) {
-                const int result = test_selector(backend, pools, queries, mode);
-                if (result >= 0) {
-                    mismatches += result;
-                    checked += queries;
+                for (bool compact_k : {false, true}) {
+                    const int result = test_selector(backend, pools, queries, mode, compact_k);
+                    if (result >= 0) {
+                        mismatches += result;
+                        checked += queries;
+                    }
                 }
             }
         }

@@ -6728,7 +6728,7 @@ struct ggml_tensor * ggml_lightning_indexer_qsa(
         struct ggml_tensor  * tail,
         int32_t               n_cell) {
     GGML_ASSERT(q->type == GGML_TYPE_F32 && q->ne[0] == 128 && q->ne[1] == 4 && q->ne[3] == 1);
-    GGML_ASSERT(k->type == GGML_TYPE_Q4_0 && k->ne[0] == 128 && ggml_is_matrix(k) && k->ne[1] >= n_cell && k->ne[1] <= INT32_MAX);
+    GGML_ASSERT(k->type == GGML_TYPE_Q4_0 && k->ne[0] == 128 && ggml_is_matrix(k) && k->ne[1] > 0 && k->ne[1] <= INT32_MAX);
     GGML_ASSERT(weights->type == GGML_TYPE_F32 && weights->ne[0] == 4 && weights->ne[1] == q->ne[2] &&
             ggml_is_matrix(weights) && ggml_is_contiguous(weights));
     GGML_ASSERT(visible->type == GGML_TYPE_I32 && visible->ne[0] == 2 && visible->ne[1] == q->ne[2] &&
