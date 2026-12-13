@@ -1535,8 +1535,11 @@ struct llama_moe_cache::impl {
                     }
                     // Segmented Tier-1: a protected static segment seeded by layout rank
                     // (never evicted) plus a probationary LRU segment whose slots are
-                    // the only victims. BEL_EXPERT_TIER1_PROTECTED_PCT (default 75).
-                    int protected_pct = 75;
+                    // the only victims. BEL_EXPERT_TIER1_PROTECTED_PCT (default 100:
+                    // offline sim and the segmented live run both showed the
+                    // probationary segment producing no hits while adding admission
+                    // copy cost; set <100 to experiment).
+                    int protected_pct = 100;
                     if (const char * pp = std::getenv("BEL_EXPERT_TIER1_PROTECTED_PCT"); pp && *pp) {
                         protected_pct = std::clamp(std::atoi(pp), 0, 100);
                     }
