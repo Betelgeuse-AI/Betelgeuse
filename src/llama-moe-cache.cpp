@@ -339,6 +339,7 @@ struct llama_moe_cache::impl {
     using overlap_max_batch_t         = int (*)(ggml_backend_t, ggml_type);
     using copy_stream_record_pf_t     = void (*)(ggml_backend_t);
     using copy_stream_query_pf_t      = bool (*)(ggml_backend_t);
+    using stream_record_t             = void (*)(ggml_backend_t, void *, bool);
 
     // a GPU with its own budget and banks, it caches the layers assigned to it
     struct device {
@@ -350,6 +351,7 @@ struct llama_moe_cache::impl {
         overlap_max_batch_t     overlap_max_batch = nullptr;
         copy_stream_record_pf_t pf_record         = nullptr;
         copy_stream_query_pf_t  pf_query          = nullptr;
+        stream_record_t         stream_record     = nullptr;
         size_t host_bytes = 0; // host experts of the layers it caches
         double split = 0.0;    // share of the budget
 
@@ -428,12 +430,126 @@ struct llama_moe_cache::impl {
 
     static constexpr int64_t max_batch = 32;
 
+    enum class cold_backing_mode { PIN, FILE, TIER1 };
+
     int32_t n_expert_used;
     bool overlap_enabled = true;
     bool fixed_layout = false;
     bool device_pull = false;
+    cold_backing_mode backing_mode = cold_backing_mode::PIN;
+    size_t backing_pin_mib = 400;
     int32_t hot_per_layer = 100;
     std::vector<uint8_t> layout_order;
+
+    struct selective_backing {
+        ggml_backend_buffer_ptr stage_buf;
+        size_t stage_slots = 0;
+        size_t expert_bytes = 0;
+        std::array<size_t, 3> proj_bytes{};
+        std::array<size_t, 3> proj_off{};
+        uint8_t * stage_base = nullptr;
+        mutable size_t stage_cursor = 0;
+        mutable std::vector<void *> stage_ev;
+        mutable std::vector<uint8_t> stage_busy;
+        mutable size_t stage_copies = 0;
+        mutable size_t stage_waits = 0;
+
+        ggml_backend_buffer_ptr tier1_buf;
+        size_t tier1_slots = 0;
+        uint8_t * tier1_base = nullptr;
+        mutable std::vector<int32_t> tier1_slot_of; // [40*256], -1 if uncached
+        mutable std::vector<int32_t> tier1_key_of;  // [tier1_slots], -1 if empty
+        mutable std::vector<int32_t> tier1_prev;
+        mutable std::vector<int32_t> tier1_next;
+        mutable int32_t tier1_head = -1;
+        mutable int32_t tier1_tail = -1;
+        mutable std::vector<void *> tier1_ev;
+        mutable std::vector<uint8_t> tier1_busy;
+        mutable size_t tier1_hits = 0;
+        mutable size_t tier1_misses = 0;
+        mutable size_t tier1_evicts = 0;
+
+        uint8_t * stage_ptr(size_t s, size_t ip) const {
+            return stage_base + s*expert_bytes + proj_off[ip];
+        }
+        uint8_t * tier1_ptr(int32_t s, size_t ip) const {
+            return tier1_base + (size_t) s*expert_bytes + proj_off[ip];
+        }
+        void touch(int32_t s) const {
+            if (s == tier1_tail) return;
+            if (tier1_prev[s] >= 0) tier1_next[tier1_prev[s]] = tier1_next[s];
+            else tier1_head = tier1_next[s];
+            if (tier1_next[s] >= 0) tier1_prev[tier1_next[s]] = tier1_prev[s];
+            else tier1_tail = tier1_prev[s];
+            tier1_prev[s] = tier1_tail;
+            tier1_next[s] = -1;
+            if (tier1_tail >= 0) tier1_next[tier1_tail] = s;
+            else tier1_head = s;
+            tier1_tail = s;
+        }
+        void wait_slot(const device & d, void * ev, uint8_t & busy, size_t * waits = nullptr) const {
+            if (!busy) return;
+#ifdef GGML_USE_CUDA
+            if (ev != nullptr) {
+                if (waits && cudaEventQuery((cudaEvent_t) ev) == cudaErrorNotReady) {
+                    (*waits)++;
+                }
+                cudaEventSynchronize((cudaEvent_t) ev);
+            } else
+#endif
+            {
+                if (waits) (*waits)++;
+                ggml_backend_synchronize(d.backend);
+            }
+            busy = 0;
+        }
+        void record_slot(const device & d, void * ev, uint8_t & busy, bool use_copy_stream) const {
+#ifdef GGML_USE_CUDA
+            if (ev != nullptr && d.stream_record != nullptr) {
+                d.stream_record(d.backend, ev, use_copy_stream);
+                busy = 1;
+                return;
+            }
+#else
+            GGML_UNUSED(ev);
+            GGML_UNUSED(use_copy_stream);
+#endif
+            ggml_backend_synchronize(d.backend);
+            busy = 0;
+        }
+        int32_t victim() const {
+#ifdef GGML_USE_CUDA
+            int32_t s = tier1_head;
+            for (int probe = 0; probe < 8 && s >= 0; ++probe, s = tier1_next[s]) {
+                if (!tier1_busy[s] || (tier1_ev[s] != nullptr && cudaEventQuery((cudaEvent_t) tier1_ev[s]) == cudaSuccess)) {
+                    return s;
+                }
+            }
+#endif
+            return tier1_head;
+        }
+        void release_events() {
+#ifdef GGML_USE_CUDA
+            for (size_t s = 0; s < stage_ev.size(); ++s) {
+                if (stage_ev[s]) {
+                    cudaEventSynchronize((cudaEvent_t) stage_ev[s]);
+                    cudaEventDestroy((cudaEvent_t) stage_ev[s]);
+                    stage_ev[s] = nullptr;
+                }
+                stage_busy[s] = 0;
+            }
+            for (size_t s = 0; s < tier1_ev.size(); ++s) {
+                if (tier1_ev[s]) {
+                    cudaEventSynchronize((cudaEvent_t) tier1_ev[s]);
+                    cudaEventDestroy((cudaEvent_t) tier1_ev[s]);
+                    tier1_ev[s] = nullptr;
+                }
+                tier1_busy[s] = 0;
+            }
+#endif
+        }
+    };
+    selective_backing sel_back;
 
     stats stats_small; // up to 8 tokens per ubatch
     stats stats_large;
@@ -512,6 +628,32 @@ struct llama_moe_cache::impl {
             throw std::runtime_error("expert layout requires single-device Qwen4 35B with GPU-only computation and no oracle");
         }
         if (fixed_layout) {
+            if (const char * pin_env = std::getenv("BEL_EXPERT_BACKING_PIN_MIB"); pin_env && *pin_env) {
+                char * end = nullptr;
+                const long parsed = std::strtol(pin_env, &end, 10);
+                if (end == pin_env || *end != '\0' || parsed < 0) {
+                    throw std::runtime_error("invalid BEL_EXPERT_BACKING_PIN_MIB");
+                }
+                backing_pin_mib = (size_t) parsed;
+            }
+            const char * back_env = std::getenv("BEL_EXPERT_BACKING");
+            if (back_env && *back_env) {
+                if (!std::strcmp(back_env, "pin")) {
+                    backing_mode = cold_backing_mode::PIN;
+                } else if (!std::strcmp(back_env, "file")) {
+                    backing_mode = cold_backing_mode::FILE;
+                } else if (!std::strcmp(back_env, "tier1")) {
+                    backing_mode = backing_pin_mib > 0 ? cold_backing_mode::TIER1 : cold_backing_mode::FILE;
+                } else {
+                    throw std::runtime_error("invalid BEL_EXPERT_BACKING (expected pin, file or tier1)");
+                }
+            } else {
+                backing_mode = device_pull ? cold_backing_mode::PIN :
+                    (backing_pin_mib > 0 ? cold_backing_mode::TIER1 : cold_backing_mode::FILE);
+            }
+            if (device_pull && backing_mode != cold_backing_mode::PIN) {
+                throw std::runtime_error("BEL_EXPERT_PULL requires BEL_EXPERT_BACKING=pin");
+            }
             if (const char * hot_env = std::getenv("BEL_EXPERT_HOT_PER_LAYER"); hot_env && *hot_env) {
                 char * end = nullptr;
                 const long parsed = std::strtol(hot_env, &end, 10);
@@ -550,6 +692,7 @@ struct llama_moe_cache::impl {
                 d.overlap_max_batch = (overlap_max_batch_t)     ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_moe_cache_overlap_max_batch");
                 d.pf_record         = (copy_stream_record_pf_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_copy_stream_record_prefetch");
                 d.pf_query          = (copy_stream_query_pf_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_copy_stream_query_prefetch");
+                d.stream_record     = (stream_record_t)         ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_stream_record");
             }
         }
         if (const char * ov = getenv("BEL_MOE_CACHE_OVERLAP"); ov != nullptr && *ov != '\0') {
@@ -909,9 +1052,36 @@ struct llama_moe_cache::impl {
         }
     }
 
+    bool reclaim_enabled() const {
+        const char * reclaim = std::getenv("BEL_EXPERT_LAYOUT_RECLAIM");
+        return !reclaim || std::strcmp(reclaim, "0") != 0;
+    }
+
+    size_t reclaim_expert_interior(const layer & l, int32_t e) const {
+#ifdef _POSIX_MAPPED_FILES
+        const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+        size_t dropped = 0;
+        for (const ggml_tensor * w : l.experts) {
+            const size_t bytes = w->nb[2];
+            const uintptr_t raw = (uintptr_t) w->data + (size_t) e*bytes;
+            const uintptr_t beg = (raw + page - 1) & ~(page - 1);
+            const uintptr_t end = (raw + bytes) & ~(page - 1);
+            if (end > beg && madvise((void *) beg, end - beg, MADV_DONTNEED) == 0) {
+                dropped += end - beg;
+            }
+        }
+        return dropped;
+#else
+        GGML_UNUSED(l);
+        GGML_UNUSED(e);
+        return 0;
+#endif
+    }
+
     // The layout is an expert permutation per layer. It affects placement only.
     void init_layout() {
         const int32_t hot = hot_per_layer;
+        size_t total_cold = 0;
         for (group & g : groups) {
             const device & d = devices[g.id];
             auto * buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(d.backend));
@@ -933,27 +1103,36 @@ struct llama_moe_cache::impl {
                     if (g.lru.slot_map[il][e] == g.lru.empty) l.host_index[e] = cold++;
                 }
                 GGML_ASSERT(cold == l.cold_count);
+                total_cold += (size_t) cold;
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     const auto * w = l.experts[ip];
                     const size_t bytes = w->nb[2];
                     if (!ggml_is_contiguous(w) || w->ne[2] != 256 || bytes > 1024*1024 || !bytes) {
                         throw std::runtime_error("invalid expert tensor for placement");
                     }
-                    if (cold > 0) {
-                        l.backing.emplace_back(ggml_backend_buft_alloc_buffer(buft, cold*bytes));
-                        if (!l.backing.back()) throw std::runtime_error("cannot allocate cold expert backing");
-                        buf_host_size += ggml_backend_buffer_get_size(l.backing.back().get());
-                    }
-                    auto * base = l.backing.empty() ? nullptr : (uint8_t *) ggml_backend_buffer_get_base(l.backing.back().get());
-                    // The original mapping is lazy. Read ahead in bounded runs during the one-time packing pass.
-                    for (int32_t e = 0; e < 256; ++e) {
-                        const auto * src = (const uint8_t *) w->data + e*bytes;
-                        if (e % 16 == 0) {
-                            llama_prefetch({ { src, 16*bytes } });
+                    if (backing_mode == cold_backing_mode::PIN) {
+                        if (cold > 0) {
+                            l.backing.emplace_back(ggml_backend_buft_alloc_buffer(buft, cold*bytes));
+                            if (!l.backing.back()) throw std::runtime_error("cannot allocate cold expert backing");
+                            buf_host_size += ggml_backend_buffer_get_size(l.backing.back().get());
                         }
-                        if (l.host_index[e] >= 0) {
-                            std::memcpy(base + l.host_index[e]*bytes, src, bytes);
-                        } else {
+                        auto * base = l.backing.empty() ? nullptr : (uint8_t *) ggml_backend_buffer_get_base(l.backing.back().get());
+                        // The original mapping is lazy. Read ahead in bounded runs during the one-time packing pass.
+                        for (int32_t e = 0; e < 256; ++e) {
+                            const auto * src = (const uint8_t *) w->data + e*bytes;
+                            if (e % 16 == 0) {
+                                llama_prefetch({ { src, 16*bytes } });
+                            }
+                            if (l.host_index[e] >= 0) {
+                                std::memcpy(base + l.host_index[e]*bytes, src, bytes);
+                            } else {
+                                ggml_backend_tensor_set(g.banks[ip], src, g.lru.slot_map[il][e]*bytes, bytes);
+                            }
+                        }
+                    } else {
+                        for (int32_t i = 0; i < hot; ++i) {
+                            const int32_t e = layout_order[il*256 + i];
+                            const auto * src = (const uint8_t *) w->data + e*bytes;
                             ggml_backend_tensor_set(g.banks[ip], src, g.lru.slot_map[il][e]*bytes, bytes);
                         }
                     }
@@ -1001,32 +1180,128 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("%s: layers %d-%d, %d permanent, %d dynamic slots\n",
                     __func__, g.layers.front(), g.layers.back(), fixed, g.n_slots - fixed);
         }
-#ifdef _POSIX_MAPPED_FILES
-        // Packing copied every expert out of the lazy mapping: permanent experts are
-        // on the device and cold experts are in pinned backing, and slot fills read
-        // the backing. Release the mapped pages so they do not compete with history
-        // growth; the mapping stays valid and any later read refaults from the file.
-        const char * reclaim = std::getenv("BEL_EXPERT_LAYOUT_RECLAIM");
-        if (!reclaim || std::strcmp(reclaim, "0") != 0) {
-            for (auto & d : devices) {
-                ggml_backend_synchronize(d.backend);
+
+        if (backing_mode != cold_backing_mode::PIN) {
+            const device & d = devices[0];
+            auto * buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(d.backend));
+            if (!buft) throw std::runtime_error("selective expert backing needs pinned memory");
+            const auto & ref = groups[0].ref;
+            sel_back.proj_off[0] = 0;
+            for (size_t ip = 0; ip < 3; ++ip) {
+                sel_back.proj_bytes[ip] = ref[ip]->nb[2];
+                if (ip > 0) sel_back.proj_off[ip] = sel_back.proj_off[ip - 1] + sel_back.proj_bytes[ip - 1];
             }
-            const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
-            size_t dropped = 0;
-            for (group & g : groups) {
-                for (int32_t il : g.layers) {
-                    for (const ggml_tensor * w : layers[il].experts) {
-                        const uintptr_t beg = (uintptr_t) w->data & ~(page - 1);
-                        const uintptr_t end = ((uintptr_t) w->data + ggml_nbytes(w) + page - 1) & ~(page - 1);
-                        if (end > beg && madvise((void *) beg, end - beg, MADV_DONTNEED) == 0) {
-                            dropped += end - beg;
+            sel_back.expert_bytes = sel_back.proj_off[2] + sel_back.proj_bytes[2];
+
+            size_t n_stage = 16;
+            if (const char * se = std::getenv("BEL_EXPERT_STAGE_SLOTS"); se && *se) {
+                n_stage = (size_t) std::clamp(std::atoi(se), 4, 64);
+            }
+            sel_back.stage_slots = n_stage;
+            sel_back.stage_buf.reset(ggml_backend_buft_alloc_buffer(buft, n_stage*sel_back.expert_bytes));
+            if (!sel_back.stage_buf) throw std::runtime_error("cannot allocate expert staging buffer");
+            sel_back.stage_base = (uint8_t *) ggml_backend_buffer_get_base(sel_back.stage_buf.get());
+            buf_host_size += ggml_backend_buffer_get_size(sel_back.stage_buf.get());
+            sel_back.stage_ev.assign(n_stage, nullptr);
+            sel_back.stage_busy.assign(n_stage, 0);
+#ifdef GGML_USE_CUDA
+            for (size_t s = 0; s < n_stage; ++s) {
+                cudaEvent_t ev = nullptr;
+                if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+                    throw std::runtime_error("cannot create expert staging event");
+                }
+                sel_back.stage_ev[s] = ev;
+            }
+#endif
+
+            if (backing_mode == cold_backing_mode::TIER1) {
+                const size_t cap_slots = std::min<size_t>(total_cold, (size_t) ((backing_pin_mib*1048576ULL)/sel_back.expert_bytes));
+                if (cap_slots > 0) {
+                    sel_back.tier1_slots = cap_slots;
+                    sel_back.tier1_buf.reset(ggml_backend_buft_alloc_buffer(buft, cap_slots*sel_back.expert_bytes));
+                    if (!sel_back.tier1_buf) throw std::runtime_error("cannot allocate Tier-1 pinned expert cache");
+                    sel_back.tier1_base = (uint8_t *) ggml_backend_buffer_get_base(sel_back.tier1_buf.get());
+                    buf_host_size += ggml_backend_buffer_get_size(sel_back.tier1_buf.get());
+                    sel_back.tier1_slot_of.assign(40*256, -1);
+                    sel_back.tier1_key_of.assign(cap_slots, -1);
+                    sel_back.tier1_prev.resize(cap_slots);
+                    sel_back.tier1_next.resize(cap_slots);
+                    sel_back.tier1_ev.assign(cap_slots, nullptr);
+                    sel_back.tier1_busy.assign(cap_slots, 0);
+                    for (size_t s = 0; s < cap_slots; ++s) {
+                        sel_back.tier1_prev[s] = (int32_t) s - 1;
+                        sel_back.tier1_next[s] = s + 1 < cap_slots ? (int32_t) s + 1 : -1;
+#ifdef GGML_USE_CUDA
+                        cudaEvent_t ev = nullptr;
+                        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+                            throw std::runtime_error("cannot create Tier-1 event");
+                        }
+                        sel_back.tier1_ev[s] = ev;
+#endif
+                    }
+                    sel_back.tier1_head = 0;
+                    sel_back.tier1_tail = (int32_t) cap_slots - 1;
+
+                    // Pre-warm Tier-1 with the hottest cold experts ordered by layout rank.
+                    size_t slot = 0;
+                    for (int32_t rank = hot; rank < 256 && slot < cap_slots; ++rank) {
+                        for (int32_t il = 0; il < 40 && slot < cap_slots; ++il) {
+                            const int32_t e = layout_order[il*256 + rank];
+                            const layer & l = layers[il];
+                            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                                const size_t bytes = sel_back.proj_bytes[ip];
+                                std::memcpy(sel_back.tier1_ptr((int32_t) slot, ip),
+                                        (const uint8_t *) l.experts[ip]->data + (size_t) e*bytes, bytes);
+                            }
+                            const int32_t key = il*256 + e;
+                            sel_back.tier1_key_of[slot] = key;
+                            sel_back.tier1_slot_of[key] = (int32_t) slot;
+                            ++slot;
                         }
                     }
                 }
             }
-            LLAMA_LOG_INFO("%s: released %.2f MiB of mapped expert pages\n", __func__, dropped/1048576.0);
         }
+
+        if (reclaim_enabled()) {
+            for (auto & d : devices) {
+                ggml_backend_synchronize(d.backend);
+            }
+            size_t dropped = 0;
+            if (backing_mode == cold_backing_mode::PIN) {
+#ifdef _POSIX_MAPPED_FILES
+                const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+                for (group & g : groups) {
+                    for (int32_t il : g.layers) {
+                        for (const ggml_tensor * w : layers[il].experts) {
+                            const uintptr_t beg = (uintptr_t) w->data & ~(page - 1);
+                            const uintptr_t end = ((uintptr_t) w->data + ggml_nbytes(w) + page - 1) & ~(page - 1);
+                            if (end > beg && madvise((void *) beg, end - beg, MADV_DONTNEED) == 0) {
+                                dropped += end - beg;
+                            }
+                        }
+                    }
+                }
 #endif
+            } else {
+                for (const group & g : groups) {
+                    for (int32_t il : g.layers) {
+                        const layer & l = layers[il];
+                        for (int32_t e = 0; e < 256; ++e) {
+                            if (l.host_index[e] < 0 || (!sel_back.tier1_slot_of.empty() && sel_back.tier1_slot_of[il*256 + e] >= 0)) {
+                                dropped += reclaim_expert_interior(l, e);
+                            }
+                        }
+                    }
+                }
+            }
+            const char * mname = backing_mode == cold_backing_mode::PIN ? "pin" :
+                (backing_mode == cold_backing_mode::TIER1 ? "tier1" : "file");
+            LLAMA_LOG_INFO("%s: backing=%s, released %.2f MiB of mapped expert pages (tier1=%.2f MiB/%zu slots, staging=%.2f MiB/%zu slots)\n",
+                    __func__, mname, dropped/1048576.0,
+                    sel_back.tier1_slots*sel_back.expert_bytes/1048576.0, sel_back.tier1_slots,
+                    sel_back.stage_slots*sel_back.expert_bytes/1048576.0, sel_back.stage_slots);
+        }
     }
 
     // the device that caches layer il
@@ -1098,6 +1373,7 @@ struct llama_moe_cache::impl {
             }
         }
 #endif
+        sel_back.release_events();
         log_stats();
         if (telemetry_enabled) {
             const char * path = std::getenv("BEL_EXEC_TELEMETRY_JSONL");
@@ -1228,7 +1504,7 @@ struct llama_moe_cache::impl {
             std::sort(pf_selected.begin(), pf_selected.end());
             g.lru.prefetch(tgt_il, src_il, pf_selected, pf_fills);
             if (!pf_fills.empty()) {
-                const size_t bytes = upload_fill_vec(pf_fills, tgt_l, g, d, true);
+                const size_t bytes = upload_fill_vec(pf_fills, tgt_il, tgt_l, g, d, true);
                 d.pf_record(d.backend);
                 tgt_l.pf_inflight = pf_fills;
                 stats_oracle.bytes += bytes;
@@ -1348,7 +1624,83 @@ struct llama_moe_cache::impl {
         return n;
     }
 
-    size_t upload_fill_vec(const std::vector<moe_cache_lru::fill> & fill_vec, const layer & l, group & g, const device & d, bool use_copy_stream) const {
+    size_t upload_cold_expert(int32_t il, int32_t expert, int32_t slot, const layer & l, group & g, const device & d, bool use_copy_stream) const {
+        auto set_fn = use_copy_stream ? d.copy_set : ggml_backend_tensor_set_async;
+        size_t bytes = 0;
+        if (backing_mode == cold_backing_mode::TIER1 && sel_back.tier1_slots > 0) {
+            const int32_t key = il*256 + expert;
+            int32_t ts = sel_back.tier1_slot_of[key];
+            if (ts >= 0) {
+                sel_back.touch(ts);
+                sel_back.tier1_hits++;
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const size_t esz = sel_back.proj_bytes[ip];
+                    set_fn(d.backend, g.banks[ip], sel_back.tier1_ptr(ts, ip), (size_t) slot*esz, esz);
+                    bytes += esz;
+                }
+                sel_back.record_slot(d, sel_back.tier1_ev[ts], sel_back.tier1_busy[ts], use_copy_stream);
+                goto upload_scales;
+            }
+            sel_back.tier1_misses++;
+            if (use_copy_stream) {
+                ts = sel_back.victim();
+                sel_back.wait_slot(d, sel_back.tier1_ev[ts], sel_back.tier1_busy[ts]);
+                const int32_t old_key = sel_back.tier1_key_of[ts];
+                if (old_key >= 0) {
+                    sel_back.tier1_slot_of[old_key] = -1;
+                    sel_back.tier1_evicts++;
+                }
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const size_t esz = sel_back.proj_bytes[ip];
+                    std::memcpy(sel_back.tier1_ptr(ts, ip), (const uint8_t *) l.experts[ip]->data + (size_t) expert*esz, esz);
+                }
+                sel_back.tier1_key_of[ts] = key;
+                sel_back.tier1_slot_of[key] = ts;
+                sel_back.touch(ts);
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const size_t esz = sel_back.proj_bytes[ip];
+                    set_fn(d.backend, g.banks[ip], sel_back.tier1_ptr(ts, ip), (size_t) slot*esz, esz);
+                    bytes += esz;
+                }
+                sel_back.record_slot(d, sel_back.tier1_ev[ts], sel_back.tier1_busy[ts], use_copy_stream);
+                goto upload_scales;
+            }
+        }
+        {
+            const size_t ss = sel_back.stage_cursor;
+            sel_back.stage_cursor = (ss + 1)%sel_back.stage_slots;
+            sel_back.wait_slot(d, sel_back.stage_ev[ss], sel_back.stage_busy[ss], &sel_back.stage_waits);
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const size_t esz = sel_back.proj_bytes[ip];
+                std::memcpy(sel_back.stage_ptr(ss, ip), (const uint8_t *) l.experts[ip]->data + (size_t) expert*esz, esz);
+                set_fn(d.backend, g.banks[ip], sel_back.stage_ptr(ss, ip), (size_t) slot*esz, esz);
+                bytes += esz;
+            }
+            sel_back.record_slot(d, sel_back.stage_ev[ss], sel_back.stage_busy[ss], use_copy_stream);
+            sel_back.stage_copies++;
+        }
+    upload_scales:
+        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+            for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+                    const int64_t rows = g.scale_rows[ip][k];
+                    const size_t scale_size = rows*sizeof(float);
+                    set_fn(d.backend, scale_bank, l.scales[ip][k].data() + expert*rows, slot*scale_size, scale_size);
+                    bytes += scale_size;
+                }
+            }
+        }
+        return bytes;
+    }
+
+    size_t upload_fill_vec(const std::vector<moe_cache_lru::fill> & fill_vec, int32_t il, const layer & l, group & g, const device & d, bool use_copy_stream) const {
+        if (fixed_layout && backing_mode != cold_backing_mode::PIN) {
+            size_t bytes = 0;
+            for (const auto & f : fill_vec) {
+                bytes += upload_cold_expert(il, f.expert, f.slot, l, g, d, use_copy_stream);
+            }
+            return bytes;
+        }
         auto set_fn = use_copy_stream ? d.copy_set : ggml_backend_tensor_set_async;
         size_t bytes = 0;
         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
@@ -1382,8 +1734,8 @@ struct llama_moe_cache::impl {
         return bytes;
     }
 
-    size_t upload_fills(layer & l, group & g, const device & d, bool use_copy_stream) {
-        return upload_fill_vec(fills, l, g, d, use_copy_stream);
+    size_t upload_fills(int32_t il, layer & l, group & g, const device & d, bool use_copy_stream) {
+        return upload_fill_vec(fills, il, l, g, d, use_copy_stream);
     }
 
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
@@ -1526,7 +1878,7 @@ struct llama_moe_cache::impl {
 
         l.has_fills = overlap && (!fills.empty() || !pf_still_copying.empty());
         // upload missing demand experts; if in-flight prefetches still run on copy_stream, record copy_event for fill wait
-        const size_t bytes = upload_fills(l, g, d, overlap && !fills.empty());
+        const size_t bytes = upload_fills(il, l, g, d, overlap && !fills.empty());
         if (overlap && l.has_fills && d.copy_record != nullptr) {
             d.copy_record(backend);
         }
@@ -1613,6 +1965,16 @@ struct llama_moe_cache::impl {
                 stats_oracle.calls, stats_oracle.prefetched, stats_oracle.hits, prec, stats_oracle.bytes/1024.0/1024.0,
                 stats_oracle.cpu_us / stats_oracle.calls);
         }
+        if (fixed_layout && backing_mode != cold_backing_mode::PIN) {
+            if (backing_mode == cold_backing_mode::TIER1) {
+                LLAMA_LOG_INFO("llama_moe_cache: tier1: budget = %.2f MiB (%zu slots), hits = %zu, misses = %zu, evictions = %zu\n",
+                    sel_back.tier1_slots*sel_back.expert_bytes/1048576.0, sel_back.tier1_slots,
+                    sel_back.tier1_hits, sel_back.tier1_misses, sel_back.tier1_evicts);
+            }
+            LLAMA_LOG_INFO("llama_moe_cache: staging: slots = %zu (%.2f MiB), copies = %zu, sync_waits = %zu\n",
+                sel_back.stage_slots, sel_back.stage_slots*sel_back.expert_bytes/1048576.0,
+                sel_back.stage_copies, sel_back.stage_waits);
+        }
     }
 
     llama_moe_cache_snapshot export_snapshot() const {
@@ -1681,9 +2043,13 @@ struct llama_moe_cache::impl {
             for (const entry & e : items) {
                 const layer & l = layers[e.il];
                 // fixed layout: permanent experts were already placed by init_layout
-                // of this instance, and cold experts come from pinned backing
+                // of this instance, and cold experts come from selective backing or pinned backing
                 const int32_t cold_index = fixed_layout ? l.host_index[e.expert] : e.expert;
                 if (cold_index < 0) {
+                    continue;
+                }
+                if (fixed_layout && backing_mode != cold_backing_mode::PIN) {
+                    upload_cold_expert(e.il, e.expert, e.slot, l, g, d, d.copy_set != nullptr);
                     continue;
                 }
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {

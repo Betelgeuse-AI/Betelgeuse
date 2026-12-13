@@ -3231,6 +3231,13 @@ void ggml_backend_cuda_wait_copy_stream(ggml_backend_t backend) {
     }
 }
 
+static void ggml_backend_cuda_stream_record(ggml_backend_t backend, void * event_ptr, bool use_copy_stream) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    cudaStream_t stream = use_copy_stream ? cuda_ctx->stream(cuda_ctx->device, 1) : cuda_ctx->stream();
+    CUDA_CHECK(cudaEventRecord((cudaEvent_t) event_ptr, stream));
+}
+
 void ggml_backend_cuda_copy_stream_record_prefetch(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_cuda_set_device(cuda_ctx->device);
@@ -6055,6 +6062,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_moe_cache_overlap_max_batch") == 0) {
         return (void *)ggml_backend_cuda_moe_cache_overlap_max_batch;
+    }
+    if (strcmp(name, "ggml_backend_cuda_stream_record") == 0) {
+        return (void *)ggml_backend_cuda_stream_record;
     }
     return nullptr;
 }
