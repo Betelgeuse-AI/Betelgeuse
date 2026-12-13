@@ -44,13 +44,21 @@ struct llama_moe_cache_layer {
 struct llama_moe_cache_lookup {
     int32_t       il         = -1;
     ggml_tensor * slots      = nullptr; // [n_expert_used, n_tokens] slots of the selected experts in the MoE cache, nullptr if the layer does not read the cache
+    ggml_tensor * perm_slots = nullptr; // [n_expert_used, n_tokens] permanent-bank slots when split banks are enabled, nullptr otherwise
     ggml_tensor * fill_slots = nullptr; // [n_expert_used, n_tokens] fill slots when hit/transfer overlap splits hits and fills
     ggml_tensor * cpu_ids    = nullptr; // [n_expert_used, n_tokens] misses computed from the host experts, -1 for the other experts, or nullptr
 };
 
+enum llama_moe_cache_bank {
+    LLAMA_MOE_CACHE_BANK_OFF     = 0, // read host experts directly
+    LLAMA_MOE_CACHE_BANK_DEFAULT = 1, // single unified bank
+    LLAMA_MOE_CACHE_BANK_PERM    = 2, // split permanent bank
+    LLAMA_MOE_CACHE_BANK_DYN     = 3, // split dynamic bank
+};
+
 // builds the experts selected by mm_ids up to the down projection, from the MoE cache if cached: [n_embd, n_expert_used, n_tokens]
 // cur is the expert input and ids are the selected experts, for the biases and scales (see llm_graph_context::build_moe_ffn)
-using llama_moe_cache_build_experts_t = ggml_tensor * (*)(ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data);
+using llama_moe_cache_build_experts_t = ggml_tensor * (*)(ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, llama_moe_cache_bank bank, void * user_data);
 
 enum llama_moe_cache_scale {
     LLAMA_MOE_CACHE_SCALE_WEIGHT,
@@ -68,7 +76,7 @@ public:
     ~llama_moe_cache();
 
     // the experts of w in the cache, nullptr if w is not cached
-    ggml_tensor * get_experts(const ggml_tensor * w) const;
+    ggml_tensor * get_experts(const ggml_tensor * w, llama_moe_cache_bank bank = LLAMA_MOE_CACHE_BANK_DEFAULT) const;
 
     // the graph of a MoE layer, built by llm_graph_context::build_moe_ffn in two steps:
 
@@ -84,7 +92,7 @@ public:
             ggml_tensor * extra_overlap = nullptr) const;
 
     // weight or input scales of w on the cache device: in cache-slot order, or a copy of the per-tensor scale
-    ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const;
+    ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, llama_moe_cache_bank bank = LLAMA_MOE_CACHE_BANK_DEFAULT) const;
 
     // ggml_backend_sched copy callback, returns false if src is not a slot map
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
@@ -96,6 +104,16 @@ public:
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
     bool has_fixed_layout() const;
+    bool has_split_banks() const;
+    int32_t perm_slots_per_group() const;
+    int32_t dyn_slots_per_group() const;
+    int32_t min_prefill_dyn_slots() const;
+    int32_t min_decode_dyn_slots() const;
+    size_t perm_bytes() const;
+    size_t dyn_bytes() const;
+    size_t estimate_dyn_bytes(int32_t dyn_slots_per_group) const;
+    uint32_t max_safe_prefill_ubatch() const;
+    bool resize_dynamic(int32_t target_dyn_slots_per_group);
     llama_moe_cache_snapshot export_snapshot() const;
     void restore_snapshot(const llama_moe_cache_snapshot & snap);
 

@@ -77,6 +77,42 @@ struct moe_cache_lru {
         }
     }
 
+    // Reset and resize only the replaceable dynamic tail [fixed, new_n_slots), keeping permanent slots [0, fixed) intact.
+    void resize_dynamic(int32_t new_n_slots) {
+        GGML_ASSERT(new_n_slots >= fixed);
+        const int32_t old_empty = empty;
+        empty = new_n_slots;
+        for (int32_t * sm : slot_map) {
+            if (!sm) continue;
+            for (int32_t e = 0; e < n_expert; ++e) {
+                if (sm[e] >= fixed || sm[e] == old_empty) {
+                    sm[e] = empty;
+                }
+            }
+        }
+        n_slots = new_n_slots;
+        key_of.resize(n_slots, -1);
+        for (int32_t s = fixed; s < n_slots; ++s) {
+            key_of[s] = -1;
+        }
+        prev.resize(n_slots);
+        next.resize(n_slots);
+        list_of.assign(n_slots, 0);
+        for (int c = 0; c < n_class; ++c) {
+            head[c] = -1;
+            tail[c] = -1;
+        }
+        for (int32_t s = fixed; s < n_slots; ++s) {
+            prev[s] = s > fixed ? s - 1 : -1;
+            next[s] = s + 1 < n_slots ? s + 1 : -1;
+        }
+        n_filled = fixed;
+        if (fixed < n_slots) {
+            head[0] = fixed;
+            tail[0] = n_slots - 1;
+        }
+    }
+
     void move(int32_t s, int c) {
         const int from = list_of[s];
         if (from == c && s == tail[from]) {

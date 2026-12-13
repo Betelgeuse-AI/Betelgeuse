@@ -107,6 +107,56 @@ int main() {
         assert(n_hit == n_expert);
     }
 
+    {
+        // Split-bank dynamic resizing: permanent slots [0, fixed) stay invariant while dynamic suffix shrinks/grows.
+        moe_cache_lru lru;
+        std::vector<std::vector<int32_t>> slot_maps;
+        init_fixed_group(lru, slot_maps, n_layer, n_expert, hot, 260);
+        std::vector<moe_cache_lru::fill> fills, cpu;
+        auto no_cpu = [](size_t) { return size_t(0); };
+        size_t n_hit = 0;
+        std::vector<int32_t> prefill_toks(hot + 156);
+        std::iota(prefill_toks.begin(), prefill_toks.end(), 0);
+        assert(lru.plan(0, prefill_toks.data(), prefill_toks.size(), 32, 8, 0, no_cpu, fills, cpu, n_hit));
+        assert(lru.n_filled > lru.fixed);
+
+        std::vector<int32_t> perm_snapshot(n_layer * hot);
+        for (int32_t il = 0; il < n_layer; ++il) {
+            for (int32_t e = 0; e < hot; ++e) {
+                perm_snapshot[il * hot + e] = slot_maps[il][e];
+            }
+        }
+
+        // Shrink dynamic segment to decode-only floor (8 slots): permanent slots intact, cold entries reset to empty,
+        // single-token decode succeeds, unrestricted prefill rejects cleanly before restore.
+        lru.resize_dynamic(lru.fixed + 8);
+        assert(lru.n_slots == lru.fixed + 8);
+        assert(lru.n_filled == lru.fixed);
+        for (int32_t il = 0; il < n_layer; ++il) {
+            for (int32_t e = 0; e < hot; ++e) {
+                assert(slot_maps[il][e] == perm_snapshot[il * hot + e]);
+            }
+            for (int32_t e = hot; e < n_expert; ++e) {
+                assert(slot_maps[il][e] == lru.empty);
+            }
+        }
+        std::vector<int32_t> decode_cold = { 100, 101, 102, 103, 104, 105, 106, 107 };
+        assert(lru.plan(0, decode_cold.data(), decode_cold.size(), 1, 8, 0, no_cpu, fills, cpu, n_hit));
+        std::vector<int32_t> cold_16(16);
+        std::iota(cold_16.begin(), cold_16.end(), 100);
+        assert(!lru.plan(0, cold_16.data(), cold_16.size(), 2, 8, 0, no_cpu, fills, cpu, n_hit));
+
+        // Grow dynamic segment back to 156: permanent slots still untouched, full prefill works again.
+        lru.resize_dynamic(lru.fixed + cold);
+        assert(lru.n_slots == lru.fixed + cold);
+        assert(lru.plan(0, prefill_toks.data(), prefill_toks.size(), 32, 8, 0, no_cpu, fills, cpu, n_hit));
+        for (int32_t il = 0; il < n_layer; ++il) {
+            for (int32_t e = 0; e < hot; ++e) {
+                assert(slot_maps[il][e] == perm_snapshot[il * hot + e]);
+            }
+        }
+    }
+
     std::printf("test-moe-cache-floor: all invariants passed\n");
     return 0;
 }
