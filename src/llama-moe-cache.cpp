@@ -32,6 +32,10 @@
 #include <immintrin.h>
 #endif
 
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
+
 #ifdef __has_include
     #if __has_include(<unistd.h>)
         #include <unistd.h>
@@ -482,6 +486,37 @@ struct llama_moe_cache::impl {
         mutable size_t tier1_hits = 0;
         mutable size_t tier1_misses = 0;
         mutable size_t tier1_evicts = 0;
+        mutable size_t tier1_admits = 0;
+        mutable size_t tier1_protected_hits = 0;
+        size_t tier1_protected = 0;
+        mutable std::vector<uint8_t> tier1_count; // per-expert miss counts for probationary admission
+
+        // opt-in transfer timing (BEL_EXPERT_BACKING_TIMING=1): aggregates only, no per-fill logging
+        bool timing = false;
+        mutable uint64_t tm_fills = 0;
+        mutable uint64_t tm_memcpy_ns = 0;
+        mutable uint64_t tm_memcpy_bytes = 0;
+        mutable uint64_t tm_wait_ns = 0;
+        mutable uint64_t tm_enqueue_ns = 0;
+        mutable uint64_t tm_minor_faults = 0;
+        mutable uint64_t tm_major_faults = 0;
+
+        static uint64_t tm_now_ns() {
+            return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+        static void tm_faults(long & minor, long & major) {
+#ifndef _WIN32
+            struct rusage ru {};
+            if (getrusage(RUSAGE_SELF, &ru) == 0) {
+                minor = ru.ru_minflt;
+                major = ru.ru_majflt;
+                return;
+            }
+#endif
+            minor = 0;
+            major = 0;
+        }
 
         uint8_t * stage_ptr(size_t s, size_t ip) const {
             return stage_base + s*expert_bytes + proj_off[ip];
@@ -685,6 +720,9 @@ struct llama_moe_cache::impl {
             }
             if (device_pull && backing_mode != cold_backing_mode::PIN) {
                 throw std::runtime_error("BEL_EXPERT_PULL requires BEL_EXPERT_BACKING=pin");
+            }
+            if (const char * tm_env = std::getenv("BEL_EXPERT_BACKING_TIMING"); tm_env && *tm_env && std::strcmp(tm_env, "0") != 0) {
+                sel_back.timing = true;
             }
             if (const char * hot_env = std::getenv("BEL_EXPERT_HOT_PER_LAYER"); hot_env && *hot_env) {
                 char * end = nullptr;
@@ -1785,43 +1823,61 @@ struct llama_moe_cache::impl {
         const int32_t target_slot = split_banks ? (slot - g.perm_slots) : slot;
         GGML_ASSERT(target_slot >= 0);
         size_t bytes = 0;
+        const bool tm = sel_back.timing;
+        long tm_minor0 = 0, tm_major0 = 0;
+        if (tm) {
+            sel_back.tm_faults(tm_minor0, tm_major0);
+            sel_back.tm_fills++;
+        }
+        auto tm_seg = [&](uint64_t & counter, uint64_t t0) {
+            if (tm) counter += sel_back.tm_now_ns() - t0;
+        };
         if (backing_mode == cold_backing_mode::TIER1 && sel_back.tier1_slots > 0) {
             const int32_t key = il*256 + expert;
             int32_t ts = sel_back.tier1_slot_of[key];
             if (ts >= 0) {
                 sel_back.touch(ts);
                 sel_back.tier1_hits++;
+                const uint64_t te0 = tm ? sel_back.tm_now_ns() : 0;
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     const size_t esz = sel_back.proj_bytes[ip];
                     ggml_tensor * bank = split_banks ? g.dyn_banks[ip] : g.banks[ip];
                     set_fn(d.backend, bank, sel_back.tier1_ptr(ts, ip), (size_t) target_slot*esz, esz);
                     bytes += esz;
                 }
+                tm_seg(sel_back.tm_enqueue_ns, te0);
                 sel_back.record_slot(d, sel_back.tier1_ev[ts], sel_back.tier1_busy[ts], use_copy_stream);
                 goto upload_scales;
             }
             sel_back.tier1_misses++;
             if (use_copy_stream) {
                 ts = sel_back.victim();
+                const uint64_t tw0 = tm ? sel_back.tm_now_ns() : 0;
                 sel_back.wait_slot(d, sel_back.tier1_ev[ts], sel_back.tier1_busy[ts]);
+                tm_seg(sel_back.tm_wait_ns, tw0);
                 const int32_t old_key = sel_back.tier1_key_of[ts];
                 if (old_key >= 0) {
                     sel_back.tier1_slot_of[old_key] = -1;
                     sel_back.tier1_evicts++;
                 }
+                const uint64_t tm0 = tm ? sel_back.tm_now_ns() : 0;
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     const size_t esz = sel_back.proj_bytes[ip];
                     std::memcpy(sel_back.tier1_ptr(ts, ip), (const uint8_t *) l.experts[ip]->data + (size_t) expert*esz, esz);
+                    if (tm) sel_back.tm_memcpy_bytes += esz;
                 }
+                tm_seg(sel_back.tm_memcpy_ns, tm0);
                 sel_back.tier1_key_of[ts] = key;
                 sel_back.tier1_slot_of[key] = ts;
                 sel_back.touch(ts);
+                const uint64_t te0 = tm ? sel_back.tm_now_ns() : 0;
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     const size_t esz = sel_back.proj_bytes[ip];
                     ggml_tensor * bank = split_banks ? g.dyn_banks[ip] : g.banks[ip];
                     set_fn(d.backend, bank, sel_back.tier1_ptr(ts, ip), (size_t) target_slot*esz, esz);
                     bytes += esz;
                 }
+                tm_seg(sel_back.tm_enqueue_ns, te0);
                 sel_back.record_slot(d, sel_back.tier1_ev[ts], sel_back.tier1_busy[ts], use_copy_stream);
                 goto upload_scales;
             }
@@ -1829,12 +1885,19 @@ struct llama_moe_cache::impl {
         {
             const size_t ss = sel_back.stage_cursor;
             sel_back.stage_cursor = (ss + 1)%sel_back.stage_slots;
+            const uint64_t tw0 = tm ? sel_back.tm_now_ns() : 0;
             sel_back.wait_slot(d, sel_back.stage_ev[ss], sel_back.stage_busy[ss], &sel_back.stage_waits);
+            tm_seg(sel_back.tm_wait_ns, tw0);
             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                 const size_t esz = sel_back.proj_bytes[ip];
                 ggml_tensor * bank = split_banks ? g.dyn_banks[ip] : g.banks[ip];
+                const uint64_t tm0 = tm ? sel_back.tm_now_ns() : 0;
                 std::memcpy(sel_back.stage_ptr(ss, ip), (const uint8_t *) l.experts[ip]->data + (size_t) expert*esz, esz);
+                tm_seg(sel_back.tm_memcpy_ns, tm0);
+                if (tm) sel_back.tm_memcpy_bytes += esz;
+                const uint64_t te0 = tm ? sel_back.tm_now_ns() : 0;
                 set_fn(d.backend, bank, sel_back.stage_ptr(ss, ip), (size_t) target_slot*esz, esz);
+                tm_seg(sel_back.tm_enqueue_ns, te0);
                 bytes += esz;
             }
             sel_back.record_slot(d, sel_back.stage_ev[ss], sel_back.stage_busy[ss], use_copy_stream);
@@ -1851,6 +1914,12 @@ struct llama_moe_cache::impl {
                     bytes += scale_size;
                 }
             }
+        }
+        if (tm) {
+            long tm_minor1 = 0, tm_major1 = 0;
+            sel_back.tm_faults(tm_minor1, tm_major1);
+            sel_back.tm_minor_faults += (uint64_t) (tm_minor1 - tm_minor0);
+            sel_back.tm_major_faults += (uint64_t) (tm_major1 - tm_major0);
         }
         return bytes;
     }
@@ -2152,6 +2221,13 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("llama_moe_cache: staging: slots = %zu (%.2f MiB), copies = %zu, sync_waits = %zu\n",
                 sel_back.stage_slots, sel_back.stage_slots*sel_back.expert_bytes/1048576.0,
                 sel_back.stage_copies, sel_back.stage_waits);
+            if (sel_back.timing) {
+                LLAMA_LOG_INFO("llama_moe_cache: backing_timing: fills = %llu, memcpy_us = %.1f, wait_us = %.1f, enqueue_us = %.1f, memcpy_mib = %.1f, minor_faults = %llu, major_faults = %llu\n",
+                    (unsigned long long) sel_back.tm_fills,
+                    sel_back.tm_memcpy_ns/1000.0, sel_back.tm_wait_ns/1000.0, sel_back.tm_enqueue_ns/1000.0,
+                    sel_back.tm_memcpy_bytes/1048576.0,
+                    (unsigned long long) sel_back.tm_minor_faults, (unsigned long long) sel_back.tm_major_faults);
+            }
         }
     }
 
