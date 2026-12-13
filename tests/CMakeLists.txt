@@ -373,8 +373,13 @@ endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 if (GGML_CUDA)
+    find_package(CUDAToolkit REQUIRED)
     llama_build_and_test(test-qsa-selector.cpp LINK ggml LABEL backend)
     set_tests_properties(test-qsa-selector PROPERTIES SKIP_RETURN_CODE 77)
+    llama_build_and_test(test-qsa-migration-parity.cpp LINK llama-common ggml ggml-base LABEL backend)
+    target_include_directories(test-qsa-migration-parity PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/tools/qsa-host ${PROJECT_SOURCE_DIR}/vendor ${CUDAToolkit_INCLUDE_DIRS})
+    target_compile_definitions(test-qsa-migration-parity PRIVATE GGML_USE_CUDA)
+    set_tests_properties(test-qsa-migration-parity PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)

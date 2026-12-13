@@ -2562,7 +2562,7 @@ void store::transition_direct_to_host(size_t hot_vram_budget, uint32_t populated
                     const size_t nbytes = size_t(bn)*p.cfg.row_bytes;
                     const size_t b = p.id(l, cell_abs);
                     uint8_t * dst_blk = p.host_ptr(b) + p.offset(cell_abs);
-                    if (valid_cnt == bn) {
+                    if (valid_cnt == bn && bn == p.cfg.block_rows) {
                         std::memcpy(dst_blk, src, nbytes);
                     } else {
                         ++p.metrics.migrated_partial_blocks;
