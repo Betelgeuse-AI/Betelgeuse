@@ -24,6 +24,7 @@
 #include <thread>
 #include <sys/stat.h>
 #ifndef _WIN32
+#include <sys/mman.h>
 #include <unistd.h>
 #else
 #include <io.h>
@@ -85,6 +86,35 @@ struct pinned_buffer {
     void * p = nullptr;
     void allocate(size_t n, unsigned flags = cudaHostAllocDefault) { cu(cudaHostAlloc(&p, n, flags)); }
     ~pinned_buffer() { if (p) cudaFreeHost(p); }
+};
+
+struct anon_mmap {
+    unsigned char * p = nullptr;
+    size_t size = 0;
+    void allocate(size_t n) {
+        reset();
+#ifndef _WIN32
+        int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+        flags |= MAP_NORESERVE;
+#endif
+        void * value = mmap(nullptr, n, PROT_READ | PROT_WRITE, flags, -1, 0);
+        if (value == MAP_FAILED) throw std::bad_alloc();
+        p = static_cast<unsigned char *>(value);
+        size = n;
+#else
+        GGML_UNUSED(n);
+        throw std::bad_alloc();
+#endif
+    }
+    void reset() {
+#ifndef _WIN32
+        if (p) munmap(p, size);
+#endif
+        p = nullptr;
+        size = 0;
+    }
+    ~anon_mmap() { reset(); }
 };
 
 struct aligned_buffer {
@@ -517,6 +547,7 @@ struct store::impl {
     std::vector<uint8_t> cell_state;
     std::vector<uint64_t> cell_hash;
     std::vector<unsigned char> history;
+    anon_mmap history_mmap;
     std::vector<history_slot> history_slots;
     aligned_buffer history_ram;
     aligned_buffer io_staging;
@@ -726,8 +757,18 @@ struct store::impl {
             cu(cudaHostGetDevicePointer(reinterpret_cast<void **>(&host_uva), host, 0));
             std::memset(host, 0, metrics.history_bytes);
         } else {
-            history.assign(metrics.history_bytes, 0);
-            host = history.data();
+            const char * lazy_env = std::getenv("BEL_QSA_LAZY_HISTORY");
+            const bool use_lazy = !lazy_env || std::strcmp(lazy_env, "0") != 0;
+#ifndef _WIN32
+            if (use_lazy && metrics.history_bytes > 0) {
+                history_mmap.allocate(metrics.history_bytes);
+                host = history_mmap.p;
+            } else
+#endif
+            {
+                history.assign(metrics.history_bytes, 0);
+                host = history.data();
+            }
         }
         metrics.history_live = true;
     }

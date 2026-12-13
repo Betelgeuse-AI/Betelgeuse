@@ -2,9 +2,14 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <stdexcept>
 #include <string>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -543,6 +548,68 @@ void resident_round_trip() {
            (unsigned long long) s.statistics().d2h_writeback_bytes);
 }
 
+void lazy_history_and_invalidation() {
+    constexpr uint32_t layers = 2, cells = 65536, block_rows = 4, hot = 2;
+    const size_t hist_bytes = size_t(layers)*cells*row_bytes; // 72 MiB
+    const size_t budget = 128ull << 20;
+    const qsa_host::config cfg{layers, cells, block_rows, hot, 24, 1, row_bytes, budget, budget, false};
+    qsa_host::store s(cfg);
+    check(!s.statistics().history_live);
+
+    std::vector<unsigned char> row0(row_bytes, 0x3A);
+    std::vector<unsigned char> row1(row_bytes, 0x5C);
+    std::vector<unsigned char> zero(row_bytes, 0);
+    std::vector<unsigned char> actual(row_bytes, 0xff);
+
+#ifndef _WIN32
+    auto rss_bytes = []() -> size_t {
+        std::ifstream f("/proc/self/statm");
+        size_t total = 0, rss = 0;
+        if (f >> total >> rss) return rss*size_t(sysconf(_SC_PAGESIZE));
+        return 0;
+    };
+    const size_t rss_before = rss_bytes();
+#endif
+
+    // Force host allocation by reading untouched cell 0 (zero-init preserved without committing all 72 MiB).
+    s.read(0, 0, actual.data());
+    check(s.statistics().history_live);
+    check(std::memcmp(actual.data(), zero.data(), row_bytes) == 0);
+
+    // Dirty writes + eviction across partial block 0: cells 1 and 2 written, cell 1 invalidated via seq_rm.
+    s.write(0, 1, row0.data());
+    s.write(0, 2, row1.data());
+    s.flush();
+    s.seq_rm(0, 1, 2);
+
+    // Cell reuse overwrites cell 1 cleanly while neighbor cell 2 keeps its exact bytes and untouched cell 3 stays zeroed.
+    std::vector<unsigned char> reused(row_bytes, 0x7E);
+    s.write(0, 1, reused.data());
+    check(s.statistics().cell_reuses >= 1);
+    s.flush();
+    s.read(0, 1, actual.data());
+    check(std::memcmp(actual.data(), reused.data(), row_bytes) == 0);
+    s.read(0, 2, actual.data());
+    check(std::memcmp(actual.data(), row1.data(), row_bytes) == 0);
+    s.read(0, 3, actual.data());
+    check(std::memcmp(actual.data(), zero.data(), row_bytes) == 0);
+
+    // Wide seq_rm spanning untouched tail must not fault untouched lazy pages.
+    s.seq_rm(0, 100, cells);
+#ifndef _WIN32
+    const char * lazy_env = std::getenv("BEL_QSA_LAZY_HISTORY");
+    const bool use_lazy = !lazy_env || std::strcmp(lazy_env, "0") != 0;
+    const size_t rss_after = rss_bytes();
+    if (use_lazy) {
+        check(rss_after <= rss_before + (16ull << 20));
+    }
+    printf("lazy_history(%d) rss_delta=%.2f MiB (history=%.2f MiB)\n",
+           use_lazy ? 1 : 0,
+           double(rss_after > rss_before ? rss_after - rss_before : 0)/1048576.0,
+           double(hist_bytes)/1048576.0);
+#endif
+}
+
 int main() {
     round_trip(false);
     round_trip(true);
@@ -558,4 +625,5 @@ int main() {
     nvme_round_trip_and_lease();
     bounded_write_workspace();
     resident_round_trip();
+    lazy_history_and_invalidation();
 }
