@@ -159,6 +159,8 @@ bel_governor_action bel_memory_governor::ensure_for_batch(
             if (moe_cache->resize_dynamic(prefill_floor)) {
                 act.need_re_reserve = true;
                 act.restored_dyn_bank = true;
+            } else {
+                act.cap_ubatch = moe_cache->max_safe_prefill_ubatch();
             }
         } else {
             act.cap_ubatch = moe_cache->max_safe_prefill_ubatch();

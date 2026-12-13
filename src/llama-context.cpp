@@ -5215,6 +5215,25 @@ void llama_context::governor_ensure_batch(uint32_t n_tokens_all) {
     const auto act = mem_governor.ensure_for_batch(
             model, memory.get(), moe_cache.get(), gdev, sched_sz, needed_cells, used_max, n_tokens_all,
             [this]() { synchronize(); });
+    if (act.restored_dyn_bank && cparams.n_ubatch < orig_n_ubatch) {
+        const uint32_t safe_cap = moe_cache ? moe_cache->max_safe_prefill_ubatch() : UINT32_MAX;
+        const uint32_t target_ub = std::min(orig_n_ubatch, safe_cap);
+        if (target_ub > cparams.n_ubatch) {
+            const uint32_t cur_ub = cparams.n_ubatch;
+            std::vector<uint32_t> cands = { target_ub };
+            for (uint32_t c : { 256u, 128u, 64u, 32u }) {
+                if (c < target_ub && c > cur_ub) {
+                    cands.push_back(c);
+                }
+            }
+            const uint32_t restored_ub = probe_safe_prefill_ubatch(gpu_idx, cands, cur_ub, mem_governor.safety_reserve());
+            if (restored_ub != cur_ub) {
+                LLAMA_LOG_INFO("%s: restoring prefill ubatch %u -> %u after dynamic bank restore\n",
+                        __func__, cur_ub, restored_ub);
+            }
+            cparams.n_ubatch = restored_ub;
+        }
+    }
     if (act.cap_ubatch < cparams.n_ubatch) {
         LLAMA_LOG_WARN("%s: capping prefill ubatch %u -> %u for dynamic expert bank capacity (%d slots/group)\n",
                 __func__, cparams.n_ubatch, std::max<uint32_t>(1, act.cap_ubatch), moe_cache->dyn_slots_per_group());
@@ -5542,7 +5561,8 @@ void llama_context::exit_prefill_phase() {
     prefill_stage_buf.reset();
 
     cparams.n_batch  = orig_n_batch;
-    cparams.n_ubatch = orig_n_ubatch;
+    const uint32_t safe_cap = moe_cache ? moe_cache->max_safe_prefill_ubatch() : UINT32_MAX;
+    cparams.n_ubatch = std::min(orig_n_ubatch, safe_cap);
 
     invalidate_graph_cache(true);
     sched.reset();

@@ -2522,39 +2522,7 @@ struct llama_moe_cache::impl {
             layers[il].cpu_acc = snap.cpu_acc[il];
         }
     }
-    bool resize_dynamic(int32_t target_dyn_slots) {
-        if (!split_banks || no_alloc || groups.empty()) {
-            return false;
-        }
-        const int32_t min_allowed = std::max<int32_t>(1, n_expert_used);
-        int32_t clamped = std::max(target_dyn_slots, min_allowed);
-        for (const group & g : groups) {
-            if (g.n_slots == 0) continue;
-            clamped = std::min(clamped, g.max_slots - g.perm_slots);
-        }
-        bool any_change = false;
-        for (const group & g : groups) {
-            if (g.n_slots > 0 && g.dyn_slots != clamped) {
-                any_change = true;
-                break;
-            }
-        }
-        if (!any_change) {
-            return true;
-        }
-        wait_pf_worker();
-        for (auto & ly : layers) {
-            ly.pf_inflight.clear();
-            ly.has_fills = false;
-            ly.fill_dirty = true;
-            std::fill(ly.cpu_experts.begin(), ly.cpu_experts.end(), -1);
-        }
-        for (device & d : devices) {
-            ggml_backend_synchronize(d.backend);
-            d.buf_dyn.reset();
-            d.ctx_dyn.reset();
-            d.buf_dyn_size = 0;
-        }
+    bool rebuild_dynamic_banks(int32_t target_slots, bool allow_fail_hook) {
         std::vector<size_t> n_tensors_dyn(devices.size(), 0);
         for (const group & g : groups) {
             if (g.n_slots == 0) continue;
@@ -2574,7 +2542,7 @@ struct llama_moe_cache::impl {
         for (size_t ig = 0; ig < groups.size(); ++ig) {
             group & g = groups[ig];
             if (g.n_slots == 0) continue;
-            g.dyn_slots = clamped;
+            g.dyn_slots = target_slots;
             g.n_slots = g.perm_slots + g.dyn_slots;
             ggml_context * ctx_dyn = devices[g.id].ctx_dyn.get();
             const int32_t dyn_bank_slots = g.dyn_slots + n_zero + 2;
@@ -2612,6 +2580,11 @@ struct llama_moe_cache::impl {
                 }
             }
         }
+        if (allow_fail_hook) {
+            if (const char * f = std::getenv("BEL_EXPERT_RESIZE_FAIL_GROW"); f && *f && std::strcmp(f, "0") != 0) {
+                throw std::runtime_error("BEL_EXPERT_RESIZE_FAIL_GROW");
+            }
+        }
         for (device & d : devices) {
             if (!d.ctx_dyn) continue;
             d.buf_dyn = llama_memory_bufs::alloc_buf(d.ctx_dyn.get(), d.buft, false, "MoE cache dyn");
@@ -2639,16 +2612,81 @@ struct llama_moe_cache::impl {
                 }
             }
         }
+        return true;
+    }
+
+    bool resize_dynamic(int32_t target_dyn_slots) {
+        if (!split_banks || no_alloc || groups.empty()) {
+            return false;
+        }
+        const int32_t min_allowed = std::max<int32_t>(1, n_expert_used);
+        int32_t clamped = std::max(target_dyn_slots, min_allowed);
+        int32_t prev_dyn = 0;
+        bool any_change = false;
+        for (const group & g : groups) {
+            if (g.n_slots == 0) continue;
+            clamped = std::min(clamped, g.max_slots - g.perm_slots);
+            prev_dyn = g.dyn_slots;
+        }
+        for (const group & g : groups) {
+            if (g.n_slots > 0 && g.dyn_slots != clamped) {
+                any_change = true;
+                break;
+            }
+        }
+        if (!any_change) {
+            return true;
+        }
+        if (clamped > prev_dyn) {
+            for (size_t id = 0; id < devices.size(); ++id) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(devices[id].backend);
+                if (!dev) continue;
+                size_t free_mem = 0, tot_mem = 0;
+                ggml_backend_dev_memory(dev, &free_mem, &tot_mem);
+                const size_t want_bytes = estimate_device_dyn_bytes(id, clamped);
+                if (tot_mem > 0 && free_mem + devices[id].buf_dyn_size < want_bytes) {
+                    LLAMA_LOG_WARN("llama_moe_cache: insufficient memory to grow dynamic bank %d -> %d slots (free=%.2f MiB, need=%.2f MiB)\n",
+                            prev_dyn, clamped, (free_mem + devices[id].buf_dyn_size)/1048576.0, want_bytes/1048576.0);
+                    return false;
+                }
+            }
+        }
+        wait_pf_worker();
+        for (auto & ly : layers) {
+            ly.pf_inflight.clear();
+            ly.has_fills = false;
+            ly.fill_dirty = true;
+            std::fill(ly.cpu_experts.begin(), ly.cpu_experts.end(), -1);
+        }
+        for (device & d : devices) {
+            ggml_backend_synchronize(d.backend);
+            d.buf_dyn.reset();
+            d.ctx_dyn.reset();
+            d.buf_dyn_size = 0;
+        }
+        try {
+            rebuild_dynamic_banks(clamped, clamped > prev_dyn);
+        } catch (const std::exception & err) {
+            LLAMA_LOG_WARN("llama_moe_cache: dynamic bank resize %d -> %d failed (%s), rolling back to %d slots\n",
+                    prev_dyn, clamped, err.what(), prev_dyn);
+            for (device & d : devices) {
+                d.buf_dyn.reset();
+                d.ctx_dyn.reset();
+                d.buf_dyn_size = 0;
+            }
+            rebuild_dynamic_banks(prev_dyn, false);
+            return false;
+        }
         LLAMA_LOG_INFO("llama_moe_cache: resized dynamic bank to %d slots/group (perm=%d untouched, dyn=%.2f MiB)\n",
                 clamped, groups.front().perm_slots, devices.front().buf_dyn_size/1048576.0);
         return true;
     }
 
-    size_t estimate_dyn_bytes(int32_t dyn_slots_per_group) const {
+    size_t estimate_device_dyn_bytes(size_t dev_idx, int32_t dyn_slots_per_group) const {
         size_t total = 0;
         const int32_t extra = split_banks ? 2 : 1;
         for (const group & g : groups) {
-            if (g.n_slots == 0) continue;
+            if (g.n_slots == 0 || (size_t) g.id != dev_idx) continue;
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
                 total += GGML_PAD(g.ref[ip]->nb[2]*(dyn_slots_per_group + n_zero + extra), alignment);
@@ -2658,6 +2696,14 @@ struct llama_moe_cache::impl {
                     }
                 }
             }
+        }
+        return total;
+    }
+
+    size_t estimate_dyn_bytes(int32_t dyn_slots_per_group) const {
+        size_t total = 0;
+        for (size_t id = 0; id < devices.size(); ++id) {
+            total += estimate_device_dyn_bytes(id, dyn_slots_per_group);
         }
         return total;
     }
@@ -2898,8 +2944,12 @@ int32_t llama_moe_cache::min_prefill_dyn_slots() const {
 
 int32_t llama_moe_cache::min_decode_dyn_slots() const {
     const int32_t prefill_min = min_prefill_dyn_slots();
+    if (prefill_min == 0) {
+        return 0;
+    }
     if (pimpl->decode_min_dyn > 0) {
-        return std::min(pimpl->decode_min_dyn, prefill_min);
+        const int32_t min_allowed = std::max<int32_t>(1, pimpl->n_expert_used);
+        return std::max(min_allowed, std::min(pimpl->decode_min_dyn, prefill_min));
     }
     return prefill_min;
 }
