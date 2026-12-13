@@ -227,6 +227,7 @@ struct llama_context {
     void exit_prefill_phase();
     bool in_prefill_phase() const { return prefill_phase_active; }
     bel_memory_ledger get_memory_ledger() const { return mem_governor.last_ledger(); }
+    const llama_moe_cache * get_moe_cache() const { return moe_cache.get(); }
 
     //
     // training

@@ -146,6 +146,16 @@ int main() {
         std::iota(cold_16.begin(), cold_16.end(), 100);
         assert(!lru.plan(0, cold_16.data(), cold_16.size(), 2, 8, 0, no_cpu, fills, cpu, n_hit));
 
+        // Grow dynamic segment to 64 slots: 8-token batch with 64 cold experts fits, 65 fails cleanly.
+        lru.resize_dynamic(lru.fixed + 64);
+        assert(lru.n_slots == lru.fixed + 64);
+        std::vector<int32_t> cold_64(64);
+        std::iota(cold_64.begin(), cold_64.end(), 100);
+        assert(lru.plan(0, cold_64.data(), cold_64.size(), 8, 8, 0, no_cpu, fills, cpu, n_hit));
+        std::vector<int32_t> cold_65(65);
+        std::iota(cold_65.begin(), cold_65.end(), 100);
+        assert(!lru.plan(0, cold_65.data(), cold_65.size(), 9, 8, 0, no_cpu, fills, cpu, n_hit));
+
         // Grow dynamic segment back to 156: permanent slots still untouched, full prefill works again.
         lru.resize_dynamic(lru.fixed + cold);
         assert(lru.n_slots == lru.fixed + cold);
