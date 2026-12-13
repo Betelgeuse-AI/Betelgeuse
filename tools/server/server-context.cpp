@@ -1859,6 +1859,8 @@ private:
     } dflash2_cost;
 
     bool add_bos_token = true;
+    size_t cached_context_bytes = 0;
+    bool has_cached_context_bytes = false;
 
     int32_t n_ctx; // total context for all clients / slots
 
@@ -4425,13 +4427,19 @@ private:
                             res->slots_data.push_back(std::move(slot_data));
                         }
                         if (ctx_tgt != nullptr) {
-                            try {
-                                size_t context_bytes = 0;
-                                for (const auto & row : common_memory_breakdown_rows(ctx_tgt)) {
-                                    context_bytes += row.context;
+                            if (!is_yielding) {
+                                try {
+                                    size_t context_bytes = 0;
+                                    for (const auto & row : common_memory_breakdown_rows(ctx_tgt)) {
+                                        context_bytes += row.context;
+                                    }
+                                    cached_context_bytes = context_bytes;
+                                    has_cached_context_bytes = true;
+                                } catch (const std::exception &) {
                                 }
-                                res->memory_breakdown = {{"available", true}, {"context_allocated_bytes", context_bytes}};
-                            } catch (const std::exception &) {
+                            }
+                            if (has_cached_context_bytes) {
+                                res->memory_breakdown = {{"available", true}, {"context_allocated_bytes", cached_context_bytes}};
                             }
                         }
                     }
