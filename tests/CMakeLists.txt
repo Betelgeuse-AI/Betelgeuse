@@ -378,6 +378,8 @@ if (GGML_CUDA)
 endif()
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
+llama_build_and_test(test-moe-cache-floor.cpp LINK ggml)
+target_include_directories(test-moe-cache-floor PRIVATE ${PROJECT_SOURCE_DIR}/src)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 

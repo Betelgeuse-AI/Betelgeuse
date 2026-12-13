@@ -1,4 +1,5 @@
 #include "llama-moe-cache.h"
+#include "llama-moe-cache-lru.h"
 
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -41,350 +42,6 @@
 #endif
 
 namespace {
-
-// ClassLRU: one LRU list per frequency class, over the experts of a group of layers
-// slot_map[il][e] is the slot of expert e of layer il, n_slots or later if not cached, the host slot map tensor
-// CRF (combined recency and frequency) = uses of an expert, decayed with a half-life of N tokens, retained across evictions
-// class = floor(log2(CRF)), at most n_class - 1; each slot is in the LRU list of the class, as of its last use
-// victim: an empty slot, or the least recently used slot of each list not in the current plan() with the max age/2^class
-struct moe_cache_lru {
-    static constexpr int   n_class  = 8; // floor(log2(1/(1 - 2^(-1/crf_half_life)))) = 7, class of CRF_max for half-life of 128
-    static constexpr float crf_half_life = 128.0f; // tokens
-
-    int32_t n_expert = 0;
-    int32_t n_slots  = 0;
-    int32_t empty    = 0; // slot of the experts that are not cached
-
-    // [n_layer] data of the slot maps, the experts at slot n_slots or later are not cached
-    // the experts computed on the CPU read zero slots after the cached ones on the device
-    std::vector<int32_t *> slot_map;
-    std::vector<int32_t>   key_of;   // [n_slots] key of the expert in the slot, -1 if empty
-
-    // one LRU list per class, the head is the least recently used end
-    std::vector<int32_t> prev;    // [n_slots] -1 at the ends
-    std::vector<int32_t> next;    // [n_slots]
-    int32_t head[n_class];
-    int32_t tail[n_class];
-    std::vector<int8_t>  list_of; // [n_slots] class list of the slot
-    int32_t fixed = 0; // permanent slots at the start of the bank
-    int32_t n_filled = 0;         // slots that hold an expert
-
-    std::vector<float>   crf;      // [n_layer*n_expert]
-    std::vector<int64_t> last_use; // [n_layer*n_expert] layer clock at the last use, -1 if not used
-    std::vector<int64_t> clock;    // [n_layer] tokens seen by the layer (as added by plan() for each ubatch)
-
-    std::vector<uint32_t> seen; // [n_expert] seen[e] == seen_gen if expert e is selected by the current plan()
-    uint32_t seen_gen = 0;
-    std::vector<int32_t> uniq;  // the distinct selected experts
-    std::vector<int32_t> misses;
-    std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
-
-    void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
-        GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
-        this->n_expert = n_expert;
-        this->n_slots  = n_slots;
-        this->empty    = n_slots;
-        slot_map.assign(n_layer, nullptr);
-        key_of.assign(n_slots, -1);
-        prev.resize(n_slots);
-        next.resize(n_slots);
-        for (int32_t s = 0; s < n_slots; ++s) {
-            prev[s] = s - 1;
-            next[s] = s + 1 < n_slots ? s + 1 : -1;
-        }
-        for (int c = 0; c < n_class; ++c) {
-            head[c] = -1;
-            tail[c] = -1;
-        }
-        head[0] = 0;
-        tail[0] = n_slots - 1;
-        list_of.assign(n_slots, 0);
-        crf.assign((size_t) n_layer*n_expert, 0.0f);
-        last_use.assign((size_t) n_layer*n_expert, -1);
-        clock.assign(n_layer, 0);
-        seen.assign(n_expert, 0);
-    }
-
-    // move slot s to the most recently used end of list c
-    void move(int32_t s, int c) {
-        const int from = list_of[s];
-        if (from == c && s == tail[from]) {
-            return;
-        }
-        if (prev[s] >= 0) {
-            next[prev[s]] = next[s];
-        } else {
-            head[from] = next[s];
-        }
-        if (next[s] >= 0) {
-            prev[next[s]] = prev[s];
-        } else {
-            tail[from] = prev[s];
-        }
-
-        prev[s] = tail[c];
-        next[s] = -1;
-        if (tail[c] >= 0) {
-            next[tail[c]] = s;
-        } else {
-            head[c] = s;
-        }
-        tail[c] = s;
-        list_of[s] = c;
-    }
-
-    // key = index of an expert of a layer in crf and last_use
-    int32_t make_key(int32_t il, int32_t e) const { return il*n_expert + e; }
-    int32_t key_layer (int32_t key) const { return key / n_expert; }
-    int32_t key_expert(int32_t key) const { return key % n_expert; }
-
-    // for a key after use(): its CRF is >= 1, so log2 is >= 0 and the cast is the floor
-    int class_of(int32_t key) const {
-        return std::min(n_class - 1, (int) std::log2(crf[key]));
-    }
-
-    // the CRF of a key, decayed by the time since its last use
-    float decayed_crf(int32_t il, int32_t key) const {
-        return crf[key]*std::exp2(-(clock[il] - last_use[key])/crf_half_life);
-    }
-
-    // an unused key gets 1 because crf[key] is 0 prior to first use
-    void use(int32_t il, int32_t key) {
-        crf[key]      = decayed_crf(il, key) + 1.0f;
-        last_use[key] = clock[il];
-    }
-
-    // the experts selected by this plan() must not be evicted, nor the slots this plan() filled already
-    bool is_selected(int32_t il, int32_t key) const {
-        if (key < 0) {
-            return false; // unused slot
-        }
-        if (key_layer(key) != il) {
-            return false; // seen is per expert index, an expert of another layer can have the same index
-        }
-        return seen[key_expert(key)] == seen_gen;
-    }
-
-    // the least recently used slot of list c that this plan() does not select, -1 if none
-    int32_t candidate(int c, int32_t il) const {
-        for (int32_t s = head[c]; s >= 0; s = next[s]) {
-            if (s >= fixed && !is_selected(il, key_of[s])) {
-                return s;
-            }
-        }
-        return -1;
-    }
-
-    int32_t victim(int32_t il) const {
-        int32_t res = -1;
-        double res_score = -1.0;
-        for (int c = 0; c < n_class; ++c) {
-            const int32_t s = candidate(c, il);
-            if (s < 0) {
-                continue;
-            }
-            const int32_t key = key_of[s];
-            if (key < 0) {
-                return s; // unused slot
-            }
-            const int64_t age   = clock[key_layer(key)] - last_use[key];
-            const double  score = std::ldexp((double) age, -c); // age/2^class
-            if (score > res_score) {
-                res       = s;
-                res_score = score;
-            }
-        }
-        if (res < 0) {
-            GGML_ABORT("no MoE cache victim");
-        }
-        return res;
-    }
-
-    struct fill {
-        int32_t expert;
-        int32_t slot;
-    };
-
-    // give a slot to each expert selected by ids (n_tokens tokens) in layer il
-    // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
-    // a zero slot is used at most once per token, a miss that does not get one is cached instead
-    // returns false if the ids select more distinct experts than there are slots
-    template <typename F>
-    bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
-            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit) {
-        fills.clear();
-        cpu.clear();
-        n_hit = 0;
-
-        if (++seen_gen == 0) {
-            std::fill(seen.begin(), seen.end(), 0);
-            seen_gen = 1;
-        }
-        uniq.clear();
-        for (size_t i = 0; i < n_ids; ++i) {
-            GGML_ASSERT(ids[i] >= 0 && ids[i] < n_expert);
-            if (seen[ids[i]] != seen_gen) {
-                seen[ids[i]] = seen_gen;
-                uniq.push_back(ids[i]);
-            }
-        }
-        if (uniq.size() > (size_t) n_slots) {
-            return false;
-        }
-
-        int32_t * slots = slot_map[il];
-
-        // update the CRF of all selected experts and promote hits before choosing victims for misses
-        misses.clear();
-        for (int32_t e : uniq) {
-            const int32_t key = make_key(il, e);
-            use(il, key);
-            if (slots[e] < n_slots) {
-                if (slots[e] >= fixed) move(slots[e], class_of(key));
-                n_hit++;
-            } else {
-                misses.push_back(e);
-            }
-        }
-
-        // the misses with the lowest CRF are left to the CPU, a miss that keeps being used gains CRF and enters the cache
-        // all misses are used at the same clock, so their CRF compare without decay
-        const size_t n_c = std::min(n_cpu(misses.size()), misses.size());
-        if (n_c > 0) {
-            std::sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) {
-                const float crf_a = crf[make_key(il, a)];
-                const float crf_b = crf[make_key(il, b)];
-                return crf_a != crf_b ? crf_a < crf_b : a < b;
-            });
-            GGML_ASSERT((size_t) n_tokens*n_used == n_ids);
-            token_zero.assign(n_tokens, 0);
-            size_t n_keep = n_c;
-            for (size_t i = 0; i < n_keep; ) {
-                const int32_t e = misses[i];
-                uint64_t used = 0;
-                for (int64_t it = 0; it < n_tokens; ++it) {
-                    for (int32_t k = 0; k < n_used; ++k) {
-                        if (ids[it*n_used + k] == e) {
-                            used |= token_zero[it];
-                        }
-                    }
-                }
-                int32_t z = 0;
-                while (z < 64 && (used >> z & 1)) {
-                    z++;
-                }
-                if (z >= n_zero) {
-                    std::swap(misses[i], misses[--n_keep]);
-                    continue;
-                }
-                for (int64_t it = 0; it < n_tokens; ++it) {
-                    for (int32_t k = 0; k < n_used; ++k) {
-                        if (ids[it*n_used + k] == e) {
-                            token_zero[it] |= 1ull << z;
-                        }
-                    }
-                }
-                slots[e] = n_slots + z;
-                cpu.push_back({ e, n_slots + z });
-                i++;
-            }
-            misses.erase(misses.begin(), misses.begin() + n_keep);
-        }
-
-        // fill the misses in expert order: victim() takes unused slots, and slots filled by one plan(), in list order,
-        // so consecutive experts often get consecutive slots and one upload
-        std::sort(misses.begin(), misses.end());
-        for (int32_t e : misses) {
-            const int32_t s = victim(il);
-            if (key_of[s] >= 0) {
-                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
-            } else {
-                n_filled++;
-            }
-            const int32_t key = make_key(il, e);
-            key_of[s] = key;
-            slots[e]  = s;
-            move(s, class_of(key));
-            fills.push_back({ e, s });
-        }
-        clock[il] += n_tokens;
-        return true;
-    }
-
-    int32_t victim_for_prefetch(int32_t tgt_il, int32_t active_il, const uint8_t * pf_mask) const {
-        int32_t res = -1;
-        double res_score = -1.0;
-        for (int c = 0; c < n_class; ++c) {
-            int32_t cand_s = -1;
-            for (int32_t s = head[c]; s >= 0; s = next[s]) {
-                const int32_t key = key_of[s];
-                if (key < 0) {
-                    return s;
-                }
-                const int32_t kl = key_layer(key);
-                const int32_t ke = key_expert(key);
-                // keep active_il selected slots and tgt_il prefetch targets intact while GPU reads them
-                if (kl == active_il && seen[ke] == seen_gen) {
-                    continue;
-                }
-                if (kl == tgt_il && pf_mask[ke]) {
-                    continue;
-                }
-                cand_s = s;
-                break;
-            }
-            if (cand_s < 0) {
-                continue;
-            }
-            const int32_t key = key_of[cand_s];
-            const int64_t age = clock[key_layer(key)] - last_use[key];
-            const double score = std::ldexp((double) age, -c);
-            if (score > res_score) {
-                res = cand_s;
-                res_score = score;
-            }
-        }
-        return res;
-    }
-
-    void prefetch(int32_t tgt_il, int32_t active_il, const std::vector<int32_t> & cand, std::vector<fill> & out_fills) {
-        out_fills.clear();
-        if (cand.empty() || n_slots <= 0) {
-            return;
-        }
-        int32_t * slots = slot_map[tgt_il];
-        if (slots == nullptr) {
-            return;
-        }
-        std::vector<uint8_t> pf_mask(n_expert, 0);
-        for (int32_t e : cand) {
-            if (e >= 0 && e < n_expert) {
-                pf_mask[e] = 1;
-            }
-        }
-        for (int32_t e : cand) {
-            if (slots[e] < n_slots) {
-                continue;
-            }
-            const int32_t s = victim_for_prefetch(tgt_il, active_il, pf_mask.data());
-            if (s < 0) {
-                break;
-            }
-            if (key_of[s] >= 0) {
-                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
-            } else {
-                n_filled++;
-            }
-            const int32_t key = make_key(tgt_il, e);
-            key_of[s] = key;
-            slots[e] = s;
-            last_use[key] = clock[tgt_il];
-            // place at class 0 without incrementing CRF so false positives evict first
-            move(s, 0);
-            out_fills.push_back({ e, s });
-        }
-    }
-};
 
 struct moe_q4o3_oracle {
     static constexpr uint32_t k_magic   = 0x334F3451u; // "Q4O3"
@@ -713,6 +370,8 @@ struct llama_moe_cache::impl {
         size_t n_scalar = 0; // per-tensor scales of all layers
         size_t host_bytes = 0;
         int32_t n_slots = 0;
+        int32_t perm_slots = 0;
+        int32_t max_cold_layer = 0;
         moe_cache_lru lru;
 #ifdef GGML_USE_CUDA
         ggml_backend_buffer_ptr directory;
@@ -732,6 +391,7 @@ struct llama_moe_cache::impl {
         int32_t  overlap_max_tokens = 1;
         uint32_t cpu_acc = 0;                 // fraction of a miss carried over to the next plan, in 1/65536
         int32_t n_used = 0;                   // experts selected per token by the graph, set by build_lookup
+        int32_t cold_count = 0;
         uint64_t telemetry_token_refs = 0;
         uint64_t telemetry_hits = 0;
         uint64_t telemetry_misses = 0;
@@ -772,6 +432,8 @@ struct llama_moe_cache::impl {
     bool overlap_enabled = true;
     bool fixed_layout = false;
     bool device_pull = false;
+    int32_t hot_per_layer = 100;
+    std::vector<uint8_t> layout_order;
 
     stats stats_small; // up to 8 tokens per ubatch
     stats stats_large;
@@ -848,6 +510,31 @@ struct llama_moe_cache::impl {
         if (fixed_layout && (cpu_share != 0 || std::getenv("BEL_QWEN4_ORACLE") || model.n_devices() != 1 ||
                 model.hparams.n_layer() != 40 || n_expert_used != 8 || model.hparams.n_expert != 256)) {
             throw std::runtime_error("expert layout requires single-device Qwen4 35B with GPU-only computation and no oracle");
+        }
+        if (fixed_layout) {
+            if (const char * hot_env = std::getenv("BEL_EXPERT_HOT_PER_LAYER"); hot_env && *hot_env) {
+                char * end = nullptr;
+                const long parsed = std::strtol(hot_env, &end, 10);
+                if (end == hot_env || *end != '\0' || parsed < 0 || parsed > (long) model.hparams.n_expert) {
+                    throw std::runtime_error("invalid BEL_EXPERT_HOT_PER_LAYER");
+                }
+                hot_per_layer = (int32_t) parsed;
+            }
+            std::ifstream file(layout, std::ios::binary);
+            layout_order.resize(40*256);
+            if (!file.read((char *) layout_order.data(), layout_order.size()) || file.peek() != EOF) {
+                throw std::runtime_error("expected 40 x 256 bytes of expert placement data");
+            }
+            for (int32_t il = 0; il < 40; ++il) {
+                std::array<bool, 256> seen{};
+                for (int32_t i = 0; i < 256; ++i) {
+                    const uint8_t e = layout_order[il*256 + i];
+                    if (seen[e]) {
+                        throw std::runtime_error("duplicate expert in placement");
+                    }
+                    seen[e] = true;
+                }
+            }
         }
         telemetry_enabled = std::getenv("BEL_EXEC_TELEMETRY_JSONL") != nullptr && *std::getenv("BEL_EXEC_TELEMETRY_JSONL") != '\0';
         for (size_t i = 0; i < backends.size(); ++i) {
@@ -1002,8 +689,26 @@ struct llama_moe_cache::impl {
             while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
                 g.n_slots++;
             }
-            if (fixed_layout && g.n_slots < 1256) {
-                throw std::runtime_error("expert bank needs 1000 permanent and at least 256 replaceable slots");
+            if (fixed_layout) {
+                g.perm_slots = (int32_t) g.layers.size()*hot_per_layer;
+                g.max_cold_layer = 0;
+                for (int32_t il : g.layers) {
+                    layers[il].cold_count = n_expert - hot_per_layer;
+                    g.max_cold_layer = std::max(g.max_cold_layer, layers[il].cold_count);
+                }
+                const int32_t min_dyn = std::max<int32_t>(g.max_cold_layer > 0 ? n_expert_used : 0, g.max_cold_layer);
+                const int32_t min_slots = g.perm_slots + min_dyn;
+                if (g.n_slots < min_slots) {
+                    throw std::runtime_error("expert bank needs " + std::to_string(g.perm_slots) +
+                        " permanent and at least " + std::to_string(min_dyn) +
+                        " replaceable slots (got " + std::to_string(g.n_slots) + ")");
+                }
+            } else {
+                g.perm_slots = 0;
+                g.max_cold_layer = n_expert;
+                for (int32_t il : g.layers) {
+                    layers[il].cold_count = n_expert;
+                }
             }
             if (g.n_slots < n_expert_used) {
                 LLAMA_LOG_WARN("%s: MoE cache budget is too small for %zu layers, they are not cached\n", __func__, g.layers.size());
@@ -1174,7 +879,7 @@ struct llama_moe_cache::impl {
                 }
             }
             if (fixed_layout) {
-                init_layout(layout);
+                init_layout();
             }
             init_oracle(model);
         }
@@ -1205,13 +910,8 @@ struct llama_moe_cache::impl {
     }
 
     // The layout is an expert permutation per layer. It affects placement only.
-    void init_layout(const char * path) {
-        std::ifstream file(path, std::ios::binary);
-        std::array<uint8_t, 40*256> order;
-        if (!file.read((char *) order.data(), order.size()) || file.peek() != EOF) {
-            throw std::runtime_error("expected 40 x 256 bytes of expert placement data");
-        }
-        constexpr int32_t hot = 100;
+    void init_layout() {
+        const int32_t hot = hot_per_layer;
         for (group & g : groups) {
             const device & d = devices[g.id];
             auto * buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(d.backend));
@@ -1221,11 +921,8 @@ struct llama_moe_cache::impl {
                 if (il < 0 || il >= 40) throw std::runtime_error("unexpected expert layer");
                 auto & l = layers[il];
                 l.host_index.assign(256, -1);
-                std::array<bool, 256> seen{};
                 for (int32_t i = 0; i < 256; ++i) {
-                    const int32_t e = order[il*256 + i];
-                    if (seen[e]) throw std::runtime_error("duplicate expert in placement");
-                    seen[e] = true;
+                    const int32_t e = layout_order[il*256 + i];
                     if (i < hot) {
                         g.lru.slot_map[il][e] = fixed;
                         g.lru.key_of[fixed++] = g.lru.make_key(il, e);
@@ -1235,16 +932,19 @@ struct llama_moe_cache::impl {
                 for (int32_t e = 0; e < 256; ++e) {
                     if (g.lru.slot_map[il][e] == g.lru.empty) l.host_index[e] = cold++;
                 }
+                GGML_ASSERT(cold == l.cold_count);
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     const auto * w = l.experts[ip];
                     const size_t bytes = w->nb[2];
                     if (!ggml_is_contiguous(w) || w->ne[2] != 256 || bytes > 1024*1024 || !bytes) {
                         throw std::runtime_error("invalid expert tensor for placement");
                     }
-                    l.backing.emplace_back(ggml_backend_buft_alloc_buffer(buft, cold*bytes));
-                    if (!l.backing.back()) throw std::runtime_error("cannot allocate cold expert backing");
-                    buf_host_size += ggml_backend_buffer_get_size(l.backing.back().get());
-                    auto * base = (uint8_t *) ggml_backend_buffer_get_base(l.backing.back().get());
+                    if (cold > 0) {
+                        l.backing.emplace_back(ggml_backend_buft_alloc_buffer(buft, cold*bytes));
+                        if (!l.backing.back()) throw std::runtime_error("cannot allocate cold expert backing");
+                        buf_host_size += ggml_backend_buffer_get_size(l.backing.back().get());
+                    }
+                    auto * base = l.backing.empty() ? nullptr : (uint8_t *) ggml_backend_buffer_get_base(l.backing.back().get());
                     // The original mapping is lazy. Read ahead in bounded runs during the one-time packing pass.
                     for (int32_t e = 0; e < 256; ++e) {
                         const auto * src = (const uint8_t *) w->data + e*bytes;
@@ -1272,10 +972,12 @@ struct llama_moe_cache::impl {
                     auto & l = layers[il];
                     l.pull = { directory, i, fixed, g.n_slots, {}, {}, {} };
                     for (int ip = 0; ip < 3; ++ip) {
-                        void * host = ggml_backend_buffer_get_base(l.backing[ip].get());
                         void * mapped = nullptr;
-                        if (cudaHostGetDevicePointer(&mapped, host, 0) != cudaSuccess) {
-                            throw std::runtime_error("expert backing is not mapped");
+                        if (!l.backing.empty()) {
+                            void * host = ggml_backend_buffer_get_base(l.backing[ip].get());
+                            if (cudaHostGetDevicePointer(&mapped, host, 0) != cudaSuccess) {
+                                throw std::runtime_error("expert backing is not mapped");
+                            }
                         }
                         l.pull.host[ip] = mapped;
                         l.pull.bank[ip] = g.banks[ip]->data;
@@ -1294,9 +996,8 @@ struct llama_moe_cache::impl {
             }
 #endif
             // Detach permanent slots from the free list.
-            g.lru.fixed = g.lru.n_filled = fixed;
-            g.lru.head[0] = fixed;
-            g.lru.prev[fixed] = -1;
+            GGML_ASSERT(fixed == g.perm_slots);
+            g.lru.set_fixed(fixed);
             LLAMA_LOG_INFO("%s: layers %d-%d, %d permanent, %d dynamic slots\n",
                     __func__, g.layers.front(), g.layers.back(), fixed, g.n_slots - fixed);
         }
@@ -1568,9 +1269,12 @@ struct llama_moe_cache::impl {
             return nullptr;
         }
         const layer & l = layers[il];
+        const group & g = groups[l.ig];
+        const int32_t dyn_slots = g.n_slots - g.perm_slots;
+        const int64_t cold_cap  = fixed_layout ? l.cold_count : l.slot_map->ne[1];
 
         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
-        if (n_tokens == 0 || (!fixed_layout && n_tokens > max_batch) || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_slots) {
+        if (n_tokens == 0 || (!fixed_layout && n_tokens > max_batch) || std::min(n_tokens*n_expert_used, cold_cap) > dyn_slots) {
             return nullptr;
         }
         GGML_ASSERT(!cpu_part || l.slot_map_cpu != nullptr);
