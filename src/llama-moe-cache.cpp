@@ -8,6 +8,11 @@
 #include "llama-model.h"
 
 #include "ggml-cpp.h"
+#include "gguf.h"
+#include <cerrno>
+#ifndef _WIN32
+#include <fcntl.h>
+#endif
 #ifdef GGML_USE_CUDA
 #include "moe-pull.h"
 #include <cuda_runtime_api.h>
@@ -471,6 +476,42 @@ struct llama_moe_cache::impl {
         mutable std::vector<uint8_t> stage_busy;
         mutable size_t stage_copies = 0;
         mutable size_t stage_waits = 0;
+
+        // opt-in buffered pread fills (BEL_EXPERT_FILE_PREAD=1 + BEL_EXPERT_GGUF_PATH):
+        // per (layer, projection) shard fd + absolute slice base, indexed like moe_pager
+        bool file_pread = false;
+        struct pread_src { int fd = -1; uint64_t base = 0; };
+        std::array<std::array<pread_src, 3>, 40> pread_tab{};
+        std::vector<int> pread_fds;
+
+        bool pread_full(int fd, uint8_t * dst, size_t bytes, uint64_t off) const {
+#ifndef _WIN32
+            size_t done = 0;
+            while (done < bytes) {
+                const ssize_t r = ::pread(fd, dst + done, bytes - done, (off_t) (off + done));
+                if (r < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (r <= 0) {
+                    return false;
+                }
+                done += (size_t) r;
+            }
+            return true;
+#else
+            GGML_UNUSED(fd); GGML_UNUSED(dst); GGML_UNUSED(bytes); GGML_UNUSED(off);
+            return false;
+#endif
+        }
+        void pread_close() {
+            for (int fd : pread_fds) {
+#ifndef _WIN32
+                ::close(fd);
+#endif
+            }
+            pread_fds.clear();
+            file_pread = false;
+        }
 
         ggml_backend_buffer_ptr tier1_buf;
         size_t tier1_slots = 0;
@@ -1397,6 +1438,71 @@ struct llama_moe_cache::impl {
                 sel_back.stage_ev[s] = ev;
             }
 #endif
+            if (const char * pe = std::getenv("BEL_EXPERT_FILE_PREAD"); pe && *pe && std::strcmp(pe, "0") != 0) {
+                const char * gpath = std::getenv("BEL_EXPERT_GGUF_PATH");
+                bool ok = false;
+                if (gpath && *gpath) {
+                    struct gguf_init_params gp { true, nullptr };
+                    struct shard_ent { struct gguf_context * ctx; int fd; int64_t data_off; };
+                    std::vector<shard_ent> shards;
+                    std::string first = gpath;
+                    if (struct gguf_context * c0 = gguf_init_from_file(first.c_str(), gp)) {
+                        int n_split = 1;
+                        if (const int kid = gguf_find_key(c0, "split.count"); kid >= 0) {
+                            n_split = gguf_get_val_u16(c0, kid);
+                        }
+                        std::vector<std::string> paths = { first };
+                        const size_t pos = first.find("-00001-of-");
+                        for (int i = 1; i < n_split; ++i) {
+                            std::string pth = first;
+                            if (pos != std::string::npos) {
+                                char num[16];
+                                std::snprintf(num, sizeof(num), "-%05d-of-", i + 1);
+                                pth.replace(pos, 11, num);
+                            }
+                            paths.push_back(pth);
+                        }
+                        ok = true;
+                        for (const std::string & pth : paths) {
+                            struct gguf_context * ctx = pth == first ? c0 : gguf_init_from_file(pth.c_str(), gp);
+                            const int fd = ::open(pth.c_str(), O_RDONLY);
+                            if (!ctx || fd < 0) { ok = false; break; }
+                            shards.push_back({ ctx, fd, (int64_t) gguf_get_data_offset(ctx) });
+                            sel_back.pread_fds.push_back(fd);
+                        }
+                        if (ok) {
+                            static const char * role_names[3] = { "gate", "up", "down" };
+                            for (int32_t il = 0; il < 40 && ok; ++il) {
+                                for (size_t ip = 0; ip < 3; ++ip) {
+                                    char name[128];
+                                    std::snprintf(name, sizeof(name), "blk.%d.ffn_%s_exps.weight", il, role_names[ip]);
+                                    bool found = false;
+                                    for (const auto & sh : shards) {
+                                        const int64_t tid = gguf_find_tensor(sh.ctx, name);
+                                        if (tid < 0) continue;
+                                        const int64_t tbytes = (int64_t) gguf_get_tensor_size(sh.ctx, tid);
+                                        if (tbytes % 256 != 0 || (size_t) (tbytes/256) != sel_back.proj_bytes[ip]) { ok = false; break; }
+                                        sel_back.pread_tab[il][ip] = { sh.fd, (uint64_t) (sh.data_off + gguf_get_tensor_offset(sh.ctx, tid)) };
+                                        found = true;
+                                        break;
+                                    }
+                                    if (!found) { ok = false; break; }
+                                }
+                            }
+                        }
+                        for (auto & sh : shards) {
+                            gguf_free(sh.ctx);
+                        }
+                    }
+                }
+                if (ok) {
+                    sel_back.file_pread = true;
+                    LLAMA_LOG_INFO("%s: buffered pread staging fills enabled (%zu fds)\n", __func__, sel_back.pread_fds.size());
+                } else {
+                    LLAMA_LOG_WARN("%s: BEL_EXPERT_FILE_PREAD requested but GGUF index init failed; using memcpy fills\n", __func__);
+                    sel_back.pread_close();
+                }
+            }
 
             if (backing_mode == cold_backing_mode::TIER1) {
                 const size_t cap_slots = std::min<size_t>(total_cold, (size_t) ((backing_pin_mib*1048576ULL)/sel_back.expert_bytes));
@@ -1578,6 +1684,7 @@ struct llama_moe_cache::impl {
             }
         }
 #endif
+        sel_back.pread_close();
         sel_back.release_events();
         log_stats();
         if (telemetry_enabled) {
@@ -1930,7 +2037,14 @@ struct llama_moe_cache::impl {
                 const size_t esz = sel_back.proj_bytes[ip];
                 ggml_tensor * bank = split_banks ? g.dyn_banks[ip] : g.banks[ip];
                 const uint64_t tm0 = tm ? sel_back.tm_now_ns() : 0;
-                std::memcpy(sel_back.stage_ptr(ss, ip), (const uint8_t *) l.experts[ip]->data + (size_t) expert*esz, esz);
+                bool read_ok = false;
+                if (sel_back.file_pread && sel_back.pread_tab[il][ip].fd >= 0) {
+                    const auto & ps = sel_back.pread_tab[il][ip];
+                    read_ok = sel_back.pread_full(ps.fd, sel_back.stage_ptr(ss, ip), esz, ps.base + (uint64_t) expert*esz);
+                }
+                if (!read_ok) {
+                    std::memcpy(sel_back.stage_ptr(ss, ip), (const uint8_t *) l.experts[ip]->data + (size_t) expert*esz, esz);
+                }
                 tm_seg(sel_back.tm_memcpy_ns, tm0);
                 if (tm) sel_back.tm_memcpy_bytes += esz;
                 const uint64_t te0 = tm ? sel_back.tm_now_ns() : 0;
