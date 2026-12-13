@@ -98,6 +98,7 @@ public:
     void prepare_host_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
     uint32_t get_used_max_p1() const { return mem_attn ? mem_attn->get_used_max_p1() : 0; }
     uint32_t get_kv_size() const { return mem_attn ? mem_attn->get_size() : 0; }
+    std::vector<uint8_t> get_cell_occupancy() const { return mem_attn ? mem_attn->get_cell_occupancy() : std::vector<uint8_t>{}; }
 
 private:
     const llama_hparams & hparams;

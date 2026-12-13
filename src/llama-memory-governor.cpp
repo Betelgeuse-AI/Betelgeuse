@@ -279,7 +279,9 @@ bel_governor_action bel_memory_governor::ensure_for_batch(
     const size_t hot_budget = total_avail > safety_reserve_bytes + overflow_work + (size_t(16) << 20)
         ? std::min(total_avail - safety_reserve_bytes - overflow_work, st.history_bytes)
         : (size_t(16) << 20);
-    store->transition_direct_to_host(hot_budget, std::min(mapped, populated_hint));
+    const auto occ = hyb->get_cell_occupancy();
+    const uint32_t copy_cells = std::min<uint32_t>(mapped, std::max<uint32_t>(populated_hint, (uint32_t) occ.size()));
+    store->transition_direct_to_host(hot_budget, copy_cells, occ.data(), occ.size());
     act.overflowed_to_host = true;
     act.need_re_reserve = true;
     log_ledger(snapshot(model, memory, moe_cache, gpu_dev, sched_compute_bytes, "host-overflow"));

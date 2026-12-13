@@ -676,14 +676,19 @@ __global__ void expand_bitmap(const uint32_t * bitmap, const uint32_t * prefix, 
 
 // Copy fresh K/V scratch rows into their physical cells of a layer buffer.
 __global__ void append_rows_kernel(const uint8_t * kk, const uint8_t * vv, const int64_t * cells,
-        uint8_t * buf, uint32_t rows, uint32_t limit, const int64_t * v_cells = nullptr) {
+        uint8_t * buf, uint32_t rows, uint32_t limit, const int64_t * v_cells = nullptr,
+        uint32_t * valid_bits = nullptr) {
     const uint32_t row = blockIdx.x;
     if (row >= rows) return;
     if (uint64_t(cells[row]) >= limit || (v_cells && cells[row] != v_cells[row])) {
         __trap();
         return;
     }
-    uint8_t * dst = buf + size_t(cells[row])*576;
+    const uint32_t cell = uint32_t(cells[row]);
+    if (threadIdx.x == 0 && valid_bits) {
+        atomicOr(valid_bits + cell/32, 1u << (cell % 32));
+    }
+    uint8_t * dst = buf + size_t(cell)*576;
     const auto * krow = kk + size_t(row)*288;
     const auto * vrow = vv + size_t(row)*288;
     for (uint32_t i = threadIdx.x; i < 288; i += blockDim.x) {
@@ -863,8 +868,26 @@ struct store::impl {
     std::thread io_thread;
     bool io_stopping = false;
     pinned_buffer history_pin, stage, ptrs, writeback, q4_cells;
-    device_buffer hot, packed, device_stage, device_ptrs, device_write;
+    device_buffer hot, packed, device_stage, device_ptrs, device_write, direct_valid;
+    size_t direct_valid_words = 0;
+    std::vector<uint32_t> direct_removed;
     direct_kv_storage hot_direct;
+    uint32_t * direct_valid_layer(uint32_t layer) {
+        return static_cast<uint32_t *>(direct_valid.p) + size_t(layer)*direct_valid_words;
+    }
+    const uint32_t * direct_valid_layer(uint32_t layer) const {
+        return static_cast<const uint32_t *>(direct_valid.p) + size_t(layer)*direct_valid_words;
+    }
+    void direct_mark_removed(uint32_t layer, uint32_t cell) {
+        direct_removed[size_t(layer)*direct_valid_words + cell/32] |= (1u << (cell % 32));
+    }
+    void direct_clear_removed(uint32_t layer, uint32_t cell) {
+        direct_removed[size_t(layer)*direct_valid_words + cell/32] &= ~(1u << (cell % 32));
+    }
+    bool direct_test_removed(uint32_t layer, uint32_t cell) const {
+        const size_t idx = size_t(layer)*direct_valid_words + cell/32;
+        return idx < direct_removed.size() && ((direct_removed[idx] >> (cell % 32)) & 1u) != 0;
+    }
     device_buffer layer_bufs[2];
     bool layer_bufs_ready = false;
     uint32_t layer_counter = 0;
@@ -964,10 +987,16 @@ struct store::impl {
         }
         if (c.direct) {
             metrics.ram_history_bytes = metrics.host_metadata_bytes = metrics.pinned_bytes = 0;
-            metrics.gpu_work_bytes = device_ptr_bytes;
             const uint32_t init_cells = c.direct_init_cells ? std::min(c.direct_init_cells, c.cells) : c.cells;
             hot_direct.init(device, c.layers, c.cells, init_cells, c.row_bytes);
-            device_ptrs.allocate(metrics.gpu_work_bytes);
+            direct_valid_words = (c.cells + 31)/32;
+            const size_t dv_bytes = mul(mul(c.layers, direct_valid_words), sizeof(uint32_t));
+            direct_valid.allocate(dv_bytes);
+            cu(cudaMemset(direct_valid.p, 0, dv_bytes));
+            cu(cudaDeviceSynchronize());
+            direct_removed.assign(mul(c.layers, direct_valid_words), 0);
+            metrics.gpu_work_bytes = add(device_ptr_bytes, dv_bytes);
+            device_ptrs.allocate(device_ptr_bytes);
             metrics.gpu_hot_bytes = hot_direct.mapped_bytes();
             metrics.gpu_hot_reserved_bytes = hot_direct.reserved_bytes();
             metrics.direct_mapped_cells = hot_direct.mapped_cells;
@@ -1845,6 +1874,21 @@ void store::seq_rm(uint32_t layer, uint32_t p0, uint32_t p1) {
             cu(cudaSetDevice(p.device));
             cu(cudaDeviceSynchronize());
             cu(cudaMemset(p.direct_layer(layer) + size_t(p0)*576, 0, size_t(end - p0)*576));
+            const size_t w0 = p0/32;
+            const size_t w1 = (end - 1)/32;
+            const size_t nw = w1 - w0 + 1;
+            std::vector<uint32_t> words(nw);
+            cu(cudaMemcpy(words.data(), p.direct_valid_layer(layer) + w0, nw*sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            for (uint32_t cell = p0; cell < end; ++cell) {
+                uint32_t & w = words[cell/32 - w0];
+                const uint32_t mask = 1u << (cell % 32);
+                if (w & mask) {
+                    p.direct_mark_removed(layer, cell);
+                    w &= ~mask;
+                    ++p.metrics.ownership_invalidations;
+                }
+            }
+            cu(cudaMemcpy(p.direct_valid_layer(layer) + w0, words.data(), nw*sizeof(uint32_t), cudaMemcpyHostToDevice));
             cu(cudaDeviceSynchronize());
         }
         return;
@@ -1913,6 +1957,27 @@ void store::seq_cp(uint32_t layer, uint32_t p0, uint32_t p1, uint32_t dst0) {
         } else {
             cu(cudaMemcpy(base + size_t(dst0)*576, base + size_t(p0)*576, bytes, cudaMemcpyDeviceToDevice));
         }
+        cu(cudaDeviceSynchronize());
+        std::vector<uint32_t> words(p.direct_valid_words);
+        cu(cudaMemcpy(words.data(), p.direct_valid_layer(layer), words.size()*sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        std::vector<uint8_t> src_bits(count, 0);
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t sc = p0 + i;
+            src_bits[i] = (uint8_t) ((words[sc/32] >> (sc % 32)) & 1u);
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t dc = dst0 + i;
+            uint32_t & dw = words[dc/32];
+            const uint32_t mask = 1u << (dc % 32);
+            if (src_bits[i]) {
+                dw |= mask;
+                p.direct_clear_removed(layer, dc);
+            } else {
+                if (dw & mask) p.direct_mark_removed(layer, dc);
+                dw &= ~mask;
+            }
+        }
+        cu(cudaMemcpy(p.direct_valid_layer(layer), words.data(), words.size()*sizeof(uint32_t), cudaMemcpyHostToDevice));
         cu(cudaDeviceSynchronize());
         return;
     }
@@ -2431,7 +2496,8 @@ bool store::grow_direct(uint32_t target_cells, cudaStream_t stream) {
     return addr_changed;
 }
 
-void store::transition_direct_to_host(size_t hot_vram_budget, uint32_t populated_cells) {
+void store::transition_direct_to_host(size_t hot_vram_budget, uint32_t populated_cells,
+        const uint8_t * authoritative_valid, size_t authoritative_len) {
     auto & p = *pool;
     if (!p.cfg.direct) return;
     cu(cudaSetDevice(p.device));
@@ -2442,14 +2508,34 @@ void store::transition_direct_to_host(size_t hot_vram_budget, uint32_t populated
     const size_t write_bytes = mul(p.cfg.row_bytes, p.max_write_rows);
     const size_t target_hot_blocks = std::max<size_t>(1, std::min(blocks, hot_vram_budget/p.block_bytes));
 
+    std::vector<uint32_t> valid_bits(mul(p.cfg.layers, p.direct_valid_words), 0);
+    if (!valid_bits.empty()) {
+        cu(cudaMemcpy(valid_bits.data(), p.direct_valid.p, valid_bits.size()*sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    }
+
     p.sync.allocate();
     p.directory.assign(blocks, {});
     p.slots.assign(target_hot_blocks, {});
     p.cell_state.assign(mul(p.cfg.cells, p.cfg.layers), 0);
     p.cell_hash.assign(mul(p.cfg.cells, p.cfg.layers), 0);
+    for (uint32_t l = 0; l < p.cfg.layers; ++l) {
+        for (uint32_t cell = 0; cell < p.cfg.cells; ++cell) {
+            if (p.direct_test_removed(l, cell)) {
+                p.cell_state[p.cell_id(l, cell)] = 2;
+            }
+        }
+    }
     p.ensure_history();
 
     const uint32_t copy_cells = std::min(populated_cells, p.hot_direct.mapped_cells);
+    auto is_cell_valid = [&](uint32_t layer, uint32_t cell) -> bool {
+        if (authoritative_valid && (size_t(cell) >= authoritative_len || authoritative_valid[cell] == 0)) {
+            return false;
+        }
+        const size_t idx = size_t(layer)*p.direct_valid_words + cell/32;
+        return idx < valid_bits.size() && ((valid_bits[idx] >> (cell % 32)) & 1u) != 0;
+    };
+
     if (copy_cells > 0) {
         const uint32_t chunk_cells = std::min<uint32_t>(8192, copy_cells);
         pinned_buffer bounce;
@@ -2462,29 +2548,52 @@ void store::transition_direct_to_host(size_t hot_vram_budget, uint32_t populated
                 cu(cudaMemcpy(bounce.p, dev_layer + size_t(off)*p.cfg.row_bytes, size_t(n)*p.cfg.row_bytes, cudaMemcpyDeviceToHost));
                 for (uint32_t c = 0; c < n; c += p.cfg.block_rows) {
                     const uint32_t bn = std::min(p.cfg.block_rows, n - c);
+                    const uint32_t cell_abs = off + c;
+                    uint32_t valid_cnt = 0;
+                    uint8_t row_valid[64] = {};
+                    for (uint32_t r = 0; r < bn; ++r) {
+                        if (is_cell_valid(l, cell_abs + r)) {
+                            row_valid[r] = 1;
+                            ++valid_cnt;
+                        }
+                    }
+                    if (!valid_cnt) continue;
                     const uint8_t * src = hbuf + size_t(c)*p.cfg.row_bytes;
                     const size_t nbytes = size_t(bn)*p.cfg.row_bytes;
-                    bool non_zero = false;
-                    const uint64_t * words = reinterpret_cast<const uint64_t *>(src);
-                    const size_t nw = nbytes/sizeof(uint64_t);
-                    for (size_t wi = 0; wi < nw; ++wi) {
-                        if (words[wi]) { non_zero = true; break; }
-                    }
-                    if (!non_zero) continue;
-                    const uint32_t cell_abs = off + c;
                     const size_t b = p.id(l, cell_abs);
-                    std::memcpy(p.host_ptr(b) + p.offset(cell_abs), src, nbytes);
+                    uint8_t * dst_blk = p.host_ptr(b) + p.offset(cell_abs);
+                    if (valid_cnt == bn) {
+                        std::memcpy(dst_blk, src, nbytes);
+                    } else {
+                        ++p.metrics.migrated_partial_blocks;
+                        for (uint32_t r = 0; r < bn; ++r) {
+                            if (row_valid[r]) {
+                                std::memcpy(dst_blk + size_t(r)*p.cfg.row_bytes, src + size_t(r)*p.cfg.row_bytes, p.cfg.row_bytes);
+                            } else {
+                                std::memset(dst_blk + size_t(r)*p.cfg.row_bytes, 0, p.cfg.row_bytes);
+                            }
+                        }
+                    }
                     for (uint32_t r = 0; r < bn; ++r) {
                         const uint32_t cell = cell_abs + r;
                         const size_t cid = p.cell_id(l, cell);
-                        p.cell_state[cid] = 1;
-                        p.cell_hash[cid] = fingerprint(src + size_t(r)*p.cfg.row_bytes, p.cfg.row_bytes);
+                        if (row_valid[r]) {
+                            p.cell_state[cid] = 1;
+                            p.cell_hash[cid] = fingerprint(src + size_t(r)*p.cfg.row_bytes, p.cfg.row_bytes);
+                            ++p.metrics.migrated_valid_cells;
+                        } else {
+                            p.cell_state[cid] = p.direct_test_removed(l, cell) ? 2 : 0;
+                            p.cell_hash[cid] = 0;
+                        }
                     }
                 }
             }
         }
     }
 
+    p.direct_valid.reset();
+    p.direct_removed.clear();
+    p.direct_valid_words = 0;
     p.hot_direct.reset();
 
     p.cfg.direct = false;
@@ -2518,6 +2627,29 @@ void store::transition_direct_to_host(size_t hot_vram_budget, uint32_t populated
     p.append_dispatch = {};
 }
 
+uint8_t store::cell_state(uint32_t layer, uint32_t cell) const {
+    const auto & p = *pool;
+    if (layer >= p.cfg.layers || cell >= p.cfg.cells) throw std::out_of_range("QSA host cell");
+    if (p.cfg.direct) {
+        if (cell < p.hot_direct.mapped_cells) {
+            cu(cudaSetDevice(p.device));
+            cu(cudaDeviceSynchronize());
+            uint32_t word = 0;
+            cu(cudaMemcpy(&word, p.direct_valid_layer(layer) + cell/32, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            if ((word >> (cell % 32)) & 1u) return 1;
+        }
+        return p.direct_test_removed(layer, cell) ? 2 : 0;
+    }
+    return p.cell_state[p.cell_id(layer, cell)];
+}
+
+uint64_t store::cell_hash(uint32_t layer, uint32_t cell) const {
+    const auto & p = *pool;
+    if (layer >= p.cfg.layers || cell >= p.cfg.cells) throw std::out_of_range("QSA host cell");
+    if (p.cfg.direct) return 0;
+    return p.cell_hash[p.cell_id(layer, cell)];
+}
+
 void store::append_direct(uint32_t layer, const void * k, const void * v, const int64_t * ki, const int64_t * vi,
         uint32_t rows, cudaStream_t stream) {
     auto & p = *pool;
@@ -2526,7 +2658,7 @@ void store::append_direct(uint32_t layer, const void * k, const void * v, const 
     }
     auto * base = p.direct_layer(layer);
     append_rows_kernel<<<rows, 256, 0, stream>>>(static_cast<const uint8_t *>(k), static_cast<const uint8_t *>(v),
-            ki, base, rows, p.hot_direct.mapped_cells, vi);
+            ki, base, rows, p.hot_direct.mapped_cells, vi, p.direct_valid_layer(layer));
     cu(cudaGetLastError());
 }
 
