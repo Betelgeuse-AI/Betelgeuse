@@ -1458,7 +1458,7 @@ struct llama_moe_cache::impl {
                             if (pos != std::string::npos) {
                                 char num[16];
                                 std::snprintf(num, sizeof(num), "-%05d-of-", i + 1);
-                                pth.replace(pos, 11, num);
+                                pth.replace(pos, 10, num);
                             }
                             paths.push_back(pth);
                         }
@@ -1466,7 +1466,11 @@ struct llama_moe_cache::impl {
                         for (const std::string & pth : paths) {
                             struct gguf_context * ctx = pth == first ? c0 : gguf_init_from_file(pth.c_str(), gp);
                             const int fd = ::open(pth.c_str(), O_RDONLY);
-                            if (!ctx || fd < 0) { ok = false; break; }
+                            if (!ctx || fd < 0) {
+                                if (ctx && ctx != c0) gguf_free(ctx);
+                                ok = false;
+                                break;
+                            }
                             shards.push_back({ ctx, fd, (int64_t) gguf_get_data_offset(ctx) });
                             sel_back.pread_fds.push_back(fd);
                         }
