@@ -1760,6 +1760,8 @@ private:
         double switch_amort = 0.80;
         double rem_ms[8] = {15.86, 20.18, 23.54, 26.51, 29.67, 32.54, 35.05, 37.63};
         static constexpr double rem_init[8] = {15.86, 20.18, 23.54, 26.51, 29.67, 32.54, 35.05, 37.63};
+        bool   rem_calibrated[8] = {false, false, false, false, false, false, false, false};
+        bool   any_calibrated = false;
         // held-out causal survival calibration across depths 1..7 from Q2.3F
         static constexpr double cal_shrink[7] = {1.000, 0.995, 0.985, 0.970, 0.960, 0.950, 0.940};
 
@@ -1780,24 +1782,44 @@ private:
         }
 
         void update_draft(double ms) {
-            if (ms >= 1.0 && ms <= 12.0) {
+            if (ms >= 0.5 && ms <= 25.0) {
                 draft_ms = 0.95 * draft_ms + 0.05 * ms;
             }
         }
 
         void update_rem(int w, int prev_w, double ms) {
-            if (w < 0 || w > 7) {
+            if (w < 0 || w > 7 || !(ms >= 2.0 && ms <= 500.0)) {
                 return;
             }
-            const double lo = 0.70 * rem_init[w];
-            const double hi = 1.45 * rem_init[w];
+            if (!any_calibrated) {
+                // Bootstrap the entire width cost curve from the first real step
+                // so slower GPUs, power-capped laptops, and long contexts calibrate
+                // instead of falling back against a hardcoded baseline.
+                const double scale = ms / rem_init[w];
+                for (int k = 0; k < 8; ++k) {
+                    rem_ms[k] = std::clamp(rem_init[k] * scale, 2.0, 500.0);
+                }
+                rem_calibrated[w] = true;
+                any_calibrated = true;
+                return;
+            }
+            if (!rem_calibrated[w]) {
+                if (ms < 0.25 * rem_ms[w] || ms > 4.0 * rem_ms[w]) {
+                    return;
+                }
+                rem_ms[w] = ms;
+                rem_calibrated[w] = true;
+                return;
+            }
+            const double lo = 0.50 * rem_ms[w];
+            const double hi = 2.00 * rem_ms[w];
             if (ms < lo || ms > hi) {
                 return;
             }
             if (prev_w < 0 || prev_w == w) {
-                rem_ms[w] = std::clamp(0.92 * rem_ms[w] + 0.08 * ms, 0.75 * rem_init[w], 1.25 * rem_init[w]);
+                rem_ms[w] = std::clamp(0.88 * rem_ms[w] + 0.12 * ms, 2.0, 500.0);
             } else {
-                const double sw = std::clamp(ms - rem_ms[w], 0.0, 6.0);
+                const double sw = std::clamp(ms - rem_ms[w], 0.0, 12.0);
                 switch_ms = 0.92 * switch_ms + 0.08 * sw;
             }
         }
