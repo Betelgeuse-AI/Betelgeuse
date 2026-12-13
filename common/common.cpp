@@ -1879,13 +1879,13 @@ void common_params_resolve_bel_env(common_params & params) {
         from_env("BEL_QSA_HOST_MIB", "--kv-host-mib", e, true);
     }
 
-    if (params.kv_hot_mib < 0 || params.kv_hot_mib > 512) {
-        throw std::invalid_argument("--kv-hot-mib must be from 0 to 512");
+    if (params.kv_hot_mib < 0 || params.kv_hot_mib > 8192) {
+        throw std::invalid_argument("--kv-hot-mib must be from 0 to 8192");
     }
     if (params.kv_hot_mib == 0) {
         if (const char * e = env_str("BEL_QSA_HOT_MIB")) {
             const int v = std::stoi(e);
-            if (v < 1 || v > 512) throw std::invalid_argument("BEL_QSA_HOT_MIB must be an integer from 1 to 512");
+            if (v < 1 || v > 8192) throw std::invalid_argument("BEL_QSA_HOT_MIB must be an integer from 1 to 8192");
             params.kv_hot_mib = v;
             from_env("BEL_QSA_HOT_MIB", "--kv-hot-mib", e, false);
         }

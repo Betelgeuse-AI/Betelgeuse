@@ -637,6 +637,11 @@ private:
     // unified GPU/KV/expert memory governor and ledger
     bel_memory_governor mem_governor;
     void governor_ensure_batch(uint32_t n_tokens_all);
+    uint32_t probe_safe_prefill_ubatch(
+            size_t gpu_idx,
+            const std::vector<uint32_t> & candidates,
+            uint32_t fallback_ubatch,
+            size_t reserve_bytes);
 
     // pointers and buffer types used for the compute buffer of each backend
     std::vector<ggml_backend_t>             backend_ptrs;
