@@ -2509,7 +2509,8 @@ ggml_cgraph * llama_kv_cache::build_graph_shift(llm_graph_result * res, llama_co
 }
 
 void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
-    if (host_backed) throw std::logic_error("QSA host-backed KV state save is not implemented");
+    const bool partial_non_swa = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE;
+    if (host_backed && !partial_non_swa) throw std::logic_error("QSA host-backed KV state save is not implemented");
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -2582,7 +2583,8 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 }
 
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
-    if (host_backed) throw std::logic_error("QSA host-backed KV state restore is not implemented");
+    const bool partial_non_swa = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE;
+    if (host_backed && !partial_non_swa) throw std::logic_error("QSA host-backed KV state restore is not implemented");
     state_read_sinfo(io, seq_id, flags, nullptr, nullptr);
 }
 
@@ -2592,7 +2594,8 @@ void llama_kv_cache::state_read_sinfo(
   llama_state_seq_flags   flags,
       slot_info_vec_t *   sinfos_out,
 const slot_info_vec_t *   sinfos_in) {
-    if (host_backed) throw std::logic_error("QSA host-backed KV state restore is not implemented");
+    const bool partial_non_swa = (flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE;
+    if (host_backed && !partial_non_swa) throw std::logic_error("QSA host-backed KV state restore is not implemented");
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;

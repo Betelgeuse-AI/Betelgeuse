@@ -166,6 +166,7 @@ public:
     uint32_t get_n_stream() const;
 
     bool get_has_shift() const;
+    llama_swa_type get_swa_type() const { return swa_type; }
 
     ggml_type type_k() const;
     ggml_type type_v() const;
