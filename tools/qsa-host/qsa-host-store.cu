@@ -4,6 +4,12 @@
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include <cuda.h>
+#define QSA_HAS_CUDA_DRIVER_VMM 1
+#else
+#define QSA_HAS_CUDA_DRIVER_VMM 0
+#endif
 #include <math_constants.h>
 
 #include <algorithm>
@@ -78,14 +84,293 @@ uint64_t fingerprint(const unsigned char * data, size_t bytes) {
 
 struct device_buffer {
     void * p = nullptr;
-    void allocate(size_t n) { cu(cudaMalloc(&p, n)); }
-    ~device_buffer() { if (p) cudaFree(p); }
+    void allocate(size_t n) { reset(); if (n) cu(cudaMalloc(&p, n)); }
+    void reset() { if (p) cudaFree(p); p = nullptr; }
+    ~device_buffer() { reset(); }
+};
+
+#if QSA_HAS_CUDA_DRIVER_VMM
+struct vmm_driver_api {
+    bool probed = false;
+    bool available = false;
+    decltype(&cuDeviceGet) dev_get = nullptr;
+    decltype(&cuDeviceGetAttribute) dev_attr = nullptr;
+    decltype(&cuMemGetAllocationGranularity) mem_gran = nullptr;
+    decltype(&cuMemAddressReserve) mem_reserve = nullptr;
+    decltype(&cuMemAddressFree) mem_free = nullptr;
+    decltype(&cuMemCreate) mem_create = nullptr;
+    decltype(&cuMemRelease) mem_release = nullptr;
+    decltype(&cuMemMap) mem_map = nullptr;
+    decltype(&cuMemUnmap) mem_unmap = nullptr;
+    decltype(&cuMemSetAccess) mem_set_access = nullptr;
+
+    static vmm_driver_api & instance() {
+        static vmm_driver_api api;
+        return api;
+    }
+
+    template <typename Fn>
+    static bool resolve(const char * name, Fn & out) {
+        void * fn = nullptr;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12050
+        const cudaError_t err = cudaGetDriverEntryPointByVersion(name, &fn, CUDA_VERSION, cudaEnableDefault, nullptr);
+#elif defined(CUDART_VERSION) && CUDART_VERSION >= 11030
+        const cudaError_t err = cudaGetDriverEntryPoint(name, &fn, cudaEnableDefault, nullptr);
+#else
+        const cudaError_t err = cudaErrorNotSupported;
+#endif
+        if (err != cudaSuccess || !fn) {
+            return false;
+        }
+        out = reinterpret_cast<Fn>(fn);
+        return true;
+    }
+
+    bool init(int device_ordinal, size_t * gran_out) {
+        if (!probed) {
+            probed = true;
+            const char * vmm_env = std::getenv("BEL_QSA_VMM");
+            if (!vmm_env || std::strcmp(vmm_env, "0") != 0) {
+                cudaFree(0);
+                available =
+                    resolve("cuDeviceGet", dev_get) &&
+                    resolve("cuDeviceGetAttribute", dev_attr) &&
+                    resolve("cuMemGetAllocationGranularity", mem_gran) &&
+                    resolve("cuMemAddressReserve", mem_reserve) &&
+                    resolve("cuMemAddressFree", mem_free) &&
+                    resolve("cuMemCreate", mem_create) &&
+                    resolve("cuMemRelease", mem_release) &&
+                    resolve("cuMemMap", mem_map) &&
+                    resolve("cuMemUnmap", mem_unmap) &&
+                    resolve("cuMemSetAccess", mem_set_access);
+            }
+        }
+        if (!available) return false;
+        CUdevice cu_dev = 0;
+        int supported = 0;
+        if (dev_get(&cu_dev, device_ordinal) != CUDA_SUCCESS ||
+                dev_attr(&supported, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cu_dev) != CUDA_SUCCESS ||
+                !supported) {
+            return false;
+        }
+        CUmemAllocationProp prop = {};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = cu_dev;
+        size_t gran = 0;
+        if (mem_gran(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) != CUDA_SUCCESS || gran == 0) {
+            return false;
+        }
+        if (gran_out) *gran_out = gran;
+        return true;
+    }
+};
+#endif
+
+struct direct_kv_storage {
+    struct vmm_chunk {
+        uintptr_t ptr = 0;
+        size_t bytes = 0;
+    };
+    bool use_vmm = false;
+    int device_ordinal = 0;
+    uint32_t layers = 0;
+    uint32_t max_cells = 0;
+    uint32_t mapped_cells = 0;
+    size_t row_bytes = 576;
+    size_t gran = 0;
+    size_t layer_va_stride = 0;
+    size_t mapped_layer_bytes = 0;
+    uintptr_t va_base = 0;
+    size_t va_bytes = 0;
+    std::vector<vmm_chunk> chunks;
+    uint8_t * realloc_buf = nullptr;
+    size_t realloc_layer_bytes = 0;
+
+    static size_t round_up_gran(size_t x, size_t g) {
+        return g ? ((x + g - 1)/g)*g : x;
+    }
+
+    uint8_t * layer_ptr(uint32_t layer) const {
+        if (use_vmm) {
+            return reinterpret_cast<uint8_t *>(va_base) + size_t(layer)*layer_va_stride;
+        }
+        return realloc_buf ? realloc_buf + size_t(layer)*realloc_layer_bytes : nullptr;
+    }
+
+    size_t mapped_bytes() const {
+        return use_vmm ? mapped_layer_bytes*layers : realloc_layer_bytes*layers;
+    }
+
+    size_t reserved_bytes() const {
+        return use_vmm ? va_bytes : realloc_layer_bytes*layers;
+    }
+
+    size_t estimate_grow_bytes(uint32_t target_cells) const {
+        if (target_cells <= mapped_cells) return 0;
+        const uint32_t clamped = std::min(target_cells, max_cells);
+        const size_t target_lb = size_t(clamped)*row_bytes;
+        if (use_vmm) {
+            const size_t new_lb = round_up_gran(target_lb, gran);
+            return new_lb > mapped_layer_bytes ? (new_lb - mapped_layer_bytes)*layers : 0;
+        }
+        return target_lb*layers;
+    }
+
+    void reset() {
+#if QSA_HAS_CUDA_DRIVER_VMM
+        if (use_vmm && va_base) {
+            auto & api = vmm_driver_api::instance();
+            for (const auto & ch : chunks) {
+                api.mem_unmap(static_cast<CUdeviceptr>(ch.ptr), ch.bytes);
+            }
+            chunks.clear();
+            api.mem_free(static_cast<CUdeviceptr>(va_base), va_bytes);
+            va_base = 0;
+            va_bytes = 0;
+            mapped_layer_bytes = 0;
+        }
+#endif
+        if (realloc_buf) {
+            cudaFree(realloc_buf);
+            realloc_buf = nullptr;
+            realloc_layer_bytes = 0;
+        }
+        use_vmm = false;
+        mapped_cells = 0;
+    }
+
+    ~direct_kv_storage() { reset(); }
+
+    void init(int dev, uint32_t n_layers, uint32_t n_max_cells, uint32_t n_init_cells, size_t bytes_per_row) {
+        reset();
+        device_ordinal = dev;
+        layers = n_layers;
+        max_cells = n_max_cells;
+        row_bytes = bytes_per_row;
+        const uint32_t init_c = std::max<uint32_t>(1, std::min(n_init_cells ? n_init_cells : n_max_cells, n_max_cells));
+#if QSA_HAS_CUDA_DRIVER_VMM
+        auto & api = vmm_driver_api::instance();
+        size_t g = 0;
+        if (api.init(dev, &g)) {
+            gran = g;
+            layer_va_stride = round_up_gran(size_t(max_cells)*row_bytes, gran);
+            va_bytes = layer_va_stride*layers;
+            CUdeviceptr reserved = 0;
+            if (api.mem_reserve(&reserved, va_bytes, gran, 0, 0) == CUDA_SUCCESS && reserved != 0) {
+                use_vmm = true;
+                va_base = static_cast<uintptr_t>(reserved);
+                try {
+                    grow(init_c, nullptr);
+                    cu(cudaDeviceSynchronize());
+                    return;
+                } catch (...) {
+                    reset();
+                }
+            }
+        }
+#endif
+        use_vmm = false;
+        const size_t lb = size_t(init_c)*row_bytes;
+        cu(cudaMalloc(&realloc_buf, lb*layers));
+        cu(cudaMemset(realloc_buf, 0, lb*layers));
+        cu(cudaDeviceSynchronize());
+        realloc_layer_bytes = lb;
+        mapped_cells = init_c;
+    }
+
+    // Returns true iff base virtual addresses of existing layers moved.
+    bool grow(uint32_t target_cells, cudaStream_t stream) {
+        const uint32_t next_cells = std::min(target_cells, max_cells);
+        if (next_cells <= mapped_cells) return false;
+#if QSA_HAS_CUDA_DRIVER_VMM
+        if (use_vmm) {
+            auto & api = vmm_driver_api::instance();
+            const size_t new_lb = round_up_gran(size_t(next_cells)*row_bytes, gran);
+            if (new_lb > mapped_layer_bytes) {
+                const size_t delta = new_lb - mapped_layer_bytes;
+                CUdevice cu_dev = 0;
+                if (api.dev_get(&cu_dev, device_ordinal) != CUDA_SUCCESS) {
+                    throw std::runtime_error("QSA VMM device lookup failed");
+                }
+                CUmemAllocationProp prop = {};
+                prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+                prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                prop.location.id = cu_dev;
+                CUmemAccessDesc access = {};
+                access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                access.location.id = cu_dev;
+                access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+                std::vector<vmm_chunk> added;
+                added.reserve(layers);
+                for (uint32_t l = 0; l < layers; ++l) {
+                    CUmemGenericAllocationHandle handle = 0;
+                    const CUresult cr = api.mem_create(&handle, delta, &prop, 0);
+                    if (cr != CUDA_SUCCESS) {
+                        for (const auto & ch : added) api.mem_unmap(static_cast<CUdeviceptr>(ch.ptr), ch.bytes);
+                        throw std::runtime_error("QSA VMM cuMemCreate out of memory");
+                    }
+                    const CUdeviceptr ptr = static_cast<CUdeviceptr>(va_base + size_t(l)*layer_va_stride + mapped_layer_bytes);
+                    const CUresult mr = api.mem_map(ptr, delta, 0, handle, 0);
+                    api.mem_release(handle);
+                    if (mr != CUDA_SUCCESS || api.mem_set_access(ptr, delta, &access, 1) != CUDA_SUCCESS) {
+                        if (mr == CUDA_SUCCESS) api.mem_unmap(ptr, delta);
+                        for (const auto & ch : added) api.mem_unmap(static_cast<CUdeviceptr>(ch.ptr), ch.bytes);
+                        throw std::runtime_error("QSA VMM map/access failed");
+                    }
+                    added.push_back({ static_cast<uintptr_t>(ptr), delta });
+                    if (stream) {
+                        cu(cudaMemsetAsync(reinterpret_cast<void *>(ptr), 0, delta, stream));
+                    } else {
+                        cu(cudaMemset(reinterpret_cast<void *>(ptr), 0, delta));
+                    }
+                }
+                chunks.insert(chunks.end(), added.begin(), added.end());
+                mapped_layer_bytes = new_lb;
+            }
+            mapped_cells = next_cells;
+            return false;
+        }
+#endif
+        const size_t new_lb = size_t(next_cells)*row_bytes;
+        uint8_t * next_buf = nullptr;
+        cu(cudaMalloc(&next_buf, new_lb*layers));
+        try {
+            if (stream) {
+                cu(cudaMemsetAsync(next_buf, 0, new_lb*layers, stream));
+                for (uint32_t l = 0; l < layers; ++l) {
+                    if (realloc_buf && realloc_layer_bytes > 0) {
+                        cu(cudaMemcpyAsync(next_buf + size_t(l)*new_lb, realloc_buf + size_t(l)*realloc_layer_bytes,
+                                realloc_layer_bytes, cudaMemcpyDeviceToDevice, stream));
+                    }
+                }
+                cu(cudaStreamSynchronize(stream));
+            } else {
+                cu(cudaMemset(next_buf, 0, new_lb*layers));
+                for (uint32_t l = 0; l < layers; ++l) {
+                    if (realloc_buf && realloc_layer_bytes > 0) {
+                        cu(cudaMemcpy(next_buf + size_t(l)*new_lb, realloc_buf + size_t(l)*realloc_layer_bytes,
+                                realloc_layer_bytes, cudaMemcpyDeviceToDevice));
+                    }
+                }
+            }
+        } catch (...) {
+            cudaFree(next_buf);
+            throw;
+        }
+        if (realloc_buf) cudaFree(realloc_buf);
+        realloc_buf = next_buf;
+        realloc_layer_bytes = new_lb;
+        mapped_cells = next_cells;
+        return true;
+    }
 };
 
 struct pinned_buffer {
     void * p = nullptr;
-    void allocate(size_t n, unsigned flags = cudaHostAllocDefault) { cu(cudaHostAlloc(&p, n, flags)); }
-    ~pinned_buffer() { if (p) cudaFreeHost(p); }
+    void allocate(size_t n, unsigned flags = cudaHostAllocDefault) { reset(); if (n) cu(cudaHostAlloc(&p, n, flags)); }
+    void reset() { if (p) cudaFreeHost(p); p = nullptr; }
+    ~pinned_buffer() { reset(); }
 };
 
 struct anon_mmap {
@@ -346,7 +631,8 @@ __global__ void popcount_words(const uint32_t * bitmap, uint32_t * counts, uint3
 
 // Single-threaded in-place prefix sum over word popcounts (words <= 16384
 // for the validated cell counts; cost is microseconds next to the sync it
-// replaces). prefix[w] becomes the compact index of word w's first cell.
+// replaces). prefix[w] becomes the compact index of word w's first cell, and
+// prefix[words] stores the total selected cell count.
 __global__ void scan_word_prefix(uint32_t * prefix, uint32_t words) {
     uint32_t running = 0;
     for (uint32_t w = 0; w < words; ++w) {
@@ -354,6 +640,7 @@ __global__ void scan_word_prefix(uint32_t * prefix, uint32_t words) {
         prefix[w] = running;
         running += c;
     }
+    prefix[words] = running;
 }
 
 __global__ void set_mask_from_bitmap(const int32_t * ids, const uint32_t * bitmap,
@@ -371,9 +658,13 @@ __global__ void set_mask_from_bitmap(const int32_t * ids, const uint32_t * bitma
 }
 
 // Expand a cell bitmap into the sorted union list using word prefixes.
-__global__ void expand_bitmap(const uint32_t * bitmap, const uint32_t * prefix, uint32_t * cells, uint32_t words) {
+__global__ void expand_bitmap(const uint32_t * bitmap, const uint32_t * prefix, uint32_t * cells, uint32_t words, uint32_t cap = 0) {
     const uint32_t w = blockIdx.x;
     if (w >= words) return;
+    if (cap && prefix[words] > cap) {
+        if (w == 0) __trap();
+        return;
+    }
     uint32_t bits = bitmap[w];
     uint32_t pos = prefix[w];
     while (bits) {
@@ -425,12 +716,25 @@ __global__ void remap_layer_rows(const int32_t * ids, const uint32_t * bitmap, c
 __global__ void dequantize_nvfp4_cells(const uint8_t * packed, uint16_t * dst,
         uint32_t rows, uint32_t cap, const uint32_t * dst_cells,
         const uint32_t * src_cells = nullptr, uint32_t cell_limit = 0,
-        const uint32_t * selected = nullptr) {
+        const uint32_t * selected = nullptr,
+        const uint32_t * compact_count = nullptr,
+        const uint32_t * invalid_flag = nullptr) {
     const uint32_t row = blockIdx.x/2;
     const uint32_t side = blockIdx.x % 2; // 0 = K, 1 = V
     if (row >= rows) return;
     const uint32_t t = threadIdx.x;
     static constexpr float mag_val[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    if (invalid_flag && *invalid_flag) __trap();
+    if (compact_count) {
+        const uint32_t n_valid = *compact_count;
+        if (n_valid > rows) __trap();
+        if (row >= n_valid) {
+            uint16_t * plane0 = dst + size_t(side)*cap*512 + size_t(row)*512;
+            reinterpret_cast<half *>(plane0)[t] = __float2half(0.0f);
+            reinterpret_cast<half *>(plane0)[256 + t] = __float2half(0.0f);
+            return;
+        }
+    }
     const uint32_t dst_row = dst_cells ? dst_cells[row] : row;
     const uint32_t src_row = src_cells ? src_cells[row] : row;
     if (selected && selected[(cell_limit + 31)/32]) __trap();
@@ -523,7 +827,7 @@ struct store::impl {
         uint32_t p1;
     };
 
-    const config cfg;
+    config cfg;
     uint32_t max_write_rows = 0;
     size_t blocks_per_layer;
     size_t block_bytes;
@@ -560,6 +864,7 @@ struct store::impl {
     bool io_stopping = false;
     pinned_buffer history_pin, stage, ptrs, writeback, q4_cells;
     device_buffer hot, packed, device_stage, device_ptrs, device_write;
+    direct_kv_storage hot_direct;
     device_buffer layer_bufs[2];
     bool layer_bufs_ready = false;
     uint32_t layer_counter = 0;
@@ -634,19 +939,22 @@ struct store::impl {
             }
         }
         if (c.direct && (c.kv_format != KV_NVFP4 || c.row_bytes != 576 || c.hot_blocks != blocks ||
-                c.cells > 32768 || c.uva || use_nvme || c.tile_rows < c.cells)) {
+                c.block_rows != 16 || c.uva || use_nvme || (c.cells <= 32768 && c.tile_rows < c.cells))) {
             throw std::invalid_argument("invalid direct NVFP4 geometry");
         }
         const size_t rows_bytes = mul(c.row_bytes, c.tile_rows);
         const size_t write_bytes = mul(c.row_bytes, max_write_rows);
-        device_ptr_bytes = mul(c.tile_rows, sizeof(void *));
+        const size_t words = (size_t(c.cells) + 31)/32;
+        const size_t bitmap_work_bytes = mul(add(add(mul(words, 2), 2), c.tile_rows), sizeof(uint32_t));
+        device_ptr_bytes = std::max(mul(c.tile_rows, sizeof(void *)), bitmap_work_bytes);
         selector_bytes = std::max(device_ptr_bytes, mul(c.selector_ids, sizeof(int32_t)));
         ptr_bytes = selector_bytes;
+        const size_t max_tile_stage_bytes = mul(size_t(c.tile_rows)/std::max<uint32_t>(1u, c.admit_rows) + 1, block_bytes);
+        stage_bytes = c.uva ? rows_bytes : add(rows_bytes, std::min(mul(c.hot_blocks, block_bytes), max_tile_stage_bytes));
         metrics.gpu_hot_bytes = mul(c.hot_blocks, block_bytes);
-        stage_bytes = c.uva ? rows_bytes : add(rows_bytes, metrics.gpu_hot_bytes);
         metrics.pinned_bytes = add(add(add(stage_bytes, ptr_bytes), mul(c.tile_rows, sizeof(uint32_t))),
                 add(block_bytes, c.uva ? metrics.history_bytes : 0));
-        if (metrics.pinned_bytes > c.pin_budget) throw std::invalid_argument("QSA host pin budget exceeded");
+        if (!c.direct && metrics.pinned_bytes > c.pin_budget) throw std::invalid_argument("QSA host pin budget exceeded");
         metrics.gpu_work_bytes = add(add(add(rows_bytes, device_ptr_bytes), write_bytes), c.uva ? 0 : rows_bytes);
         cu(cudaGetDevice(&device));
         if (c.uva) {
@@ -656,11 +964,14 @@ struct store::impl {
         }
         if (c.direct) {
             metrics.ram_history_bytes = metrics.host_metadata_bytes = metrics.pinned_bytes = 0;
-            metrics.gpu_work_bytes = mul((c.cells + 31)/32 + 1, sizeof(uint32_t));
-            hot.allocate(metrics.gpu_hot_bytes);
+            metrics.gpu_work_bytes = device_ptr_bytes;
+            const uint32_t init_cells = c.direct_init_cells ? std::min(c.direct_init_cells, c.cells) : c.cells;
+            hot_direct.init(device, c.layers, c.cells, init_cells, c.row_bytes);
             device_ptrs.allocate(metrics.gpu_work_bytes);
-            cu(cudaMemset(hot.p, 0, metrics.gpu_hot_bytes));
-            cu(cudaDeviceSynchronize());
+            metrics.gpu_hot_bytes = hot_direct.mapped_bytes();
+            metrics.gpu_hot_reserved_bytes = hot_direct.reserved_bytes();
+            metrics.direct_mapped_cells = hot_direct.mapped_cells;
+            metrics.direct_vmm = hot_direct.use_vmm;
             return;
         }
         sync.allocate();
@@ -979,7 +1290,7 @@ struct store::impl {
 
     uint8_t * direct_layer(uint32_t layer) {
         if (!cfg.direct || layer >= cfg.layers) throw std::out_of_range("direct NVFP4 layer");
-        return slot_ptr(size_t(layer)*blocks_per_layer);
+        return hot_direct.layer_ptr(layer);
     }
 
     void prepare() {
@@ -1385,7 +1696,7 @@ void store::layer_tiles_impl(const int32_t * ids, size_t stride, size_t width,
     const size_t bitmap_off = 0;
     const size_t invalid_off = size_t(words)*4;
     const size_t prefix_off = invalid_off + 4;
-    const size_t union_off = prefix_off + size_t(words)*4;
+    const size_t union_off = prefix_off + size_t(words + 1)*4;
     if (union_off + size_t(p.cfg.tile_rows)*4 > p.device_ptr_bytes) {
         throw std::invalid_argument("QSA layer bitmap workspace exceeds buffers");
     }
@@ -1400,7 +1711,7 @@ void store::layer_tiles_impl(const int32_t * ids, size_t stride, size_t width,
     popcount_words<<<(words + 255)/256, 256, 0, s>>>(bitmap, prefix, words);
     scan_word_prefix<<<1, 1, 0, s>>>(prefix, words);
     if (mode & 1) {
-        expand_bitmap<<<words, 1, 0, s>>>(bitmap, prefix, union_cells, words);
+        expand_bitmap<<<words, 1, 0, s>>>(bitmap, prefix, union_cells, words, cap);
         cu(cudaMemsetAsync(dst_f16, 0, size_t(cap)*2048, s));
         dequantize_nvfp4_cells<<<(cap*2), 256, 0, s>>>(
             p.active_layer_buf(),
@@ -1529,10 +1840,13 @@ void store::seq_rm(uint32_t layer, uint32_t p0, uint32_t p1) {
     if (layer >= p.cfg.layers || p0 > p1 || p1 > p.cfg.cells) throw std::out_of_range("QSA host cell");
     if (p0 == p1) return;
     if (p.cfg.direct) {
-        cu(cudaSetDevice(p.device));
-        cu(cudaDeviceSynchronize());
-        cu(cudaMemset(p.direct_layer(layer) + size_t(p0)*576, 0, size_t(p1 - p0)*576));
-        cu(cudaDeviceSynchronize());
+        const uint32_t end = std::min(p1, p.hot_direct.mapped_cells);
+        if (p0 < end) {
+            cu(cudaSetDevice(p.device));
+            cu(cudaDeviceSynchronize());
+            cu(cudaMemset(p.direct_layer(layer) + size_t(p0)*576, 0, size_t(end - p0)*576));
+            cu(cudaDeviceSynchronize());
+        }
         return;
     }
     p.prepare(); // waits for the released consumer event, refuses a live tile
@@ -1580,6 +1894,28 @@ void store::seq_cp(uint32_t layer, uint32_t p0, uint32_t p1, uint32_t dst0) {
         throw std::out_of_range("QSA host cell");
     }
     if (p0 == p1 || p0 == dst0) return;
+    if (p.cfg.direct) {
+        const uint32_t count = p1 - p0;
+        if (dst0 + count > p.hot_direct.mapped_cells) {
+            p.hot_direct.grow(dst0 + count, nullptr);
+            p.metrics.gpu_hot_bytes = p.hot_direct.mapped_bytes();
+            p.metrics.direct_mapped_cells = p.hot_direct.mapped_cells;
+        }
+        cu(cudaSetDevice(p.device));
+        cu(cudaDeviceSynchronize());
+        uint8_t * base = p.direct_layer(layer);
+        const size_t bytes = size_t(count)*576;
+        if (dst0 + count > p0 && p0 + count > dst0) {
+            device_buffer tmp;
+            tmp.allocate(bytes);
+            cu(cudaMemcpy(tmp.p, base + size_t(p0)*576, bytes, cudaMemcpyDeviceToDevice));
+            cu(cudaMemcpy(base + size_t(dst0)*576, tmp.p, bytes, cudaMemcpyDeviceToDevice));
+        } else {
+            cu(cudaMemcpy(base + size_t(dst0)*576, base + size_t(p0)*576, bytes, cudaMemcpyDeviceToDevice));
+        }
+        cu(cudaDeviceSynchronize());
+        return;
+    }
     p.prepare();
     if (p.resident_active) { p.resident_upto[layer] = 0; p.host_upto[layer] = 0; }
     // the source must be exact in history before it is copied
@@ -1773,6 +2109,10 @@ void store::read(uint32_t layer, uint32_t cell, void * row) {
     const size_t b = p.id(layer, cell);
     if (!row) throw std::invalid_argument("missing QSA host read row");
     if (p.cfg.direct) {
+        if (cell >= p.hot_direct.mapped_cells) {
+            std::memset(row, 0, 576);
+            return;
+        }
         cu(cudaSetDevice(p.device));
         cu(cudaDeviceSynchronize());
         cu(cudaMemcpy(row, p.direct_layer(layer) + size_t(cell)*576, 576, cudaMemcpyDeviceToHost));
@@ -2032,7 +2372,7 @@ void store::build_compact_mask_bitmap_cuda(const int32_t * ids, size_t stride, s
         uint32_t cells, uint32_t cap, void * dst, cudaStream_t stream) {
     auto & p = *pool;
     const size_t words = (size_t(cells) + 31)/32;
-    const size_t bytes = (2*words + 1)*sizeof(uint32_t);
+    const size_t bytes = (2*words + 2)*sizeof(uint32_t);
     if (!ids || !stride || !width || width > 256 || !dst || cells > p.cfg.cells ||
             bytes > p.device_ptr_bytes || cap > p.cfg.tile_rows) {
         throw std::invalid_argument("invalid QSA compact bitmap mask output");
@@ -2057,25 +2397,161 @@ bool store::direct() const {
     return pool->cfg.direct;
 }
 
+uint32_t store::direct_mapped_cells() const {
+    return pool->cfg.direct ? pool->hot_direct.mapped_cells : 0;
+}
+
+uint32_t store::direct_max_cells() const {
+    return pool->cfg.cells;
+}
+
+bool store::direct_uses_vmm() const {
+    return pool->cfg.direct && pool->hot_direct.use_vmm;
+}
+
+size_t store::estimate_grow_direct_bytes(uint32_t target_cells) const {
+    if (!pool->cfg.direct) return 0;
+    return pool->hot_direct.estimate_grow_bytes(target_cells);
+}
+
+bool store::grow_direct(uint32_t target_cells, cudaStream_t stream) {
+    auto & p = *pool;
+    if (!p.cfg.direct) throw std::logic_error("grow_direct called outside direct mode");
+    cu(cudaSetDevice(p.device));
+    const bool addr_changed = p.hot_direct.grow(target_cells, stream);
+    p.metrics.gpu_hot_bytes = p.hot_direct.mapped_bytes();
+    p.metrics.direct_mapped_cells = p.hot_direct.mapped_cells;
+    return addr_changed;
+}
+
+void store::transition_direct_to_host(size_t hot_vram_budget, uint32_t populated_cells) {
+    auto & p = *pool;
+    if (!p.cfg.direct) return;
+    cu(cudaSetDevice(p.device));
+    cu(cudaDeviceSynchronize());
+
+    const size_t blocks = mul(p.blocks_per_layer, p.cfg.layers);
+    const size_t rows_bytes = mul(p.cfg.row_bytes, p.cfg.tile_rows);
+    const size_t write_bytes = mul(p.cfg.row_bytes, p.max_write_rows);
+    const size_t target_hot_blocks = std::max<size_t>(1, std::min(blocks, hot_vram_budget/p.block_bytes));
+
+    p.sync.allocate();
+    p.directory.assign(blocks, {});
+    p.slots.assign(target_hot_blocks, {});
+    p.cell_state.assign(mul(p.cfg.cells, p.cfg.layers), 0);
+    p.cell_hash.assign(mul(p.cfg.cells, p.cfg.layers), 0);
+    p.ensure_history();
+
+    const uint32_t copy_cells = std::min(populated_cells, p.hot_direct.mapped_cells);
+    if (copy_cells > 0) {
+        const uint32_t chunk_cells = std::min<uint32_t>(8192, copy_cells);
+        pinned_buffer bounce;
+        bounce.allocate(size_t(chunk_cells)*p.cfg.row_bytes);
+        auto * hbuf = static_cast<const uint8_t *>(bounce.p);
+        for (uint32_t l = 0; l < p.cfg.layers; ++l) {
+            const uint8_t * dev_layer = p.direct_layer(l);
+            for (uint32_t off = 0; off < copy_cells; off += chunk_cells) {
+                const uint32_t n = std::min(chunk_cells, copy_cells - off);
+                cu(cudaMemcpy(bounce.p, dev_layer + size_t(off)*p.cfg.row_bytes, size_t(n)*p.cfg.row_bytes, cudaMemcpyDeviceToHost));
+                for (uint32_t c = 0; c < n; c += p.cfg.block_rows) {
+                    const uint32_t bn = std::min(p.cfg.block_rows, n - c);
+                    const uint8_t * src = hbuf + size_t(c)*p.cfg.row_bytes;
+                    const size_t nbytes = size_t(bn)*p.cfg.row_bytes;
+                    bool non_zero = false;
+                    const uint64_t * words = reinterpret_cast<const uint64_t *>(src);
+                    const size_t nw = nbytes/sizeof(uint64_t);
+                    for (size_t wi = 0; wi < nw; ++wi) {
+                        if (words[wi]) { non_zero = true; break; }
+                    }
+                    if (!non_zero) continue;
+                    const uint32_t cell_abs = off + c;
+                    const size_t b = p.id(l, cell_abs);
+                    std::memcpy(p.host_ptr(b) + p.offset(cell_abs), src, nbytes);
+                    for (uint32_t r = 0; r < bn; ++r) {
+                        const uint32_t cell = cell_abs + r;
+                        const size_t cid = p.cell_id(l, cell);
+                        p.cell_state[cid] = 1;
+                        p.cell_hash[cid] = fingerprint(src + size_t(r)*p.cfg.row_bytes, p.cfg.row_bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    p.hot_direct.reset();
+
+    p.cfg.direct = false;
+    p.cfg.hot_blocks = (uint32_t) target_hot_blocks;
+    const size_t gpu_hot_bytes = mul(target_hot_blocks, p.block_bytes);
+    const size_t max_tile_stage_bytes = mul(size_t(p.cfg.tile_rows)/std::max<uint32_t>(1u, p.cfg.admit_rows) + 1, p.block_bytes);
+    p.stage_bytes = add(rows_bytes, std::min(gpu_hot_bytes, max_tile_stage_bytes));
+
+    p.stage.allocate(p.stage_bytes);
+    p.ptrs.allocate(p.ptr_bytes);
+    p.q4_cells.allocate(mul(p.cfg.tile_rows, sizeof(uint32_t)));
+    p.writeback.allocate(p.block_bytes);
+    p.hot.allocate(gpu_hot_bytes);
+    p.packed.allocate(rows_bytes);
+    p.device_stage.allocate(rows_bytes);
+    p.device_write.allocate(write_bytes);
+
+    p.metrics.ram_history_bytes = p.metrics.history_bytes;
+    p.metrics.host_metadata_bytes = add(mul(blocks, sizeof(impl::block)), add(mul(target_hot_blocks, sizeof(impl::slot)),
+            mul(mul(p.cfg.cells, p.cfg.layers), sizeof(uint8_t) + sizeof(uint64_t))));
+    p.metrics.pinned_bytes = add(add(add(p.stage_bytes, p.ptr_bytes), mul(p.cfg.tile_rows, sizeof(uint32_t))), p.block_bytes);
+    p.metrics.gpu_hot_bytes = gpu_hot_bytes;
+    p.metrics.gpu_hot_reserved_bytes = 0;
+    p.metrics.direct_mapped_cells = 0;
+    p.metrics.direct_vmm = false;
+    p.metrics.overflowed = true;
+    p.metrics.gpu_work_bytes = add(add(add(rows_bytes, p.device_ptr_bytes), write_bytes), rows_bytes);
+
+    p.gather_dispatch.graph_safe = false;
+    p.quantize_dispatch.graph_safe = false;
+    p.append_dispatch = {};
+}
+
 void store::append_direct(uint32_t layer, const void * k, const void * v, const int64_t * ki, const int64_t * vi,
         uint32_t rows, cudaStream_t stream) {
-    if (!k || !v || !ki || !vi || !rows || rows > pool->cfg.cells) throw std::invalid_argument("invalid direct NVFP4 append");
-    auto * base = pool->direct_layer(layer);
+    auto & p = *pool;
+    if (!p.cfg.direct || !k || !v || !ki || !vi || !rows || rows > p.hot_direct.mapped_cells) {
+        throw std::invalid_argument("invalid direct NVFP4 append");
+    }
+    auto * base = p.direct_layer(layer);
     append_rows_kernel<<<rows, 256, 0, stream>>>(static_cast<const uint8_t *>(k), static_cast<const uint8_t *>(v),
-            ki, base, rows, pool->cfg.cells, vi);
+            ki, base, rows, p.hot_direct.mapped_cells, vi);
     cu(cudaGetLastError());
 }
 
 void store::gather_direct(uint32_t layer, const int32_t * ids, size_t count, uint32_t cells, uint32_t cap,
-        void * dst, cudaStream_t stream) {
-    if (!ids || !count || count > INT32_MAX || !dst || !cells || cells > pool->cfg.cells || cap < cells ||
-            cap > pool->cfg.tile_rows) throw std::invalid_argument("invalid direct NVFP4 gather");
-    auto * base = pool->direct_layer(layer);
-    auto * bitmap = static_cast<uint32_t *>(pool->device_ptrs.p);
+        void * dst, cudaStream_t stream, bool compact) {
+    auto & p = *pool;
+    if (!p.cfg.direct || !ids || !count || count > INT32_MAX || !dst || !cells ||
+            cells > p.hot_direct.mapped_cells || cap > p.cfg.tile_rows || (!compact && cap < cells)) {
+        throw std::invalid_argument("invalid direct NVFP4 gather");
+    }
+    auto * base = p.direct_layer(layer);
     const uint32_t words = (cells + 31)/32;
-    cu(cudaMemsetAsync(bitmap, 0, (words + 1)*sizeof(uint32_t), stream));
-    mark_selected_cells<<<(count + 255)/256, 256, 0, stream>>>(ids, bitmap, bitmap + words, count, cells);
-    dequantize_nvfp4_cells<<<cap*2, 256, 0, stream>>>(base, static_cast<uint16_t *>(dst), cap, cap, nullptr, nullptr, cells, bitmap);
+    if (!compact) {
+        auto * bitmap = static_cast<uint32_t *>(p.device_ptrs.p);
+        cu(cudaMemsetAsync(bitmap, 0, (words + 1)*sizeof(uint32_t), stream));
+        mark_selected_cells<<<(count + 255)/256, 256, 0, stream>>>(ids, bitmap, bitmap + words, count, cells);
+        dequantize_nvfp4_cells<<<cap*2, 256, 0, stream>>>(base, static_cast<uint16_t *>(dst), cap, cap, nullptr, nullptr, cells, bitmap);
+        cu(cudaGetLastError());
+        return;
+    }
+    auto * ws = static_cast<uint32_t *>(p.device_ptrs.p);
+    auto * bitmap = ws;
+    auto * invalid = bitmap + words;
+    auto * prefix = invalid + 1;
+    auto * union_cells = prefix + words + 1;
+    cu(cudaMemsetAsync(bitmap, 0, (2*words + 2)*sizeof(uint32_t), stream));
+    mark_selected_cells<<<(count + 255)/256, 256, 0, stream>>>(ids, bitmap, invalid, count, cells);
+    popcount_words<<<(words + 255)/256, 256, 0, stream>>>(bitmap, prefix, words);
+    scan_word_prefix<<<1, 1, 0, stream>>>(prefix, words);
+    expand_bitmap<<<words, 1, 0, stream>>>(bitmap, prefix, union_cells, words, cap);
+    dequantize_nvfp4_cells<<<cap*2, 256, 0, stream>>>(
+        base, static_cast<uint16_t *>(dst), cap, cap, nullptr, union_cells, cells, nullptr, prefix + words, invalid);
     cu(cudaGetLastError());
 }
 

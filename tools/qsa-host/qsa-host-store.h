@@ -34,6 +34,7 @@ struct config {
     uint32_t kv_format = 0; // 0 = Q4_0 rows, 1 = NVFP4 rows (same 576 B/cell)
     bool gpu_resident = false; // persistent per-layer GPU history during layer-streamed prefill
     bool direct = false; // GPU owns all physical NVFP4 cells
+    uint32_t direct_init_cells = 0; // initial physical cells mapped in direct mode (0 = all cells)
 };
 
 // Historical KV row formats. Both pack one cell (K+V, 2 heads x 256 dims) into
@@ -194,6 +195,10 @@ struct stats {
     uint64_t nvme_write_ops = 0;
     uint64_t nvme_read_ns = 0;
     uint64_t nvme_write_ns = 0;
+    size_t gpu_hot_reserved_bytes = 0;
+    uint32_t direct_mapped_cells = 0;
+    bool direct_vmm = false;
+    bool overflowed = false;
 };
 
 struct selection {
@@ -288,10 +293,16 @@ public:
     void writeback_layer_rows(uint32_t layer, const int64_t * cells, uint32_t rows,
             cudaStream_t stream);
     bool direct() const;
+    uint32_t direct_mapped_cells() const;
+    uint32_t direct_max_cells() const;
+    bool direct_uses_vmm() const;
+    size_t estimate_grow_direct_bytes(uint32_t target_cells) const;
+    bool grow_direct(uint32_t target_cells, cudaStream_t stream = nullptr);
+    void transition_direct_to_host(size_t hot_vram_budget, uint32_t populated_cells);
     void append_direct(uint32_t layer, const void * k, const void * v, const int64_t * ki, const int64_t * vi,
             uint32_t rows, cudaStream_t stream);
     void gather_direct(uint32_t layer, const int32_t * ids, size_t count, uint32_t cells, uint32_t cap,
-            void * dst, cudaStream_t stream);
+            void * dst, cudaStream_t stream, bool compact = false);
     void set_cuda_append_callback(cuda_callback callback);
     ggml_cuda_custom_dispatch * cuda_append_dispatch();
     void set_cuda_gather_callback(cuda_callback callback);

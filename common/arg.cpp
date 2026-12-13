@@ -2906,10 +2906,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_section("context and kv cache"));
     add_opt(common_arg(
         {"--kv-hot-mib"}, "N",
-        "GPU hot KV cache size in MiB for host-backed KV (default: 0 = 96). Legacy env: BEL_QSA_HOT_MIB",
+        "GPU hot KV cache size in MiB for host-backed or direct NVFP4 KV (default: 0 = 96). Legacy env: BEL_QSA_HOT_MIB",
         [](common_params & params, int value) {
-            if (value < 0 || value > 512) {
-                throw std::invalid_argument("--kv-hot-mib must be from 0 to 512");
+            if (value < 0 || value > 8192) {
+                throw std::invalid_argument("--kv-hot-mib must be from 0 to 8192");
             }
             params.kv_hot_mib = value;
         }

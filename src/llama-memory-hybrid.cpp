@@ -113,27 +113,50 @@ llama_memory_hybrid::llama_memory_hybrid(
     // VRAM/pinned RAM at large contexts. Cap tile_rows there.
     const uint32_t tile_rows = (uint32_t) GGML_PAD(std::min<uint64_t>(kv_size, 131328), 256);
     const char * hot_env = std::getenv("BEL_QSA_HOT_MIB");
+    const char * gpu_hist_env = std::getenv("BEL_QSA_GPU_HISTORY_MIB");
     size_t hot_budget = 0;
     if (kv_hot_mib > 0) {
-        if (kv_hot_mib > 512) {
-            throw std::invalid_argument("--kv-hot-mib must be an integer from 1 to 512");
+        if (kv_hot_mib > 8192) {
+            throw std::invalid_argument("--kv-hot-mib must be an integer from 1 to 8192");
         }
         hot_budget = size_t(kv_hot_mib)*mib;
     } else if (hot_env && *hot_env) {
         const std::string value(hot_env);
-        if (value.size() > 3 || value.find_first_not_of("0123456789") != std::string::npos) {
-            throw std::invalid_argument("BEL_QSA_HOT_MIB must be an integer from 1 to 512");
+        if (value.size() > 5 || value.find_first_not_of("0123456789") != std::string::npos) {
+            throw std::invalid_argument("BEL_QSA_HOT_MIB must be an integer from 1 to 8192");
         }
         const auto requested_mib = std::stoul(value);
-        if (requested_mib == 0 || requested_mib > 512) {
-            throw std::invalid_argument("BEL_QSA_HOT_MIB must be an integer from 1 to 512");
+        if (requested_mib == 0 || requested_mib > 8192) {
+            throw std::invalid_argument("BEL_QSA_HOT_MIB must be an integer from 1 to 8192");
         }
         hot_budget = size_t(requested_mib)*mib;
     }
+    bool gpu_hist_auto = false;
+    bool gpu_hist_all  = false;
+    if (gpu_hist_env && *gpu_hist_env) {
+        const std::string value(gpu_hist_env);
+        if (value == "auto") {
+            gpu_hist_auto = true;
+        } else if (value == "all") {
+            gpu_hist_all = true;
+        } else {
+            if (value.size() > 5 || value.find_first_not_of("0123456789") != std::string::npos) {
+                throw std::invalid_argument("BEL_QSA_GPU_HISTORY_MIB must be auto, all, or 0..8192");
+            }
+            const auto requested_mib = std::stoul(value);
+            if (requested_mib > 8192) {
+                throw std::invalid_argument("BEL_QSA_GPU_HISTORY_MIB must be auto, all, or 0..8192");
+            }
+            if (requested_mib > 0) {
+                hot_budget = size_t(requested_mib)*mib;
+            }
+        }
+    }
     const size_t default_hot_budget = size_t(96)*mib;
     const size_t effective_hot_budget = hot_budget ? hot_budget : default_hot_budget;
-    const size_t hot_blocks_size = std::min(total_blocks, effective_hot_budget/block_bytes);
-    const uint32_t hot_blocks = (uint32_t) std::max<size_t>(1, hot_blocks_size);
+    const char * direct_env = std::getenv("BEL_QSA_DIRECT");
+    const bool direct_requested = (direct_env && std::strcmp(direct_env, "1") == 0) || gpu_hist_auto || gpu_hist_all ||
+            (hot_budget >= total_blocks*block_bytes);
     const char * nvme_path = std::getenv("BEL_QSA_NVME_PATH");
     const char * nvme_mib_env = std::getenv("BEL_QSA_NVME_MIB");
     const bool nvme_path_set = nvme_path && *nvme_path;
@@ -149,20 +172,33 @@ llama_memory_hybrid::llama_memory_hybrid(
         if (!nvme_mib || nvme_mib > 262144) throw std::invalid_argument("BEL_QSA_NVME_MIB must be an integer from 1 to 262144");
         nvme_budget = nvme_mib*mib;
     }
-    // Pin budget must cover the DMA staging buffers, which scale with the
-    // tile row count (at 512K context the tile alone is ~288 MiB, over the
-    // historical fixed 256 MiB budget, which made context init fail).
+    const bool direct = direct_requested && host_kv_format == qsa_host::KV_NVFP4 &&
+            model.arch == LLM_ARCH_QWEN4EXP && model.n_devices() == 1 && offload && n_seq_max == 1 &&
+            !host_uva && !nvme_path_set;
+    const size_t hot_blocks_size = direct ? total_blocks : std::min(total_blocks, effective_hot_budget/block_bytes);
+    const uint32_t hot_blocks = (uint32_t) std::max<size_t>(1, hot_blocks_size);
+    uint32_t direct_init_cells = kv_size;
+    if (direct) {
+        const char * eager_env = std::getenv("BEL_QSA_DIRECT_EAGER");
+        if (!eager_env || std::strcmp(eager_env, "1") != 0) {
+            uint32_t init_step = 8192;
+            if (const char * init_env = std::getenv("BEL_QSA_KV_INIT_CELLS"); init_env && *init_env) {
+                const int parsed = std::atoi(init_env);
+                if (parsed > 0) init_step = (uint32_t) parsed;
+            }
+            direct_init_cells = std::min<uint32_t>(kv_size, init_step);
+        }
+        LLAMA_LOG_INFO("%s: direct NVFP4 history (max=%u cells/layer, initial=%u cells/layer)\n",
+                __func__, kv_size, direct_init_cells);
+    }
+    // Pin budget must cover the DMA staging buffers (including block admit staging
+    // up to tile_rows/4 blocks), which scale with tile_rows and hot_blocks.
+    const size_t tile_stage_bytes = std::min(size_t(hot_blocks)*block_bytes,
+            (size_t(tile_rows)/4 + 1)*block_bytes);
     const size_t pin_budget = std::max<size_t>(size_t(256)*mib,
             size_t(tile_rows) * (k_row_bytes + v_row_bytes) +
-            size_t(hot_blocks) * block_bytes +
+            tile_stage_bytes +
             size_t(tile_rows) * 16 + size_t(64)*mib);
-    const char * direct_env = std::getenv("BEL_QSA_DIRECT");
-    const bool direct = direct_env && std::strcmp(direct_env, "1") == 0 && host_kv_format == qsa_host::KV_NVFP4 &&
-            model.arch == LLM_ARCH_QWEN4EXP && model.n_devices() == 1 && offload && n_seq_max == 1 &&
-            !host_uva && !nvme_path_set && kv_size <= 32768 && hot_blocks == total_blocks;
-    if (direct) {
-        LLAMA_LOG_INFO("%s: direct NVFP4 history (%u physical cells per layer)\n", __func__, kv_size);
-    }
     const qsa_host::config cfg{
         (uint32_t) layer_ids.size(), kv_size, block_rows, hot_blocks, tile_rows, 4,
         k_row_bytes + v_row_bytes, host_budget, pin_budget, host_uva,
@@ -174,6 +210,7 @@ llama_memory_hybrid::llama_memory_hybrid(
         kv_gpu_resident >= 0 ? (bool) kv_gpu_resident
                              : [] { const char * e = std::getenv("BEL_QSA_GPU_RESIDENT"); return e && *e && std::strcmp(e, "0") != 0; }(),
         direct,
+        direct ? direct_init_cells : 0,
     };
     size_t free_before = 0;
     size_t total_vram = 0;
@@ -181,11 +218,14 @@ llama_memory_hybrid::llama_memory_hybrid(
     if (cuda_status != cudaSuccess) {
         throw std::runtime_error(std::string("QSA host CUDA memory query failed: ") + cudaGetErrorString(cuda_status));
     }
-    const size_t hot_bytes = size_t(hot_blocks)*block_bytes;
+    const size_t init_layer_bytes = direct ? size_t(direct_init_cells)*(k_row_bytes + v_row_bytes) : 0;
+    const size_t hot_bytes = direct ? layer_ids.size()*init_layer_bytes : size_t(hot_blocks)*block_bytes;
     const size_t rows_bytes = size_t(tile_rows)*(k_row_bytes + v_row_bytes);
-    const size_t descriptor_bytes = size_t(tile_rows)*sizeof(void *);
+    const size_t words = (size_t(kv_size) + 31)/32;
+    const size_t bitmap_work_bytes = (2*words + 2 + tile_rows)*sizeof(uint32_t);
+    const size_t descriptor_bytes = std::max(size_t(tile_rows)*sizeof(void *), bitmap_work_bytes);
     const size_t write_bytes = size_t(std::min(kv_size, host_write_rows ? host_write_rows : kv_size))*(k_row_bytes + v_row_bytes);
-    const size_t device_required = direct ? hot_bytes + ((kv_size + 31)/32 + 1)*sizeof(uint32_t) :
+    const size_t device_required = direct ? hot_bytes + descriptor_bytes :
             hot_bytes + rows_bytes + descriptor_bytes + write_bytes + (host_uva ? 0 : rows_bytes);
     if (device_required > free_before) {
         throw std::runtime_error(format("QSA host store needs %.2f MiB of CUDA memory but only %.2f MiB is free",
@@ -196,11 +236,15 @@ llama_memory_hybrid::llama_memory_hybrid(
     for (uint32_t i = 0; i < layer_ids.size(); ++i) host_layer_map[layer_ids[i]] = i;
     mem_attn->set_host_store(host_store.get());
     const auto stats = host_store->statistics();
-    LLAMA_LOG_INFO("%s: QSA host store mode=%s history=%.2f MiB RAM-history=%.2f MiB metadata=%.2f MiB NVMe-capacity=%.2f MiB pinned=%.2f MiB GPU-hot=%.2f MiB GPU-work=%.2f MiB hot-budget=%zuMiB available-before=%.2f/%.2f MiB\n",
-            __func__, direct ? "direct" : host_uva ? "uva" : (nvme_path_set ? "dma+nvme" : "dma"), stats.history_bytes/(1024.0*1024.0),
+    LLAMA_LOG_INFO("%s: QSA host store mode=%s%s history=%.2f MiB RAM-history=%.2f MiB metadata=%.2f MiB NVMe-capacity=%.2f MiB pinned=%.2f MiB GPU-hot=%.2f MiB (reserved=%.2f MiB mapped=%u/%u) GPU-work=%.2f MiB hot-budget=%zuMiB available-before=%.2f/%.2f MiB\n",
+            __func__, direct ? "direct" : host_uva ? "uva" : (nvme_path_set ? "dma+nvme" : "dma"),
+            direct ? (stats.direct_vmm ? "-vmm" : "-realloc") : "",
+            stats.history_bytes/(1024.0*1024.0),
             stats.ram_history_bytes/(1024.0*1024.0), stats.host_metadata_bytes/(1024.0*1024.0),
             stats.nvme_capacity_bytes/(1024.0*1024.0),
-            stats.pinned_bytes/(1024.0*1024.0), stats.gpu_hot_bytes/(1024.0*1024.0), stats.gpu_work_bytes/(1024.0*1024.0),
+            stats.pinned_bytes/(1024.0*1024.0), stats.gpu_hot_bytes/(1024.0*1024.0),
+            stats.gpu_hot_reserved_bytes/(1024.0*1024.0), stats.direct_mapped_cells, kv_size,
+            stats.gpu_work_bytes/(1024.0*1024.0),
             effective_hot_budget/mib, free_before/(1024.0*1024.0), total_vram/(1024.0*1024.0));
 #else
     GGML_UNUSED(host_budget);

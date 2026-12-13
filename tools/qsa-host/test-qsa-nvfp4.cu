@@ -255,6 +255,138 @@ void test_tile_dequant() {
     check(cudaStreamDestroy(stream) == cudaSuccess);
 }
 
+void test_long_direct_growth_and_overflow() {
+    // Verify >32K direct geometry (262144 logical cells, compact tile_rows=131328 < cells),
+    // incremental VMM growth (8192 -> 40960 -> 65536), bounded sparse gather_direct,
+    // compact bitmap mask, seq_rm / seq_cp ownership, and direct -> host overflow.
+    constexpr uint32_t layers = 2;
+    constexpr uint32_t max_cells = 262144;
+    constexpr uint32_t init_cells = 8192;
+    constexpr uint32_t tile_rows = 131328;
+    const size_t total_blocks = ((size_t) max_cells/16)*layers;
+    const qsa_host::config cfg{
+        layers, max_cells, 16, (uint32_t) total_blocks, tile_rows, 4, 576,
+        size_t(512) << 20, size_t(512) << 20, false, 8192, 2304*16,
+        nullptr, 0, qsa_host::KV_NVFP4, false, true, init_cells,
+    };
+    qsa_host::store s(cfg);
+    check(s.direct());
+    check(s.direct_mapped_cells() == init_cells);
+    check(s.direct_max_cells() == max_cells);
+    const char * vmm_env = std::getenv("BEL_QSA_VMM");
+    const bool expect_vmm = !vmm_env || std::strcmp(vmm_env, "0") != 0;
+    check(s.direct_uses_vmm() == expect_vmm);
+
+    cudaStream_t stream;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess);
+
+    // Prepare 4 synthetic NVFP4 rows for distinct cell positions across 8192 and 40960.
+    const std::vector<float> src = make_rows(4);
+    std::vector<uint8_t> packed(4*576);
+    std::vector<uint8_t> k_plane(4*288), v_plane(4*288);
+    for (uint32_t r = 0; r < 4; ++r) {
+        qsa_host::quantize_nvfp4_row_cpu(src.data() + r*512, packed.data() + r*576);
+        qsa_host::quantize_nvfp4_row_cpu(src.data() + ((r + 1) % 4)*512, packed.data() + r*576 + 288);
+        std::memcpy(k_plane.data() + r*288, packed.data() + r*576, 288);
+        std::memcpy(v_plane.data() + r*288, packed.data() + r*576 + 288, 288);
+    }
+
+    uint8_t * dk = nullptr, * dv = nullptr;
+    int64_t * dki = nullptr;
+    check(cudaMalloc(&dk, k_plane.size()) == cudaSuccess);
+    check(cudaMalloc(&dv, v_plane.size()) == cudaSuccess);
+    check(cudaMalloc(&dki, 4*sizeof(int64_t)) == cudaSuccess);
+    check(cudaMemcpy(dk, k_plane.data(), k_plane.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+    check(cudaMemcpy(dv, v_plane.data(), v_plane.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+
+    const int64_t early_cells[2] = { 17, 8191 };
+    check(cudaMemcpy(dki, early_cells, sizeof(early_cells), cudaMemcpyHostToDevice) == cudaSuccess);
+    s.append_direct(0, dk, dv, dki, dki, 2, stream);
+    s.append_direct(1, dk + 2*288, dv + 2*288, dki, dki, 2, stream);
+    check(cudaStreamSynchronize(stream) == cudaSuccess);
+
+    // Grow past 32K boundary via VMM (VA must remain constant, existing cells preserved).
+    check(s.estimate_grow_direct_bytes(40960) > 0);
+    const bool moved = s.grow_direct(40960, stream);
+    check(moved == !expect_vmm);
+    check(s.direct_mapped_cells() >= 40960);
+
+    const int64_t late_cells[2] = { 32769, 40000 };
+    check(cudaMemcpy(dki, late_cells, sizeof(late_cells), cudaMemcpyHostToDevice) == cudaSuccess);
+    s.append_direct(0, dk + 2*288, dv + 2*288, dki, dki, 2, stream);
+    check(cudaStreamSynchronize(stream) == cudaSuccess);
+
+    // Verify sparse compact gather_direct + compact bitmap mask at cells = 40001 (> 32768), cap = 256.
+    constexpr uint32_t cap = 256;
+    const uint32_t active = 40001;
+    const int32_t ids[6] = { 40000, 17, -1, 32769, 40000, 17 }; // width=2, stride=3
+    int32_t * dids = nullptr;
+    uint16_t * dkv = nullptr, * dmask = nullptr;
+    check(cudaMalloc(&dids, sizeof(ids)) == cudaSuccess);
+    check(cudaMalloc(&dkv, cap*2048) == cudaSuccess);
+    check(cudaMalloc(&dmask, size_t(cap)*2*sizeof(uint16_t)) == cudaSuccess);
+    check(cudaMemcpy(dids, ids, sizeof(ids), cudaMemcpyHostToDevice) == cudaSuccess);
+
+    s.gather_direct(0, dids, 6, active, cap, dkv, stream, true);
+    s.build_compact_mask_bitmap_cuda(dids, 3, 2, active, cap, dmask, stream);
+    check(cudaStreamSynchronize(stream) == cudaSuccess);
+
+    std::vector<uint16_t> kv_out(cap*1024);
+    std::vector<uint16_t> mask_out(cap*2);
+    check(cudaMemcpy(kv_out.data(), dkv, kv_out.size()*sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+    check(cudaMemcpy(mask_out.data(), dmask, mask_out.size()*sizeof(uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+
+    // Sorted selected cells are {17, 32769, 40000} -> compact rows 0, 1, 2 (corresponding to packed rows 0, 2, 3).
+    const uint32_t expected_src_row[3] = { 0, 2, 3 };
+    auto half_to_float = [](uint16_t h) {
+        __half hv = reinterpret_cast<__half &>(h);
+        return __half2float(hv);
+    };
+    auto same_f = [](float a, float b) {
+        return (std::isnan(a) && std::isnan(b)) || a == b;
+    };
+    float ref[512];
+    for (int r = 0; r < 3; ++r) {
+        const uint32_t sr = expected_src_row[r];
+        qsa_host::dequantize_nvfp4_row_cpu(packed.data() + sr*576, ref);
+        for (int i = 0; i < 512; ++i) check(same_f(half_to_float(kv_out[r*512 + i]), __half2float(__float2half(ref[i]))));
+        qsa_host::dequantize_nvfp4_row_cpu(packed.data() + sr*576 + 288, ref);
+        for (int i = 0; i < 512; ++i) check(same_f(half_to_float(kv_out[cap*512 + r*512 + i]), __half2float(__float2half(ref[i]))));
+    }
+    for (size_t i = 3*512; i < cap*512; ++i) check(kv_out[i] == 0);
+    // Query 0: {40000(2), 17(0), -1}; Query 1: {32769(1), 40000(2), 17(0)}
+    check(mask_out[0] == 0 && mask_out[1] == 0xfc00 && mask_out[2] == 0);
+    check(mask_out[cap + 0] == 0 && mask_out[cap + 1] == 0 && mask_out[cap + 2] == 0);
+
+    // Verify seq_cp & suffix seq_rm on direct VMM storage (including beyond mapped boundary).
+    s.seq_cp(0, 40000, 40001, 41000);
+    uint8_t row_buf[576], row_cp[576];
+    s.read(0, 40000, row_buf);
+    s.read(0, 41000, row_cp);
+    check(std::memcmp(row_buf, packed.data() + 3*576, 576) == 0);
+    check(std::memcmp(row_cp, packed.data() + 3*576, 576) == 0);
+    s.seq_rm(0, 32769, max_cells);
+    s.read(0, 40000, row_buf);
+    for (auto b : row_buf) check(b == 0);
+
+    // Verify GPU-to-host overflow preserves live cells (17 on layer 0, 8191 on layer 1) bit-exact.
+    s.transition_direct_to_host(size_t(16) << 20, 42000);
+    check(!s.direct());
+    check(s.statistics().overflowed);
+    s.read(0, 17, row_buf);
+    check(std::memcmp(row_buf, packed.data() + 0*576, 576) == 0);
+    s.read(1, 8191, row_buf);
+    check(std::memcmp(row_buf, packed.data() + 3*576, 576) == 0);
+
+    check(cudaFree(dmask) == cudaSuccess);
+    check(cudaFree(dkv) == cudaSuccess);
+    check(cudaFree(dids) == cudaSuccess);
+    check(cudaFree(dki) == cudaSuccess);
+    check(cudaFree(dv) == cudaSuccess);
+    check(cudaFree(dk) == cudaSuccess);
+    check(cudaStreamDestroy(stream) == cudaSuccess);
+}
+
 } // namespace
 
 int main() {
@@ -262,6 +394,7 @@ int main() {
         test_quantize_cuda_vs_cpu();
         test_roundtrip();
         test_tile_dequant();
+        test_long_direct_growth_and_overflow();
         std::printf("nvfp4 quantize cuda==cpu==ref exceptional=exact\n");
         return 0;
     } catch (const std::exception & e) {

@@ -1156,9 +1156,9 @@ static void qwen4_host_gather_cuda(ggml_tensor * dst, void * stream_ptr, void * 
     GGML_ASSERT((kind == 0 && dst->type == GGML_TYPE_Q4_0) || (kind == 3 && dst->type == GGML_TYPE_Q4_0) ||
             (kind == 2 && dst->type == GGML_TYPE_F16) || (kind == 5 && dst->type == GGML_TYPE_F16));
     if (store->direct()) {
-        GGML_ASSERT(kind == 5 && dst->ne[0] == 512 && dst->ne[1] == 1 && dst->ne[3] == 2);
+        GGML_ASSERT((kind == 5 || kind == 2) && dst->ne[0] == 512 && dst->ne[1] == 1 && dst->ne[3] == 2);
         store->gather_direct(qwen4_host_op_param(dst, 0), static_cast<const int32_t *>(ids->data), stride*width,
-                qwen4_host_op_param(dst, 1), dst->ne[2], dst->data, stream);
+                qwen4_host_op_param(dst, 1), dst->ne[2], dst->data, stream, kind == 2);
         return;
     }
     GGML_ASSERT(dst->ne[0] == 256 && dst->ne[1] == 2 && dst->ne[3] == 2);
@@ -1457,7 +1457,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         // per-tile host admission path below remains the fallback and
         // the decode path.
         const char * ls_env = getenv("BEL_QSA_LAYER_STREAM");
-        const bool layer_stream = nvfp4 && !dense && n_tokens >= 256 && cparams.n_seq_max == 1 &&
+        const bool layer_stream = !store->direct() && nvfp4 && !dense && n_tokens >= 256 && cparams.n_seq_max == 1 &&
                 (!ls_env || strcmp(ls_env, "0") != 0) && store->ensure_layer_buffers();
         ggml_tensor * stored = nullptr;
         ggml_tensor * appended = nullptr;
