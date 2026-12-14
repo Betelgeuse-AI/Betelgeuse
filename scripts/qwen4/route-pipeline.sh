@@ -11,11 +11,20 @@ layout=${BEL_EXPERT_LAYOUT:-"$lab/fit"}
 unset BEL_EXPERT_LAYOUT BEL_QSA_DIRECT BEL_QSA_ROTATIONS BEL_EXPERT_PULL BEL_QWEN4_ORACLE BEL_QWEN4_TRACE BEL_QSA_NO_LAYER_BUFS
 opts=(-c 32768 --kv-host-mib 512 -ot 'per_layer_token_embd.weight=CPU')
 case "${1:-}" in
-    managed|pull)
+    managed|pull|ordinary)
         [[ -r "$layout" && $(stat -c %s "$layout") == 10240 ]] || { echo "Missing or invalid layout $layout" >&2; exit 1; }
         export BEL_EXPERT_LAYOUT="$layout" BEL_QSA_DIRECT=1 BEL_QSA_ROTATIONS=1
         if [[ $1 == pull ]]; then export BEL_EXPERT_PULL=1; fi
-        opts+=(-b 2048 -ub 2048 --kv-hot-mib 180 --moe-cache-mib 8500)
+        opts+=(-b 2048 -ub 2048 --kv-hot-mib 180)
+        if [[ $1 == ordinary ]]; then
+            server=${BEL_SERVER:-"$lab/elastic-fixes-build/bin/bel-server"}
+            export BEL_EXPERT_HOT_PER_LAYER=100 BEL_EXPERT_BACKING=pin BEL_EXPERT_SPLIT_BANK=1 BEL_EXPERT_VMM=1
+            export BEL_MEM_GOVERNOR=1 BEL_EXPERT_SHORT_MMVQ=3 BEL_EXPERT_COMPACT_IDS=1
+            export BEL_CUDA_HC_UP=1 BEL_CUDA_HC_POST=1 BEL_EXEC_AVX2_CANDIDATES=1
+            opts+=(--moe-cache-mib 8640 --cuda-graph-min-free-mib 96 --backend-sampling)
+        else
+            opts+=(--moe-cache-mib 8500)
+        fi
         ;;
     reference)
         opts+=(-b 512 -ub 512 --kv-hot-mib 64 --moe-cache-mib 2048)
@@ -37,7 +46,7 @@ case "${1:-}" in
         opts=(-c 524288 -b 256 -ub 256 --kv-host-mib 3072 --kv-hot-mib 16 --moe-cache-mib 8200
               --prefill-min-tokens 32768 -kvu -ot 'blk\.25\.ffn_(up|down)_exps\.weight=CPU,per_layer_token_embd\.weight=CPU')
         ;;
-    *) echo "Usage: $0 managed|pull|reference|long|long-test|astra-long" >&2; exit 2 ;;
+    *) echo "Usage: $0 ordinary|managed|pull|reference|long|long-test|astra-long" >&2; exit 2 ;;
 esac
 exec 9>"$lock"
 flock -n 9 || { echo 'Benchmark lock busy' >&2; exit 1; }
