@@ -17,6 +17,36 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#include <immintrin.h>
+
+// Interleave eight consecutive IDs and logits with zero probabilities. The sampler may reorder all fields.
+__attribute__((target("avx2")))
+static void fill_candidates_avx2(llama_token_data * dst, const float * logits, int count) {
+    static_assert(sizeof(llama_token_data) == 12 && offsetof(llama_token_data, logit) == 4 && offsetof(llama_token_data, p) == 8);
+    __m256i a = _mm256_setr_epi32(0,0,0,1,0,0,2,0);
+    __m256i b = _mm256_setr_epi32(0,3,0,0,4,0,0,5);
+    __m256i c = _mm256_setr_epi32(0,0,6,0,0,7,0,0);
+    int i = 0;
+    for (; i <= count - 8; i += 8) {
+        const auto v = _mm256_castps_si256(_mm256_loadu_ps(logits + i));
+        const auto x = _mm256_permutevar8x32_epi32(v, _mm256_setr_epi32(0,0,0,0,1,0,0,2));
+        const auto y = _mm256_permutevar8x32_epi32(v, _mm256_setr_epi32(0,0,3,0,0,4,0,0));
+        const auto z = _mm256_permutevar8x32_epi32(v, _mm256_setr_epi32(5,0,0,6,0,0,7,0));
+        auto * out = reinterpret_cast<__m256i *>(dst + i);
+        _mm256_storeu_si256(out + 0, _mm256_blend_epi32(a, x, 0x92));
+        _mm256_storeu_si256(out + 1, _mm256_blend_epi32(b, y, 0x24));
+        _mm256_storeu_si256(out + 2, _mm256_blend_epi32(c, z, 0x49));
+        a = _mm256_add_epi32(a, _mm256_setr_epi32(8,0,0,8,0,0,8,0));
+        b = _mm256_add_epi32(b, _mm256_setr_epi32(0,8,0,0,8,0,0,8));
+        c = _mm256_add_epi32(c, _mm256_setr_epi32(0,0,8,0,0,8,0,0));
+    }
+    for (; i < count; ++i) {
+        dst[i] = {i, logits[i], 0.0f};
+    }
+}
+#endif
+
 // the ring buffer works similarly to std::deque, but with a fixed capacity
 // TODO: deduplicate with llama-impl.h
 template<typename T>
@@ -158,8 +188,17 @@ struct common_sampler {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
             cur.resize(n_vocab);
-            for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
-                cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+            static const bool vectorize = std::getenv("BEL_EXEC_AVX2_CANDIDATES") &&
+                    std::atoi(std::getenv("BEL_EXEC_AVX2_CANDIDATES")) != 0 && __builtin_cpu_supports("avx2");
+            if (vectorize) {
+                fill_candidates_avx2(cur.data(), logits, n_vocab);
+            } else
+#endif
+            {
+                for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+                    cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+                }
             }
         }
 
