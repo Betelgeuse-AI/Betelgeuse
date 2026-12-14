@@ -1,6 +1,7 @@
 #include "llama-context.h"
 
 #include "ggml.h"
+#include "ggml-backend-prefix.h"
 #include "ggml-cpu.h"
 #include "llama-arch.h"
 #include "llama-graph.h"
@@ -1581,6 +1582,7 @@ void llama_context::sched_new(const sched_params & params) {
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    ggml_backend_sched_set_prefix_callback(sched.get(), sched_copy_prefix);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
     sched_params_cur = params;
@@ -2714,6 +2716,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             if (!slot->sched) {
                 slot->sched.reset(ggml_backend_sched_new_shared(sched.get(), max_nodes));
                 ggml_backend_sched_set_copy_callback(slot->sched.get(), sched_copy_experts, this);
+                ggml_backend_sched_set_prefix_callback(slot->sched.get(), sched_copy_prefix);
                 ggml_backend_sched_set_realloc_callback(slot->sched.get(), sched_graph_realloc, this);
             }
 
@@ -4214,6 +4217,12 @@ ggml_status llama_context::graph_compute(
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
 
     return status;
+}
+
+int llama_context::sched_copy_prefix(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+    bel_copy_scope copy_scope(lctx);
+    return lctx->moe_cache ? lctx->moe_cache->copy_prefix(backend, src, dst, graph) : 0;
 }
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
