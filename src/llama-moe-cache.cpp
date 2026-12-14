@@ -8,6 +8,7 @@
 #include "llama-model.h"
 
 #include "ggml-cpp.h"
+#include "ggml-backend-prefix.h"
 #include "gguf.h"
 #include <cerrno>
 #ifndef _WIN32
@@ -403,6 +404,7 @@ struct llama_moe_cache::impl {
         ggml_tensor * slot_map = nullptr;     // I32 [1, n_expert] in host memory (or dynamic map if split_banks)
         ggml_tensor * slot_map_perm = nullptr;// I32 [1, n_expert] resident on GPU for constant permanent slots if split_banks
         ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if cpu_share > 0, its data is not used
+        bool compact_fill = false;
         ggml_tensor * slot_map_fill = nullptr;// I32 [1, n_expert] fill slots when overlapping hits and transfers
         ggml_tensor * cpu_map  = nullptr;     // I32 [1, n_expert] in host memory, if cpu_share > 0
         std::vector<int32_t> cpu_experts;     // experts set in cpu_map
@@ -2201,7 +2203,49 @@ struct llama_moe_cache::impl {
         return upload_fill_vec(fills, il, l, g, d, use_copy_stream);
     }
 
-    bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
+    // Reuse the pinned router scratch after the synchronous readback. The next readback on this stream fences its reuse.
+    int copy_prefix(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
+        static const bool enabled = std::getenv("BEL_EXPERT_COMPACT_IDS") && std::atoi(std::getenv("BEL_EXPERT_COMPACT_IDS")) != 0;
+        if (!enabled || !vmm_page || !ids_pin || ids_pin_cap < 24 || oracle_enabled || n_zero || ggml_graph_n_nodes(graph) < 8) {
+            return 0;
+        }
+        auto node = [&](int i) { return ggml_graph_node(graph, i); };
+        auto * lookup = node(0);
+        if (lookup->op != GGML_OP_GET_ROWS || lookup->src[0] != dst || lookup->type != GGML_TYPE_I32 ||
+                ggml_nelements(lookup) != 8 || !ggml_is_contiguous(lookup)) {
+            return 0;
+        }
+        auto fill = layer_of_fill.find(src);
+        if (fill == layer_of_fill.end()) {
+            auto hit = layer_of.find(src);
+            if (hit == layer_of.end() || hit->second.second || layers[hit->second.first].n_used != 8 ||
+                    layers[hit->second.first].overlap_max_tokens < 1) {
+                return 0;
+            }
+            copy(backend, src, dst, graph, true);
+            return 1;
+        }
+        auto & l = layers[fill->second];
+        if (!l.compact_fill) {
+            return 0;
+        }
+        l.compact_fill = false;
+        // The fill contributes zeros. Only omit the merge when its result already aliases the resident output.
+        static constexpr ggml_op ops[] = { GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_MUL_MAT_ID,
+            GGML_OP_MUL_MAT_ID, GGML_OP_GLU, GGML_OP_MUL_MAT_ID, GGML_OP_ADD };
+        if (!l.has_fills && ggml_backend_sched_can_fuse_prefix(graph, ops, 7) &&
+                node(1)->src[0] == lookup && node(2)->src[2] == node(1) && node(3)->src[2] == node(1) &&
+                node(4)->src[0] == node(2) && node(4)->src[1] == node(3) &&
+                node(5)->src[1] == node(4) && node(5)->src[2] == node(1) &&
+                node(6)->src[1] == node(5) && node(6)->data == node(6)->src[0]->data &&
+                ggml_are_same_stride(node(6), node(6)->src[0]) && node(7)->op == GGML_OP_MUL && node(7)->src[0] == node(6)) {
+            return 7;
+        }
+        copy(backend, src, dst, graph, true);
+        return 1;
+    }
+
+    bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, bool compact = false) {
         if (const auto it_fill = layer_of_fill.find(src); it_fill != layer_of_fill.end()) {
             layer & l = layers[it_fill->second];
             const device & d = devices[groups[l.ig].id];
@@ -2216,7 +2260,12 @@ struct llama_moe_cache::impl {
                     d.wait_copy(backend);
                 }
             }
-            ggml_backend_tensor_set_async(backend, dst, l.slot_map_fill->data, 0, ggml_nbytes(l.slot_map_fill));
+            l.compact_fill = false;
+            if (compact) {
+                ggml_backend_tensor_set_async(backend, ggml_graph_node(graph, 0), ids_pin + 16, 0, 8*sizeof(int32_t));
+            } else {
+                ggml_backend_tensor_set_async(backend, dst, l.slot_map_fill->data, 0, ggml_nbytes(l.slot_map_fill));
+            }
             return true;
         }
         const auto it = layer_of.find(src);
@@ -2339,6 +2388,7 @@ struct llama_moe_cache::impl {
             }
         }
 
+        l.compact_fill = compact;
         l.has_fills = overlap && (!fills.empty() || !pf_still_copying.empty());
         // upload missing demand experts; if in-flight prefetches still run on copy_stream, record copy_event for fill wait
         const size_t bytes = upload_fills(il, l, g, d, overlap && !fills.empty());
@@ -2388,7 +2438,15 @@ struct llama_moe_cache::impl {
                 const int32_t s = g.lru.slot_map[il][e];
                 fill_ptr[e] = split_banks ? (s - g.perm_slots) : s;
             }
-            ggml_backend_tensor_set_async(backend, dst, hit_ptr, 0, ggml_nbytes(l.slot_map));
+            if (compact) {
+                for (int i = 0; i < 8; ++i) {
+                    ids_pin[8 + i] = hit_ptr[ids_ptr[i]];
+                    ids_pin[16 + i] = fill_ptr[ids_ptr[i]];
+                }
+                ggml_backend_tensor_set_async(backend, ggml_graph_node(graph, 0), ids_pin + 8, 0, 8*sizeof(int32_t));
+            } else {
+                ggml_backend_tensor_set_async(backend, dst, hit_ptr, 0, ggml_nbytes(l.slot_map));
+            }
         } else if (split_banks) {
             int32_t * dst_slots = (int32_t *) l.slot_map->data;
             const int32_t * src_slots = g.lru.slot_map[il];
@@ -3013,6 +3071,10 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
 
 ggml_tensor * llama_moe_cache::get_scales(const ggml_tensor * w, llama_moe_cache_scale kind, llama_moe_cache_bank bank) const {
     return pimpl->get_scales(w, kind, bank);
+}
+
+int llama_moe_cache::copy_prefix(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
+    return pimpl->copy_prefix(backend, src, dst, graph);
 }
 
 bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {

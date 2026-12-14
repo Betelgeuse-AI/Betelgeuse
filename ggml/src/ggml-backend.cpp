@@ -9,6 +9,7 @@
 #endif
 
 #include "ggml-backend.h"
+#include "ggml-backend-prefix.h"
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
@@ -1263,6 +1264,7 @@ struct ggml_backend_sched {
     ggml_backend_sched_eval_callback callback_eval;
     void * callback_eval_user_data;
 
+    ggml_backend_sched_prefix_callback callback_prefix;
     ggml_backend_sched_copy_callback callback_copy;
     void * callback_copy_user_data;
 
@@ -2353,15 +2355,32 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
         ggml_backend_sched_prefetch_inputs(sched, split_id);
+        int prefix = 0;
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
             if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
+                if (sched->callback_prefix && !sched->callback_eval && split->n_inputs == 1 &&
+                        sched->fast_async_host_input[split_backend_id] && !sched->events[split_backend_id][sched->cur_copy]) {
+                    auto * dst = tensor_copy(input, split_backend_id, sched->cur_copy);
+                    prefix = sched->callback_prefix(split_backend, input, dst, &split->graph, sched->callback_copy_user_data);
+                    if (prefix > 0) {
+                        break;
+                    }
+                }
                 ggml_backend_sched_copy_input(sched, split, input);
             }
         }
 
         if (!sched->callback_eval) {
-            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            // Keep the full split intact. A different first node gives each suffix its own graph key.
+            ggml_cgraph suffix;
+            if (prefix > 0) {
+                GGML_ASSERT(prefix < split->graph.n_nodes);
+                suffix = split->graph;
+                suffix.nodes += prefix;
+                suffix.n_nodes -= prefix;
+            }
+            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, prefix > 0 ? &suffix : &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }
@@ -2643,6 +2662,15 @@ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_eval = callback;
     sched->callback_eval_user_data = user_data;
+}
+
+bool ggml_backend_sched_can_fuse_prefix(const struct ggml_cgraph * graph, const enum ggml_op * ops, int count) {
+    const int output = count - 1;
+    return count > 0 && count <= graph->n_nodes && ggml_can_fuse_subgraph(graph, 0, count, ops, &output, 1);
+}
+
+void ggml_backend_sched_set_prefix_callback(ggml_backend_sched_t sched, ggml_backend_sched_prefix_callback callback) {
+    sched->callback_prefix = callback;
 }
 
 void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data) {
