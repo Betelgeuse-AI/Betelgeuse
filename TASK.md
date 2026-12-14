@@ -78,3 +78,24 @@ a safe pinned-host expert pool on the RTX 3060 12 GB system.
 - `tools/inkling2/benchmarks/v6.1-integration-2026-11-23/RESULTS.md`
 - `tools/inkling2/benchmarks/v6.1-integration-2026-11-23/RUN-DIFFERENCE.md`
 - `<artifact-dir>/inkling-m5/`
+
+---
+
+# Q11.3 Astras recurrent replay fix integration + Tandem.cpp audit (2026-12-14)
+
+- [x] Qualified fix/q11-2-recurrent-replay (3adc4e2a5): no-callback reproducer
+  exact parity twice (max_abs 0.0); scratch/stream/size audited in source.
+- [x] Existing tests pass on integrated tree: test-decode-bank-shrink,
+  test-qsa-migration-parity, test-qsa-selector, test-moe-cache-floor.
+- [x] Persistent regression test tests/test-recurrent-replay.cpp (fails pre-fix
+  exit 1 max_abs 6.294667, passes post-fix).
+- [x] Integrated into local main: 183fa27af (fix) + 5baaa983f (test); main
+  fast-forwarded to 5baaa983f. Backup ref refs/backup/main-pre-q11-3-20261214.
+  Fix branch preserved. No push.
+- [ ] Residual: pp/tg and fused/unfused GDN result divergence (pre-existing,
+  both builds) needs CPU ground-truth + graph-liveness investigation (Gimmy).
+- [x] Tandem.cpp v0.7.0 (e3c76c5b2 on llama.cpp 0a069810e, MIT) cloned to a
+  separate research directory and audited: research/qwen4/tandem-audit-q11-3.md
+  (ranked ordinary candidates C1-C6, separate MTP notes for Q11.7).
+- [ ] Gimmy: implement C1-C3 first (est. combined 0.5-1.0 ms/token of the
+  2.3 ms target to 85 tok/s); C4/C5 for Tier-1 recovery.
