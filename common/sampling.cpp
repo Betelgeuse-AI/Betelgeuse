@@ -11,6 +11,7 @@
 #include <cctype>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <unordered_map>
@@ -170,6 +171,19 @@ struct common_sampler {
     }
 
     mutable int64_t t_total_us = 0;
+
+    struct {
+        bool enabled = std::getenv("BEL_EXEC_SAMPLING_TIMING") && std::strcmp(std::getenv("BEL_EXEC_SAMPLING_TIMING"), "1") == 0;
+        int64_t calls = 0;
+        int64_t retries = 0;
+        int64_t candidates = 0;
+        int64_t chain = 0;
+        int64_t grammar = 0;
+        int64_t retry = 0;
+        int64_t accept = 0;
+
+        int64_t now() const { return enabled ? ggml_time_us() : 0; }
+    } timing = {};
 };
 
 std::string common_params_sampling::print() const {
@@ -459,6 +473,12 @@ void common_sampler_free(struct common_sampler * gsmpl) {
         return;
     }
 
+    const auto & t = gsmpl->timing;
+    if (t.enabled && t.calls) {
+        LOG_INF("sampling_us calls=%lld retries=%lld candidates=%lld chain=%lld grammar=%lld retry=%lld accept=%lld\n",
+                (long long) t.calls, (long long) t.retries, (long long) t.candidates, (long long) t.chain,
+                (long long) t.grammar, (long long) t.retry, (long long) t.accept);
+    }
     llama_sampler_free(gsmpl->grmr);
     llama_sampler_free(gsmpl->rbudget);
     llama_sampler_free(gsmpl->chain);
@@ -488,6 +508,7 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
 
     const auto tm = gsmpl->tm();
 
+    const auto start = is_generated ? gsmpl->timing.now() : 0;
     // grammar_should_apply() checks the reasoning budget state, so calculate this before we accept
     const auto accept_grammar = is_generated && grammar_should_apply(gsmpl);
 
@@ -513,6 +534,9 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
     llama_sampler_accept(gsmpl->chain, token);
 
     gsmpl->prev.push_back(token);
+    if (start) {
+        gsmpl->timing.accept += gsmpl->timing.now() - start;
+    }
 }
 
 void common_sampler_reset(struct common_sampler * gsmpl) {
@@ -639,16 +663,27 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         }
     }
 
+    auto & t = gsmpl->timing;
+    const auto begin = t.now();
     gsmpl->set_logits(ctx, idx);
 
     // apply reasoning budget first
     llama_sampler_apply(rbudget, &cur_p);
 
+    const auto candidates_done = t.now();
     if (grammar_first && grammar_should_apply(gsmpl)) {
         llama_sampler_apply(grmr, &cur_p);
     }
 
+    const auto chain_start = t.now();
     llama_sampler_apply(chain, &cur_p);
+    const auto chain_done = t.now();
+    if (t.enabled) {
+        t.calls++;
+        t.candidates += candidates_done - begin;
+        t.grammar += chain_start - candidates_done;
+        t.chain += chain_done - chain_start;
+    }
 
     id = cur_p.data[cur_p.selected].id;
 
@@ -663,12 +698,16 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
         llama_sampler_apply(grmr, &single_token_data_array);
 
+        if (t.enabled) {
+            t.grammar += t.now() - chain_done;
+        }
         const bool is_valid = single_token_data_array.data[0].logit != -INFINITY;
         if (is_valid) {
             return id;
         }
     }
 
+    const auto retry_start = t.now();
     // resampling:
     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
     gsmpl->set_logits(ctx, idx);
@@ -681,6 +720,10 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     llama_sampler_apply(chain, &cur_p);
 
+    if (t.enabled) {
+        t.retries++;
+        t.retry += t.now() - retry_start;
+    }
     GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
 
     id = cur_p.data[cur_p.selected].id;
