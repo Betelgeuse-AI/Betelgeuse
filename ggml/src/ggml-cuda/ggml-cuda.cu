@@ -1052,12 +1052,28 @@ struct ggml_backend_cuda_buffer_context {
     void * dev_ptr = nullptr;
     std::string name;
 
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP)
+    size_t reserved = 0;
+    size_t mapped = 0;
+    size_t prefix = 0;
+#endif
+
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
         name(GGML_CUDA_NAME + std::to_string(device)) {
     }
 
     ~ggml_backend_cuda_buffer_context() {
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP)
+        if (reserved) {
+            ggml_cuda_set_device(device);
+            if (mapped) {
+                CU_CHECK(cuMemUnmap((CUdeviceptr) dev_ptr, mapped));
+            }
+            CU_CHECK(cuMemAddressFree((CUdeviceptr) dev_ptr, reserved));
+            return;
+        }
+#endif
         CUDA_CHECK(cudaFree(dev_ptr));
     }
 };
@@ -1324,6 +1340,82 @@ static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_bac
 
     return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
 }
+
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP)
+static size_t ggml_backend_cuda_vmm_page(ggml_backend_buffer_type_t buft) {
+    if (!ggml_backend_buft_is_cuda(buft)) {
+        return 0;
+    }
+    const auto * type = (ggml_backend_cuda_buffer_type_context *) buft->context;
+    const auto & info = ggml_cuda_info().devices[type->device];
+    return info.vmm ? info.vmm_granularity : 0;
+}
+
+// The caller fences both streams before resize. Map each tail page separately so a shrink never needs a new allocation.
+static bool ggml_backend_cuda_vmm_resize(ggml_backend_buffer_t buffer, size_t size) {
+    auto * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+    const size_t page = ggml_backend_cuda_vmm_page(buffer->buft);
+    if (!page || size < ctx->prefix || size > ctx->reserved || size % page) {
+        return false;
+    }
+    ggml_cuda_set_device(ctx->device);
+    const CUdeviceptr base = (CUdeviceptr) ctx->dev_ptr;
+    if (size < ctx->mapped) {
+        CU_CHECK(cuMemUnmap(base + size, ctx->mapped - size));
+    }
+    CUmemAllocationProp prop = {};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = ggml_cuda_get_physical_device(ctx->device);
+    CUmemAccessDesc access = {};
+    access.location = prop.location;
+    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    size_t pos = ctx->mapped;
+    while (pos < size) {
+        const size_t bytes = pos == 0 && ctx->prefix ? ctx->prefix : page;
+        CUmemGenericAllocationHandle handle;
+        if (cuMemCreate(&handle, bytes, &prop, 0) != CUDA_SUCCESS) {
+            break;
+        }
+        const CUresult rc = cuMemMap(base + pos, bytes, 0, handle, 0);
+        CU_CHECK(cuMemRelease(handle));
+        if (rc != CUDA_SUCCESS) {
+            break;
+        }
+        pos += bytes;
+    }
+    if (size > ctx->mapped && (pos != size || cuMemSetAccess(base + ctx->mapped, size - ctx->mapped, &access, 1) != CUDA_SUCCESS)) {
+        if (pos > ctx->mapped) {
+            CU_CHECK(cuMemUnmap(base + ctx->mapped, pos - ctx->mapped));
+        }
+        return false;
+    }
+    buffer->size = ctx->mapped = size;
+    return true;
+}
+
+static ggml_backend_buffer_t ggml_backend_cuda_vmm_alloc(ggml_backend_buffer_type_t buft, size_t prefix, size_t size, size_t capacity) {
+    const size_t page = ggml_backend_cuda_vmm_page(buft);
+    if (!page || !size || prefix > size || size > capacity || prefix % page || size % page || capacity % page) {
+        return nullptr;
+    }
+    const auto * type = (ggml_backend_cuda_buffer_type_context *) buft->context;
+    ggml_cuda_set_device(type->device);
+    CUdeviceptr base;
+    if (cuMemAddressReserve(&base, capacity, 0, 0, 0) != CUDA_SUCCESS) {
+        return nullptr;
+    }
+    auto * ctx = new ggml_backend_cuda_buffer_context(type->device, (void *) base);
+    ctx->reserved = capacity;
+    ctx->prefix = prefix;
+    auto * buffer = ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+    if (!ggml_backend_cuda_vmm_resize(buffer, size)) {
+        ggml_backend_buffer_free(buffer);
+        return nullptr;
+    }
+    return buffer;
+}
+#endif
 
 static size_t ggml_backend_cuda_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
     return 128;
@@ -6060,6 +6152,17 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_set_prefill_stream_plan") == 0) {
         return (void *)ggml_backend_cuda_set_prefill_stream_plan;
     }
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP)
+    if (strcmp(name, "ggml_backend_cuda_vmm_page") == 0) {
+        return (void *) ggml_backend_cuda_vmm_page;
+    }
+    if (strcmp(name, "ggml_backend_cuda_vmm_alloc") == 0) {
+        return (void *) ggml_backend_cuda_vmm_alloc;
+    }
+    if (strcmp(name, "ggml_backend_cuda_vmm_resize") == 0) {
+        return (void *) ggml_backend_cuda_vmm_resize;
+    }
+#endif
     if (strcmp(name, "ggml_backend_cuda_moe_cache_overlap_max_batch") == 0) {
         return (void *)ggml_backend_cuda_moe_cache_overlap_max_batch;
     }
