@@ -535,5 +535,16 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
 
 void ggml_cuda_op_gated_delta_net_fused_cache(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_gated_delta_net_fused_cache cache) {
+    // Avoid in-place state_out == state aliasing on multi-token GDN cache fusion.
+    const int64_t n_tokens = dst->src[2]->ne[2];
+    if (n_tokens > 1 && dst->src[5]->data == cache.data && ggml_get_op_params_i32(dst, 0) == 1 && cache.in_dst[0] == nullptr) {
+        ggml_cuda_op_gated_delta_net_impl(ctx, dst, nullptr);
+        const int64_t S_v     = dst->src[2]->ne[0];
+        const int64_t H       = dst->src[2]->ne[1];
+        const int64_t n_seqs  = dst->src[2]->ne[3];
+        const float * scratch = (const float *) dst->data + S_v * H * n_tokens * n_seqs;
+        CUDA_CHECK(cudaMemcpyAsync(cache.data, scratch, (size_t) (S_v * S_v * H * n_seqs) * sizeof(float), cudaMemcpyDeviceToDevice, ctx.stream()));
+        return;
+    }
     ggml_cuda_op_gated_delta_net_impl(ctx, dst, &cache);
 }
