@@ -1115,6 +1115,19 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         }
     }
 
+    // The merged projection scales the injection rows before splitting off their view.
+    std::initializer_list<enum ggml_op> hc_post_ops = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+    if (is_equal(hc_post_ops, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
+        const auto * sigmoid = cgraph->nodes[node_idx];
+        const auto * scale = cgraph->nodes[node_idx + 1];
+        int out_nodes[] = { node_idx + 2 };
+        return ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 2, 1}}) &&
+               ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
+               ggml_get_op_params_f32(scale, 1) == 0.0f && sigmoid->src[0]->type == GGML_TYPE_F32 &&
+               scale->type == GGML_TYPE_F32 && ggml_nelements(scale) == 4 && ggml_are_same_shape(sigmoid->src[0], scale) &&
+               ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+    }
+
     // scale_out*sigmoid(scale_in*post) as the hc_post weights (qwen4exp hc_combine)
     std::initializer_list<enum ggml_op> hc_post_gate_ops = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
 
@@ -2594,6 +2607,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU })) {
         ggml_cuda_op_relu_sqr(*cuda_ctx, node, cgraph->nodes[i + 1]);
         return 1;
+    }
+
+    static const bool hc_post = getenv("BEL_CUDA_HC_POST") && atoi(getenv("BEL_CUDA_HC_POST")) != 0;
+    if (hc_post && ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+        ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], node, cgraph->nodes[i + 1]);
+        return 2;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
