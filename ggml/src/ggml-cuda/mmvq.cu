@@ -1824,6 +1824,48 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// The 512-wide down projection has one active warp per row. The 2048-wide gate and up have two.
+// Fold the two partials in registers before the original XOR tree.
+template<bool gate_up>
+static __global__ void mul_mat_vec_q_short_expert(
+        const void * x, const void * gate, const block_q8_1 * y, const int32_t * ids, float * dst,
+        int stride_x, int stride_y, int stride_dst, float limit, bool clamp) {
+    const int ch = blockIdx.y;
+    const int slot = ids[ch];
+    const int row0 = blockIdx.x*blockDim.y;
+    dst += ch*stride_dst + row0;
+    if (slot < 0) {
+        if (threadIdx.y == 0 && threadIdx.x < blockDim.y) {
+            dst[threadIdx.x] = 0.0f;
+        }
+        return;
+    }
+    const int lane = threadIdx.x;
+    const int row = row0 + threadIdx.y;
+    float up, g;
+    if constexpr (gate_up) {
+        const int b = slot*stride_x + row*8 + lane/8;
+        const int q = (lane%8)*4;
+        y += (lane/8)*8;
+        up = __fadd_rn(vec_dot_iq4_xs_q8_1(x, y, b, q), vec_dot_iq4_xs_q8_1(x, y + 32, b + 4, q));
+        g = __fadd_rn(vec_dot_iq4_xs_q8_1(gate, y, b, q), vec_dot_iq4_xs_q8_1(gate, y + 32, b + 4, q));
+        g = warp_reduce_sum<32>(g);
+    } else {
+        const int b = slot*stride_x + row*2 + lane/16;
+        y += ch*stride_y + (lane/16)*8;
+        up = vec_dot_q4_K_q8_1(x, y, b, (lane%16)*2);
+    }
+    up = warp_reduce_sum<32>(up);
+    if (lane == 0) {
+        if constexpr (gate_up) {
+            up = clamp ? ggml_cuda_op_swiglu_clamp_single(g, up, limit) : up*ggml_cuda_op_silu_single(g);
+        }
+        dst[threadIdx.y] = up;
+    }
+}
+#endif
+
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
@@ -1949,6 +1991,30 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t stride_channel_y   = ids ? s11  : s12;
 
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const int short_experts = getenv("BEL_EXPERT_SHORT_MMVQ") ? atoi(getenv("BEL_EXPERT_SHORT_MMVQ")) : 0;
+    if (short_experts && ids && ncols_dst == 1 && ne03 == 1 && ne13 == 1 && ne3 == 1 &&
+            nchannels_dst == 8 && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_AMPERE_GA10X &&
+            !fusion_local.shared_up && !fusion_local.x_bias && !fusion_local.gate_bias) {
+        const auto * y = reinterpret_cast<const block_q8_1 *>(src1_q8_1.get());
+        const dim3 block(32, 8);
+        if ((short_experts & 1) && src0->type == GGML_TYPE_IQ4_XS && ne00 == 2048 && ne01 == 512 &&
+                s01 == 8 && nchannels_y == 1 && fusion_local.gate &&
+                (fusion_local.glu_op == GGML_GLU_OP_SWIGLU || fusion_local.glu_op == GGML_GLU_OP_SWIGLU_CLAMP)) {
+            mul_mat_vec_q_short_expert<true><<<dim3(ne01/8, 8), block, 0, stream>>>(
+                src0->data, fusion_local.gate, y, ids_d, dst_d, s02, stride_channel_y, stride_channel_dst,
+                fusion_local.glu_limit, fusion_local.glu_op == GGML_GLU_OP_SWIGLU_CLAMP);
+            return;
+        }
+        if ((short_experts & 2) && src0->type == GGML_TYPE_Q4_K && ne00 == 512 && ne01 == 2048 &&
+                s01 == 2 && nchannels_y == 8 && !fusion) {
+            mul_mat_vec_q_short_expert<false><<<dim3(ne01/8, 8), block, 0, stream>>>(
+                src0->data, nullptr, y, ids_d, dst_d, s02, stride_channel_y, stride_channel_dst, 0.0f, false);
+            return;
+        }
+    }
+#endif
 
     static const bool sparse_fill_enabled = []() {
         const char * e = getenv("BEL_MOE_SPARSE_FILL");
