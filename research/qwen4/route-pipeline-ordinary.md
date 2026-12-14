@@ -1,6 +1,29 @@
 # Ordinary decode on the elastic route pipeline
 
-14 December 2026, research/qwen4-elastic-fixes, base 1b711f41f. RTX 3060 SM86, i5-12400, 16 GiB single channel. The 70 tok/s qualification failed. The best measured successful Pi run averaged 15.872 ms per generated token, leaving 1.586 ms to remove for 70. The recurrent suffix test still blocks release.
+14 December 2026, research/qwen4-elastic-fixes, base 1b711f41f. RTX 3060 SM86, i5-12400, 16 GiB single channel. The initial three-task qualification fell short. It averaged 15.872 ms per generated token, leaving 1.586 ms to remove for 70. The recurrent suffix test still blocks release.
+
+## Final ordinary profile - 70 tok/s reached on two verified Pi tasks
+
+Run `scripts/qwen4/route-pipeline.sh ordinary` with the research build. It enables VMM, 8640 MiB (1000 permanent and 327 dynamic slots per group), pinned backing and the new optimizations. The live run also enabled BEL_EXEC_SAMPLING_TIMING=1. Original UD-IQ4_XS, no speculation, eight experts, unchanged grammar. The initial profile and controls are documented below.
+
+The second headless Pi run is in route-lab/pi/runs/astra70short/cache8640. Both application verifiers passed. There were 13 requests and 1988 generated tokens. Total generation across both runs was exactly 5000. The last Rust response stopped on the shared cap after 99 tokens. The Rust edits passed offline Cargo tests and both CLI checks. Python passed both test suites. The third task was only run on the initial profile.
+
+| workload | tokens | weighted tok/s | median tok/s | P10 | peak populated |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| config-priority | 1377 | 70.96 | 71.13 | 68.21 | 5635 |
+| rust-range-cli | 611 | 71.73 | 71.83 | 69.96 | 4333 |
+| all 56 complete 32-token windows, weighted over all tokens | 1988 | 71.19 | 71.41 | 68.39 | 5635 |
+| excluding capped request | 1889 | 71.19 | 71.44 | 68.35 | 5635 |
+
+Generation took 27.923 s, or 14.046 ms/token. Effective request throughput was 51.04 tok/s and task throughput including tools was 48.51 tok/s over 40.981 s. Median proxy TTFT was 751 ms. Evaluated 7993 tokens at 733.28 pp/s with 39034 cached. Incremental turns evaluated 3628 at 607.79 pp/s. Peak RSS 12101 MiB, minimum available RAM 1843 MiB, peak VRAM 11579 MiB and minimum free 331 MiB. Swap was active with 209 MiB server peak, 1280 MiB system peak, net +393 MiB and 19414/113515 system pages in/out over request telemetry. Graph reuse 1948, reallocations 14 same size and zero changed size.
+
+The short expert kernels fold the two active IQ4_XS warps in registers and use a single warp for Q4_K down. The 256-wide Q6_K up projection uses 16 lanes. HC post fusion recognizes the already scaled injection view. The scheduler sends eight exact slot IDs and can omit an empty fill branch when the merge aliases resident output and intermediates have no other users. Evaluation callbacks keep the original path. The AVX2 candidate writer matched scalar bytes on random bit patterns including tails. Pi averaged 135.79 us candidate setup, 115.47 us chain, 3.91 us grammar, 7.15 us accept and one 26.858 ms retry (13.51 us amortized).
+
+Matched replay rose from 63.36 to 66.09 forwards/s with short experts, 69.87 with Q6_K as well, 70.56 with HC post, and 72.30 at 8640 with guarded compact IDs. All 193 full-logit hashes matched. The first compact-only experiment regressed to 63.74 from 66.09 with costly warmup. The combined 8512 run measured 70.05 including two >33 ms steps. The incremental benefit of compact IDs alone is uncertain.
+
+CUPTI on the combined 8512 build before the final external-use guard showed 12.058 ms kernel union, 0.926 exposed large DMA, 0.032 router, 0.092 other copies, 0.106 CPU split, 0.572 uncovered synchronization, 0.559 uncovered dispatch and 0.486 other gaps in 14.831 ms instrumented. Kernel sums included 5.633 dense, 1.627 resident, 0.226 fills, 1.147 vocabulary, 0.906 QSA, 0.345 GDN, 0.624 quantization and 1.600 other. 111146/111449 kernels had graph IDs. This supersedes the earlier diagnostic ceiling. The 8 GiB comparison below applies to the earlier build.
+
+The final resize rerun reproduced the recovery and logit delta below. Final migration recheck was still running at sign-off. Callback-dependent recurrent divergence remains a release blocker. This is one short-context run, with no long-context or release qualification.
 
 ## Execution history
 
