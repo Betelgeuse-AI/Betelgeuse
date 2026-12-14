@@ -716,6 +716,28 @@ __global__ void remap_layer_rows(const int32_t * ids, const uint32_t * bitmap, c
     if (mask) mask[out_idx] = 0;
 }
 
+#if QSA_HAS_CUDA_DRIVER_VMM
+// One thread expands two adjacent E2M1 values. Both magnitudes and the E4M3 scale are exactly representable in FP16.
+__global__ void unpack_direct_nvfp4(const uint8_t * packed, half2 * dst, uint32_t cap, uint32_t cells, const uint32_t * selected) {
+    const uint32_t row = blockIdx.x;
+    const uint32_t side = blockIdx.y;
+    const uint32_t t = threadIdx.x;
+    if (selected[(cells + 31)/32]) __trap();
+    half2 out = __float2half2_rn(0.0f);
+    if (row < cells && (selected[row/32] & (1u << (row%32)))) {
+        const uint8_t * head = packed + size_t(row)*576 + side*288 + (t/128)*144;
+        const uint32_t codes = head[t%128];
+        const float scale = nvfp4_e4m3_decode_dev(head[128 + (t%128)/8]);
+        // The table contains the high bytes of 0, 0.5, 1, 1.5, 2, 3, 4 and 6 in FP16.
+        const uint32_t mag = __byte_perm(0x3e3c3800, 0x46444240, codes & 0x77);
+        const half lo = __ushort_as_half(((mag & 255) << 8) | ((codes & 8) << 12));
+        const half hi = __ushort_as_half((mag & 0xff00) | ((codes & 128) << 8));
+        out = __hmul2(__halves2half2(lo, hi), __float2half2_rn(scale));
+    }
+    dst[(size_t(side)*cap + row)*256 + t] = out;
+}
+#endif
+
 // One block dequantizes one stored cell side (K or V); 256 threads = 256 dims.
 // cells == nullptr writes compact rows; otherwise rows land at physical cells.
 __global__ void dequantize_nvfp4_cells(const uint8_t * packed, uint16_t * dst,
@@ -2675,7 +2697,11 @@ void store::gather_direct(uint32_t layer, const int32_t * ids, size_t count, uin
         auto * bitmap = static_cast<uint32_t *>(p.device_ptrs.p);
         cu(cudaMemsetAsync(bitmap, 0, (words + 1)*sizeof(uint32_t), stream));
         mark_selected_cells<<<(count + 255)/256, 256, 0, stream>>>(ids, bitmap, bitmap + words, count, cells);
+#if QSA_HAS_CUDA_DRIVER_VMM
+        unpack_direct_nvfp4<<<dim3(cap, 2), 256, 0, stream>>>(base, static_cast<half2 *>(dst), cap, cells, bitmap);
+#else
         dequantize_nvfp4_cells<<<cap*2, 256, 0, stream>>>(base, static_cast<uint16_t *>(dst), cap, cap, nullptr, nullptr, cells, bitmap);
+#endif
         cu(cudaGetLastError());
         return;
     }
