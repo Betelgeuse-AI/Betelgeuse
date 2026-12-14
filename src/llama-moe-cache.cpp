@@ -463,6 +463,26 @@ struct llama_moe_cache::impl {
     size_t backing_pin_mib = 400;
     int32_t hot_per_layer = 100;
     std::vector<uint8_t> layout_order;
+    std::vector<uint8_t> tier1_layout_order;
+
+    static std::vector<uint8_t> load_layout_file(const char * path, const char * err_msg) {
+        std::ifstream file(path, std::ios::binary);
+        std::vector<uint8_t> order(40*256);
+        if (!file.read((char *) order.data(), order.size()) || file.peek() != EOF) {
+            throw std::runtime_error(err_msg);
+        }
+        for (int32_t il = 0; il < 40; ++il) {
+            std::array<bool, 256> seen{};
+            for (int32_t i = 0; i < 256; ++i) {
+                const uint8_t e = order[il*256 + i];
+                if (seen[e]) {
+                    throw std::runtime_error("duplicate expert in placement");
+                }
+                seen[e] = true;
+            }
+        }
+        return order;
+    }
 
     struct selective_backing {
         ggml_backend_buffer_ptr stage_buf;
@@ -775,20 +795,9 @@ struct llama_moe_cache::impl {
                 }
                 hot_per_layer = (int32_t) parsed;
             }
-            std::ifstream file(layout, std::ios::binary);
-            layout_order.resize(40*256);
-            if (!file.read((char *) layout_order.data(), layout_order.size()) || file.peek() != EOF) {
-                throw std::runtime_error("expected 40 x 256 bytes of expert placement data");
-            }
-            for (int32_t il = 0; il < 40; ++il) {
-                std::array<bool, 256> seen{};
-                for (int32_t i = 0; i < 256; ++i) {
-                    const uint8_t e = layout_order[il*256 + i];
-                    if (seen[e]) {
-                        throw std::runtime_error("duplicate expert in placement");
-                    }
-                    seen[e] = true;
-                }
+            layout_order = load_layout_file(layout, "expected 40 x 256 bytes of expert placement data");
+            if (const char * t1_layout = std::getenv("BEL_EXPERT_TIER1_LAYOUT"); t1_layout && *t1_layout) {
+                tier1_layout_order = load_layout_file(t1_layout, "expected 40 x 256 bytes of Tier-1 expert placement data");
             }
         }
         telemetry_enabled = std::getenv("BEL_EXEC_TELEMETRY_JSONL") != nullptr && *std::getenv("BEL_EXEC_TELEMETRY_JSONL") != '\0';
@@ -1560,12 +1569,17 @@ struct llama_moe_cache::impl {
                         sel_back.tier1_head = sel_back.tier1_tail = -1;
                     }
 
-                    // Pre-warm the protected segment with the hottest cold experts by layout rank.
+                    // Pre-warm the protected segment with the hottest cold experts by Tier-1 or layout rank.
+                    const std::vector<uint8_t> & t1_order = tier1_layout_order.empty() ? layout_order : tier1_layout_order;
+                    const int32_t rank_start = tier1_layout_order.empty() ? hot : 0;
                     size_t slot = 0;
-                    for (int32_t rank = hot; rank < 256 && slot < sel_back.tier1_protected; ++rank) {
+                    for (int32_t rank = rank_start; rank < 256 && slot < sel_back.tier1_protected; ++rank) {
                         for (int32_t il = 0; il < 40 && slot < sel_back.tier1_protected; ++il) {
-                            const int32_t e = layout_order[il*256 + rank];
+                            const int32_t e = t1_order[il*256 + rank];
                             const layer & l = layers[il];
+                            if (l.host_index[e] < 0) {
+                                continue;
+                            }
                             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                                 const size_t bytes = sel_back.proj_bytes[ip];
                                 std::memcpy(sel_back.tier1_ptr((int32_t) slot, ip),
