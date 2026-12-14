@@ -1825,6 +1825,16 @@ static void mul_mat_vec_q_switch_type(
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// A single Q6_K block needs only 16 lanes. The original width-32 tree adds 16 zero lanes first.
+static __global__ void mul_mat_vec_q_hc_up(const void * x, const block_q8_1 * y, float * dst) {
+    const int row = blockIdx.x*blockDim.y + threadIdx.y;
+    float v = vec_dot_q6_K_q8_1(x, y, row, 2*threadIdx.x);
+    v = warp_reduce_sum<16>(__fadd_rn(v, 0.0f));
+    if (threadIdx.x == 0) {
+        dst[row] = v;
+    }
+}
+
 // The 512-wide down projection has one active warp per row. The 2048-wide gate and up have two.
 // Fold the two partials in registers before the original XOR tree.
 template<bool gate_up>
@@ -1993,6 +2003,15 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const bool hc_up = getenv("BEL_CUDA_HC_UP") && atoi(getenv("BEL_CUDA_HC_UP")) != 0;
+    if (hc_up && !ids && !fusion && src0->type == GGML_TYPE_Q6_K && ne00 == 256 && ne01 == 8192 &&
+            s01 == 1 && ne02 == 1 && ne03 == 1 && ne1 == 1 && ne2 == 1 && ne3 == 1 &&
+            ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_AMPERE_GA10X) {
+        mul_mat_vec_q_hc_up<<<ne01/16, dim3(16, 16), 0, stream>>>(
+                src0->data, reinterpret_cast<const block_q8_1 *>(src1_q8_1.get()), dst_d);
+        return;
+    }
+
     static const int short_experts = getenv("BEL_EXPERT_SHORT_MMVQ") ? atoi(getenv("BEL_EXPERT_SHORT_MMVQ")) : 0;
     if (short_experts && ids && ncols_dst == 1 && ne03 == 1 && ne13 == 1 && ne3 == 1 &&
             nchannels_dst == 8 && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_AMPERE_GA10X &&
