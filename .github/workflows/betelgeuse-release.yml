@@ -9,7 +9,7 @@ on:
       version:
         description: Product version to compile and package
         required: true
-        default: "0.10.0"
+        default: "0.10.1"
         type: string
       publish_linux:
         description: Publish a Linux-only release (Windows assets are added by the tag run)
