@@ -128,6 +128,23 @@ def install_root() -> Path:
     return here.parent
 
 
+def prebuilt_binaries() -> bool:
+    try:
+        info = json.loads((install_root() / "build-info.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return bool(info.get("version") and info.get("backend"))
+
+
+def avx2_required(hw: dict) -> bool:
+    return hw["os"] == "Linux" and hw["arch"] == "x86_64" and prebuilt_binaries()
+
+
+def require_avx2(hw: dict) -> None:
+    if avx2_required(hw) and not hw["cpu"]["avx2"]:
+        fail("prebuilt binaries require AVX2; this CPU lacks it - build from source or use a newer CPU", 4)
+
+
 def find_binary(name: str) -> Path:
     env = os.environ.get("BETELGEUSE_BIN")
     roots = []
@@ -826,6 +843,9 @@ def cmd_doctor(args: argparse.Namespace) -> None:
     config = load_config()
     hw = hardware()
     problems = 0
+    blocking = {"binaries", "model", "GPU"}
+    if avx2_required(hw):
+        blocking.add("CPU AVX2")
 
     def report(label: str, ok: bool, detail: str, hint: str = "") -> None:
         nonlocal problems
@@ -833,7 +853,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         say(f"  [{status}] {label}: {detail}")
         if not ok and hint:
             say(f"         -> {hint}")
-        if not ok and label in ("binaries", "model", "GPU"):
+        if not ok and label in blocking:
             problems += 1
 
     say("Betelgeuse doctor")
@@ -853,7 +873,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         report("driver", gpu["driver"] >= "580", gpu["driver"], "CUDA 13.3 needs driver 580 or newer")
         report("VRAM", gpu["vram_mib"] >= 10000, f"{gpu['vram_mib']} MiB", "At least 12 GB is validated")
     report("system RAM", hw["ram_gib"] >= 12, f"{hw['ram_gib']:.1f} GiB", "16 GB is validated")
-    report("CPU AVX2", hw["cpu"]["avx2"], str(hw["cpu"]["avx2"]), "AVX2 is required for the packed kernels")
+    report("CPU AVX2", hw["cpu"]["avx2"], str(hw["cpu"]["avx2"]), "Prebuilt binaries require AVX2; build from source or use a newer CPU")
     enabled, reason = oracle_state(hw, config)
     report("oracle", True, reason)
     report("context", True, f"{choose_context(hw, config.get('context', 0))} tokens")
@@ -1038,6 +1058,7 @@ def cmd_serve_gguf(args: argparse.Namespace, hw: dict, model: Path, draft: Path 
 
 def cmd_launch(args: argparse.Namespace) -> None:
     hw = hardware()
+    require_avx2(hw)
     gpu = hw.get("gpu") or {}
     say("BETELGEUSE")
     say("Local inference engine")
@@ -1226,6 +1247,7 @@ def main() -> None:
         args.func(args)
         return
     hw = hardware()
+    require_avx2(hw)
     kind, model_path, draft_path = resolve_target(getattr(args, "what", ""), config, getattr(args, "path", None))
     if kind != "inkling":
         qwen4 = kind == "qwen4" or "qwen4" in model_path.name.lower()

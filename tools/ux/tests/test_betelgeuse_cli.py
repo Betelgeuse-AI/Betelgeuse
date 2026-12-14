@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -12,6 +14,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -213,6 +216,63 @@ class HardwareProbeTest(unittest.TestCase):
     def test_nvidia_smi_is_optional(self):
         with patch.object(module.subprocess, "run", side_effect=FileNotFoundError):
             self.assertEqual(module.nvidia_info(), {})
+
+
+class Avx2GuardTest(unittest.TestCase):
+    @staticmethod
+    def hardware(avx2: bool) -> dict:
+        return {
+            "os": "Linux",
+            "arch": "x86_64",
+            "gpu": {"name": "NVIDIA GeForce RTX 3060", "compute_cap": "8.6", "driver": "580.65", "vram_mib": 12288},
+            "ram_gib": 15.4,
+            "cpu": {"avx2": avx2, "vnni": False, "physical": 6},
+            "python": "3.12",
+        }
+
+    @staticmethod
+    def config() -> dict:
+        return {
+            "context": 0,
+            "threads": 0,
+            "host": "127.0.0.1",
+            "port": 8080,
+            "oracle": True,
+            "verbose": False,
+            "model_dir": "",
+            "overrides": {},
+        }
+
+    def test_run_refuses_without_avx2_on_prebuilt(self):
+        with patch.object(module, "hardware", return_value=self.hardware(False)), \
+                patch.object(module, "prebuilt_binaries", return_value=True), \
+                patch.object(module, "load_config", return_value=self.config()), \
+                patch.object(module, "resolve_target") as resolve, \
+                patch.object(sys, "argv", ["betelgeuse", "run", "qwen4-35b-a3b"]), \
+                patch.object(sys, "stderr", new_callable=io.StringIO) as stderr:
+            with self.assertRaises(SystemExit) as raised:
+                module.main()
+        self.assertEqual(raised.exception.code, 4)
+        resolve.assert_not_called()
+        self.assertIn("AVX2", stderr.getvalue())
+
+    def test_source_build_is_not_blocked(self):
+        with patch.object(module, "prebuilt_binaries", return_value=False):
+            module.require_avx2(self.hardware(False))
+
+    def test_doctor_counts_missing_avx2_as_blocking(self):
+        with patch.object(module, "hardware", return_value=self.hardware(False)), \
+                patch.object(module, "prebuilt_binaries", return_value=True), \
+                patch.object(module, "load_config", return_value=self.config()), \
+                patch.object(module, "find_binary", return_value=Path("/bin/true")), \
+                patch.object(module, "find_model", return_value=Path("/models/qwen4")), \
+                patch.object(module, "oracle_state", return_value=(False, "test")), \
+                redirect_stdout(io.StringIO()) as stdout:
+            with self.assertRaises(SystemExit) as raised:
+                module.cmd_doctor(argparse.Namespace(path=None))
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("CPU AVX2: False", stdout.getvalue())
+        self.assertIn("1 blocking issue", stdout.getvalue())
 
 
 class CommandMappingTest(unittest.TestCase):

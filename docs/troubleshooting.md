@@ -41,6 +41,14 @@ shard via `--ple`.
 The verified prebuilt archive targets SM86 with driver 580+. Other GPUs: build from
 source (see [building from source](build.md)) or use the generic GGUF backend builds.
 
+## `Illegal instruction` (SIGILL) at startup
+
+The prebuilt binaries are built with an AVX2 baseline, so they need a CPU with AVX2
+(Intel Haswell or newer, AMD Excavator or newer). On older CPUs the engine crashes
+with SIGILL before loading a model. `betelgeuse doctor` reports `CPU AVX2: False`,
+and `run`, `serve` and `launch` stop before starting the engine. Build from source
+without the AVX2 baseline flags or use a newer CPU.
+
 ## Deprecated environment variables
 
 `BEL_QSA_*`, `BEL_PREFILL_*`, `BEL_EXPERIMENTAL_DFLASH2_BATCH`,
