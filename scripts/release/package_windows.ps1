@@ -87,7 +87,7 @@ try {
         @{ Source = "tools/inkling2/CONTRIBUTING.md"; Target = "CONTRIBUTING-Inkling.md" },
         @{ Source = "vendor/cpp-httplib/LICENSE"; Target = "LICENSE.cpp-httplib" },
         @{ Source = "licenses/LICENSE-jsonhpp"; Target = "LICENSE.jsonhpp" },
-        @{ Source = "RELEASE_NOTES-0.9.0.md"; Target = "RELEASE_NOTES.md" }
+        @{ Source = "RELEASE_NOTES-$Version.md"; Target = "RELEASE_NOTES.md" }
     )) {
         Copy-Item (Join-Path $Root $Item.Source) (Join-Path $Stage $Item.Target)
     }

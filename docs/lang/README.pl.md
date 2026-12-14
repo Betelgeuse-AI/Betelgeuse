@@ -74,7 +74,7 @@ Linux (x86-64, NVIDIA SM86, sterownik 580+). Bez sudo; modele i konfiguracja ży
 curl -fsSL https://github.com/Betelgeuse-AI/Betelgeuse/releases/latest/download/install.sh -o install.sh && sh install.sh
 ```
 
-Przypnij wersję podmieniając `latest` na tag (np. `releases/download/v0.9.0/install.sh`) lub przekazując `--version 0.9.0`. Następnie dodaj katalog bin do PATH (instalator wypisuje dokładną linię dla Twojej powłoki):
+Przypnij wersję podmieniając `latest` na tag (np. `releases/download/v0.10.1/install.sh`) lub przekazując `--version 0.10.1`. Następnie dodaj katalog bin do PATH (instalator wypisuje dokładną linię dla Twojej powłoki):
 
 - bash/zsh: `export PATH="$HOME/.local/opt/betelgeuse/bin:$PATH"`
 - fish: `fish_add_path $HOME/.local/opt/betelgeuse/bin`

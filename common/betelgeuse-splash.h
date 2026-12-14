@@ -9,7 +9,7 @@
 #include <cstdlib>
 
 #ifndef BETELGEUSE_VERSION
-#define BETELGEUSE_VERSION "0.9.0-dev"
+#define BETELGEUSE_VERSION "0.10.1-dev"
 #endif
 
 #if defined(_WIN32)

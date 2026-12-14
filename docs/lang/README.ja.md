@@ -74,7 +74,7 @@ Linux（x86-64、NVIDIA SM86、ドライバ 580+）。sudo 不要で、モデル
 curl -fsSL https://github.com/Betelgeuse-AI/Betelgeuse/releases/latest/download/install.sh -o install.sh && sh install.sh
 ```
 
-バージョン固定：`latest` をタグ（例：`releases/download/v0.9.0/install.sh`）に置換するか、インストーラに `--version 0.9.0` を渡します。その後 bin ディレクトリを PATH に追加します（インストーラがあなたのシェル向けの正確な行を表示します）：
+バージョン固定：`latest` をタグ（例：`releases/download/v0.10.1/install.sh`）に置換するか、インストーラに `--version 0.10.1` を渡します。その後 bin ディレクトリを PATH に追加します（インストーラがあなたのシェル向けの正確な行を表示します）：
 
 - bash/zsh：`export PATH="$HOME/.local/opt/betelgeuse/bin:$PATH"`
 - fish：`fish_add_path $HOME/.local/opt/betelgeuse/bin`

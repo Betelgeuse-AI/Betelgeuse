@@ -714,7 +714,7 @@ private:
         const std::string state = current_.connected ? string_at(server(), "state", "Connected") : "DISCONNECTED";
         std::vector<std::string> labels = {
             colors_.red + colors_.bold + "BETELGEUSE" + colors_.reset + colors_.muted + "  /  Inference monitor",
-            colors_.amber + "A L P H A - O R I O N I S" + colors_.reset + colors_.muted + "  \302\267  v0.9.0",
+            colors_.amber + "A L P H A - O R I O N I S" + colors_.reset + colors_.muted + "  \302\267  v0.10.1",
             colors_.fg + string_at(model(), "name", "Waiting for bel-server") + colors_.muted + "  /  " + string_at(model(), "format", "model unknown"),
             colors_.muted + api_.url() + "  " + colors_.amber + "\342\227\217 " + state + colors_.reset,
         };

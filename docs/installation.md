@@ -1,6 +1,6 @@
 # Install Betelgeuse
 
-Betelgeuse v0.10.0 publishes release artifacts listed in its SHA-256 manifest. The Linux native
+Betelgeuse v0.10.1 publishes release artifacts listed in its SHA-256 manifest. The Linux native
 Inkling artifact targets x86-64 NVIDIA SM86. Windows CUDA artifacts are standard GGUF builds;
 the native Inkling engine and Oracle are not enabled in those packages. No model or oracle
 weights are included.
@@ -21,7 +21,7 @@ export PATH="$HOME/.local/opt/betelgeuse/bin:$PATH"
 fish_add_path $HOME/.local/opt/betelgeuse/bin
 ```
 
-Pin a version with `--version 0.10.0` (or a `releases/download/v0.10.0/` URL) for reproducible installs.
+Pin a version with `--version 0.10.1` (or a `releases/download/v0.10.1/` URL) for reproducible installs.
 
 The installer checks the release manifest and SHA-256 before unpacking. Automatic selection
 requires an NVIDIA driver version 580 or newer and compute capability 8.6 for the verified CUDA 13
@@ -30,7 +30,7 @@ archive. It installs to `~/.local/opt/betelgeuse` by default and does not need r
 Useful overrides:
 
 ```sh
-sh install.sh --version 0.10.0 --backend cuda13 --install-dir "$HOME/.local/opt/betelgeuse"
+sh install.sh --version 0.10.1 --backend cuda13 --install-dir "$HOME/.local/opt/betelgeuse"
 sh install.sh --uninstall --install-dir "$HOME/.local/opt/betelgeuse"
 ```
 
@@ -43,7 +43,7 @@ Run PowerShell as the current user; administrator rights are not needed for a us
 
 ```powershell
 Invoke-WebRequest `
-  https://github.com/Betelgeuse-AI/Betelgeuse/releases/download/v0.10.0/install.ps1 `
+  https://github.com/Betelgeuse-AI/Betelgeuse/releases/download/v0.10.1/install.ps1 `
   -OutFile "$env:TEMP\betelgeuse-install.ps1"
 
 powershell -ExecutionPolicy Bypass -File "$env:TEMP\betelgeuse-install.ps1"
@@ -60,7 +60,7 @@ and [CUDA 13.5](https://docs.nvidia.com/cuda/cuda-toolkit-release-notes/) releas
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File "$env:TEMP\betelgeuse-install.ps1" `
-  --version 0.10.0 --backend cuda13 `
+  --version 0.10.1 --backend cuda13 `
   --install-dir "$env:LOCALAPPDATA\Programs\Betelgeuse"
 
 powershell -ExecutionPolicy Bypass -File "$env:TEMP\betelgeuse-install.ps1" --uninstall

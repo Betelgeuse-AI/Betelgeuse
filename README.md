@@ -34,6 +34,8 @@ Betelgeuse is a C++ inference engine based on llama.cpp, tuned to squeeze real t
 
 Recommended: **UD-IQ4_XS** from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (20.5 GB + 11.5 GB shards), drafted by [Sagittarius-A](https://huggingface.co/Betelgeuse-AI/sagittarius-a) (our DFlash2 MXFP4 draft, 212 MB). Also runs GSQ-RCO IQ3_XXS builds. Validated on RTX 3060 12 GB + 16 GB RAM: fastest short-context profile (legacy, expert cache 4096 MiB) and 512K BasinKV profile (expert cache 2560 MiB, hot KV 64 MiB). GPU-resident KV at 512K+ does not fit 12 GB — use host-backed NVFP4 KV.
 
+The v0.10.1 ordinary profile (`scripts/qwen4/route-pipeline.sh ordinary`) uses unified VMM expert addressing with a permanent-plus-dynamic expert bank (1000 permanent and 327 dynamic slots per ten-layer group), elastic NVFP4 history with direct-to-host migration, and improved SM86 kernels. It measures about 72 tok/s ordinary decode on the RTX 3060 12 GB — without speculative decoding — independently verified on six genuine Pi coding tasks. See the performance table and release notes for populated-context scaling and known limitations.
+
 ```sh
 betelgeuse pull qwen4-35b-a3b
 betelgeuse run qwen4-35b-a3b
@@ -82,7 +84,7 @@ Linux (x86-64, NVIDIA SM86, driver 580+). No sudo needed; models and config live
 curl -fsSL https://github.com/Betelgeuse-AI/Betelgeuse/releases/latest/download/install.sh -o install.sh && sh install.sh
 ```
 
-Pin a version instead: replace `latest` with a tag, e.g. `releases/download/v0.9.0/install.sh`, or pass `--version 0.9.0` to the installer. Then add the bin directory to your PATH (the installer prints the exact line for your shell):
+Pin a version instead: replace `latest` with a tag, e.g. `releases/download/v0.10.1/install.sh`, or pass `--version 0.10.1` to the installer. Then add the bin directory to your PATH (the installer prints the exact line for your shell):
 
 - bash/zsh: `export PATH="$HOME/.local/opt/betelgeuse/bin:$PATH"`
 - fish: `fish_add_path $HOME/.local/opt/betelgeuse/bin`
@@ -113,6 +115,7 @@ Measured on the reference system — RTX 3060 12 GB, i5-12400, 16 GB single-chan
 | Qwen4 prefill @16K | **2325 tok/s** | legacy, phase ubatch 4096 (cold/warm varies) |
 | Qwen4 prefill @8K, 512K BasinKV | 2033 tok/s warm | `--prefill-min-tokens 4096 --prefill-ubatch 4096` |
 | Qwen4 ordinary decode | 69.1 tok/s | legacy cache 4096 |
+| Qwen4 ordinary decode, VMM banks (v0.10.1) | **71.97 tok/s weighted** | ordinary profile, no speculation; 72.14 @4K, 68.91 @8K, 64.16 @16K, 57.49 @32K direct, 38.85 @64K / 31.26 @128K host-backed populated |
 | Qwen4 batched DFlash2 coding | 195.3 tok/s peak (~190 sustained) | legacy cache 4096 |
 | Qwen4 BasinKV decode @8K populated | 128.9 tok/s | 512K capacity, cache 2560 MiB |
 | Inkling 2 Mini (native, oracle) | 48.4 tok/s median | v0.8.0 validated suite |

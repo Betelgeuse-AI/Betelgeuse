@@ -74,7 +74,7 @@ Linux (x86-64, NVIDIA SM86, driver 580+). Sin sudo; los modelos y la configuraci
 curl -fsSL https://github.com/Betelgeuse-AI/Betelgeuse/releases/latest/download/install.sh -o install.sh && sh install.sh
 ```
 
-Fija una versión sustituyendo `latest` por una etiqueta (p. ej. `releases/download/v0.9.0/install.sh`) o pasando `--version 0.9.0`. Después añade el directorio bin al PATH (el instalador imprime la línea exacta para tu shell):
+Fija una versión sustituyendo `latest` por una etiqueta (p. ej. `releases/download/v0.10.1/install.sh`) o pasando `--version 0.10.1`. Después añade el directorio bin al PATH (el instalador imprime la línea exacta para tu shell):
 
 - bash/zsh: `export PATH="$HOME/.local/opt/betelgeuse/bin:$PATH"`
 - fish: `fish_add_path $HOME/.local/opt/betelgeuse/bin`

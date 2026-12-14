@@ -74,7 +74,7 @@ Linux（x86-64、NVIDIA SM86、驱动 580+）。免 sudo；模型与配置存放
 curl -fsSL https://github.com/Betelgeuse-AI/Betelgeuse/releases/latest/download/install.sh -o install.sh && sh install.sh
 ```
 
-固定版本：把 `latest` 换成标签（如 `releases/download/v0.9.0/install.sh`），或加 `--version 0.9.0`。然后把 bin 目录加入 PATH（安装器会打印适合你 shell 的命令）：
+固定版本：把 `latest` 换成标签（如 `releases/download/v0.10.1/install.sh`），或加 `--version 0.10.1`。然后把 bin 目录加入 PATH（安装器会打印适合你 shell 的命令）：
 
 - bash/zsh：`export PATH="$HOME/.local/opt/betelgeuse/bin:$PATH"`
 - fish：`fish_add_path $HOME/.local/opt/betelgeuse/bin`

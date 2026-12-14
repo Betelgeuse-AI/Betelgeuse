@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.14...3.28) # for add_link_options and implicit 
 project("llama.cpp" C CXX)
 include(CheckIncludeFileCXX)
 
-set(BETELGEUSE_VERSION "0.9.0" CACHE STRING "Betelgeuse product version")
+set(BETELGEUSE_VERSION "0.10.1" CACHE STRING "Betelgeuse product version")
 
 ### llama.cpp version
 set(LLAMA_VERSION_MAJOR 1)
