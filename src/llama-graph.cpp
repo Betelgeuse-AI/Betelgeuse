@@ -2577,11 +2577,29 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(selection_probs, "ffn_moe_probs_masked", il);
     }
 
+    // Ebing & Glavas (EMNLP 2026, arXiv:2612.13386) Eq. 4 per-token router norm rescale:
+    // Set LLAMA_MOE_NORM_REF_K=8 (the model's trained top-k) when overriding expert_used_count (e.g. k=4 or k=16).
+    static int moe_norm_ref_k = -1;
+    if (moe_norm_ref_k < 0) {
+        const char * e = getenv("LLAMA_MOE_NORM_REF_K");
+        moe_norm_ref_k = (e && *e) ? atoi(e) : 0;
+    }
+    const bool use_eq4_rescale = (!weights_in && selected_experts_in == nullptr && norm_w &&
+        gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX &&
+        moe_norm_ref_k > 0 && moe_norm_ref_k != n_expert_used && moe_norm_ref_k <= n_expert);
+    ggml_tensor * ref_experts = nullptr;
+
     // select experts
     ggml_tensor * selected_experts = selected_experts_in;
     if (selected_experts == nullptr) {
-        selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
-        cb(selected_experts->src[0], "ffn_moe_argsort", il);
+        if (use_eq4_rescale && moe_norm_ref_k > n_expert_used) {
+            ref_experts = ggml_argsort_top_k(ctx0, selection_probs, moe_norm_ref_k); // [ref_k, n_tokens]
+            cb(ref_experts->src[0], "ffn_moe_argsort", il);
+            selected_experts = ggml_cont(ctx0, ggml_view_2d(ctx0, ref_experts, n_expert_used, n_tokens, ref_experts->nb[1], 0));
+        } else {
+            selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
+            cb(selected_experts->src[0], "ffn_moe_argsort", il);
+        }
     }
     cb(selected_experts, "ffn_moe_topk", il);
     // sparse MoE direct-IO: run the SAME top-k experts out of this layer's
@@ -2686,7 +2704,19 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (!weights_in && norm_w) {
         weights = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
 
-        ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
+        ggml_tensor * weights_sum = nullptr;
+        if (use_eq4_rescale) {
+            if (moe_norm_ref_k > n_expert_used && ref_experts != nullptr) {
+                ggml_tensor * weights_ref = ggml_get_rows(ctx0, probs, ref_experts); // [1, ref_k, n_tokens]
+                weights_ref = ggml_reshape_2d(ctx0, weights_ref, moe_norm_ref_k, n_tokens);
+                weights_sum = ggml_sum_rows(ctx0, weights_ref); // [1, n_tokens]
+            } else {
+                ggml_tensor * weights_ref = ggml_cont(ctx0, ggml_view_2d(ctx0, weights, moe_norm_ref_k, n_tokens, weights->nb[1], 0));
+                weights_sum = ggml_sum_rows(ctx0, weights_ref); // [1, n_tokens]
+            }
+        } else {
+            weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
+        }
         cb(weights_sum, "ffn_moe_weights_sum", il);
 
         if (arch == LLM_ARCH_DEEPSEEK41) {
