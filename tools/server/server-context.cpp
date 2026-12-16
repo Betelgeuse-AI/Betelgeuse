@@ -5559,7 +5559,16 @@ private:
                     if (slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                         continue;
                     }
-                    if (!slot.task->tokens.has_mtmd) {
+                    bool slot_has_media = false;
+                    if (slot.task->tokens.has_mtmd) {
+                        for (int32_t ti = 0; ti < slot.task->n_tokens(); ++ti) {
+                            if (slot.task->tokens[ti] == LLAMA_TOKEN_NULL) {
+                                slot_has_media = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!slot_has_media) {
                         int32_t cached_prefix = 0;
                         if (slot.state == SLOT_STATE_PROCESSING_PROMPT) {
                             cached_prefix = slot.prompt.n_tokens();
