@@ -25,12 +25,16 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <climits>
+#include <limits>
+#include <list>
 #include <map>
 #include <mutex>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 std::string mtmd_format(const char * fmt, ...) {
@@ -828,6 +832,12 @@ struct mtmd_context {
     std::unique_ptr<mtmd_subcontext> ctx_a; // audio
     std::vector<float> out_embd; // image embedding vector
 
+    // bounded CPU LRU cache for vision embeddings (protected by compute_mutex)
+    std::list<std::pair<std::string, std::vector<float>>> embd_cache_lru;
+    std::unordered_map<std::string, std::list<std::pair<std::string, std::vector<float>>>::iterator> embd_cache_idx;
+    size_t embd_cache_bytes = 0;
+    size_t embd_cache_max_bytes = 0;
+
     // generation context
     std::unique_ptr<mtmd_subcontext> ctx_gen_a; // audio
 
@@ -1040,6 +1050,24 @@ struct mtmd_context {
         }
         if (ctx_a) {
             init_audio();
+        }
+        if (const char * env = std::getenv("BEL_MTMD_EMBD_CACHE_MIB")) {
+            char * end = nullptr;
+            errno = 0;
+            const long long mib = std::strtoll(env, &end, 10);
+            if (end != env) {
+                if (mib <= 0) {
+                    embd_cache_max_bytes = 0;
+                } else if (errno != ERANGE) {
+                    const uint64_t max_mib = (uint64_t) std::numeric_limits<size_t>::max() / (1024ULL * 1024ULL);
+                    const uint64_t clamped = (uint64_t) mib > max_mib ? max_mib : (uint64_t) mib;
+                    embd_cache_max_bytes = (size_t) clamped * 1024ULL * 1024ULL;
+                }
+            }
+        }
+        if (!no_alloc && ctx_v && embd_cache_max_bytes > 0) {
+            LOG_INF("%s: vision embd cache enabled (%.1f MiB)\n",
+                    __func__, embd_cache_max_bytes / (1024.0 * 1024.0));
         }
     }
 
@@ -2588,6 +2616,126 @@ int32_t mtmd_tokenize_from_parts(const mtmd_context * ctx,
     }
 }
 
+static void mtmd_hash_u64x2(const void * data, size_t n_bytes, uint64_t & h1, uint64_t & h2) {
+    h1 = 0x9e3779b97f4a7c15ULL ^ (uint64_t) n_bytes;
+    h2 = 0xbf58476d1ce4e5b9ULL ^ (uint64_t) n_bytes;
+    const auto * p = static_cast<const uint8_t *>(data);
+    size_t i = 0;
+    for (; i + 16 <= n_bytes; i += 16) {
+        uint64_t v1, v2;
+        std::memcpy(&v1, p + i, 8);
+        std::memcpy(&v2, p + i + 8, 8);
+        h1 = (h1 ^ v1) * 0xbf58476d1ce4e5b9ULL;
+        h1 ^= h1 >> 30;
+        h2 = (h2 ^ v2) * 0x94d049bb133111ebULL;
+        h2 ^= h2 >> 31;
+    }
+    if (i < n_bytes) {
+        uint64_t tail[2] = {0, 0};
+        std::memcpy(tail, p + i, n_bytes - i);
+        h1 = (h1 ^ tail[0]) * 0xbf58476d1ce4e5b9ULL;
+        h1 ^= h1 >> 30;
+        h2 = (h2 ^ tail[1]) * 0x94d049bb133111ebULL;
+        h2 ^= h2 >> 31;
+    }
+    h1 ^= h2 >> 27;
+    h2 ^= h1 >> 29;
+}
+
+static std::string mtmd_embd_cache_key(const mtmd_image_tokens * image_tokens, int n_embd_out) {
+    if (!image_tokens ||
+        image_tokens->id.empty() ||
+        image_tokens->pos == MTMD_POS_TYPE_CANVAS ||
+        image_tokens->batch_f32.entries.size() != 1 ||
+        image_tokens->is_placeholder()) {
+        return {};
+    }
+    const auto & entry = image_tokens->batch_f32.entries[0];
+    const auto & buf = entry.get_ro_buf();
+    uint64_t h1 = 0;
+    uint64_t h2 = 0;
+    // split_batch_to_chunk reuses one id across all slices, so hash pixels and per-entry flags too
+    mtmd_hash_u64x2(buf.data(), buf.size() * sizeof(float), h1, h2);
+    return mtmd_format("%zu:%s|%u|%u|%u|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%d|%016llx%016llx",
+                       image_tokens->id.size(),
+                       image_tokens->id.c_str(),
+                       (unsigned) image_tokens->nx,
+                       (unsigned) image_tokens->ny,
+                       (unsigned) image_tokens->n_tokens(),
+                       n_embd_out,
+                       (int) image_tokens->pos,
+                       entry.nx(),
+                       entry.ny(),
+                       (int) image_tokens->batch_f32.is_video,
+                       (int) entry.add_viewsep,
+                       (int) entry.add_newline,
+                       entry.lead_pad,
+                       (int) entry.suffix_type,
+                       entry.anyres.grid_x,
+                       entry.anyres.grid_y,
+                       entry.anyres.orig_nx,
+                       entry.anyres.orig_ny,
+                       (unsigned long long) h1,
+                       (unsigned long long) h2);
+}
+
+static const std::vector<float> * mtmd_embd_cache_lookup(mtmd_context * ctx, const std::string & key) {
+    auto it = ctx->embd_cache_idx.find(key);
+    if (it == ctx->embd_cache_idx.end()) {
+        return nullptr;
+    }
+    ctx->embd_cache_lru.splice(ctx->embd_cache_lru.begin(), ctx->embd_cache_lru, it->second);
+    return &it->second->second;
+}
+
+static bool mtmd_embd_cache_get(mtmd_context * ctx, const std::string & key, std::vector<float> & out_embd) {
+    const std::vector<float> * cached = mtmd_embd_cache_lookup(ctx, key);
+    if (!cached) {
+        return false;
+    }
+    out_embd.assign(cached->begin(), cached->end());
+    return true;
+}
+
+static void mtmd_embd_cache_put_span(mtmd_context * ctx, const std::string & key, const float * data, size_t n_floats) {
+    if (ctx->embd_cache_max_bytes == 0 || key.empty() || n_floats == 0 ||
+        n_floats > ctx->embd_cache_max_bytes / sizeof(float)) {
+        return;
+    }
+    const size_t bytes = n_floats * sizeof(float);
+    auto evict_over = [&](size_t limit) {
+        while (!ctx->embd_cache_lru.empty() && ctx->embd_cache_bytes > limit) {
+            const auto & victim = ctx->embd_cache_lru.back();
+            const size_t v_bytes = victim.second.size() * sizeof(float);
+            GGML_ASSERT(ctx->embd_cache_bytes >= v_bytes);
+            ctx->embd_cache_bytes -= v_bytes;
+            ctx->embd_cache_idx.erase(victim.first);
+            ctx->embd_cache_lru.pop_back();
+        }
+    };
+
+    auto it = ctx->embd_cache_idx.find(key);
+    if (it != ctx->embd_cache_idx.end()) {
+        // move updated entry to front first so evict_over never pops it while making room
+        ctx->embd_cache_lru.splice(ctx->embd_cache_lru.begin(), ctx->embd_cache_lru, it->second);
+        const size_t old_bytes = it->second->second.size() * sizeof(float);
+        GGML_ASSERT(ctx->embd_cache_bytes >= old_bytes);
+        ctx->embd_cache_bytes -= old_bytes;
+        evict_over(ctx->embd_cache_max_bytes - bytes);
+        it->second->second.assign(data, data + n_floats);
+        ctx->embd_cache_bytes += bytes;
+    } else {
+        evict_over(ctx->embd_cache_max_bytes - bytes);
+        ctx->embd_cache_lru.emplace_front(key, std::vector<float>(data, data + n_floats));
+        ctx->embd_cache_idx.emplace(ctx->embd_cache_lru.front().first, ctx->embd_cache_lru.begin());
+        ctx->embd_cache_bytes += bytes;
+    }
+}
+
+static void mtmd_embd_cache_put(mtmd_context * ctx, const std::string & key, const std::vector<float> & embd) {
+    mtmd_embd_cache_put_span(ctx, key, embd.data(), embd.size());
+}
+
 static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * image_tokens, std::vector<float> & out_embd) {
     mtmd_subcontext * sctx = ctx->ctx_v.get();
     if (!sctx) {
@@ -2602,6 +2750,21 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
     if (image_tokens->is_placeholder()) {
         LOG_ERR("%s: image tokens batch is placeholder\n", __func__);
         return 1;
+    }
+
+    std::string cache_key;
+    if (ctx->embd_cache_max_bytes > 0) {
+        cache_key = mtmd_embd_cache_key(image_tokens, n_embd_out);
+        if (!cache_key.empty() && mtmd_embd_cache_get(ctx, cache_key, out_embd)) {
+            GGML_ASSERT(out_embd.size() == (size_t) n_embd_out * n_tokens_out);
+            LOG_INF("%s: vision embd cache hit (tokens=%u, %.1f MiB, cache %.1f/%.1f MiB)\n",
+                    __func__,
+                    (unsigned) n_tokens_out,
+                    out_embd.size() * sizeof(float) / (1024.0 * 1024.0),
+                    ctx->embd_cache_bytes / (1024.0 * 1024.0),
+                    ctx->embd_cache_max_bytes / (1024.0 * 1024.0));
+            return 0;
+        }
     }
 
     if (image_tokens->pos == MTMD_POS_TYPE_CANVAS) {
@@ -2625,6 +2788,10 @@ static int32_t mtmd_encode_impl(mtmd_context * ctx, const mtmd_image_tokens * im
     bool ok = sctx->encode_batch(ctx->n_threads,
         &image_tokens->batch_f32,
         out_embd);
+
+    if (ok && ctx->embd_cache_max_bytes > 0 && !cache_key.empty()) {
+        mtmd_embd_cache_put(ctx, cache_key, out_embd);
+    }
 
     return ok ? 0 : 1;
 }
@@ -4610,6 +4777,72 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
         }
     }
 
+    if (batch->entries.size() == 1) {
+        LOG_DBG("%s: encoding single-entry batch with %zu tokens (zero-copy)\n",
+                __func__, mtmd_input_chunk_get_n_tokens(batch->entries[0]));
+        return mtmd_encode_chunk_impl(batch->ctx, batch->entries[0], batch->output_embd);
+    }
+
+    std::vector<std::string> cache_keys;
+    std::vector<size_t> chunk_floats;
+    size_t total_floats = 0;
+    size_t total_tokens = 0;
+    bool all_cacheable = batch->ctx->embd_cache_max_bytes > 0 && batch->ctx->ctx_v != nullptr;
+    if (all_cacheable) {
+        const int n_embd_out = (int) batch->ctx->n_embd_out();
+        cache_keys.reserve(batch->entries.size());
+        chunk_floats.reserve(batch->entries.size());
+        for (const auto * chunk : batch->entries) {
+            if (chunk->type != MTMD_INPUT_CHUNK_TYPE_IMAGE ||
+                chunk->tokens_image == nullptr ||
+                chunk->tokens_image->is_placeholder()) {
+                all_cacheable = false;
+                break;
+            }
+            std::string key = mtmd_embd_cache_key(chunk->tokens_image.get(), n_embd_out);
+            if (key.empty()) {
+                all_cacheable = false;
+                break;
+            }
+            const size_t n_tok = chunk->tokens_image->n_tokens();
+            const size_t n_floats = (size_t) n_embd_out * n_tok;
+            cache_keys.push_back(std::move(key));
+            chunk_floats.push_back(n_floats);
+            total_tokens += n_tok;
+            total_floats += n_floats;
+        }
+    }
+
+    if (all_cacheable) {
+        bool all_hit = true;
+        for (size_t i = 0; i < cache_keys.size(); ++i) {
+            auto it = batch->ctx->embd_cache_idx.find(cache_keys[i]);
+            if (it == batch->ctx->embd_cache_idx.end() || it->second->second.size() != chunk_floats[i]) {
+                all_hit = false;
+                break;
+            }
+        }
+        if (all_hit) {
+            batch->ctx->gen_ref = {};
+            batch->output_embd.resize(total_floats);
+            size_t offset = 0;
+            for (size_t i = 0; i < cache_keys.size(); ++i) {
+                const std::vector<float> * cached = mtmd_embd_cache_lookup(batch->ctx, cache_keys[i]);
+                GGML_ASSERT(cached != nullptr && cached->size() == chunk_floats[i]);
+                std::copy(cached->begin(), cached->end(), batch->output_embd.begin() + offset);
+                offset += cached->size();
+            }
+            LOG_INF("%s: vision embd cache hit (batch=%zu, tokens=%zu, %.1f MiB, cache %.1f/%.1f MiB)\n",
+                    __func__,
+                    batch->entries.size(),
+                    total_tokens,
+                    total_floats * sizeof(float) / (1024.0 * 1024.0),
+                    batch->ctx->embd_cache_bytes / (1024.0 * 1024.0),
+                    batch->ctx->embd_cache_max_bytes / (1024.0 * 1024.0));
+            return 0;
+        }
+    }
+
     // represent the whole batch as one single chunk
     mtmd::input_chunk_ptr batch_chunk(mtmd_input_chunk_copy(batch->entries[0]));
     if (batch_chunk->tokens_image) {
@@ -4647,6 +4880,16 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
         batch->ctx,
         batch_chunk.get(),
         batch->output_embd);
+    if (res == 0 && all_cacheable &&
+        batch->ctx->ctx_v->support_batch &&
+        batch->ctx->ctx_v->model.n_temporal_merge() == 1 &&
+        batch->output_embd.size() == total_floats) {
+        size_t offset = 0;
+        for (size_t i = 0; i < cache_keys.size(); ++i) {
+            mtmd_embd_cache_put_span(batch->ctx, cache_keys[i], batch->output_embd.data() + offset, chunk_floats[i]);
+            offset += chunk_floats[i];
+        }
+    }
     return res;
 }
 

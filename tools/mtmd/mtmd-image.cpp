@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <thread>
 #include <vector>
 
 void mtmd_image_preproc_out::append(const mtmd_hparams & hparams, const mtmd_image_u8 & img, bool normalized) {
@@ -383,6 +384,8 @@ private:
             return ksize;
         };
 
+        const int hw_threads = std::min<int>(8, std::max<int>(1, (int) std::thread::hardware_concurrency()));
+
         // Horizontal resampling pass
         // Resizes width from src to out_nx, preserving height
         auto resample_horizontal = [&](const uint8_t * src, int in_nx, int in_ny,
@@ -390,35 +393,49 @@ private:
                                        int ksize, const std::vector<int> & bounds, const std::vector<int32_t> & weights) {
             std::vector<uint8_t> out((size_t) out_nx * in_ny * 3);
 
-            // Process each row independently
-            for (int yy = 0; yy < in_ny; yy++) {
-                const uint8_t * src_row = src + (size_t) yy * in_nx * 3;
-                uint8_t * dst_row = out.data() + (size_t) yy * out_nx * 3;
+            auto worker = [&](int y0, int y1) {
+                for (int yy = y0; yy < y1; yy++) {
+                    const uint8_t * src_row = src + (size_t) yy * in_nx * 3;
+                    uint8_t * dst_row = out.data() + (size_t) yy * out_nx * 3;
 
-                // For each output pixel in this row
-                for (int xx = 0; xx < out_nx; xx++) {
-                    const int xmin = bounds[xx * 2 + 0];  // First input pixel index
-                    const int xcnt = bounds[xx * 2 + 1];  // Number of input pixels
-                    const int32_t * k = &weights[xx * ksize];
-                    const uint8_t * p = src_row + (size_t) xmin * 3;
+                    for (int xx = 0; xx < out_nx; xx++) {
+                        const int xmin = bounds[xx * 2 + 0];
+                        const int xcnt = bounds[xx * 2 + 1];
+                        const int32_t * k = &weights[xx * ksize];
+                        const uint8_t * p = src_row + (size_t) xmin * 3;
 
-                    // Accumulators for RGB channels, with rounding bias (0.5 in fixed-point)
-                    int32_t ss0 = 1 << (PRECISION_BITS - 1);
-                    int32_t ss1 = 1 << (PRECISION_BITS - 1);
-                    int32_t ss2 = 1 << (PRECISION_BITS - 1);
+                        int32_t ss0 = 1 << (PRECISION_BITS - 1);
+                        int32_t ss1 = 1 << (PRECISION_BITS - 1);
+                        int32_t ss2 = 1 << (PRECISION_BITS - 1);
 
-                    // Convolve: sum weighted input pixels
-                    for (int x = 0; x < xcnt; x++) {
-                        ss0 += p[0] * k[x];
-                        ss1 += p[1] * k[x];
-                        ss2 += p[2] * k[x];
-                        p += 3;
+                        for (int x = 0; x < xcnt; x++) {
+                            ss0 += p[0] * k[x];
+                            ss1 += p[1] * k[x];
+                            ss2 += p[2] * k[x];
+                            p += 3;
+                        }
+
+                        dst_row[xx * 3 + 0] = clip8(ss0 >> PRECISION_BITS);
+                        dst_row[xx * 3 + 1] = clip8(ss1 >> PRECISION_BITS);
+                        dst_row[xx * 3 + 2] = clip8(ss2 >> PRECISION_BITS);
                     }
+                }
+            };
 
-                    // Convert back from fixed-point (divide by 2^PRECISION_BITS) and clamp to [0,255]
-                    dst_row[xx * 3 + 0] = clip8(ss0 >> PRECISION_BITS);
-                    dst_row[xx * 3 + 1] = clip8(ss1 >> PRECISION_BITS);
-                    dst_row[xx * 3 + 2] = clip8(ss2 >> PRECISION_BITS);
+            const int n_threads = ((size_t) out_nx * in_ny >= 65536 && in_ny > 1) ? std::min(hw_threads, in_ny) : 1;
+            if (n_threads <= 1) {
+                worker(0, in_ny);
+            } else {
+                std::vector<std::thread> threads;
+                threads.reserve((size_t) n_threads - 1);
+                for (int t = 1; t < n_threads; ++t) {
+                    const int y0 = (in_ny * t) / n_threads;
+                    const int y1 = (in_ny * (t + 1)) / n_threads;
+                    threads.emplace_back(worker, y0, y1);
+                }
+                worker(0, in_ny / n_threads);
+                for (auto & th : threads) {
+                    th.join();
                 }
             }
 
@@ -433,30 +450,45 @@ private:
                                      int ksize, const std::vector<int> & bounds, const std::vector<int32_t> & weight) {
             const size_t row_elems = (size_t) in_nx * 3;
             std::vector<uint8_t> out(row_elems * out_ny);
-            std::vector<int32_t> acc(row_elems);
 
-            // For each output row
-            for (int yy = 0; yy < out_ny; yy++) {
-                const int ymin = bounds[yy * 2 + 0];  // First input row index
-                const int ycnt = bounds[yy * 2 + 1];  // Number of input rows
-                const int32_t * k = &weight[yy * ksize];
+            auto worker = [&](int y0, int y1) {
+                std::vector<int32_t> acc(row_elems);
+                for (int yy = y0; yy < y1; yy++) {
+                    const int ymin = bounds[yy * 2 + 0];
+                    const int ycnt = bounds[yy * 2 + 1];
+                    const int32_t * k = &weight[yy * ksize];
 
-                // Rounding bias (0.5 in fixed-point)
-                std::fill(acc.begin(), acc.end(), 1 << (PRECISION_BITS - 1));
+                    std::fill(acc.begin(), acc.end(), 1 << (PRECISION_BITS - 1));
 
-                // Convolve: accumulate each weighted input row
-                for (int y = 0; y < ycnt; y++) {
-                    const uint8_t * src_row = src + (size_t) (ymin + y) * row_elems;
-                    const int32_t w = k[y];
+                    for (int y = 0; y < ycnt; y++) {
+                        const uint8_t * src_row = src + (size_t) (ymin + y) * row_elems;
+                        const int32_t w = k[y];
+                        for (size_t i = 0; i < row_elems; i++) {
+                            acc[i] += src_row[i] * w;
+                        }
+                    }
+
+                    uint8_t * dst_row = out.data() + (size_t) yy * row_elems;
                     for (size_t i = 0; i < row_elems; i++) {
-                        acc[i] += src_row[i] * w;
+                        dst_row[i] = clip8(acc[i] >> PRECISION_BITS);
                     }
                 }
+            };
 
-                // Convert back from fixed-point and clamp to [0,255]
-                uint8_t * dst_row = out.data() + (size_t) yy * row_elems;
-                for (size_t i = 0; i < row_elems; i++) {
-                    dst_row[i] = clip8(acc[i] >> PRECISION_BITS);
+            const int n_threads = ((size_t) in_nx * out_ny >= 65536 && out_ny > 1) ? std::min(hw_threads, out_ny) : 1;
+            if (n_threads <= 1) {
+                worker(0, out_ny);
+            } else {
+                std::vector<std::thread> threads;
+                threads.reserve((size_t) n_threads - 1);
+                for (int t = 1; t < n_threads; ++t) {
+                    const int y0 = (out_ny * t) / n_threads;
+                    const int y1 = (out_ny * (t + 1)) / n_threads;
+                    threads.emplace_back(worker, y0, y1);
+                }
+                worker(0, out_ny / n_threads);
+                for (auto & th : threads) {
+                    th.join();
                 }
             }
 
