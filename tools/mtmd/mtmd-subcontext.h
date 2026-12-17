@@ -43,6 +43,10 @@ struct mtmd_backends {
 
     std::shared_ptr<ggml_threadpool> threadpool; // can be nullptr
 
+    int max_nodes = 0;
+    ggml_backend_sched_eval_callback cb_eval = nullptr;
+    void * cb_eval_user_data = nullptr;
+
     // its buffers fit the largest graph reserved by the subcontexts
     ggml_backend_sched_ptr sched;
 
@@ -50,6 +54,10 @@ struct mtmd_backends {
     mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
                   ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
     ~mtmd_backends();
+
+    void ensure_sched();
+    void release_sched();
+    static bool release_compute_enabled();
 
     std::map<ggml_backend_dev_t, size_t> get_mem_compute() const;
 

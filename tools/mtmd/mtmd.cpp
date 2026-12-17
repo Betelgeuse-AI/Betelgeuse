@@ -1041,6 +1041,11 @@ struct mtmd_context {
         if (ctx_a) {
             init_audio();
         }
+        if (!no_alloc && ctx_v && !ctx_a && !ctx_gen_a &&
+            backends->backend != backends->backend_cpu &&
+            mtmd_backends::release_compute_enabled()) {
+            backends->release_sched();
+        }
     }
 
     void init_vision() {

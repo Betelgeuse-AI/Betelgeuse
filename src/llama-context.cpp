@@ -3112,7 +3112,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify) {
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
 
-    if (prefill_phase_active && n_tokens_all == 1) {
+    if (prefill_phase_active && (n_tokens_all == 1 || (n_tokens_all <= 32 && n_outputs_all > 0))) {
         exit_prefill_phase();
     } else if (!prefill_phase_active && n_tokens_all >= (uint32_t) bel_prefill_min_tokens) {
         enter_prefill_phase((int32_t) n_tokens_all);
@@ -5576,6 +5576,24 @@ void llama_context::exit_prefill_phase() {
     invalidate_graph_cache(true);
     sched.reset();
     sched_params_cur = {};
+
+    using clear_pools_fn_t = void (*)(ggml_backend_t);
+    for (ggml_backend_t b : backend_ptrs) {
+        if (b == nullptr) {
+            continue;
+        }
+        ggml_backend_dev_t dev = ggml_backend_get_device(b);
+        if (b == prefill_gpu_backend ||
+            (!prefill_gpu_backend && dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU)) {
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            if (auto * fn = reg ? (clear_pools_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_clear_pools") : nullptr) {
+                fn(b);
+            }
+            if (b == prefill_gpu_backend) {
+                break;
+            }
+        }
+    }
 
     if (!moe_cache && cparams.moe_cache_size > 0) {
         size_t restore_cache_size = cparams.moe_cache_size;
