@@ -99,10 +99,10 @@ mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_n
     ptrs.push_back(backend_cpu);
     bufts.push_back(ggml_backend_get_default_buffer_type(backend_cpu));
 
-    sched.reset(ggml_backend_sched_new(ptrs.data(), bufts.data(), ptrs.size(), max_nodes, false, true));
-    if (cb_eval != nullptr) {
-        ggml_backend_sched_set_eval_callback(sched.get(), cb_eval, cb_eval_user_data);
-    }
+    this->max_nodes = max_nodes;
+    this->cb_eval = cb_eval;
+    this->cb_eval_user_data = cb_eval_user_data;
+    ensure_sched();
 }
 
 mtmd_backends::~mtmd_backends() {
@@ -114,8 +114,38 @@ mtmd_backends::~mtmd_backends() {
     }
 }
 
+void mtmd_backends::ensure_sched() {
+    if (!sched) {
+        sched.reset(ggml_backend_sched_new(ptrs.data(), bufts.data(), ptrs.size(), max_nodes, false, true));
+        if (cb_eval != nullptr) {
+            ggml_backend_sched_set_eval_callback(sched.get(), cb_eval, cb_eval_user_data);
+        }
+    }
+}
+
+void mtmd_backends::release_sched() {
+    sched.reset();
+    if (backend && backend != backend_cpu) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        using clear_pools_fn_t = void (*)(ggml_backend_t);
+        auto * clear_pools_fn = reg ? (clear_pools_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_clear_pools") : nullptr;
+        if (clear_pools_fn) {
+            clear_pools_fn(backend);
+        }
+    }
+}
+
+bool mtmd_backends::release_compute_enabled() {
+    const char * v = std::getenv("BEL_MTMD_RELEASE_COMPUTE");
+    return v && std::atoi(v) != 0;
+}
+
 std::map<ggml_backend_dev_t, size_t> mtmd_backends::get_mem_compute() const {
     std::map<ggml_backend_dev_t, size_t> res;
+    if (!sched) {
+        return res;
+    }
     for (ggml_backend_t b : ptrs) {
         res[ggml_backend_get_device(b)] += ggml_backend_sched_get_buffer_size(sched.get(), b);
     }
@@ -241,6 +271,7 @@ void mtmd_subcontext::warmup(const mtmd_image_f32_batch & batch) {
 }
 
 mtmd_subcontext::support_info_graph mtmd_subcontext::reserve_compute_meta(const mtmd_image_f32_batch & batch) {
+    backends.ensure_sched();
     ggml_cgraph * gf = mtmd_get_graph_builder(this, batch)->build();
     ggml_backend_sched_reserve(backends.sched.get(), gf);
 
@@ -641,7 +672,23 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         }
     }
 
+    struct sched_releaser {
+        mtmd_backends & b;
+        bool active;
+        ~sched_releaser() {
+            if (active) {
+                b.release_sched();
+            }
+        }
+    } release_guard{
+        backends,
+        model.modality == MTMD_MODALITY_VISION &&
+            backends.backend != backends.backend_cpu &&
+            mtmd_backends::release_compute_enabled(),
+    };
+
     // build the inference graph
+    backends.ensure_sched();
     ggml_backend_sched_reset(backends.sched.get());
     ggml_cgraph * gf = mtmd_get_graph_builder(this, imgs, params)->build();
 
