@@ -402,7 +402,18 @@ struct common_sampler * common_sampler_init(
         }
     }
 
-    if (params.mirostat == 0) {
+    const bool pure_greedy = params.mirostat == 0 && !grmr && !rbudget && samplers.empty() &&
+        params.n_probs == 0 && params.temp == 0.0f && params.dynatemp_range == 0.0f &&
+        params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f &&
+        params.dry_multiplier == 0.0f && params.xtc_probability == 0.0f &&
+        params.typ_p == 1.0f && params.top_n_sigma <= 0.0f &&
+        !params.samplers.empty() && params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE &&
+        std::find(params.samplers.begin(), params.samplers.end(), COMMON_SAMPLER_TYPE_ADAPTIVE_P) == params.samplers.end() &&
+        std::find(params.samplers.begin(), params.samplers.end(), COMMON_SAMPLER_TYPE_INFILL) == params.samplers.end();
+
+    if (pure_greedy) {
+        samplers.push_back(llama_sampler_init_greedy());
+    } else if (params.mirostat == 0) {
 
         bool use_adaptive_p = false; // see below
 
