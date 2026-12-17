@@ -5899,7 +5899,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             if (ggml_cuda_internal_op_supported(op)) {
                 return true;
             }
-            return ggml_cuda_info().devices[dev_ctx->device].cc == GGML_CUDA_CC_AMPERE_GA10X &&
+            return (ggml_cuda_info().devices[dev_ctx->device].cc == GGML_CUDA_CC_AMPERE_GA10X ||
+                    ggml_cuda_info().devices[dev_ctx->device].cc == GGML_CUDA_CC_VOLTA) &&
                 ggml_cuda_custom_dispatch::get(op).compute != nullptr;
         case GGML_OP_MOE_EXPERT_PP:
             return ggml_cuda_moe_expert_pp_fetch != nullptr;
