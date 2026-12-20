@@ -50,7 +50,7 @@ static void init() {
             }
             encode[sym] = (code << 8) | len;
             for (int i = code; i < slots; i += 1 << len) {
-                decode[i] = ((sym & 15) << 8) | ((sym >> 4) << 16) | len;
+                decode[i] = ((sym & 15) << 16) | ((sym >> 4) << 24) | len;
             }
         }
     }
@@ -160,24 +160,30 @@ __global__ void quantize(const float * x, activation * out, int count) {
     if ((i & 31) == 0) { v.ds = __floats2half2_rn(d, d * sum); }
 }
 
-// Each lookup returns two unsigned byte lanes and the number of bits consumed.
+// Only the low 16 cursor bits address the stream. The packed symbols do not affect the low five funnel-shift bits.
 template<bool reverse>
-__device__ __forceinline__ int next4(const u32 * data, const u32 * lut, int & p, u32 bias) {
-    int index = reverse ? ((-p - 1) >> 5) : p >> 5;
-    u32 lo = data[index], hi = data[index + (reverse ? -1 : 1)];
-    if (reverse) { lo = __brev(lo); hi = __brev(hi); }
-    u32 word = __funnelshift_r(lo, hi, p);
-    u32 a = lut[word & (slots - 1)];
-    u32 b = lut[(word >> (a & 255)) & (slots - 1)];
-    p += (a + b) & 255;
-    return (__byte_perm(a, b, 0x6521) + bias) & 0x0f0f0f0f;
+__device__ __forceinline__ void next8(const u32 * data, const u32 * lut, u32 & p, u32 bias, int & a, int & b) {
+    int index = ((reverse ? ~p : p) & 65535) >> 5;
+    const int step = reverse ? -1 : 1;
+    u32 lo = data[index], hi = data[index + step], top = data[index + 2*step];
+    u32 first = reverse ? __brev(__funnelshift_l(hi, lo, p)) : __funnelshift_r(lo, hi, p);
+    u32 second = reverse ? __brev(__funnelshift_l(top, hi, p)) : __funnelshift_r(hi, top, p);
+    u32 e0 = lut[first & (slots - 1)];
+    u32 e1 = lut[__funnelshift_r(first, first, e0) & (slots - 1)];
+    // Leave two low bits for the aligned table byte address.
+    u32 word = __funnelshift_r(first, second, e0 + e1 - 2);
+    u32 e2 = lut[(word >> 2) & (slots - 1)];
+    u32 e3 = lut[(__funnelshift_r(word, word, e2) >> 2) & (slots - 1)];
+    p += e0 + e1 + e2 + e3;
+    a = (__byte_perm(e0, e1, 0x7632) + bias) & 0x0f0f0f0f;
+    b = (__byte_perm(e2, e3, 0x7632) + bias) & 0x0f0f0f0f;
 }
 
 // Read a tile once. Each lane decodes a whole group from both ends.
 template<bool dot, bool panel = false, int warps = 4>
 __global__ void decode(const u32 * packed, int first, const activation * x, int groups, float * partial, block * out) {
     __shared__ u32 lut[slots];
-    __shared__ u32 scratch[warps][1024];
+    __shared__ __align__(16) u32 scratch[warps][1024];
     int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
     int tile_id = blockIdx.x * warps + warp;
     const u32 entry = packed[first + tile_id];
@@ -198,12 +204,22 @@ __global__ void decode(const u32 * packed, int first, const activation * x, int 
     }
     int start = end - size;
     int words = (__shfl_sync(~0u, end, 31) + 31) >> 5;
-    const u32 * data = words > 1024 ? tile + (compact ? 40 : header) : scratch[warp];
+    const u32 * payload = tile + (compact ? 40 : header);
+    // Align down into the local header. Zero fill the tail instead of reading beyond the tile.
+    int skip = (uintptr_t(payload) / 4) & 3;
+    bool local = words + skip <= 1024;
+    const u32 * data = local ? scratch[warp] + skip : payload;
+    if (local) {
+        for (int j = lane*4; j < words+skip; j += 128) {
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
+                    "r"(unsigned(__cvta_generic_to_shared(&scratch[warp][j]))), "l"(payload - skip + j), "r"(min(16, (words + skip - j)*4)) : "memory");
+        }
+    }
     for (int j = threadIdx.x; j < slots; j += warps * 32) { lut[j] = dec[j]; }
-    for (int j = lane; j < words && words <= 1024; j += 32) { scratch[warp][j] = tile[(compact ? 40 : header) + j]; }
+    asm volatile("cp.async.wait_all;" ::: "memory");
     __syncthreads();
     int g = tile_id * 32 + lane;
-    int p = start, r = -start-split, p2 = start+split, r2 = -end;
+    u32 p = start, r = -start - split, p2 = start + split, r2 = -end;
     float2 mo = __half22float2(meta);
     u32 bias = ((-__float2int_rn(mo.y + 7.5f)) & 15) * 0x01010101u;
     float acc = 0;
@@ -219,10 +235,11 @@ __global__ void decode(const u32 * packed, int first, const activation * x, int 
         int sa[4] = {};
 #pragma unroll
         for (int j = 0; j < 8; j += 2) {
-            int a[4] = { next4<false>(data, lut, p, bias), next4<true>(data, lut, r, bias),
-                         next4<false>(data, lut, p2, bias), next4<true>(data, lut, r2, bias) };
-            int b[4] = { next4<false>(data, lut, p, bias), next4<true>(data, lut, r, bias),
-                         next4<false>(data, lut, p2, bias), next4<true>(data, lut, r2, bias) };
+            int a[4], b[4];
+            next8<false>(data, lut, p, bias, a[0], b[0]);
+            next8<true >(data, lut, r, bias, a[1], b[1]);
+            next8<false>(data, lut, p2, bias, a[2], b[2]);
+            next8<true >(data, lut, r2, bias, a[3], b[3]);
 #pragma unroll
             for (int h = 0; h < 4; ++h) {
                 int o = (i + 2*h)*4 + j/2;

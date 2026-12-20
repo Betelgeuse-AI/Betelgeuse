@@ -1,5 +1,6 @@
 #include "model.cuh"
 #include "mmq.cuh"
+#include "grouped.cuh"
 #include <chrono>
 #include <fstream>
 
@@ -10,6 +11,7 @@ static const u32 * arena;
 static activation * q;
 static block * panel;
 static int max_batch;
+static bool group256;
 
 static void matmul(ggml_tensor * dst, void * stream_ptr, void * user) {
     const auto & w = *static_cast<const projection *>(user);
@@ -18,7 +20,13 @@ static void matmul(ggml_tensor * dst, void * stream_ptr, void * user) {
     GGML_ASSERT(batch > 0 && batch <= max_batch && dst->ne[0] == w.rows);
     const float * x = static_cast<const float *>(dst->src[0]->data);
     float * y = static_cast<float *>(dst->data);
-    quantize<<<w.k * batch / 256, 256, 0, stream>>>(x, q, w.k * batch);
+    const bool grouped_batch = batch > 1 && group256;
+    auto * groups = reinterpret_cast<uint4 *>(q);
+    if (grouped_batch) {
+        quantize_groups<false><<<(w.k * batch + 2047) / 2048, 256, 0, stream>>>(x, groups, w.k * batch / 256, w.k / 256);
+    } else {
+        quantize<<<w.k * batch / 256, 256, 0, stream>>>(x, q, w.k * batch);
+    }
     const u32 * data = arena + w.offset;
     if (batch == 1) {
         gemv(data, q, y, reinterpret_cast<float *>(panel), w.rows, w.k, stream);
@@ -26,7 +34,11 @@ static void matmul(ggml_tensor * dst, void * stream_ptr, void * user) {
         for (int row = 0; row < w.rows; row += chunk_rows) {
             int rows = std::min(chunk_rows, w.rows - row);
             unpack<true>(data, panel, row * (w.k / 256), rows * (w.k / 256), w.k, stream);
-            gemm(panel, q, y + row, w.k, rows, batch, w.rows, stream);
+            if (grouped_batch) {
+                group_mm<false>(panel, groups, y + row, w.k, rows, batch, w.rows, stream);
+            } else {
+                gemm(panel, q, y + row, w.k, rows, batch, w.rows, stream);
+            }
         }
     }
     CU(cudaGetLastError());
@@ -116,6 +128,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
     setbuf(stdout, nullptr);
+    group256 = !std::getenv("G02D_G32");
     std::string mode = argv[2];
     const bool audit = mode == "audit", reference = mode == "reference";
     if (!reference && !audit && mode != "packed") { return 1; }
@@ -140,6 +153,7 @@ int main(int argc, char ** argv) {
             CU(cudaMalloc(&panel, std::max(max_groups * sizeof(block), size_t(202048 * 26 * 4))));
             CU(cudaMalloc(&q, max_batch * (19968/32) * sizeof(activation)));
         }
+        if (!reference) { printf("activation_group=%d decode_group=32\n", group256 ? 256 : 32); }
         memory("ready");
         auto cp = llama_context_default_params();
         cp.n_ctx = 4096;

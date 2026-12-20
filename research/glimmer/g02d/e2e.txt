@@ -1,0 +1,68 @@
+full
+model used_mib=132.19 free_mib=11776.94
+tensors=417 tested=0 raw=13668475392 stored=11982802688 bpw=3.616282 norms=5617664 resident_mib=11433.057
+activation_group=256 decode_group=32
+ready used_mib=11600.19 free_mib=308.94
+llama_context: n_ctx                 = 4096
+llama_context: n_ubatch              = 512
+llama_kv_cache:      CUDA0 KV buffer size =    14.63 MiB
+llama_kv_cache:      CUDA0 KV buffer size =    43.89 MiB
+sched_reserve:      CUDA0 compute buffer size =   177.02 MiB
+sched_reserve:  CUDA_Host compute buffer size =    60.03 MiB
+context used_mib=11844.19 free_mib=64.94
+pp=64 tg=3 pp_ms=447.998 tg_ms=255.142 pp_tps=142.858 tg_tps=11.758
+post_decode used_mib=11876.19 free_mib=32.94
+pp=2048 tg=32 pp_ms=2579.023 tg_ms=2023.669 pp_tps=794.099 tg_tps=15.813
+post_decode used_mib=11876.19 free_mib=32.94
+teacher vocab=202048 prefix=17 forced=8 modes=2
+small
+model used_mib=132.19 free_mib=11776.94
+tensors=417 tested=0 raw=13668475392 stored=11982802688 bpw=3.616282 norms=5617664 resident_mib=11433.057
+fixed_reserve_mib=128
+activation_group=256 decode_group=32
+ready used_mib=11720.19 free_mib=188.94
+llama_context: n_ctx                 = 4096
+llama_context: n_ubatch              = 128
+llama_kv_cache:      CUDA0 KV buffer size =    14.63 MiB
+llama_kv_cache:      CUDA0 KV buffer size =    43.89 MiB
+sched_reserve:      CUDA0 compute buffer size =    44.26 MiB
+sched_reserve:  CUDA_Host compute buffer size =    15.01 MiB
+context used_mib=11832.19 free_mib=76.94
+pp=64 tg=3 pp_ms=277.461 tg_ms=200.164 pp_tps=230.663 tg_tps=14.988
+post_decode used_mib=11864.19 free_mib=44.94
+pp=2048 tg=32 pp_ms=4200.883 tg_ms=2023.520 pp_tps=487.517 tg_tps=15.814
+post_decode used_mib=11864.19 free_mib=44.94
+g32
+model used_mib=132.19 free_mib=11776.94
+tensors=417 tested=0 raw=13668475392 stored=11982802688 bpw=3.616282 norms=5617664 resident_mib=11433.057
+activation_group=32 decode_group=32
+ready used_mib=11600.19 free_mib=308.94
+llama_context: n_ctx                 = 4096
+llama_context: n_ubatch              = 512
+llama_kv_cache:      CUDA0 KV buffer size =    14.63 MiB
+llama_kv_cache:      CUDA0 KV buffer size =    43.89 MiB
+sched_reserve:      CUDA0 compute buffer size =   177.02 MiB
+sched_reserve:  CUDA_Host compute buffer size =    60.03 MiB
+context used_mib=11844.19 free_mib=64.94
+pp=64 tg=3 pp_ms=360.178 tg_ms=216.591 pp_tps=177.690 tg_tps=13.851
+post_decode used_mib=11876.19 free_mib=32.94
+pp=2048 tg=32 pp_ms=4165.053 tg_ms=2035.635 pp_tps=491.710 tg_tps=15.720
+post_decode used_mib=11876.19 free_mib=32.94
+teacher vocab=202048 prefix=17 forced=8 modes=2
+
+repeat
+model used_mib=132.19 free_mib=11776.94
+tensors=417 tested=0 raw=13668475392 stored=11982802688 bpw=3.616282 norms=5617664 resident_mib=11433.057
+activation_group=256 decode_group=32
+ready used_mib=11600.19 free_mib=308.94
+llama_context: n_ctx                 = 4096
+llama_context: n_ubatch              = 512
+llama_kv_cache:      CUDA0 KV buffer size =    14.63 MiB
+llama_kv_cache:      CUDA0 KV buffer size =    43.89 MiB
+sched_reserve:      CUDA0 compute buffer size =   177.02 MiB
+sched_reserve:  CUDA_Host compute buffer size =    60.03 MiB
+context used_mib=11844.19 free_mib=64.94
+pp=64 tg=3 pp_ms=297.771 tg_ms=615.762 pp_tps=214.930 tg_tps=4.872
+post_decode used_mib=11876.19 free_mib=32.94
+pp=2048 tg=128 pp_ms=2583.208 tg_ms=8091.023 pp_tps=792.813 tg_tps=15.820
+post_decode used_mib=11876.19 free_mib=32.94

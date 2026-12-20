@@ -1,0 +1,5 @@
+G02C_serial_vs_G02D_serial top1=8/8 max_abs=0.000000 rms=0.000000 nmse=0 mean_kl=0 max_kl=0
+G02C_batched_vs_G02D_batched top1=7/8 max_abs=2.808486 rms=0.399141 nmse=0.00534136 mean_kl=0.02162 max_kl=0.0386771
+G02C_serial_vs_G02C_batched top1=8/8 max_abs=2.795549 rms=0.455119 nmse=0.00644861 mean_kl=0.0237855 max_kl=0.0813852
+G02D_serial_vs_G02D_batched top1=7/8 max_abs=2.495084 rms=0.363521 nmse=0.00411409 mean_kl=0.0252366 max_kl=0.0613728
+G32: serial and batched teacher files match G02-C bit for bit.
