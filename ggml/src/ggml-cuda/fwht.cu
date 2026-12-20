@@ -213,8 +213,14 @@ static bool ggml_cuda_op_fwht_impl(ggml_backend_cuda_context & ctx, const ggml_t
 }
 
 bool ggml_cuda_op_mul_mat_use_fwht(const struct ggml_tensor * op) {
+    if (!op) {
+        return false;
+    }
     const struct ggml_tensor * a = op->src[0];
     const struct ggml_tensor * b = op->src[1];
+    if (!a || !b) {
+        return false;
+    }
 
     return op->op == GGML_OP_MUL_MAT && ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
            a->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
