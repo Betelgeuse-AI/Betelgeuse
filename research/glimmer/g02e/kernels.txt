@@ -1,0 +1,65 @@
+=== KERNEL BENCH ===
+-- decode_lab --
+mpair_code avg_bits_per_pair=4.8569 payload_bpw=2.4284 (with_sign=3.4284)
+V0_g02d_pairs_w4_scr         bpw=3.58107 us=290.05 (red=5.12) phys_GBs=205.12 eq_GBs=236.27 nmse=0
+V5_native_fq4_panel_ceil     bpw=4.12500 us=207.71 (red=5.12) phys_GBs=329.93 eq_GBs=329.93 nmse=1.51e-13
+  V1_pairs_noscr_w2 occupancy=11 CTAs/SM (22 warps/SM)
+V1_pairs_noscr_w2            bpw=3.58107 us=892.93 (red=5.12) phys_GBs=66.63 eq_GBs=76.75 nmse=0
+  V1_pairs_noscr_w4 occupancy=11 CTAs/SM (44 warps/SM)
+V1_pairs_noscr_w4            bpw=3.58107 us=968.48 (red=5.12) phys_GBs=61.43 eq_GBs=70.76 nmse=0
+  V1_pairs_noscr_w8 occupancy=6 CTAs/SM (48 warps/SM)
+V1_pairs_noscr_w8            bpw=3.58107 us=905.86 (red=5.12) phys_GBs=65.68 eq_GBs=75.65 nmse=0
+  V2_mpair_w4_noscr occ=12 CTAs/SM
+V2_mpair_w4_noscr            bpw=3.68764 us=1258.21 (red=5.12) phys_GBs=48.69 eq_GBs=54.47 nmse=0
+V2_mpair_w8_noscr            bpw=3.68764 us=830.08 (red=5.12) phys_GBs=73.81 eq_GBs=82.56 nmse=0
+V2_mpair_w4_scr              bpw=3.68764 us=299.71 (red=5.12) phys_GBs=204.41 eq_GBs=228.65 nmse=0
+V3_tca_pdep4_w4              bpw=3.61396 us=804.64 (red=5.12) phys_GBs=74.62 eq_GBs=85.17 nmse=1.51e-13
+V3_tca_pdep1_loop_w4         bpw=3.61396 us=814.82 (red=5.12) phys_GBs=73.69 eq_GBs=84.11 nmse=1.51e-13
+V3_tca_BASE3_CEIL_w4         bpw=3.12500 us=232.74 (red=5.12) phys_GBs=223.07 eq_GBs=294.45 nmse=0.212
+FAIL V4_clz_unary_w4 byte 60405184: got 99 exp 88
+V4_clz_unary_w8              bpw=3.61396 us=924.67 (red=5.12) phys_GBs=64.93 eq_GBs=74.11 nmse=1.91
+-- decode_mt_v2 --
+mt(10b, global) avg/triple=7.7572 payload_bpw=2.5857 (+1 sign=3.5857)
+mt(11b, global) avg/triple=7.5680 payload_bpw=2.5227 (+1 sign=3.5227)
+mt(12b, global) avg/triple=7.5110 payload_bpw=2.5037 (+1 sign=3.5037)
+mq(13b, global) avg/quad=10.3301 payload_bpw=2.5825 (+1 sign=3.5825)
+G02D_pairs_baseline          bpw=3.58107 us=288.77 phys_GBs=206.03 eq_GBs=237.32 nmse=0
+native_fq4_panel_ceil        bpw=4.12500 us=207.42 phys_GBs=330.39 eq_GBs=330.39 nmse=1.51e-13
+  MT10_nib_2K occ: w4=6(24w) w8=3(24w)
+MT10_nib_2K_w4               bpw=3.70199 us=249.82 phys_GBs=246.18 eq_GBs=274.31 nmse=1.27e-15
+MT10_nib_2K_w8               bpw=3.70199 us=257.98 phys_GBs=238.40 eq_GBs=265.64 nmse=1.27e-15
+  MT11_nib_4K occ: w4=5(20w) w8=3(24w)
+MT11_nib_4K_w4               bpw=3.63151 us=268.00 phys_GBs=225.12 eq_GBs=255.71 nmse=1.27e-15
+MT11_nib_4K_w8               bpw=3.63151 us=262.14 phys_GBs=230.15 eq_GBs=261.42 nmse=1.27e-15
+  MT12_nib_8K occ: w4=4(16w) w8=3(24w)
+MT12_nib_8K_w4               bpw=3.61133 us=307.07 phys_GBs=195.38 eq_GBs=223.17 nmse=1.27e-15
+MT12_nib_8K_w8               bpw=3.61133 us=266.82 phys_GBs=224.86 eq_GBs=256.84 nmse=1.27e-15
+  MQ13_16K occ: w4=3(12w) w8=2(16w)
+MQ13_64LDS_w4                bpw=3.67219 us=356.45 phys_GBs=171.15 eq_GBs=192.26 nmse=1.27e-15
+MQ13_64LDS_w8                bpw=3.67219 us=309.86 phys_GBs=196.89 eq_GBs=221.17 nmse=1.27e-15
+-- decode_v3 --
+pairs10(2KiB) avg/pair=6.8782 payload_bpw=3.4391
+G02D_pairs11_u32_w4_s1024      bpw=3.58107 us=290.82 phys_GBs=204.57 eq_GBs=235.65 nmse=0
+native_fq4_panel_ceil          bpw=4.12500 us=206.91 phys_GBs=331.20 eq_GBs=331.20 nmse=1.51e-13
+pairs11_u32_w8_s960            bpw=3.58107 us=291.84 phys_GBs=203.86 eq_GBs=234.82 nmse=0
+pairs11_u32_w4_s960            bpw=3.58107 us=290.82 phys_GBs=204.57 eq_GBs=235.65 nmse=0
+pairs11_u32_w2_s960            bpw=3.58107 us=316.42 phys_GBs=188.02 eq_GBs=216.58 nmse=0
+pairs11_u32_w1_s960            bpw=3.58107 us=419.10 phys_GBs=141.95 eq_GBs=163.52 nmse=0
+pairs11_u16_w4_s960            bpw=3.58107 us=291.84 phys_GBs=203.86 eq_GBs=234.82 nmse=0
+pairs11_u16_w8_s960            bpw=3.58107 us=308.22 phys_GBs=193.02 eq_GBs=222.34 nmse=0
+pairs11_u16_w8_s896            bpw=3.58107 us=283.81 phys_GBs=209.63 eq_GBs=241.47 nmse=0
+pairs10_u16_w8_s960            bpw=3.60383 us=279.23 phys_GBs=214.42 eq_GBs=245.42 nmse=0
+pairs10_u16_w4_s960            bpw=3.60383 us=282.62 phys_GBs=211.84 eq_GBs=242.48 nmse=0
+-- prefill_lab3 --
+cuBLAS_dense_s8_CEIL    b=512 us=1349.63 tops=100.84
+G02D_int8_baseline      b=512 us=2328.64 tops=58.44
+S8f_128x64_4x2_st2             occ=2(16w) us=1945.50 tops=69.95 xG02D=1.20 nmse=2.68e-12
+S8f_128x64_4x2_st3             occ=2(16w) us=1907.90 tops=71.33 xG02D=1.22 nmse=1.59
+S8f_128x128_4x4_st2            occ=1(16w) us=2227.42 tops=61.10 xG02D=1.05 nmse=2.68e-12
+S8f_128x128_4x2_st2            occ=1( 8w) us=2204.67 tops=61.73 xG02D=1.06 nmse=2.68e-12
+S8f_64x128_2x4_st2             occ=2(16w) us=1945.60 tops=69.95 xG02D=1.20 nmse=2.68e-12
+S8f_128x128_4x2_NOEPI          occ=2(16w) us=1424.38 tops=95.55 xG02D=1.63 nmse=-1
+U4f_128x64_4x2_st2             occ=1( 8w) us=2509.66 tops=54.23 xG02D=0.93 nmse=2.68e-12
+U4f_128x128_4x4_st2            occ=1(16w) us=2855.94 tops=47.65 xG02D=0.82 nmse=2.68e-12
+U4f_64x128_2x4_st2             occ=1( 8w) us=2398.94 tops=56.73 xG02D=0.97 nmse=2.68e-12
+U4f_128x128_4x4_NOEPI          occ=1(16w) us=1721.34 tops=79.06 xG02D=1.35 nmse=-1

@@ -1,0 +1,5 @@
+=== AUDIT (hdr_c=43, post-fix) ===
+mt_codec(11b) avg_bits/triple=7.3148 mag_bpw=2.4383 (+sign=3.4383)
+codec=MT11 tensors=418 tested=14361904128 raw=13668475392 stored=12065327872 bpw=3.641187 norms=5617664 resident_mib=11511.757
+mt_codec(12b) avg_bits/triple=7.2440 mag_bpw=2.4147 (+sign=3.4147)
+codec=MT12 tensors=418 tested=14361904128 raw=13668475392 stored=11995645952 bpw=3.620158 norms=5617664 resident_mib=11445.307

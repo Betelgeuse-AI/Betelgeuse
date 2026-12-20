@@ -1,0 +1,18 @@
+=== G01_ref vs G02D_g32 (128 tokens) ===
+ALL: top1=120/128 b_in_top5a=127/128 max_abs=6.998319 rms=0.412551 nmse=0.00208955 mean_kl=0.0125022 p95_kl=0.0546813 max_kl=0.158196 max_top1_lp_diff=0.588181 mean_p1=0.7460
+  QA: top1=26/32 b_in_top5a=31/32 max_abs=3.609562 rms=0.334536 nmse=0.00165472 mean_kl=0.0244782 p95_kl=0.0927233 max_kl=0.158196 max_top1_lp_diff=0.588181 mean_p1=0.5619
+  CODE: top1=32/32 b_in_top5a=32/32 max_abs=6.998319 rms=0.516750 nmse=0.00269351 mean_kl=0.00148044 p95_kl=0.00928463 max_kl=0.0223955 max_top1_lp_diff=0.103224 mean_p1=0.9604
+  PROSE: top1=30/32 b_in_top5a=32/32 max_abs=2.729976 rms=0.296324 nmse=0.00106016 mean_kl=0.0198031 p95_kl=0.0563841 max_kl=0.0816583 max_top1_lp_diff=0.266025 mean_p1=0.5371
+  MATH: top1=32/32 b_in_top5a=32/32 max_abs=5.687986 rms=0.462646 nmse=0.00280852 mean_kl=0.00424726 p95_kl=0.0233309 max_kl=0.0598138 max_top1_lp_diff=0.165056 mean_p1=0.9245
+=== G01_ref vs G02E_g256 (128 tokens) ===
+ALL: top1=122/128 b_in_top5a=127/128 max_abs=4.768243 rms=0.400550 nmse=0.00196975 mean_kl=0.0173508 p95_kl=0.0710073 max_kl=0.236568 max_top1_lp_diff=0.450330 mean_p1=0.7460
+  QA: top1=27/32 b_in_top5a=31/32 max_abs=4.768243 rms=0.471142 nmse=0.00328202 mean_kl=0.0414073 p95_kl=0.137433 max_kl=0.236568 max_top1_lp_diff=0.450330 mean_p1=0.5619
+  CODE: top1=32/32 b_in_top5a=32/32 max_abs=4.310179 rms=0.399944 nmse=0.00161345 mean_kl=0.00305533 p95_kl=0.0164906 max_kl=0.0567953 max_top1_lp_diff=0.280020 mean_p1=0.9604
+  PROSE: top1=31/32 b_in_top5a=32/32 max_abs=3.771029 rms=0.288364 nmse=0.00100397 mean_kl=0.0223005 p95_kl=0.0578515 max_kl=0.116293 max_top1_lp_diff=0.317240 mean_p1=0.5371
+  MATH: top1=32/32 b_in_top5a=32/32 max_abs=4.140699 rms=0.420329 nmse=0.00231824 mean_kl=0.00264001 p95_kl=0.0159416 max_kl=0.0315119 max_top1_lp_diff=0.303788 mean_p1=0.9245
+=== G02D_g32 vs G02E_g256 (128 tokens) ===
+ALL: top1=121/128 b_in_top5a=128/128 max_abs=6.342519 rms=0.425376 nmse=0.00220606 mean_kl=0.0146057 p95_kl=0.0710081 max_kl=0.125208 max_top1_lp_diff=0.705905 mean_p1=0.7488
+  QA: top1=26/32 b_in_top5a=32/32 max_abs=4.175133 rms=0.453636 nmse=0.0030725 mean_kl=0.0257884 p95_kl=0.0830887 max_kl=0.125208 max_top1_lp_diff=0.257085 mean_p1=0.5680
+  CODE: top1=32/32 b_in_top5a=32/32 max_abs=6.342519 rms=0.541907 nmse=0.00287394 mean_kl=0.00475566 p95_kl=0.0305956 max_kl=0.0717551 max_top1_lp_diff=0.188314 mean_p1=0.9613
+  PROSE: top1=31/32 b_in_top5a=32/32 max_abs=2.909251 rms=0.296136 nmse=0.00103921 mean_kl=0.0226587 p95_kl=0.0653756 max_kl=0.099806 max_top1_lp_diff=0.705905 mean_p1=0.5466
+  MATH: top1=32/32 b_in_top5a=32/32 max_abs=4.729414 rms=0.369637 nmse=0.00183297 mean_kl=0.00521994 p95_kl=0.0281165 max_kl=0.0903849 max_top1_lp_diff=0.352120 mean_p1=0.9191

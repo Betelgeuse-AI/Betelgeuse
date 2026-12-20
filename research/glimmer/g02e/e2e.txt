@@ -1,0 +1,125 @@
+=== E2E ===
+=== MT12 w8 ubatch=512 tg=128 (cap=11445) ===
+llama_model_loader: - kv  18:                       tokenizer.ggml.model str              = gpt2
+print_info: model type            = 30B
+print_info: model params          = 27.85 B
+load_tensors: loading model tensors, this can take a while... (load_mode = mmap)
+load_tensors:   CPU_Mapped model buffer size = 13696.58 MiB
+load_tensors:        CUDA0 model buffer size =     5.36 MiB
+model used_mib=132.19 free_mib=11776.94
+codec=MT12 tensors=417 tested=0 raw=13668475392 stored=11995645952 bpw=3.620158 norms=5617664 resident_mib=11445.307
+codec=MT12 chunk_rows=2048 prefill=zip_s8_g256
+ready used_mib=11616.19 free_mib=292.94
+llama_context: n_ctx_seq (4096) < n_ctx_train (1048576) -- the full capacity of the model will not be utilized
+context used_mib=11858.19 free_mib=50.94
+pp=64 tg=3 pp_ms=345.208 tg_ms=193.978 pp_tps=185.395 tg_tps=15.466
+greedy= Paris
+post_decode used_mib=11890.19 free_mib=18.94
+pp=2048 tg=128 pp_ms=2414.100 tg_ms=7651.102 pp_tps=848.349 tg_tps=16.730
+greedy= Paris
+post_decode used_mib=11890.19 free_mib=18.94
+teacher vocab=202048 prefix=17 forced=8 modes=2
+=== MT12 w8 ubatch=256 (reserve 128 check!) ===
+codec=MT12 tensors=417 tested=0 raw=13668475392 stored=11995645952 bpw=3.620158 norms=5617664 resident_mib=11445.307
+fixed_reserve_mib=128
+codec=MT12 chunk_rows=2048 prefill=zip_s8_g256
+ready used_mib=11736.19 free_mib=172.94
+context used_mib=11846.19 free_mib=62.94
+pp=64 tg=3 pp_ms=386.007 tg_ms=195.039 pp_tps=165.800 tg_tps=15.382
+greedy= Paris
+post_decode used_mib=11878.19 free_mib=30.94
+pp=2048 tg=32 pp_ms=4515.051 tg_ms=1924.547 pp_tps=453.594 tg_tps=16.627
+greedy= Paris
+post_decode used_mib=11878.19 free_mib=30.94
+=== MT11 w8 ubatch=256 tg=128 (cap=11515) ===
+llama_model_loader: - kv  18:                       tokenizer.ggml.model str              = gpt2
+print_info: model type            = 30B
+print_info: model params          = 27.85 B
+load_tensors: loading model tensors, this can take a while... (load_mode = mmap)
+load_tensors:   CPU_Mapped model buffer size = 13696.58 MiB
+load_tensors:        CUDA0 model buffer size =     5.36 MiB
+model used_mib=132.19 free_mib=11776.94
+codec=MT11 tensors=417 tested=0 raw=13668475392 stored=12065327872 bpw=3.641187 norms=5617664 resident_mib=11511.757
+codec=MT11 chunk_rows=2048 prefill=zip_s8_g256
+ready used_mib=11680.19 free_mib=228.94
+llama_context: n_ctx_seq (4096) < n_ctx_train (1048576) -- the full capacity of the model will not be utilized
+context used_mib=11834.19 free_mib=74.94
+pp=64 tg=3 pp_ms=306.861 tg_ms=189.191 pp_tps=208.564 tg_tps=15.857
+greedy= Paris
+post_decode used_mib=11866.19 free_mib=42.94
+pp=2048 tg=128 pp_ms=3146.823 tg_ms=7447.765 pp_tps=650.815 tg_tps=17.186
+greedy= Paris
+post_decode used_mib=11866.19 free_mib=42.94
+--- W4 comparison ---
+=== MT12 ubatch=512 (cap=11445) ===
+llama_model_loader: - kv  18:                       tokenizer.ggml.model str              = gpt2
+print_info: model type            = 30B
+print_info: model params          = 27.85 B
+load_tensors: loading model tensors, this can take a while... (load_mode = mmap)
+load_tensors:   CPU_Mapped model buffer size = 13696.58 MiB
+load_tensors:        CUDA0 model buffer size =     5.36 MiB
+model used_mib=132.19 free_mib=11776.94
+codec=MT12 tensors=417 tested=0 raw=13668475392 stored=11995645952 bpw=3.620158 norms=5617664 resident_mib=11445.307
+codec=MT12 chunk_rows=2048 prefill=zip_s8_g256
+ready used_mib=11616.19 free_mib=292.94
+llama_context: n_ctx_seq (4096) < n_ctx_train (1048576) -- the full capacity of the model will not be utilized
+context used_mib=11858.19 free_mib=50.94
+pp=64 tg=3 pp_ms=311.033 tg_ms=215.527 pp_tps=205.766 tg_tps=13.919
+greedy= Paris
+post_decode used_mib=11890.19 free_mib=18.94
+pp=2048 tg=32 pp_ms=2420.065 tg_ms=2144.517 pp_tps=846.258 tg_tps=14.922
+greedy= Paris
+post_decode used_mib=11890.19 free_mib=18.94
+teacher vocab=202048 prefix=17 forced=8 modes=2
+=== MT12 ubatch=256 ===
+llama_model_loader: - kv  18:                       tokenizer.ggml.model str              = gpt2
+print_info: model type            = 30B
+print_info: model params          = 27.85 B
+load_tensors: loading model tensors, this can take a while... (load_mode = mmap)
+load_tensors:   CPU_Mapped model buffer size = 13696.58 MiB
+load_tensors:        CUDA0 model buffer size =     5.36 MiB
+model used_mib=132.19 free_mib=11776.94
+codec=MT12 tensors=417 tested=0 raw=13668475392 stored=11995645952 bpw=3.620158 norms=5617664 resident_mib=11445.307
+codec=MT12 chunk_rows=2048 prefill=zip_s8_g256
+ready used_mib=11610.19 free_mib=298.94
+llama_context: n_ctx_seq (4096) < n_ctx_train (1048576) -- the full capacity of the model will not be utilized
+context used_mib=11764.19 free_mib=144.94
+pp=64 tg=3 pp_ms=339.350 tg_ms=222.357 pp_tps=188.596 tg_tps=13.492
+greedy= Paris
+post_decode used_mib=11796.19 free_mib=112.94
+pp=2048 tg=32 pp_ms=3168.739 tg_ms=2170.957 pp_tps=646.314 tg_tps=14.740
+greedy= Paris
+post_decode used_mib=11796.19 free_mib=112.94
+=== MT11 ubatch=256 ===
+llama_model_loader: - kv  18:                       tokenizer.ggml.model str              = gpt2
+print_info: model type            = 30B
+print_info: model params          = 27.85 B
+load_tensors: loading model tensors, this can take a while... (load_mode = mmap)
+load_tensors:   CPU_Mapped model buffer size = 13696.58 MiB
+load_tensors:        CUDA0 model buffer size =     5.36 MiB
+model used_mib=132.19 free_mib=11776.94
+codec=MT11 tensors=417 tested=0 raw=13668475392 stored=12065327872 bpw=3.641187 norms=5617664 resident_mib=11511.757
+codec=MT11 chunk_rows=2048 prefill=zip_s8_g256
+ready used_mib=11680.19 free_mib=228.94
+llama_context: n_ctx_seq (4096) < n_ctx_train (1048576) -- the full capacity of the model will not be utilized
+context used_mib=11834.19 free_mib=74.94
+pp=64 tg=3 pp_ms=403.786 tg_ms=207.930 pp_tps=158.500 tg_tps=14.428
+greedy= Paris
+post_decode used_mib=11866.19 free_mib=42.94
+pp=2048 tg=32 pp_ms=3139.877 tg_ms=1902.192 pp_tps=652.255 tg_tps=16.823
+greedy= Paris
+post_decode used_mib=11866.19 free_mib=42.94
+teacher vocab=202048 prefix=17 forced=8 modes=2
+=== COMPARE ===
+G01_serial_vs_packed_serial top1=8/8 max_abs=4.121743 rms=0.443062 nmse=0.00611144 mean_kl=0.0370543 max_kl=0.11811
+G01_batched_vs_packed_batched top1=7/8 max_abs=5.912721 rms=0.465369 nmse=0.00726096 mean_kl=0.0624286 max_kl=0.369853
+G01_serial_vs_G01_batched top1=8/8 max_abs=2.795549 rms=0.455119 nmse=0.00644861 mean_kl=0.0237855 max_kl=0.0813852
+packed_serial_vs_packed_batched top1=7/8 max_abs=7.003427 rms=0.682341 nmse=0.0145673 mean_kl=0.0875015 max_kl=0.348228
+G01_serial_vs_packed_serial top1=8/8 max_abs=4.121743 rms=0.443062 nmse=0.00611144 mean_kl=0.0370543 max_kl=0.11811
+G01_batched_vs_packed_batched top1=6/8 max_abs=6.236388 rms=0.551740 nmse=0.00985987 mean_kl=0.0594199 max_kl=0.280222
+G01_serial_vs_G01_batched top1=7/8 max_abs=2.495084 rms=0.363521 nmse=0.00411409 mean_kl=0.0252366 max_kl=0.0613728
+packed_serial_vs_packed_batched top1=7/8 max_abs=7.003427 rms=0.682341 nmse=0.0145673 mean_kl=0.0875015 max_kl=0.348228
+G01_serial_vs_packed_serial top1=8/8 max_abs=4.121743 rms=0.443062 nmse=0.00611144 mean_kl=0.0370543 max_kl=0.11811
+G01_batched_vs_packed_batched top1=6/8 max_abs=6.236388 rms=0.551740 nmse=0.00985987 mean_kl=0.0594199 max_kl=0.280222
+G01_serial_vs_G01_batched top1=7/8 max_abs=2.495084 rms=0.363521 nmse=0.00411409 mean_kl=0.0252366 max_kl=0.0613728
+packed_serial_vs_packed_batched top1=7/8 max_abs=7.003427 rms=0.682341 nmse=0.0145673 mean_kl=0.0875015 max_kl=0.348228
