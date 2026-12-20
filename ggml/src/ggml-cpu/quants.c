@@ -14,6 +14,9 @@
 #include <float.h>
 #include <stdlib.h> // for qsort
 #include <stdio.h>  // for GGML_ASSERT
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #define GROUP_MAX_EPS 1e-15f
 #define GROUP_MAX_EPS_IQ3_XXS 1e-8f
@@ -296,6 +299,75 @@ void ggml_vec_dot_q4_1_q8_1_generic(int n, float * GGML_RESTRICT s, size_t bs, c
         int sumi = sumi0 + sumi1;
         sumf += (GGML_CPU_FP16_TO_FP32(x[ib].d)*GGML_CPU_FP16_TO_FP32(y[ib].d))*sumi + GGML_CPU_FP16_TO_FP32(x[ib].m)*GGML_CPU_FP16_TO_FP32(y[ib].s);
     }
+
+    *s = sumf;
+}
+
+void quantize_row_fq4_g256(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_fq4_g256_ref(x, (block_fq4_g256 *) y, k);
+}
+
+void ggml_vec_dot_fq4_g256_q8_1(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_FQ4_G256 == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_fq4_g256 * GGML_RESTRICT x = (const block_fq4_g256 *) vx;
+    const block_q8_1     * GGML_RESTRICT y = (const block_q8_1 *) vy;
+    const int nb = n / QK_FQ4_G256;
+    float sumf = 0.0f;
+
+#if defined(__AVX2__)
+    const __m128i mask_lo = _mm_set1_epi8(0x0F);
+    const __m256i ones16  = _mm256_set1_epi16(1);
+    for (int ib = 0; ib < nb; ++ib) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[ib].d);
+        const float o = GGML_CPU_FP16_TO_FP32(x[ib].o);
+        float block_sum = 0.0f;
+        float s_sum = 0.0f;
+        for (int sb = 0; sb < 8; ++sb) {
+            const block_q8_1 * ysb = &y[ib * 8 + sb];
+            const float dy = GGML_CPU_FP16_TO_FP32(ysb->d);
+            const float sy = GGML_CPU_FP16_TO_FP32(ysb->s);
+            const __m128i raw = _mm_loadu_si128((const __m128i *) (x[ib].qs + sb * 16));
+            const __m128i q_even = _mm_and_si128(raw, mask_lo);
+            const __m128i q_odd  = _mm_and_si128(_mm_srli_epi16(raw, 4), mask_lo);
+            const __m256i q32 = _mm256_set_m128i(_mm_unpackhi_epi8(q_even, q_odd), _mm_unpacklo_epi8(q_even, q_odd));
+            const __m256i y32 = _mm256_loadu_si256((const __m256i *) ysb->qs);
+            const __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(q32, y32), ones16);
+            __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(p32), _mm256_extracti128_si256(p32, 1));
+            s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, 0x4E));
+            s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, 0xB1));
+            block_sum += dy * (float) _mm_cvtsi128_si32(s128);
+            s_sum += sy;
+        }
+        sumf += d * (block_sum + o * s_sum);
+    }
+#else
+    for (int ib = 0; ib < nb; ++ib) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[ib].d);
+        const float o = GGML_CPU_FP16_TO_FP32(x[ib].o);
+        float block_sum = 0.0f;
+        float s_sum = 0.0f;
+        for (int sb = 0; sb < 8; ++sb) {
+            const block_q8_1 * ysb = &y[ib * 8 + sb];
+            const float dy = GGML_CPU_FP16_TO_FP32(ysb->d);
+            const float sy = GGML_CPU_FP16_TO_FP32(ysb->s);
+            int sumi = 0;
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t b = x[ib].qs[sb * 16 + j];
+                sumi += (int) (b & 0x0F) * (int) ysb->qs[2 * j + 0]
+                      + (int) (b >> 4)   * (int) ysb->qs[2 * j + 1];
+            }
+            block_sum += dy * (float) sumi;
+            s_sum += sy;
+        }
+        sumf += d * (block_sum + o * s_sum);
+    }
+#endif
 
     *s = sumf;
 }

@@ -156,6 +156,33 @@ static __global__ void k_get_rows_back_float(
     }
 }
 
+template<typename dst_t>
+static __global__ void k_get_rows_fq4_g256(
+        const void * __restrict__ src0, const int32_t * __restrict__ src1, dst_t * __restrict__ dst,
+        const int64_t ne00, const int64_t ne11, const uint3 ne12_fdv,
+        const size_t s1, const size_t s2, const size_t s3,
+        const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t s10, const size_t s11, const size_t s12) {
+    for (int64_t z = blockIdx.z; z < ne11 * (int64_t) ne12_fdv.z; z += gridDim.z) {
+        for (int64_t i00 = 2 * (blockIdx.y * blockDim.x + threadIdx.x); i00 < ne00; i00 += 2 * gridDim.y * blockDim.x) {
+            const int i10 = blockIdx.x;
+            const uint2 dm = fast_div_modulo((uint32_t) z, ne12_fdv);
+            const int i11 = dm.x;
+            const int i12 = dm.y;
+            const int i01 = src1[i10 * s10 + i11 * s11 + i12 * s12];
+            dst_t * dst_row = dst + i10 * s1 + i11 * s2 + i12 * s3;
+            const block_fq4_g256 * row = (const block_fq4_g256 *) ((const char *) src0 + i01 * nb01 + i11 * nb02 + i12 * nb03);
+            const block_fq4_g256 & blk = row[i00 / QK_FQ4_G256];
+            const int j = (int) ((i00 % QK_FQ4_G256) / 2);
+            const float d = __half2float(blk.d);
+            const float o = __half2float(blk.o);
+            const uint8_t b = blk.qs[j];
+            dst_row[i00 + 0] = ggml_cuda_cast<dst_t>(((float) (b & 0x0F) + o) * d);
+            dst_row[i00 + 1] = ggml_cuda_cast<dst_t>(((float) (b >> 4) + o) * d);
+        }
+    }
+}
+
 template<int qk, int qr, dequantize_kernel_t dq, typename dst_t>
 static void get_rows_cuda_q(
         const void * src0_d, const int32_t * src1_d, dst_t * dst_d,
@@ -336,6 +363,17 @@ static void ggml_cuda_get_rows_switch_src0_type(
             get_rows_cuda_q<QK4_1, QR4_1, dequantize_q4_1>(src0_d, src1_d, dst_d,
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
             break;
+        case GGML_TYPE_FQ4_G256: {
+            const dim3 block_dims(CUDA_GET_ROWS_BLOCK_SIZE, 1, 1);
+            const int block_num_y = (ne00 + 2 * CUDA_GET_ROWS_BLOCK_SIZE - 1) / (2 * CUDA_GET_ROWS_BLOCK_SIZE);
+            const dim3 block_nums(ne10, MIN(block_num_y, UINT16_MAX), MIN(ne11 * ne12, UINT16_MAX));
+            k_get_rows_fq4_g256<<<block_nums, block_dims, 0, stream>>>(
+                src0_d, src1_d, dst_d, ne00, ne11, init_fastdiv_values(ne12),
+                nb1 / sizeof(*dst_d), nb2 / sizeof(*dst_d), nb3 / sizeof(*dst_d),
+                nb01, nb02, nb03,
+                nb10 / sizeof(int32_t), nb11 / sizeof(int32_t), nb12 / sizeof(int32_t));
+            break;
+        }
         case GGML_TYPE_Q5_0:
             get_rows_cuda_q<QK5_0, QR5_0, dequantize_q5_0>(src0_d, src1_d, dst_d,
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);

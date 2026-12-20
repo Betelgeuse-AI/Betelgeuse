@@ -1,0 +1,37 @@
+{
+  "kv_type": "q4_0",
+  "ngl": 42,
+  "results": [
+    {
+      "target_ctx": 131072,
+      "alloc_ctx": 131328,
+      "kv_type": "q4_0",
+      "ngl": 42,
+      "status": "ok",
+      "prompt_n": 129382,
+      "prompt_per_second": 317.376,
+      "predicted_n": 24,
+      "predicted_per_second": 4.472,
+      "wall_s": 412.88,
+      "needle_expected": "731423",
+      "needle_hit": true,
+      "content_preview": " 731423<|start|>assistant to=user<|message|>731423\n\nReasoning: The user provided",
+      "mem_idle": {
+        "VmRSS": 12927.48,
+        "RssAnon": 155.92,
+        "RssFile": 12645.64,
+        "VmSwap": 240.64,
+        "vram_used_mib": 11349,
+        "vram_free_mib": 561
+      },
+      "mem_post": {
+        "VmRSS": 11718.56,
+        "RssAnon": 384.4,
+        "RssFile": 11166.84,
+        "VmSwap": 229.0,
+        "vram_used_mib": 11661,
+        "vram_free_mib": 249
+      }
+    }
+  ]
+}

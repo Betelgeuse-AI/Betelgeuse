@@ -325,6 +325,28 @@ static void dequantize_row_q4_0_cuda(const void * vx, dst_t * y, const int64_t k
 }
 
 template<typename dst_t>
+static __global__ void dequantize_block_fq4_g256(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    const int64_t i = blockIdx.x;
+    const int tid = threadIdx.x;
+    const block_fq4_g256 * x = (const block_fq4_g256 *) vx + i;
+    const float d = __half2float(x->d);
+    const float o = __half2float(x->o);
+    dst_t * y = yy + i * QK_FQ4_G256 + tid * 8;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint8_t b = x->qs[tid * 4 + j];
+        y[2 * j + 0] = ggml_cuda_cast<dst_t>(((float) (b & 0x0F) + o) * d);
+        y[2 * j + 1] = ggml_cuda_cast<dst_t>(((float) (b >> 4) + o) * d);
+    }
+}
+
+template<typename dst_t>
+static void dequantize_row_fq4_g256_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    const int nb = (int) (k / QK_FQ4_G256);
+    dequantize_block_fq4_g256<<<nb, 32, 0, stream>>>(vx, y);
+}
+
+template<typename dst_t>
 static void dequantize_row_q4_1_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb32 = k / 32;
     const int nb = (k + 255) / 256;
@@ -533,6 +555,8 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
             return dequantize_row_q4_0_cuda;
         case GGML_TYPE_Q4_1:
             return dequantize_row_q4_1_cuda;
+        case GGML_TYPE_FQ4_G256:
+            return dequantize_row_fq4_g256_cuda;
         case GGML_TYPE_Q5_0:
             return dequantize_block_cont_cuda<QK5_0, QR5_0, dequantize_q5_0>;
         case GGML_TYPE_Q5_1:
@@ -592,6 +616,8 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_row_q4_0_cuda;
         case GGML_TYPE_Q4_1:
             return dequantize_row_q4_1_cuda;
+        case GGML_TYPE_FQ4_G256:
+            return dequantize_row_fq4_g256_cuda;
         case GGML_TYPE_Q5_0:
             return dequantize_block_cont_cuda<QK5_0, QR5_0, dequantize_q5_0>;
         case GGML_TYPE_Q5_1:
@@ -654,6 +680,8 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_row_q4_0_cuda;
         case GGML_TYPE_Q4_1:
             return dequantize_row_q4_1_cuda;
+        case GGML_TYPE_FQ4_G256:
+            return dequantize_row_fq4_g256_cuda;
         case GGML_TYPE_Q5_0:
             return dequantize_block_cont_cuda<QK5_0, QR5_0, dequantize_q5_0>;
         case GGML_TYPE_Q5_1:

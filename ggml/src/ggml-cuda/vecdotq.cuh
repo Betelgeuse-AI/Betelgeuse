@@ -834,6 +834,32 @@ static __device__ __forceinline__ float vec_dot_q4_1_q8_1(
     return vec_dot_q4_1_q8_1_impl<VDR_Q4_1_Q8_1_MMVQ>(v, u, bq4_1->dm, bq8_1->ds);
 }
 
+#define VDR_FQ4_G256_Q8_1_MMVQ 1
+
+static __device__ __forceinline__ float vec_dot_fq4_g256_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_fq4_g256 * bq = (const block_fq4_g256 *) vbq + kbx;
+    const int sb  = iqs >> 2;
+    const int sub = iqs & 3;
+    const block_q8_1 * bq8 = bq8_1 + sb;
+
+    const int v  = ((const int *) bq->qs)[iqs];
+    const int * q8 = (const int *) bq8->qs + 2 * sub;
+    const int u0 = q8[0];
+    const int u1 = q8[1];
+    const int ue = __byte_perm(u0, u1, 0x6420);
+    const int uo = __byte_perm(u0, u1, 0x7531);
+
+    int sumi = ggml_cuda_dp4a((v >> 0) & 0x0F0F0F0F, ue, 0);
+    sumi     = ggml_cuda_dp4a((v >> 4) & 0x0F0F0F0F, uo, sumi);
+
+    const float  d  = __half2float(bq->d);
+    const float  o  = __half2float(bq->o);
+    const float2 ds = __half22float2(bq8->ds);
+    return d * (ds.x * (float) sumi + (sub == 0 ? o * ds.y : 0.0f));
+}
+
 static __device__ __forceinline__ float vec_dot_q5_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 

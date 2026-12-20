@@ -1,0 +1,157 @@
+{
+  "model": "Muse-Glimmer-1.5-30B-INT4",
+  "architecture": {
+    "n_layers": 52,
+    "n_swa_layers": 39,
+    "n_global_nope_layers": 13,
+    "sliding_window": 2048,
+    "hidden_size": 6656,
+    "intermediate_size": 19968,
+    "n_head_q": 32,
+    "n_head_kv": 2,
+    "head_dim": 128,
+    "vocab_size": 202048,
+    "max_position_embeddings": 1048576,
+    "rope_theta_swa": 500000.0,
+    "qk_scale_factor": 3.87,
+    "output_multiplier": 0.19611613513818404,
+    "final_logit_softcapping": 20.0
+  },
+  "weights_mib": {
+    "embed_tokens_fq4_g256": 661.31,
+    "lm_head_fq4_g256": 661.31,
+    "52_layers_fq4_g256": 12373.97,
+    "per_layer_avg_fq4_g256": 237.96,
+    "lm_norms_bf16": 2.65,
+    "lm_total_fq4_g256": 13699.23,
+    "lm_sans_embed_fq4_g256": 13037.93,
+    "lm_sans_embed_q4_1_approx_5bpw": 15802.99,
+    "lm_sans_embed_rans_sym_est": 11287.25,
+    "lm_sans_embed_rans_offset_cond_est": 10952.92,
+    "vision_mm_excluded_text_only": 1578.52
+  },
+  "vram_budget_rtx3060_mib": {
+    "usable_vram_mib": 11909.0,
+    "cuda_runtime_overhead_est_mib": 200.0,
+    "compute_workspace_est_mib": 220.0,
+    "swa_2048_fp16_fixed_mib": 78.0,
+    "basinkv_hot_slab_mib": 96.0,
+    "budget_for_weights_mib": 11315.0,
+    "raw_fq4_g256_residency_deficit_mib": 1722.93,
+    "raw_fq4_g256_layers_on_cpu_est": 7.24,
+    "rans_sym_headroom_mib": 27.75,
+    "rans_offset_cond_headroom_mib": 362.08,
+    "q4_1_5bpw_residency_deficit_mib": 4487.99,
+    "dflash2_draft_est_mib_w4_not_downloaded": 1450.0
+  },
+  "ram_budget_16gb_ddr4_gib": {
+    "mem_total_gib": 15.403,
+    "os_and_host_headroom_reserve_gib": 2.5,
+    "embed_tokens_cpu_mapped_gib": 0.646,
+    "raw_fq4_cpu_layers_6_gib": 1.394,
+    "max_ram_for_1m_kv_if_all_weights_gpu_gib": 12.257,
+    "max_ram_for_1m_kv_with_6_cpu_layers_gib": 10.863,
+    "note": "Even with 6 layers on CPU (~1.4 GiB) + embed (0.65 GiB), full 1M global KV fits in 16 GB RAM using Q4_gs32 (4.06 GiB) or BasinKV WHT-INT4 (3.41 GiB) or Q8_0 (6.91 GiB), with SphereIndex INT4 (117 MiB @ 1M!) on GPU!"
+  },
+  "kv_scaling_table": [
+    {
+      "ctx": 2048,
+      "swa_fixed_fp16_mib": 78.0,
+      "global_fp16_mib": 26.0,
+      "global_q8_0_mib": 13.81,
+      "global_native_fq4_gs32_mib": 8.12,
+      "global_basinkv_wht_int4_mib": 6.91,
+      "basinkv_quest_int8_index_mib": 0.84,
+      "basinkv_sphere_int4_index_mib": 0.23,
+      "total_1m_budget_check_ram_gib_wht4": 0.653
+    },
+    {
+      "ctx": 4096,
+      "swa_fixed_fp16_mib": 78.0,
+      "global_fp16_mib": 52.0,
+      "global_q8_0_mib": 27.62,
+      "global_native_fq4_gs32_mib": 16.25,
+      "global_basinkv_wht_int4_mib": 13.81,
+      "basinkv_quest_int8_index_mib": 1.68,
+      "basinkv_sphere_int4_index_mib": 0.46,
+      "total_1m_budget_check_ram_gib_wht4": 0.659
+    },
+    {
+      "ctx": 16384,
+      "swa_fixed_fp16_mib": 78.0,
+      "global_fp16_mib": 208.0,
+      "global_q8_0_mib": 110.5,
+      "global_native_fq4_gs32_mib": 65.0,
+      "global_basinkv_wht_int4_mib": 55.25,
+      "basinkv_quest_int8_index_mib": 6.7,
+      "basinkv_sphere_int4_index_mib": 1.83,
+      "total_1m_budget_check_ram_gib_wht4": 0.7
+    },
+    {
+      "ctx": 32768,
+      "swa_fixed_fp16_mib": 78.0,
+      "global_fp16_mib": 416.0,
+      "global_q8_0_mib": 221.0,
+      "global_native_fq4_gs32_mib": 130.0,
+      "global_basinkv_wht_int4_mib": 110.5,
+      "basinkv_quest_int8_index_mib": 13.41,
+      "basinkv_sphere_int4_index_mib": 3.66,
+      "total_1m_budget_check_ram_gib_wht4": 0.754
+    },
+    {
+      "ctx": 65536,
+      "swa_fixed_fp16_mib": 78.0,
+      "global_fp16_mib": 832.0,
+      "global_q8_0_mib": 442.0,
+      "global_native_fq4_gs32_mib": 260.0,
+      "global_basinkv_wht_int4_mib": 221.0,
+      "basinkv_quest_int8_index_mib": 26.81,
+      "basinkv_sphere_int4_index_mib": 7.31,
+      "total_1m_budget_check_ram_gib_wht4": 0.862
+    },
+    {
+      "ctx": 131072,
+      "swa_fixed_fp16_mib": 78.0,
+      "global_fp16_mib": 1664.0,
+      "global_q8_0_mib": 884.0,
+      "global_native_fq4_gs32_mib": 520.0,
+      "global_basinkv_wht_int4_mib": 442.0,
+      "basinkv_quest_int8_index_mib": 53.62,
+      "basinkv_sphere_int4_index_mib": 14.62,
+      "total_1m_budget_check_ram_gib_wht4": 1.077
+    },
+    {
+      "ctx": 262144,
+      "swa_fixed_fp16_mib": 78.0,
+      "global_fp16_mib": 3328.0,
+      "global_q8_0_mib": 1768.0,
+      "global_native_fq4_gs32_mib": 1040.0,
+      "global_basinkv_wht_int4_mib": 884.0,
+      "basinkv_quest_int8_index_mib": 107.25,
+      "basinkv_sphere_int4_index_mib": 29.25,
+      "total_1m_budget_check_ram_gib_wht4": 1.509
+    },
+    {
+      "ctx": 524288,
+      "swa_fixed_fp16_mib": 78.0,
+      "global_fp16_mib": 6656.0,
+      "global_q8_0_mib": 3536.0,
+      "global_native_fq4_gs32_mib": 2080.0,
+      "global_basinkv_wht_int4_mib": 1768.0,
+      "basinkv_quest_int8_index_mib": 214.5,
+      "basinkv_sphere_int4_index_mib": 58.5,
+      "total_1m_budget_check_ram_gib_wht4": 2.372
+    },
+    {
+      "ctx": 1048576,
+      "swa_fixed_fp16_mib": 78.0,
+      "global_fp16_mib": 13312.0,
+      "global_q8_0_mib": 7072.0,
+      "global_native_fq4_gs32_mib": 4160.0,
+      "global_basinkv_wht_int4_mib": 3536.0,
+      "basinkv_quest_int8_index_mib": 429.0,
+      "basinkv_sphere_int4_index_mib": 117.0,
+      "total_1m_budget_check_ram_gib_wht4": 4.099
+    }
+  ]
+}

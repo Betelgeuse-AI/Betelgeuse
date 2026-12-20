@@ -1,0 +1,22 @@
+{
+  "variant": "ilp4_prob10_smem_dp4a",
+  "shape": [19968, 6656],
+  "uncompressed_bytes": 68530176,
+  "compressed_total_bytes": 61212032,
+  "raw_bpw": 4.1250,
+  "rans_stream_bpw": 3.4635,
+  "rans_total_bpw": 3.6845,
+  "warp_pad_pct": 2.204,
+  "compression_ratio": 1.1196,
+  "roundtrip_mismatches": 0,
+  "gemv_max_abs": 3.520399e-07,
+  "gemv_nmse": 1.024833e-13,
+  "uncomp_dp4a_med_us": 503.81,
+  "uncomp_dp4a_p95_us": 508.06,
+  "uncomp_dp4a_phys_gb_s": 136.02,
+  "rans_ilp4_med_us": 1302.53,
+  "rans_ilp4_p95_us": 1310.72,
+  "rans_ilp4_phys_gb_s": 46.99,
+  "rans_ilp4_equiv_uncomp_gb_s": 52.61,
+  "speedup_vs_raw_dp4a": 0.387
+}

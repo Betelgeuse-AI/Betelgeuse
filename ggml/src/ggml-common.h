@@ -211,6 +211,16 @@ typedef struct {
 } block_q4_1;
 static_assert(sizeof(block_q4_1) == 2 * sizeof(ggml_half) + QK4_1 / 2, "wrong q4_1 block size/padding");
 
+#define QK_FQ4_G256 256
+#define QR_FQ4_G256 2
+#define QI_FQ4_G256 (QK_FQ4_G256 / (4 * QR_FQ4_G256))
+typedef struct {
+    ggml_half d; // scale
+    ggml_half o; // fractional zero-point offset: w = (q + o) * d
+    uint8_t qs[QK_FQ4_G256 / 2]; // low nibble even col, high nibble odd col
+} block_fq4_g256;
+static_assert(sizeof(block_fq4_g256) == 2 * sizeof(ggml_half) + QK_FQ4_G256 / 2, "wrong fq4_g256 block size/padding");
+
 #define QK_MXFP4 32
 typedef struct {
     uint8_t e; // E8M0

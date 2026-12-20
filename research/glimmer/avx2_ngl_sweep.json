@@ -1,0 +1,50 @@
+[
+  {
+    "name": "scalar_ngl43_ub512",
+    "ngl": 43,
+    "ub": 512,
+    "kv": "q8_0",
+    "ok": true,
+    "pp_tps": 4.13,
+    "tg_tps": 3.64,
+    "vram_used_free_mib": "11353, 557"
+  },
+  {
+    "name": "avx2_ngl43_ub512",
+    "ngl": 43,
+    "ub": 512,
+    "kv": "q8_0",
+    "ok": true,
+    "pp_tps": 13.99,
+    "tg_tps": 6.28,
+    "vram_used_free_mib": "11353, 557"
+  },
+  {
+    "name": "avx2_ngl44_ub512",
+    "ngl": 44,
+    "ub": 512,
+    "kv": "q4_0",
+    "ok": true,
+    "pp_tps": 13.46,
+    "tg_tps": 6.92,
+    "vram_used_free_mib": "11563, 347"
+  },
+  {
+    "name": "avx2_ngl45_ub128",
+    "ngl": 45,
+    "ub": 128,
+    "kv": "q4_0",
+    "ok": true,
+    "pp_tps": 15.84,
+    "tg_tps": 7.33,
+    "vram_used_free_mib": "11697, 213"
+  },
+  {
+    "name": "avx2_ngl46_ub64",
+    "ngl": 46,
+    "ub": 64,
+    "kv": "q4_0",
+    "ok": false,
+    "note": "RemoteDisconnected / crash in ggml_cuda_mul_mat (VRAM exhaustion)"
+  }
+]

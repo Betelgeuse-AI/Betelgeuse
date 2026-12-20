@@ -1,0 +1,32 @@
+[
+  {
+    "target_ctx": 2048,
+    "prompt_n": 2018,
+    "pp_tps": 374.039,
+    "tg_tps": 7.214,
+    "needle_hit": true,
+    "mem_post": {
+      "VmRSS": 12592.82,
+      "RssAnon": 278.5,
+      "RssFile": 12253.73,
+      "VmSwap": 214.12,
+      "vram_used_mib": 11583,
+      "vram_free_mib": 327
+    }
+  },
+  {
+    "target_ctx": 65536,
+    "prompt_n": 64680,
+    "pp_tps": 372.776,
+    "tg_tps": 5.945,
+    "needle_hit": true,
+    "mem_post": {
+      "VmRSS": 12024.78,
+      "RssAnon": 140.6,
+      "RssFile": 11785.7,
+      "VmSwap": 410.06,
+      "vram_used_mib": 11847,
+      "vram_free_mib": 63
+    }
+  }
+]

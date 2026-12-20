@@ -1,0 +1,99 @@
+{
+  "kv_type": "q4_0",
+  "ngl": 43,
+  "results": [
+    {
+      "target_ctx": 2048,
+      "alloc_ctx": 2304,
+      "kv_type": "q4_0",
+      "ngl": 43,
+      "status": "ok",
+      "prompt_n": 2018,
+      "prompt_per_second": 341.114,
+      "predicted_n": 24,
+      "predicted_per_second": 6.208,
+      "wall_s": 9.63,
+      "needle_expected": "732048",
+      "needle_hit": true,
+      "content_preview": " 732048<|start|>assistant to=self<|message|>We need to answer question: What is ",
+      "mem_idle": {
+        "VmRSS": 13024.25,
+        "RssAnon": 82.01,
+        "RssFile": 12894.11,
+        "VmSwap": 234.46,
+        "vram_used_mib": 11033,
+        "vram_free_mib": 877
+      },
+      "mem_post": {
+        "VmRSS": 12494.95,
+        "RssAnon": 159.48,
+        "RssFile": 12313.17,
+        "VmSwap": 330.82,
+        "vram_used_mib": 11343,
+        "vram_free_mib": 567
+      }
+    },
+    {
+      "target_ctx": 4096,
+      "alloc_ctx": 4352,
+      "kv_type": "q4_0",
+      "ngl": 43,
+      "status": "ok",
+      "prompt_n": 4024,
+      "prompt_per_second": 349.286,
+      "predicted_n": 24,
+      "predicted_per_second": 6.11,
+      "wall_s": 15.3,
+      "needle_expected": "734096",
+      "needle_hit": true,
+      "content_preview": " 734096<|start|>assistant to=self<|message|>We need to reason efficiently and in",
+      "mem_idle": {
+        "VmRSS": 13052.5,
+        "RssAnon": 89.16,
+        "RssFile": 12907.58,
+        "VmSwap": 227.68,
+        "vram_used_mib": 11043,
+        "vram_free_mib": 867
+      },
+      "mem_post": {
+        "VmRSS": 12464.58,
+        "RssAnon": 282.29,
+        "RssFile": 12123.84,
+        "VmSwap": 218.3,
+        "vram_used_mib": 11365,
+        "vram_free_mib": 545
+      }
+    },
+    {
+      "target_ctx": 16384,
+      "alloc_ctx": 16640,
+      "kv_type": "q4_0",
+      "ngl": 43,
+      "status": "ok",
+      "prompt_n": 16162,
+      "prompt_per_second": 374.277,
+      "predicted_n": 24,
+      "predicted_per_second": 5.962,
+      "wall_s": 47.06,
+      "needle_expected": "736411",
+      "needle_hit": true,
+      "content_preview": " 736411<|start|>assistant to=user<|message|>736411\n\nWait, the user prompt includ",
+      "mem_idle": {
+        "VmRSS": 13214.23,
+        "RssAnon": 82.05,
+        "RssFile": 13130.41,
+        "VmSwap": 242.95,
+        "vram_used_mib": 11099,
+        "vram_free_mib": 811
+      },
+      "mem_post": {
+        "VmRSS": 12412.6,
+        "RssAnon": 280.62,
+        "RssFile": 12084.33,
+        "VmSwap": 232.72,
+        "vram_used_mib": 11421,
+        "vram_free_mib": 489
+      }
+    }
+  ]
+}

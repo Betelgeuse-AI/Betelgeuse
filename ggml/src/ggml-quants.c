@@ -144,6 +144,48 @@ void quantize_row_q4_0_ref(const float * GGML_RESTRICT x, block_q4_0 * GGML_REST
     }
 }
 
+void dequantize_row_fq4_g256(const block_fq4_g256 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_FQ4_G256 == 0);
+    const int64_t nb = k / QK_FQ4_G256;
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const float o = GGML_FP16_TO_FP32(x[i].o);
+        for (int j = 0; j < QK_FQ4_G256 / 2; ++j) {
+            const float x0 = (float) (x[i].qs[j] & 0x0F);
+            const float x1 = (float) (x[i].qs[j] >> 4);
+            y[i * QK_FQ4_G256 + 2 * j + 0] = (x0 + o) * d;
+            y[i * QK_FQ4_G256 + 2 * j + 1] = (x1 + o) * d;
+        }
+    }
+}
+
+void quantize_row_fq4_g256_ref(const float * GGML_RESTRICT x, block_fq4_g256 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_FQ4_G256 == 0);
+    const int64_t nb = k / QK_FQ4_G256;
+    for (int64_t i = 0; i < nb; i++) {
+        float low = FLT_MAX;
+        float high = -FLT_MAX;
+        for (int j = 0; j < QK_FQ4_G256; ++j) {
+            const float v = x[i * QK_FQ4_G256 + j];
+            if (v < low) low = v;
+            if (v > high) high = v;
+        }
+        const float span = (high - low > 0.0f) ? (high - low) : fabsf(high);
+        const float scale_raw = fmaxf(span / 15.0f, ldexpf(1.0f, -24));
+        y[i].d = GGML_FP32_TO_FP16(scale_raw);
+        const float scale = GGML_FP16_TO_FP32(y[i].d);
+        y[i].o = GGML_FP32_TO_FP16(low / scale);
+        const float off = GGML_FP16_TO_FP32(y[i].o);
+        for (int j = 0; j < QK_FQ4_G256 / 2; ++j) {
+            int q0 = (int) rintf(x[i * QK_FQ4_G256 + 2 * j + 0] / scale - off);
+            int q1 = (int) rintf(x[i * QK_FQ4_G256 + 2 * j + 1] / scale - off);
+            q0 = q0 < 0 ? 0 : (q0 > 15 ? 15 : q0);
+            q1 = q1 < 0 ? 0 : (q1 > 15 ? 15 : q1);
+            y[i].qs[j] = (uint8_t) (q0 | (q1 << 4));
+        }
+    }
+}
+
 void quantize_row_q4_1_ref(const float * GGML_RESTRICT x, block_q4_1 * GGML_RESTRICT y, int64_t k) {
     const int qk = QK4_1;
 
@@ -5671,6 +5713,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
                         return false;
                     }
                 }
+            } break;
+        case GGML_TYPE_FQ4_G256:
+            {
+                VALIDATE_ROW_DATA_DM_F16_IMPL(block_fq4_g256, data, nb, d, o);
             } break;
         case GGML_TYPE_Q2_K:
             {

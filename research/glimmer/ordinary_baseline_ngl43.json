@@ -1,0 +1,214 @@
+{
+  "ngl": 43,
+  "ctx": 4096,
+  "model": "/home/zyxciss/Models/Muse-Glimmer-1.5-30B-FQ4-G256.gguf",
+  "cases": {
+    "short_a": {
+      "content": " Paris. The capital of France is Paris. The capital of France is Paris. The capital of France is Paris. The capital of France is Paris. The capital",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 6,
+        "prompt_ms": 1750.355,
+        "prompt_per_token_ms": 291.72583333333336,
+        "prompt_per_second": 3.4278760594279447,
+        "predicted_n": 32,
+        "predicted_ms": 8949.882,
+        "predicted_per_token_ms": 288.70587096774193,
+        "predicted_per_second": 3.46373281792989
+      }
+    },
+    "short_b_repeat": {
+      "content": " Paris. The capital of France is Paris. The capital of France is Paris. The capital of France is Paris. The capital of France is Paris. The capital",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 6,
+        "prompt_ms": 1469.945,
+        "prompt_per_token_ms": 244.9908333333333,
+        "prompt_per_second": 4.081785372922116,
+        "predicted_n": 32,
+        "predicted_ms": 8607.449,
+        "predicted_per_token_ms": 277.6596451612903,
+        "predicted_per_second": 3.6015316500858727
+      }
+    },
+    "turn1": {
+      "content": "<|start|>assistant to=user<|message|>Tokyo. The capital of Japan",
+      "timings": {
+        "cache_n": 1,
+        "prompt_n": 14,
+        "prompt_ms": 3666.142,
+        "prompt_per_token_ms": 261.8672857142857,
+        "prompt_per_second": 3.818728243477749,
+        "predicted_n": 12,
+        "predicted_ms": 3054.672,
+        "predicted_per_token_ms": 277.69745454545455,
+        "predicted_per_second": 3.601041290194168
+      }
+    },
+    "turn2_reuse": {
+      "content": " Rome. Question: What is the capital of France? Answer",
+      "timings": {
+        "cache_n": 10,
+        "prompt_n": 21,
+        "prompt_ms": 5148.4,
+        "prompt_per_token_ms": 245.16190476190474,
+        "prompt_per_second": 4.078937145520939,
+        "predicted_n": 12,
+        "predicted_ms": 3034.165,
+        "predicted_per_token_ms": 275.8331818181818,
+        "predicted_per_second": 3.625379634924271
+      }
+    },
+    "turn2_fresh": {
+      "content": " Rome. Question: What is the capital of France? Answer",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 31,
+        "prompt_ms": 7404.987,
+        "prompt_per_token_ms": 238.8705483870968,
+        "prompt_per_second": 4.186367916648605,
+        "predicted_n": 12,
+        "predicted_ms": 3035.835,
+        "predicted_per_token_ms": 275.985,
+        "predicted_per_second": 3.6233853289128035
+      }
+    },
+    "code_bench_64": {
+      "content": "def binary_search(arr: list[int], target: int) -> int:\n    \"\"\"\n    Search for target in sorted list arr using binary search.\n\n    Args:\n        arr: A sorted list of integers in ascending order.\n        target: The integer value to search for.\n\n    Returns:\n        The index of target in arr",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 26,
+        "prompt_ms": 6302.253,
+        "prompt_per_token_ms": 242.39434615384613,
+        "prompt_per_second": 4.125508766468118,
+        "predicted_n": 64,
+        "predicted_ms": 17289.949,
+        "predicted_per_token_ms": 274.4436349206349,
+        "predicted_per_second": 3.6437354442167527
+      }
+    },
+    "ub1": {
+      "content": " Paris. The capital of Italy is Rome. The capital of Spain is Madrid.",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 6,
+        "prompt_ms": 1626.839,
+        "prompt_per_token_ms": 271.13983333333334,
+        "prompt_per_second": 3.688133859589056,
+        "predicted_n": 16,
+        "predicted_ms": 4123.784,
+        "predicted_per_token_ms": 274.9189333333333,
+        "predicted_per_second": 3.637435908379295
+      }
+    },
+    "nographs": {
+      "content": " Paris. The capital of France is Paris. The capital of France is Paris.",
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 6,
+        "prompt_ms": 1520.948,
+        "prompt_per_token_ms": 253.49133333333336,
+        "prompt_per_second": 3.9449080441934896,
+        "predicted_n": 16,
+        "predicted_ms": 4247.906,
+        "predicted_per_token_ms": 283.19373333333334,
+        "predicted_per_second": 3.5311515838627314
+      }
+    }
+  },
+  "comparisons": {
+    "repeated_req": {
+      "text_equal": true,
+      "max_lp_diff": 0.0
+    },
+    "multiturn_reuse_vs_fresh": {
+      "text_equal": true,
+      "max_lp_diff": 0.12046289443969727
+    },
+    "main_vs_ub1": {
+      "prefix_equal": false,
+      "max_lp_diff": 4.612167954444885
+    },
+    "main_vs_nographs": {
+      "prefix_equal": true,
+      "max_lp_diff": 0.0
+    }
+  },
+  "main_cmd": [
+    "build-glimmer/bin/bel-server",
+    "-m",
+    "/home/zyxciss/Models/Muse-Glimmer-1.5-30B-FQ4-G256.gguf",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "18300",
+    "--no-webui",
+    "--no-warmup",
+    "-t",
+    "6",
+    "-np",
+    "1",
+    "-c",
+    "4096",
+    "-b",
+    "512",
+    "-ub",
+    "512",
+    "-ngl",
+    "43",
+    "-ctk",
+    "q8_0",
+    "-ctv",
+    "q8_0",
+    "-fa",
+    "on",
+    "-ot",
+    "^token_embd\\.weight=CPU",
+    "-lv",
+    "4"
+  ],
+  "load_s": 15.07,
+  "mem_idle": {
+    "VmRSS": 12495.69,
+    "RssAnon": 67.68,
+    "RssFile": 12427.41,
+    "VmSwap": 261.14,
+    "vram_used_mib": 11075,
+    "vram_free_mib": 835
+  },
+  "mem_post": {
+    "VmRSS": 12014.59,
+    "RssAnon": 223.64,
+    "RssFile": 11780.44,
+    "VmSwap": 251.07,
+    "vram_used_mib": 11353,
+    "vram_free_mib": 557
+  },
+  "main_mem_lines": [
+    "0.00.497.296 I common_memory_breakdown_print: | memory breakdown [MiB] | total    free     self   model   context   compute    unaccounted |",
+    "0.00.497.301 I common_memory_breakdown_print: |   - CUDA0 (RTX 3060)   | 11909 = 11782 + (10928 = 10659 +      67 +     200) +      -10802 |",
+    "0.09.659.901 I load_tensors: offloaded 43/53 layers to GPU",
+    "0.09.659.924 I load_tensors:   CPU_Mapped model buffer size =     0.20 MiB",
+    "0.09.659.925 I load_tensors:   CPU_Mapped model buffer size =     0.10 MiB",
+    "0.09.659.926 I load_tensors:   CPU_Mapped model buffer size =     0.10 MiB",
+    "0.09.659.926 I load_tensors:   CPU_Mapped model buffer size =     0.10 MiB",
+    "0.09.659.926 I load_tensors:   CPU_Mapped model buffer size =     0.10 MiB",
+    "0.09.659.927 I load_tensors:   CPU_Mapped model buffer size =     0.41 MiB",
+    "0.09.659.927 I load_tensors:   CPU_Mapped model buffer size =     0.01 MiB",
+    "0.09.659.929 I load_tensors:   CPU_Mapped model buffer size =  1137.23 MiB",
+    "0.09.659.930 I load_tensors:   CPU_Mapped model buffer size =   237.96 MiB",
+    "0.09.659.930 I load_tensors:   CPU_Mapped model buffer size =   237.96 MiB",
+    "0.09.659.930 I load_tensors:   CPU_Mapped model buffer size =   237.96 MiB",
+    "0.09.659.931 I load_tensors:   CPU_Mapped model buffer size =   237.96 MiB",
+    "0.09.659.932 I load_tensors:   CPU_Mapped model buffer size =   951.84 MiB",
+    "0.09.659.942 I load_tensors:        CUDA0 model buffer size = 10660.00 MiB",
+    "0.12.217.540 I llama_kv_cache:        CPU KV buffer size =     4.25 MiB",
+    "0.12.218.260 I llama_kv_cache:      CUDA0 KV buffer size =    23.38 MiB",
+    "0.12.224.743 I llama_kv_cache:        CPU KV buffer size =    10.62 MiB",
+    "0.12.225.208 I llama_kv_cache:      CUDA0 KV buffer size =    41.19 MiB",
+    "0.12.302.954 I sched_reserve:      CUDA0 compute buffer size =   200.42 MiB",
+    "0.12.302.958 I sched_reserve:  CUDA_Host compute buffer size =    58.53 MiB",
+    "1.24.566.154 I common_memory_breakdown_print: | memory breakdown [MiB] | total   free     self   model   context   compute    unaccounted |",
+    "1.24.566.155 I common_memory_breakdown_print: |   - CUDA0 (RTX 3060)   | 11909 =  556 + (10928 = 10659 +      67 +     200) +         423 |"
+  ]
+}

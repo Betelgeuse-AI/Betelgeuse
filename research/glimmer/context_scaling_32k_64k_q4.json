@@ -1,0 +1,68 @@
+{
+  "kv_type": "q4_0",
+  "ngl": 43,
+  "results": [
+    {
+      "target_ctx": 32768,
+      "alloc_ctx": 33024,
+      "kv_type": "q4_0",
+      "ngl": 43,
+      "status": "ok",
+      "prompt_n": 32346,
+      "prompt_per_second": 366.057,
+      "predicted_n": 24,
+      "predicted_per_second": 5.758,
+      "wall_s": 92.38,
+      "needle_expected": "732849",
+      "needle_hit": true,
+      "content_preview": " 732849<|start|>assistant to=user<|message|>732849\n\nWait, need to reason? The in",
+      "mem_idle": {
+        "VmRSS": 12992.07,
+        "RssAnon": 103.3,
+        "RssFile": 12810.28,
+        "VmSwap": 233.56,
+        "vram_used_mib": 11167,
+        "vram_free_mib": 743
+      },
+      "mem_post": {
+        "VmRSS": 12306.52,
+        "RssAnon": 262.77,
+        "RssFile": 11984.75,
+        "VmSwap": 266.73,
+        "vram_used_mib": 11489,
+        "vram_free_mib": 421
+      }
+    },
+    {
+      "target_ctx": 65536,
+      "alloc_ctx": 65792,
+      "kv_type": "q4_0",
+      "ngl": 43,
+      "status": "ok",
+      "prompt_n": 64680,
+      "prompt_per_second": 354.757,
+      "predicted_n": 24,
+      "predicted_per_second": 5.419,
+      "wall_s": 186.61,
+      "needle_expected": "735698",
+      "needle_hit": true,
+      "content_preview": " 735698<|start|>assistant to=self<|message|>We need to reason efficiently and po",
+      "mem_idle": {
+        "VmRSS": 13349.2,
+        "RssAnon": 113.25,
+        "RssFile": 13116.42,
+        "VmSwap": 243.29,
+        "vram_used_mib": 11307,
+        "vram_free_mib": 603
+      },
+      "mem_post": {
+        "VmRSS": 12270.23,
+        "RssAnon": 293.11,
+        "RssFile": 11878.67,
+        "VmSwap": 266.66,
+        "vram_used_mib": 11631,
+        "vram_free_mib": 279
+      }
+    }
+  ]
+}
