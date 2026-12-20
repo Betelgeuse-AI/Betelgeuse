@@ -1,0 +1,4 @@
+G01_serial_vs_packed_serial top1=8/8 max_abs=4.252910 rms=0.413703 nmse=0.00544375 mean_kl=0.0411316 max_kl=0.155751
+G01_batched_vs_packed_batched top1=8/8 max_abs=2.598941 rms=0.300034 nmse=0.00301127 mean_kl=0.0144276 max_kl=0.0323878
+G01_serial_vs_G01_batched top1=8/8 max_abs=4.377668 rms=0.498563 nmse=0.00790608 mean_kl=0.0485679 max_kl=0.124417
+packed_serial_vs_packed_batched top1=8/8 max_abs=2.795549 rms=0.455119 nmse=0.00644861 mean_kl=0.0237855 max_kl=0.0813852

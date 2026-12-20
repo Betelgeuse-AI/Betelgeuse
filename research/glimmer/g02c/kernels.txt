@@ -1,0 +1,35 @@
+blk.0.ffn_gate.weight
+N=19968 K=6656 raw=68530176 packed=59493616 bpw=3.58162 h2d_us=2915.04 h2d_GBs=23.51 unpack_us=1516.54 gemv_us=352.58 physical_GBs=168.74 equivalent_GBs=194.37 mismatch=0 nmse=1.01e-14
+B=3 panel_us=406.53 mmq_us=340.99 tops=2.34 nmse=7.65e-14
+B=16 panel_us=406.53 mmq_us=372.80 tops=11.41 nmse=7.65e-14
+B=128 panel_us=406.53 mmq_us=1051.65 tops=32.35 nmse=7.65e-14
+B=512 panel_us=406.53 mmq_us=4316.16 tops=31.53 nmse=7.65e-14
+dense_s8_us=1361.76 dense_s8_tops=99.942
+blk.0.ffn_down.weight
+N=6656 K=19968 raw=68530176 packed=59868760 bpw=3.60420 h2d_us=2910.88 h2d_GBs=23.54 unpack_us=1358.85 gemv_us=360.45 physical_GBs=166.10 equivalent_GBs=190.13 mismatch=0 nmse=2.54e-14
+B=3 panel_us=403.46 mmq_us=577.28 tops=1.38 nmse=2.1e-13
+B=16 panel_us=403.46 mmq_us=572.42 tops=7.43 nmse=2.1e-13
+B=128 panel_us=403.46 mmq_us=1097.70 tops=31.00 nmse=2.1e-13
+B=512 panel_us=403.46 mmq_us=4260.86 tops=31.94 nmse=2.1e-13
+dense_s8_us=1340.35 dense_s8_tops=101.538
+blk.24.ffn_up.weight
+N=19968 K=6656 raw=68530176 packed=59903108 bpw=3.60627 h2d_us=2910.66 h2d_GBs=23.54 unpack_us=1313.47 gemv_us=350.82 physical_GBs=170.75 equivalent_GBs=195.35 mismatch=0 nmse=1.01e-14
+B=3 panel_us=402.43 mmq_us=330.75 tops=2.41 nmse=7.55e-14
+B=16 panel_us=402.43 mmq_us=370.69 tops=11.47 nmse=7.55e-14
+B=128 panel_us=402.43 mmq_us=1051.65 tops=32.35 nmse=7.55e-14
+B=512 panel_us=402.43 mmq_us=4131.23 tops=32.94 nmse=7.55e-14
+dense_s8_us=1357.79 dense_s8_tops=100.234
+blk.0.attn_q.weight
+N=4096 K=6656 raw=14057472 packed=12403280 bpw=3.64230 h2d_us=597.34 h2d_GBs=23.53 unpack_us=279.55 gemv_us=87.04 physical_GBs=142.50 equivalent_GBs=161.51 mismatch=0 nmse=9.46e-15
+B=3 panel_us=91.07 mmq_us=161.70 tops=1.01 nmse=7.33e-14
+B=16 panel_us=91.07 mmq_us=179.81 tops=4.85 nmse=7.33e-14
+B=128 panel_us=91.07 mmq_us=278.53 tops=25.06 nmse=7.33e-14
+B=512 panel_us=91.07 mmq_us=869.38 tops=32.11 nmse=7.33e-14
+dense_s8_us=339.84 dense_s8_tops=82.148
+output.weight
+N=202048 K=6656 raw=693428736 packed=609012616 bpw=3.62289 h2d_us=29598.62 h2d_GBs=23.43 unpack_us=13157.38 gemv_us=3384.32 physical_GBs=179.95 equivalent_GBs=204.89 mismatch=0 nmse=1.05e-14
+B=3 panel_us=3923.87 mmq_us=2268.16 tops=3.56 nmse=7.78e-14
+B=16 panel_us=3923.87 mmq_us=2474.94 tops=17.39 nmse=7.78e-14
+B=128 panel_us=3923.87 mmq_us=10979.14 tops=31.36 nmse=7.78e-14
+B=512 panel_us=3923.87 mmq_us=43357.18 tops=31.76 nmse=7.78e-14
+dense_s8_us=14691.33 dense_s8_tops=93.736

@@ -1,0 +1,51 @@
+reference
+model used_mib=11026.19 free_mib=882.94
+ready used_mib=11026.19 free_mib=882.94
+llama_context: n_ctx                 = 4096
+llama_context: n_ubatch              = 512
+llama_kv_cache:        CPU KV buffer size =     2.25 MiB
+llama_kv_cache:      CUDA0 KV buffer size =    12.38 MiB
+llama_kv_cache:        CPU KV buffer size =     7.88 MiB
+llama_kv_cache:      CUDA0 KV buffer size =    36.02 MiB
+sched_reserve:      CUDA0 compute buffer size =   203.36 MiB
+sched_reserve:  CUDA_Host compute buffer size =    60.03 MiB
+context used_mib=11288.19 free_mib=620.94
+pp=64 tg=3 pp_ms=1032.617 tg_ms=449.991 pp_tps=61.978 tg_tps=6.667
+post_decode used_mib=11582.19 free_mib=326.94
+pp=2048 tg=32 pp_ms=4844.733 tg_ms=4550.126 pp_tps=422.727 tg_tps=7.033
+post_decode used_mib=11612.19 free_mib=296.94
+teacher vocab=202048 prefix=17 forced=8 modes=2
+
+packed
+model used_mib=132.19 free_mib=11776.94
+tensors=417 tested=0 raw=13668475392 stored=11982802688 bpw=3.616282 norms=5617664 resident_mib=11433.057
+ready used_mib=11600.19 free_mib=308.94
+llama_context: n_ctx                 = 4096
+llama_context: n_ubatch              = 512
+llama_kv_cache:      CUDA0 KV buffer size =    14.63 MiB
+llama_kv_cache:      CUDA0 KV buffer size =    43.89 MiB
+sched_reserve:      CUDA0 compute buffer size =   177.02 MiB
+sched_reserve:  CUDA_Host compute buffer size =    60.03 MiB
+context used_mib=11844.19 free_mib=64.94
+pp=64 tg=3 pp_ms=388.810 tg_ms=247.537 pp_tps=164.605 tg_tps=12.119
+post_decode used_mib=11876.19 free_mib=32.94
+pp=2048 tg=32 pp_ms=4205.248 tg_ms=2443.980 pp_tps=487.011 tg_tps=13.093
+post_decode used_mib=11876.19 free_mib=32.94
+teacher vocab=202048 prefix=17 forced=8 modes=2
+
+reserve
+model used_mib=132.19 free_mib=11776.94
+tensors=417 tested=0 raw=13668475392 stored=11982802688 bpw=3.616282 norms=5617664 resident_mib=11433.057
+fixed_reserve_mib=128
+ready used_mib=11720.19 free_mib=188.94
+llama_context: n_ctx                 = 4096
+llama_context: n_ubatch              = 128
+llama_kv_cache:      CUDA0 KV buffer size =    14.63 MiB
+llama_kv_cache:      CUDA0 KV buffer size =    43.89 MiB
+sched_reserve:      CUDA0 compute buffer size =    44.26 MiB
+sched_reserve:  CUDA_Host compute buffer size =    15.01 MiB
+context used_mib=11832.19 free_mib=76.94
+pp=64 tg=3 pp_ms=423.342 tg_ms=263.866 pp_tps=151.178 tg_tps=11.369
+post_decode used_mib=11864.19 free_mib=44.94
+pp=2048 tg=32 pp_ms=6314.729 tg_ms=2430.963 pp_tps=324.321 tg_tps=13.164
+post_decode used_mib=11864.19 free_mib=44.94

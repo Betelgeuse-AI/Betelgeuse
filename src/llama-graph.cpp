@@ -1,4 +1,5 @@
 #include "llama-graph.h"
+#include "../ggml/src/ggml-cuda/custom-dispatch.h"
 
 #include "llama-impl.h"
 #include "llama-model.h"
@@ -1947,7 +1948,16 @@ ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * cur) const {
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
-    ggml_tensor * res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
+    ggml_tensor * res;
+    if (w->type == GGML_TYPE_FQ4_G256 && w->extra && w->op_params[0] == 0x47303243) {
+        GGML_ASSERT(ggml_is_matrix(cur_mm) && cur_mm->type == GGML_TYPE_F32 && cur_mm->ne[0] == w->ne[0]);
+        ggml_tensor * input = ggml_is_contiguous(cur_mm) ? cur_mm : ggml_cont(ctx0, cur_mm);
+        auto unsupported = [](ggml_tensor *, int, int, void *) { GGML_ABORT("compressed FQ4 requires SM86"); };
+        res = ggml_custom_4d(ctx0, GGML_TYPE_F32, w->ne[1], input->ne[1], 1, 1, &input, 1, unsupported, 1, nullptr);
+        ggml_cuda_custom_dispatch::set(res, static_cast<ggml_cuda_custom_dispatch *>(w->extra));
+    } else {
+        res = ggml_mul_mat_ext(ctx0, w, cur_mm, get_weight_scale(w), get_input_scale(w));
+    }
 
     if (w->type == GGML_TYPE_NVFP4) {
         ggml_prec_set_acc(res, GGML_PREC_BF16);
