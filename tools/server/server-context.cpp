@@ -5559,33 +5559,50 @@ private:
                     if (slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
                         continue;
                     }
-                    bool slot_has_media = false;
-                    if (slot.task->tokens.has_mtmd) {
-                        for (int32_t ti = 0; ti < slot.task->n_tokens(); ++ti) {
-                            if (slot.task->tokens[ti] == LLAMA_TOKEN_NULL) {
-                                slot_has_media = true;
-                                break;
+                    int32_t cur_pos = 0;
+                    if (slot.state == SLOT_STATE_PROCESSING_PROMPT) {
+                        cur_pos = slot.prompt.n_tokens();
+                    } else if (slot.task->params.cache_prompt && !slot.task->is_stateless()) {
+                        cur_pos = slot.prompt.tokens.get_common_prefix(slot.task->tokens);
+                    }
+                    int32_t contig_text = 0;
+                    if (!slot.task->tokens.has_mtmd) {
+                        contig_text = std::max<int32_t>(0, slot.task->n_tokens() - cur_pos);
+                    } else if (cur_pos < slot.task->n_tokens()) {
+                        if (slot.task->tokens[cur_pos] == LLAMA_TOKEN_NULL) {
+                            has_mtmd_pending = true;
+                        } else {
+                            for (int32_t ti = cur_pos; ti < slot.task->n_tokens(); ++ti) {
+                                if (slot.task->tokens[ti] == LLAMA_TOKEN_NULL) {
+                                    break;
+                                }
+                                contig_text++;
                             }
                         }
                     }
-                    if (!slot_has_media) {
-                        int32_t cached_prefix = 0;
-                        if (slot.state == SLOT_STATE_PROCESSING_PROMPT) {
-                            cached_prefix = slot.prompt.n_tokens();
-                        } else if (slot.task->params.cache_prompt && !slot.task->is_stateless()) {
-                            cached_prefix = slot.prompt.tokens.get_common_prefix(slot.task->tokens);
-                        }
-                        pending_prompt_tokens += std::max<int32_t>(0, slot.task->n_tokens() - cached_prefix);
-                    } else {
-                        has_mtmd_pending = true;
-                    }
+                    pending_prompt_tokens += contig_text;
                 }
             }
             if (!has_mtmd_pending && pending_prompt_tokens > 0) {
                 llama_prefill_phase_begin(ctx_tgt, pending_prompt_tokens);
             }
-        } else if (!generating.empty() && llama_in_prefill_phase(ctx_tgt)) {
-            llama_prefill_phase_end(ctx_tgt);
+        } else if (llama_in_prefill_phase(ctx_tgt)) {
+            bool stop_prefill = !generating.empty();
+            if (!stop_prefill) {
+                for (const auto & slot : slots) {
+                    if (slot.is_processing() &&
+                        (slot.state == SLOT_STATE_STARTED || slot.state == SLOT_STATE_PROCESSING_PROMPT) &&
+                        slot.task->tokens.has_mtmd &&
+                        slot.prompt.n_tokens() < slot.task->n_tokens() &&
+                        slot.task->tokens[slot.prompt.n_tokens()] == LLAMA_TOKEN_NULL) {
+                        stop_prefill = true;
+                        break;
+                    }
+                }
+            }
+            if (stop_prefill) {
+                llama_prefill_phase_end(ctx_tgt);
+            }
         }
 
         // process in chunks of params.n_batch
@@ -6096,6 +6113,9 @@ private:
                         // process the mtmd chunk
                         // note: it submits its own decode, potentially be async
                         //       so the timing is queued and flushed on the next sync
+                        if (llama_in_prefill_phase(ctx_tgt)) {
+                            llama_prefill_phase_end(ctx_tgt);
+                        }
                         metrics_pre_decode();
 
                         // encode on the worker thread, so we can still handle metrics tasks
