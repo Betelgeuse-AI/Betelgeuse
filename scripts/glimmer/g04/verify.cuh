@@ -26,6 +26,7 @@ static struct g04_workspace {
     int n_slots = 0;
     int ring_head = 0;   // oldest in-flight slot
     int ring_enq = -1;   // last enqueued host id
+    bool gate_spill = false;
     bool use_zv = true;
     bool zv_split = true;
     bool dma_enabled = true;
@@ -57,6 +58,10 @@ static struct g04_workspace {
     void init(const residency & data) {
         arena = data.device;
         if (const char * v = getenv("G04_USE_ZV")) use_zv = atoi(v) != 0;
+        u32 max_words;
+        CU(cudaMemcpyFromSymbol(&max_words, mt_max_words, sizeof(max_words)));
+        if (max_words + 3 > MT::scr_words || mt_min_length < 5) use_zv = false;
+        printf("mt_payload_max=%u min_length=%d\n", max_words, mt_min_length);
         if (const char * v = getenv("G04_ZV_SPLIT")) zv_split = atoi(v) != 0;
         if (const char * v = getenv("G04_PROFILE")) profile = atoi(v) != 0;
         if (const char * v = getenv("G03_SERIAL_K")) {
@@ -123,10 +128,12 @@ static bool g04_place(projection & w, ggml_tensor & t, const u32 * device, size_
     if (sscanf(t.name, "blk.%d.%47s", &layer, name) != 2) return false;
     const bool is_q = !strcmp(name, "attn_q.weight");
     const bool is_o = !strcmp(name, "attn_output.weight");
-    if (!is_q && !is_o && strcmp(name, "ffn_down.weight")) return false;
+    const bool is_gate = !strcmp(name, "attn_gate.weight");
+    if (!is_q && !is_o && !is_gate && strcmp(name, "ffn_down.weight")) return false;
+    if (!is_q && !is_o && is_gate != gws.gate_spill) return false;
     const int order = is_q ? layer : is_o ? layer + 52 : 104 + (layer * 25) % 52;
     if (order >= gws.offload) return false;
-    const int id = 3 * layer + (is_q ? 0 : is_o ? 1 : 2);
+    const int id = 4 * layer + (is_q ? 0 : is_gate ? 1 : is_o ? 2 : 3);
     void * ptr;
     CU(cudaMallocHost(&ptr, bytes));
     CU(cudaMemcpy(ptr, device, bytes, cudaMemcpyDeviceToHost));
@@ -179,8 +186,9 @@ static void g04_matmul(ggml_tensor * dst, void * stream_ptr, void * user) {
         float * sparts = gws.zv_split ? reinterpret_cast<float *>(gws.panel) : nullptr;
         zip_verify(data, gws.q, sparts, y, w.rows, w.k, batch, w.rows, stream);
     } else {
-        for (int row = 0; row < w.rows; row += chunk_rows) {
-            int rows = std::min(chunk_rows, w.rows - row);
+        const int panel_rows = small ? chunk_rows : (max_groups / kg / 128) * 128;
+        for (int row = 0; row < w.rows; row += panel_rows) {
+            int rows = std::min(panel_rows, w.rows - row);
             unpack_mt_s8panel(data, gws.panel, gws.meta, row, rows, w.k, stream);
             if (small && gws.parts) {
                 verify_mm<16, true><<<dim3(rows / 64, (batch + 15) / 16, kg), 128, 0, stream>>>(gws.panel, gws.meta, gws.q, gws.parts, kg, batch, rows);

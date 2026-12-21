@@ -1,0 +1,32 @@
+=== basin64 ===
+args: /tmp/g05/final /home/zyxciss/Models/Muse-Glimmer-1.5-30B-FQ4-G256.gguf /home/zyxciss/.cache/glimmer-g05/mix.gguf 65536 32 key da2 116 1024 6
+mt_codec(12b) avg_bits/triple=7.3420 mag_bpw=2.4473 (+sign=3.4473)
+codec=MT12 tensors=417 tested=0 raw=13668475392 stored=10000504960 bpw=3.018046 norms=5617664 resident_mib=9542.592
+mt_payload_max=665 min_length=5
+arena_mib=9560.000 packed_device_mib=9537.225 arena_slack_mib=22.775 pinned_mib=1900.000 stage_mib=57.556 dma_slots=1 use_zv=1 total_bpw=3.619299
+basin layers=13 host_bits=8 hot=8192 capacity=65616 index=sphere4
+gpu_pick=1 gate_spill=0 ubatch=1024
+dflash ngl=6 device_features=1 draft_ctx=2304 draft_kv=q4_0
+mode=base pp=64 pp_ms=442.027 pp_tps=144.787 emitted=3 ms=357.922 tps=8.382 rounds=3 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=357.628 pick_ms=0.008 rb_ms=0.000 basin_ms=0.274 rows=3 matches=0/0 exact=-1 hist=0:3, widths=0:3, prefix=0
+mode=d15 pp=64 pp_ms=209.374 pp_tps=305.672 emitted=3 ms=575.896 tps=5.209 rounds=3 proposed=45 accepted=0 commit=1.000 draft_ms=171.824 prop_ms=159.744 inj_ms=12.079 verify_ms=403.814 pick_ms=0.009 rb_ms=0.020 basin_ms=0.225 rows=48 matches=0/0 exact=-1 hist=0:3, widths=15:3, prefix=0
+task=key
+mode=da2 pp=65536 pp_ms=67176.307 pp_tps=975.582 emitted=20 ms=668.190 tps=29.932 rounds=5 proposed=43 accepted=15 commit=4.000 draft_ms=71.499 prop_ms=66.419 inj_ms=5.080 verify_ms=589.130 pick_ms=0.018 rb_ms=0.040 basin_ms=7.499 rows=48 matches=0/0 exact=-1 hist=1:1,2:1,3:1,4:1,5:1, widths=7:4,15:1, prefix=0
+text= 724913.<|eom|><|start|>assistant to=user<|message|>The secret passkey is 724913.<|eot|>
+peak_rss_mib=4040.19
+sampled_gpu_peak_mib=12067.06 free_min_mib=220.94 rss_hwm_mib=4041.57 anon_peak_mib=614.61 available_min_mib=10471.46 exit=0
+=== basin128 ===
+args: /tmp/g05/final /home/zyxciss/Models/Muse-Glimmer-1.5-30B-FQ4-G256.gguf /home/zyxciss/.cache/glimmer-g05/mix.gguf 131072 32 key da2 122 1536 6
+mt_codec(12b) avg_bits/triple=7.3420 mag_bpw=2.4473 (+sign=3.4473)
+codec=MT12 tensors=417 tested=0 raw=13668475392 stored=9640627200 bpw=2.909438 norms=5617664 resident_mib=9199.386
+mt_payload_max=665 min_length=5
+arena_mib=9220.000 packed_device_mib=9194.019 arena_slack_mib=25.981 pinned_mib=2243.207 stage_mib=57.556 dma_slots=1 use_zv=1 total_bpw=3.619299
+basin layers=13 host_bits=8 hot=8192 capacity=131152 index=sphere4
+gpu_pick=1 gate_spill=0 ubatch=1536
+dflash ngl=6 device_features=1 draft_ctx=2304 draft_kv=q4_0
+mode=base pp=64 pp_ms=424.004 pp_tps=150.942 emitted=3 ms=406.406 tps=7.382 rounds=3 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=406.124 pick_ms=0.007 rb_ms=0.000 basin_ms=0.263 rows=3 matches=0/0 exact=-1 hist=0:3, widths=0:3, prefix=0
+mode=d15 pp=64 pp_ms=223.125 pp_tps=286.835 emitted=3 ms=611.189 tps=4.908 rounds=3 proposed=45 accepted=0 commit=1.000 draft_ms=163.906 prop_ms=152.270 inj_ms=11.636 verify_ms=447.018 pick_ms=0.009 rb_ms=0.020 basin_ms=0.233 rows=48 matches=0/0 exact=-1 hist=0:3, widths=15:3, prefix=0
+task=key
+mode=da2 pp=131072 pp_ms=130668.117 pp_tps=1003.091 emitted=20 ms=744.170 tps=26.876 rounds=5 proposed=43 accepted=15 commit=4.000 draft_ms=70.593 prop_ms=65.501 inj_ms=5.092 verify_ms=662.461 pick_ms=0.016 rb_ms=0.039 basin_ms=11.058 rows=48 matches=0/0 exact=-1 hist=1:1,2:1,3:1,4:1,5:1, widths=7:4,15:1, prefix=0
+text= 724913.<|eom|><|start|>assistant to=user<|message|>The secret passkey is 724913.<|eot|>
+peak_rss_mib=4892.93
+sampled_gpu_peak_mib=12053.06 free_min_mib=234.94 rss_hwm_mib=4894.17 anon_peak_mib=624.29 available_min_mib=9478.40 exit=0

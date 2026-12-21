@@ -1,0 +1,48 @@
+ptxas info    : Function properties for _ZN3g0412zip_verify_kILi16ELi2ELi2EEEvPKjPKN4g02e10activationEPfS7_iiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 185 registers, used 1 barriers, 23552 bytes smem, 400 bytes cmem[0]
+ptxas info    : Function properties for _ZN3g0412zip_verify_kILi8ELi2ELi2EEEvPKjPKN4g02e10activationEPfS7_iiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 140 registers, used 1 barriers, 23552 bytes smem, 400 bytes cmem[0]
+ptxas info    : Function properties for _ZN3g0412zip_verify_kILi16ELi4ELi4EEEvPKjPKN4g02e10activationEPfS7_iiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 168 registers, used 1 barriers, 30720 bytes smem, 400 bytes cmem[0]
+ptxas info    : Function properties for _ZN3g0412zip_verify_kILi8ELi4ELi4EEEvPKjPKN4g02e10activationEPfS7_iiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 131 registers, used 1 barriers, 30720 bytes smem, 400 bytes cmem[0]
+ptxas info    : Function properties for _ZN3g0412zip_verify_kILi16ELi4ELi2EEEvPKjPKN4g02e10activationEPfS7_iiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 168 registers, used 1 barriers, 30720 bytes smem, 400 bytes cmem[0]
+ptxas info    : Function properties for _ZN3g0412zip_verify_kILi8ELi4ELi2EEEvPKjPKN4g02e10activationEPfS7_iiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 131 registers, used 1 barriers, 30720 bytes smem, 400 bytes cmem[0]
+ptxas info    : Function properties for _ZN3g0412zip_verify_kILi16ELi2ELi4EEEvPKjPKN4g02e10activationEPfS7_iiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 185 registers, used 1 barriers, 23552 bytes smem, 400 bytes cmem[0]
+ptxas info    : Function properties for _ZN3g0412zip_verify_kILi8ELi2ELi4EEEvPKjPKN4g02e10activationEPfS7_iiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 140 registers, used 1 barriers, 23552 bytes smem, 400 bytes cmem[0]
+ptxas info    : Function properties for _ZN3g0412zip_verify_kILi16ELi4ELi1EEEvPKjPKN4g02e10activationEPfS7_iiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 168 registers, used 1 barriers, 30720 bytes smem, 400 bytes cmem[0]
+ptxas info    : Function properties for _ZN3g0412zip_verify_kILi8ELi4ELi1EEEvPKjPKN4g02e10activationEPfS7_iiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 131 registers, used 1 barriers, 30720 bytes smem, 400 bytes cmem[0]
+ptxas info    : Function properties for _ZN4g02e11zip_s8_gemmILi64ELi64ELi2ELi2ELi4EEEvPK5uint4PK7__half2S3_PK6float2Pfiiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 130 registers, used 1 barriers, 25600 bytes smem, 408 bytes cmem[0]
+ptxas info    : Function properties for _ZN4g02e11zip_s8_gemmILi128ELi64ELi4ELi2ELi4EEEvPK5uint4PK7__half2S3_PK6float2Pfiiii
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 124 registers, used 1 barriers, 33792 bytes smem, 408 bytes cmem[0]
+ptxas info    : Function properties for _ZN4g02e9decode_mtILi2ELi4EEEvPKjiPKNS_10activationEiPfPNS_5blockEP5uint4P7__half2i
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 56 registers, used 1 barriers, 20480 bytes smem, 420 bytes cmem[0]
+ptxas info    : Function properties for _ZN4g02e9decode_mtILi1ELi4EEEvPKjiPKNS_10activationEiPfPNS_5blockEP5uint4P7__half2i
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 1 barriers, 20480 bytes smem, 420 bytes cmem[0]
+ptxas info    : Function properties for _ZN4g02e9decode_mtILi0ELi4EEEvPKjiPKNS_10activationEiPfPNS_5blockEP5uint4P7__half2i
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 1 barriers, 20480 bytes smem, 420 bytes cmem[0]
+ptxas info    : Function properties for _ZN4g02e9decode_mtILi0ELi8EEEvPKjiPKNS_10activationEiPfPNS_5blockEP5uint4P7__half2i
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 1 barriers, 32768 bytes smem, 420 bytes cmem[0]

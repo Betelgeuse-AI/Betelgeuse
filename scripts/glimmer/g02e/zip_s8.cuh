@@ -2,7 +2,7 @@
 #include "mt_codec.cuh"
 
 namespace g02e {
-// ZipGEMM-style SM86 Tensor-Core prefill kernel (m16n8k32.s8.s8, cp.async double-buffered SMEM, ldmatrix.x4, zero-IMAD).
+// ZipGEMM-style SM86 Tensor-Core prefill kernel (m16n8k32.s8.s8, cp.async four-stage SMEM, ldmatrix.x4, zero-IMAD).
 // Preserves exact original FQ4_G256 weight codes, FP16 scales and FP16 fractional offsets.
 // Quantizes activations with group size 256 (matching G02-D fast prefill; G32 exact path kept separate).
 
@@ -58,11 +58,12 @@ __device__ __forceinline__ void mma_s8(int d[4], u32 a0, u32 a1, u32 a2, u32 a3,
 }
 __device__ __forceinline__ int swz(int r, int c) { return c ^ ((r >> 2) & 1); }
 
-template<int BM, int BN, int WMW, int WNW, int STAGES = 2>
+template<int BM, int BN, int WMW, int WNW, int STAGES>
 __global__ void __launch_bounds__(WMW * WNW * 32)
 zip_s8_gemm(const uint4 * __restrict__ w_data, const half2 * __restrict__ w_meta,
             const uint4 * __restrict__ b_s8, const float2 * __restrict__ b_stat,
             float * __restrict__ y, int kg, int rows, int batch, int stride) {
+    static_assert(STAGES == 4);
     constexpr int NT_TH = WMW * WNW * 32;
     constexpr int WM = BM / WMW, WN = BN / WNW;
     constexpr int MT = WM / 16, NT = WN / 8;
@@ -90,7 +91,7 @@ zip_s8_gemm(const uint4 * __restrict__ w_data, const half2 * __restrict__ w_meta
     const uint4 * b_src[NB_LOAD]; uint4 * b_dst_base[NB_LOAD];
 #pragma unroll
     for (int k = 0; k < NB_LOAD; ++k) {
-        int i = tid + k * NT_TH, c = i & 1, half = (i >> 1) & 1, n = i >> 2;
+        int i = tid + k * NT_TH, c = i & 1, half = i / (2 * BN), n = (i >> 1) % BN;
         int col = min(batch - 1, col0 + n);
         b_src[k] = b_s8 + (size_t(half) * batch + col) * 2 + c;
         b_dst_base[k] = &sB[0][half][n][swz(n, c)];
@@ -117,21 +118,22 @@ zip_s8_gemm(const uint4 * __restrict__ w_data, const half2 * __restrict__ w_meta
         int r = row0 + wy * WM + mt * 16;
         meta_ptr[mt] = w_meta + (r / 32) * kg * 32 + (r & 31) + ar;
     }
-    const float2 * stat_ptr0[NT], * stat_ptr1[NT];
-#pragma unroll
-    for (int nt = 0; nt < NT; ++nt) {
-        stat_ptr0[nt] = b_stat + min(batch - 1, col0 + wx * WN + nt * 8 + 2 * sub);
-        stat_ptr1[nt] = b_stat + min(batch - 1, col0 + wx * WN + nt * 8 + 2 * sub + 1);
-    }
-
-    auto issue = [&](int st) {
+    static_assert(NT_TH >= BN);
+    __shared__ float2 stat_s[2][BN];
+    auto issue = [&](int step, bool active = true) {
+        int st = step % STAGES;
+        if ((step & 3) == 0 && active && tid < BN) {
+            const float2 * src = b_stat + (step / 4) * batch + min(batch - 1, col0 + tid);
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::
+                "r"(unsigned(__cvta_generic_to_shared(&stat_s[(step / 4) & 1][tid]))), "l"(src) : "memory");
+        }
 #pragma unroll
         for (int k = 0; k < NW_LOAD; ++k) {
-            if (tid + k * NT_TH < BM * 2) { cp_async_16(w_dst_base[k] + st * w_stage_elems, w_src[k]); w_src[k] += 32; }
+            if (active && tid + k * NT_TH < BM * 2) { cp_async_16(w_dst_base[k] + st * w_stage_elems, w_src[k]); w_src[k] += 32; }
         }
 #pragma unroll
         for (int k = 0; k < NB_LOAD; ++k) {
-            if (tid + k * NT_TH < BN * 4) { cp_async_16(b_dst_base[k] + st * b_stage_elems, b_src[k]); b_src[k] += b_step_stride; }
+            if (active && tid + k * NT_TH < BN * 4) { cp_async_16(b_dst_base[k] + st * b_stage_elems, b_src[k]); b_src[k] += b_step_stride; }
         }
         asm volatile("cp.async.commit_group;\n" ::: "memory");
     };
@@ -139,18 +141,28 @@ zip_s8_gemm(const uint4 * __restrict__ w_data, const half2 * __restrict__ w_meta
     float sum[MT][NT][4] = {};
     int d[MT][NT][4] = {};
 
-    issue(0);
+#pragma unroll
+    for (int i = 0; i < STAGES - 1; ++i) issue(i);
     for (int g = 0; g < kg; ++g) {
+        float2 m0[MT], m1[MT];
+        float mo0[MT], mo1[MT];
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            m0[mt] = __half22float2(meta_ptr[mt][0]);
+            m1[mt] = __half22float2(meta_ptr[mt][8]);
+            mo0[mt] = m0[mt].x * m0[mt].y;
+            mo1[mt] = m1[mt].x * m1[mt].y;
+            meta_ptr[mt] += 32;
+        }
 #pragma unroll
         for (int sb = 0; sb < 4; ++sb) {
             int step = g * 4 + sb;
-            int st = step & 1;
-            int pf = step + 1;
-            if (pf < total_sb) issue(pf & 1);
-            if (pf < total_sb) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
-            else asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            int st = step % STAGES;
+            int pf = step + STAGES - 1;
+            // Commit empty groups on the last iteration to drain the pipeline.
+            asm volatile("cp.async.wait_group %0;" :: "n"(STAGES - 2) : "memory");
             __syncthreads();
-
+            issue(pf, pf < total_sb);
             const uint4 * swp = &sW[st][0][0];
             const uint4 * sbp0 = &sB[st][0][0][0];
             const uint4 * sbp1 = &sB[st][1][0][0];
@@ -178,22 +190,11 @@ zip_s8_gemm(const uint4 * __restrict__ w_data, const half2 * __restrict__ w_meta
                     mma_s8(d[mt][nt + 1], ahi[mt][0], ahi[mt][1], ahi[mt][2], ahi[mt][3], b2, b3);
                 }
             }
-            __syncthreads();
-        }
-        float2 m0[MT], m1[MT];
-        float mo0[MT], mo1[MT];
-#pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
-            m0[mt] = __half22float2(meta_ptr[mt][0]);
-            m1[mt] = __half22float2(meta_ptr[mt][8]);
-            mo0[mt] = m0[mt].x * m0[mt].y;
-            mo1[mt] = m1[mt].x * m1[mt].y;
-            meta_ptr[mt] += 32;
         }
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt) {
-            float2 a0 = *stat_ptr0[nt], a1 = *stat_ptr1[nt];
-            stat_ptr0[nt] += batch; stat_ptr1[nt] += batch;
+            int n = wx * WN + nt * 8 + 2 * sub;
+            float2 a0 = stat_s[g & 1][n], a1 = stat_s[g & 1][n + 1];
 #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
                 sum[mt][nt][0] += fmaf(m0[mt].x * a0.x, float(d[mt][nt][0]), mo0[mt] * a0.y);
@@ -216,20 +217,13 @@ zip_s8_gemm(const uint4 * __restrict__ w_data, const half2 * __restrict__ w_meta
     }
 }
 
-// Handles any rows % 64 == 0! (Using 64x128 for large batch >= 128, fallback MMQ for small batch!)
 static void zip_s8_mm(const uint4 * w_data, const half2 * w_meta, const uint4 * b_s8, const float2 * b_stat,
                       float * y, int k, int rows, int batch, int stride, cudaStream_t stream) {
     int kg = k / 256;
-    if (rows % 128 == 0 && batch <= 64) {
-        zip_s8_gemm<64, 64, 2, 2, 2><<<dim3(rows / 64, (batch + 63) / 64), 128, 0, stream>>>(w_data, w_meta, b_s8, b_stat, y, kg, rows, batch, stride);
-    } else if (batch >= 128) {
-        zip_s8_gemm<64, 128, 2, 4, 2><<<dim3(rows / 64, (batch + 127) / 128), 256, 0, stream>>>(w_data, w_meta, b_s8, b_stat, y, kg, rows, batch, stride);
+    if (rows % 128 == 0) {
+        zip_s8_gemm<128, 64, 4, 2, 4><<<dim3(rows / 128, (batch + 63) / 64), 256, 0, stream>>>(w_data, w_meta, b_s8, b_stat, y, kg, rows, batch, stride);
     } else {
-        zip_s8_gemm<64, 64, 2, 2, 2><<<dim3(rows / 64, (batch + 63) / 64), 128, 0, stream>>>(w_data, w_meta, b_s8, b_stat, y, kg, rows, batch, stride);
+        zip_s8_gemm<64, 64, 2, 2, 4><<<dim3(rows / 64, (batch + 63) / 64), 128, 0, stream>>>(w_data, w_meta, b_s8, b_stat, y, kg, rows, batch, stride);
     }
 }
-
-// Exact G32 MMQ (matching G02-C / G01 Q8_1 arithmetic bit-for-bit!) operating directly on ZipGEMM s8 panel (16B aligned)!
-// Actually wait: G32 fallback can use the exact G02-C panel layout when G02D_G32=1, OR decode straight to G32 panel!
-// Keeping G02-C's `mmq.cuh` + `pairs.cuh` untouched ensures 100% reproducible exact G32 control!
 }

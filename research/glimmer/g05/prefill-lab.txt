@@ -1,0 +1,143 @@
+=== ppbench ===
+19968 26 512
+ref                      reg=128 local=0 occ=2*8 us=1956.45 TOPS=69.56 mism=0 err=0
+64,128,2,4,2             reg=128 local=0 occ=2*8 us=2079.50 TOPS=65.45 mism=0 err=0
+64,128,2,4,3             reg=166 local=0 occ=1*8 us=2168.34 TOPS=62.77 mism=0 err=0
+64,128,2,4,4             reg=128 local=0 occ=2*8 us=1913.78 TOPS=71.11 mism=0 err=0
+128,64,4,2,2             reg=128 local=0 occ=2*8 us=2111.36 TOPS=64.46 mism=0 err=0
+128,64,4,2,3             reg=128 local=8 occ=2*8 us=1966.00 TOPS=69.23 mism=0 err=0
+128,64,4,2,4             reg=160 local=0 occ=1*8 us=2008.01 TOPS=67.78 mism=0 err=0
+128,128,4,2,2            reg=246 local=0 occ=1*8 us=2116.39 TOPS=64.31 mism=0 err=0
+128,128,4,2,3            reg=250 local=0 occ=1*8 us=1974.68 TOPS=68.92 mism=0 err=0
+128,128,4,2,4            reg=248 local=0 occ=1*8 us=1875.64 TOPS=72.56 mism=0 err=0
+128,128,4,4,2            reg=128 local=0 occ=1*16 us=2190.87 TOPS=62.12 mism=0 err=0
+128,128,4,4,3            reg=128 local=0 occ=1*16 us=2112.39 TOPS=64.43 mism=0 err=0
+128,128,4,4,4            reg=128 local=0 occ=1*16 us=1945.78 TOPS=69.94 mism=0 err=0
+64,64,2,2,2              reg=130 local=0 occ=3*4 us=2208.70 TOPS=61.62 mism=0 err=0
+64,64,2,2,3              reg=128 local=0 occ=4*4 us=2144.80 TOPS=63.45 mism=0 err=0
+64,64,2,2,4              reg=128 local=0 occ=4*4 us=2148.38 TOPS=63.35 mism=0 err=0
+128,128,2,4,2            reg=234 local=0 occ=1*8 us=2060.66 TOPS=66.05 mism=0 err=0
+128,128,2,4,3            reg=230 local=0 occ=1*8 us=1897.63 TOPS=71.72 mism=0 err=0
+128,128,2,4,4            reg=238 local=0 occ=1*8 us=1825.91 TOPS=74.54 mism=0 err=0
+128,64,2,2,2             reg=216 local=0 occ=2*4 us=1986.53 TOPS=68.51 mism=0 err=0
+128,64,2,2,3             reg=217 local=0 occ=2*4 us=1909.64 TOPS=71.27 mism=0 err=0
+128,64,2,2,4             reg=219 local=0 occ=2*4 us=1870.36 TOPS=72.77 mism=0 err=0
+64,128,2,2,2             reg=221 local=0 occ=2*4 us=1958.75 TOPS=69.48 mism=0 err=0
+64,128,2,2,3             reg=226 local=0 occ=2*4 us=1846.76 TOPS=73.69 mism=0 err=0
+64,128,2,2,4             reg=254 local=0 occ=2*4 us=1850.69 TOPS=73.54 mism=0 err=0
+2048 78 512
+ref                      reg=128 local=0 occ=2*8 us= 663.22 TOPS=63.14 mism=0 err=0
+64,128,2,4,2             reg=128 local=0 occ=2*8 us= 724.71 TOPS=57.78 mism=0 err=0
+64,128,2,4,3             reg=166 local=0 occ=1*8 us= 704.63 TOPS=59.43 mism=0 err=0
+64,128,2,4,4             reg=128 local=0 occ=2*8 us= 630.05 TOPS=66.46 mism=0 err=0
+128,64,4,2,2             reg=128 local=0 occ=2*8 us= 694.80 TOPS=60.27 mism=0 err=0
+128,64,4,2,3             reg=128 local=8 occ=2*8 us= 608.78 TOPS=68.79 mism=0 err=0
+128,64,4,2,4             reg=160 local=0 occ=1*8 us= 629.56 TOPS=66.52 mism=0 err=0
+128,128,4,2,2            reg=246 local=0 occ=1*8 us= 783.71 TOPS=53.43 mism=0 err=0
+128,128,4,2,3            reg=250 local=0 occ=1*8 us= 733.43 TOPS=57.10 mism=0 err=0
+128,128,4,2,4            reg=248 local=0 occ=1*8 us= 691.77 TOPS=60.53 mism=0 err=0
+128,128,4,4,2            reg=128 local=0 occ=1*16 us= 813.67 TOPS=51.47 mism=0 err=0
+128,128,4,4,3            reg=128 local=0 occ=1*16 us= 765.37 TOPS=54.71 mism=0 err=0
+128,128,4,4,4            reg=128 local=0 occ=1*16 us= 720.57 TOPS=58.12 mism=0 err=0
+64,64,2,2,2              reg=130 local=0 occ=3*4 us= 770.62 TOPS=54.34 mism=0 err=0
+64,64,2,2,3              reg=128 local=0 occ=4*4 us= 699.92 TOPS=59.83 mism=0 err=0
+64,64,2,2,4              reg=128 local=0 occ=4*4 us= 720.36 TOPS=58.13 mism=0 err=0
+128,128,2,4,2            reg=234 local=0 occ=1*8 us= 771.32 TOPS=54.29 mism=0 err=0
+128,128,2,4,3            reg=230 local=0 occ=1*8 us= 703.28 TOPS=59.54 mism=0 err=0
+128,128,2,4,4            reg=238 local=0 occ=1*8 us= 674.10 TOPS=62.12 mism=0 err=0
+128,64,2,2,2             reg=216 local=0 occ=2*4 us= 639.71 TOPS=65.46 mism=0 err=0
+128,64,2,2,3             reg=217 local=0 occ=2*4 us= 578.07 TOPS=72.44 mism=0 err=0
+128,64,2,2,4             reg=219 local=0 occ=2*4 us= 578.91 TOPS=72.34 mism=0 err=0
+64,128,2,2,2             reg=221 local=0 occ=2*4 us= 676.50 TOPS=61.90 mism=0 err=0
+64,128,2,2,3             reg=226 local=0 occ=2*4 us= 606.90 TOPS=69.00 mism=0 err=0
+64,128,2,2,4             reg=254 local=0 occ=2*4 us= 597.57 TOPS=70.08 mism=0 err=0
+6144 26 1024
+ref                      reg=128 local=0 occ=2*8 us=1218.78 TOPS=68.72 mism=0 err=0
+64,128,2,4,2             reg=128 local=0 occ=2*8 us=1296.15 TOPS=64.62 mism=0 err=0
+64,128,2,4,3             reg=166 local=0 occ=1*8 us=1352.09 TOPS=61.94 mism=0 err=0
+64,128,2,4,4             reg=128 local=0 occ=2*8 us=1169.82 TOPS=71.59 mism=0 err=0
+128,64,4,2,2             reg=128 local=0 occ=2*8 us=1303.10 TOPS=64.27 mism=0 err=0
+128,64,4,2,3             reg=128 local=8 occ=2*8 us=1215.49 TOPS=68.90 mism=0 err=0
+128,64,4,2,4             reg=160 local=0 occ=1*8 us=1251.67 TOPS=66.91 mism=0 err=0
+128,128,4,2,2            reg=246 local=0 occ=1*8 us=1281.49 TOPS=65.36 mism=0 err=0
+128,128,4,2,3            reg=250 local=0 occ=1*8 us=1201.18 TOPS=69.72 mism=0 err=0
+128,128,4,2,4            reg=248 local=0 occ=1*8 us=1141.64 TOPS=73.36 mism=0 err=0
+128,128,4,4,2            reg=128 local=0 occ=1*16 us=1319.73 TOPS=63.46 mism=0 err=0
+128,128,4,4,3            reg=128 local=0 occ=1*16 us=1264.52 TOPS=66.23 mism=0 err=0
+128,128,4,4,4            reg=128 local=0 occ=1*16 us=1187.87 TOPS=70.51 mism=0 err=0
+64,64,2,2,2              reg=130 local=0 occ=3*4 us=1357.09 TOPS=61.71 mism=0 err=0
+64,64,2,2,3              reg=128 local=0 occ=4*4 us=1284.87 TOPS=65.18 mism=0 err=0
+64,64,2,2,4              reg=128 local=0 occ=4*4 us=1298.27 TOPS=64.51 mism=0 err=0
+128,128,2,4,2            reg=234 local=0 occ=1*8 us=1258.21 TOPS=66.56 mism=0 err=0
+128,128,2,4,3            reg=230 local=0 occ=1*8 us=1161.22 TOPS=72.12 mism=0 err=0
+128,128,2,4,4            reg=238 local=0 occ=1*8 us=1120.13 TOPS=74.77 mism=0 err=0
+128,64,2,2,2             reg=216 local=0 occ=2*4 us=1226.18 TOPS=68.30 mism=0 err=0
+128,64,2,2,3             reg=217 local=0 occ=2*4 us=1186.53 TOPS=70.59 mism=0 err=0
+128,64,2,2,4             reg=219 local=0 occ=2*4 us=1168.79 TOPS=71.66 mism=0 err=0
+64,128,2,2,2             reg=221 local=0 occ=2*4 us=1206.68 TOPS=69.41 mism=0 err=0
+64,128,2,2,3             reg=226 local=0 occ=2*4 us=1134.92 TOPS=73.80 mism=0 err=0
+64,128,2,2,4             reg=254 local=0 occ=2*4 us=1119.07 TOPS=74.84 mism=0 err=0
+=== ppbench2 ===
+19968 26 512
+ref                      reg=128 local=0 occ=2*8 us=2145.30 TOPS=63.44 mism=0 err=0
+64,128,2,4,4,0           reg=128 local=0 occ=2*8 us=2064.55 TOPS=65.92 mism=0 err=0
+64,128,2,4,4,1           reg=126 local=0 occ=2*8 us=1886.40 TOPS=72.15 mism=0 err=0
+64,128,2,4,4,2           reg=128 local=0 occ=2*8 us=1848.98 TOPS=73.61 mism=0 err=0
+128,64,4,2,4,0           reg=156 local=0 occ=1*8 us=1953.62 TOPS=69.66 mism=0 err=0
+128,64,4,2,4,1           reg=124 local=0 occ=2*8 us=1768.73 TOPS=76.95 mism=0 err=0
+128,64,4,2,4,2           reg=157 local=0 occ=1*8 us=2053.16 TOPS=66.29 mism=0 err=0
+128,128,2,4,4,0          reg=230 local=0 occ=1*8 us=1803.42 TOPS=75.47 mism=0 err=0
+128,128,2,4,4,2          reg=232 local=0 occ=1*8 us=1783.24 TOPS=76.32 mism=0 err=0
+128,64,2,2,4,0           reg=234 local=0 occ=2*4 us=1795.45 TOPS=75.80 mism=0 err=0
+128,64,2,2,4,1           reg=212 local=0 occ=2*4 us=1772.49 TOPS=76.78 mism=0 err=0
+128,64,2,2,4,2           reg=230 local=0 occ=2*4 us=1807.56 TOPS=75.29 mism=0 err=0
+64,128,2,2,4,0           reg=252 local=0 occ=2*4 us=1826.78 TOPS=74.50 mism=0 err=0
+64,128,2,2,4,1           reg=213 local=0 occ=2*4 us=1794.74 TOPS=75.83 mism=0 err=0
+64,128,2,2,4,2           reg=244 local=0 occ=2*4 us=1803.76 TOPS=75.45 mism=0 err=0
+128,128,4,2,4,0          reg=242 local=0 occ=1*8 us=1813.73 TOPS=75.04 mism=0 err=0
+128,128,4,2,4,2          reg=240 local=0 occ=1*8 us=1845.90 TOPS=73.73 mism=0 err=0
+64,64,2,2,4,0            reg=154 local=0 occ=3*4 us=2115.13 TOPS=64.34 mism=0 err=0
+64,64,2,2,4,1            reg=130 local=0 occ=3*4 us=2107.41 TOPS=64.58 mism=0 err=0
+64,64,2,2,4,2            reg=151 local=0 occ=3*4 us=2142.82 TOPS=63.51 mism=0 err=0
+2048 78 512
+ref                      reg=128 local=0 occ=2*8 us= 662.15 TOPS=63.24 mism=0 err=0
+64,128,2,4,4,0           reg=128 local=0 occ=2*8 us= 616.08 TOPS=67.97 mism=0 err=0
+64,128,2,4,4,1           reg=126 local=0 occ=2*8 us= 591.99 TOPS=70.74 mism=0 err=0
+64,128,2,4,4,2           reg=128 local=0 occ=2*8 us= 604.53 TOPS=69.27 mism=0 err=0
+128,64,4,2,4,0           reg=156 local=0 occ=1*8 us= 619.44 TOPS=67.60 mism=0 err=0
+128,64,4,2,4,1           reg=124 local=0 occ=2*8 us= 545.21 TOPS=76.81 mism=0 err=0
+128,64,4,2,4,2           reg=157 local=0 occ=1*8 us= 635.82 TOPS=65.86 mism=0 err=0
+128,128,2,4,4,0          reg=230 local=0 occ=1*8 us= 681.82 TOPS=61.42 mism=0 err=0
+128,128,2,4,4,2          reg=232 local=0 occ=1*8 us= 664.61 TOPS=63.01 mism=0 err=0
+128,64,2,2,4,0           reg=234 local=0 occ=2*4 us= 550.50 TOPS=76.07 mism=0 err=0
+128,64,2,2,4,1           reg=212 local=0 occ=2*4 us= 547.27 TOPS=76.52 mism=0 err=0
+128,64,2,2,4,2           reg=230 local=0 occ=2*4 us= 555.37 TOPS=75.40 mism=0 err=0
+64,128,2,2,4,0           reg=252 local=0 occ=2*4 us= 598.75 TOPS=69.94 mism=0 err=0
+64,128,2,2,4,1           reg=213 local=0 occ=2*4 us= 593.35 TOPS=70.58 mism=0 err=0
+64,128,2,2,4,2           reg=244 local=0 occ=2*4 us= 595.15 TOPS=70.36 mism=0 err=0
+128,128,4,2,4,0          reg=242 local=0 occ=1*8 us= 694.60 TOPS=60.29 mism=0 err=0
+128,128,4,2,4,2          reg=240 local=0 occ=1*8 us= 687.55 TOPS=60.91 mism=0 err=0
+64,64,2,2,4,0            reg=154 local=0 occ=3*4 us= 672.60 TOPS=62.26 mism=0 err=0
+64,64,2,2,4,1            reg=130 local=0 occ=3*4 us= 660.26 TOPS=63.42 mism=0 err=0
+64,64,2,2,4,2            reg=151 local=0 occ=3*4 us= 700.13 TOPS=59.81 mism=0 err=0
+6144 26 1024
+ref                      reg=128 local=0 occ=2*8 us=1216.88 TOPS=68.83 mism=0 err=0
+64,128,2,4,4,0           reg=128 local=0 occ=2*8 us=1145.36 TOPS=73.12 mism=0 err=0
+64,128,2,4,4,1           reg=126 local=0 occ=2*8 us=1111.05 TOPS=75.38 mism=0 err=0
+64,128,2,4,4,2           reg=128 local=0 occ=2*8 us=1136.11 TOPS=73.72 mism=0 err=0
+128,64,4,2,4,0           reg=156 local=0 occ=1*8 us=1215.04 TOPS=68.93 mism=0 err=0
+128,64,4,2,4,1           reg=124 local=0 occ=2*8 us=1098.41 TOPS=76.25 mism=0 err=0
+128,64,4,2,4,2           reg=157 local=0 occ=1*8 us=1282.38 TOPS=65.31 mism=0 err=0
+128,128,2,4,4,0          reg=230 local=0 occ=1*8 us=1106.33 TOPS=75.70 mism=0 err=0
+128,128,2,4,4,2          reg=232 local=0 occ=1*8 us=1098.49 TOPS=76.24 mism=0 err=0
+128,64,2,2,4,0           reg=234 local=0 occ=2*4 us=1125.01 TOPS=74.45 mism=0 err=0
+128,64,2,2,4,1           reg=212 local=0 occ=2*4 us=1112.02 TOPS=75.31 mism=0 err=0
+128,64,2,2,4,2           reg=230 local=0 occ=2*4 us=1131.81 TOPS=74.00 mism=0 err=0
+64,128,2,2,4,0           reg=252 local=0 occ=2*4 us=1114.77 TOPS=75.13 mism=0 err=0
+64,128,2,2,4,1           reg=213 local=0 occ=2*4 us=1102.52 TOPS=75.96 mism=0 err=0
+64,128,2,2,4,2           reg=244 local=0 occ=2*4 us=1107.19 TOPS=75.64 mism=0 err=0
+128,128,4,2,4,0          reg=242 local=0 occ=1*8 us=1116.94 TOPS=74.98 mism=0 err=0
+128,128,4,2,4,2          reg=240 local=0 occ=1*8 us=1126.65 TOPS=74.34 mism=0 err=0
+64,64,2,2,4,0            reg=154 local=0 occ=3*4 us=1265.75 TOPS=66.17 mism=0 err=0
+64,64,2,2,4,1            reg=130 local=0 occ=3*4 us=1258.74 TOPS=66.54 mism=0 err=0
+64,64,2,2,4,2            reg=151 local=0 occ=3*4 us=1283.57 TOPS=65.25 mism=0 err=0

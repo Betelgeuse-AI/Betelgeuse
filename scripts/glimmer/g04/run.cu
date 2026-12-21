@@ -108,6 +108,7 @@ struct session {
     controller policy;
     g04_assistant dft;
     double adapt_thresh = 0.0;
+    bool gpu_pick = false;
 
     void submit(int pos, const tokens & ids, int depth = 0, bool draft = false) {
         llama_batch_ext_clear(b);
@@ -124,6 +125,11 @@ struct session {
     }
 
     llama_token pick(int row, bool proposal = false) {
+        if (gpu_pick) {
+            const auto id = llama_get_sampled_token_ith(ctx, row);
+            GGML_ASSERT(!proposal && id >= 0 && id < nv);
+            return id;
+        }
         auto * logits = llama_get_logits_ith(ctx, row);
         GGML_ASSERT(logits);
         auto * top = std::max_element(logits, logits + nv);
@@ -209,6 +215,12 @@ struct session {
             int accepted = 0;
             while (true) {
                 anchor = pick(accepted);
+                if (!gpu_pick && result.size() == 39 && getenv("G05_TRACE_MARGIN")) {
+                    auto * logits = llama_get_logits_ith(ctx, accepted);
+                    int second = anchor ? 0 : 1;
+                    for (int i = 0; i < nv; ++i) if (i != anchor && logits[i] > logits[second]) second = i;
+                    printf("margin mode=%s index=%zu batch=%zu row=%d top=%d:%.8f next=%d:%.8f\n", mode.c_str(), result.size(), ids.size(), accepted, anchor, logits[anchor], second, logits[second]);
+                }
                 if (accepted == w || anchor != ids[accepted + 1] || int(result.size()) >= limit || llama_vocab_is_eog(vocab, result.back())) break;
                 ++accepted;
                 result.push_back(anchor);
@@ -240,6 +252,8 @@ struct session {
         }
         double total = now() - t1;
         for (size_t i = 0; i < std::min(result.size(), reference.size()); ++i) matches += result[i] == reference[i];
+        size_t prefix = 0;
+        while (prefix < std::min(reference.size(), result.size()) && reference[prefix] == result[prefix]) ++prefix;
         std::vector<char> text(16384);
         int n = llama_detokenize(vocab, result.data(), result.size(), text.data(), text.size(), false, true);
         GGML_ASSERT(n >= 0);
@@ -249,6 +263,8 @@ struct session {
         for (int i = 0; i <= 15; ++i) if (hist[i]) printf("%d:%d,", i, hist[i]);
         printf(" widths=");
         for (int i = 0; i <= 15; ++i) if (used[i]) printf("%d:%d,", i, used[i]);
+        printf(" prefix=%zu", prefix);
+        if (prefix < std::min(reference.size(), result.size())) printf(" mismatch=%d/%d", reference[prefix], result[prefix]);
         printf("\ntext=%.*s\n", n, text.data());
         memory("post");
         return result;
@@ -264,15 +280,16 @@ int main(int argc, char ** argv) {
     setenv("GGML_CUDA_DISABLE_GRAPHS", "1", 1);
     setenv("BEL_GRAPH_CACHE_SLOTS", "4", 0);
     int pp = std::stoi(argv[3]), tg = std::stoi(argv[4]);
+    gws.gate_spill = getenv("G05_GATE_SPILL") != nullptr;
     gws.offload = std::stoi(argv[7]);
     gws.ubatch = std::stoi(argv[8]);
-    GGML_ASSERT(pp >= 64 && pp <= 262144 && tg > 0 && tg <= 2048 && gws.offload >= 0 && gws.offload <= 156 && gws.ubatch >= 64 && gws.ubatch <= 512);
+    GGML_ASSERT(pp >= 64 && pp <= 262144 && tg > 0 && tg <= 2048 && gws.offload >= 0 && gws.offload <= 156 && gws.ubatch >= 64 && gws.ubatch <= 2048);
     auto * model = open_model(argv[1], false, false);
     auto * vocab = llama_model_get_vocab(model);
     GGML_ASSERT(llama_vocab_n_tokens(vocab) == 202048 && !strcmp(llama_vocab_get_text(vocab, mask), "<|reserved_special_token_1818|>"));
     memory("model");
     residency data;
-    double capacity = 11445. - 11.30 * std::min(104, gws.offload) - 55. * std::max(0, gws.offload - 104);
+    double capacity = 11445. - 11.30 * std::min(104, gws.offload) - (gws.gate_spill ? 11. : 55.) * std::max(0, gws.offload - 104);
     if (const char * cap_s = getenv("G04_ARENA_MIB")) capacity = atof(cap_s);
     data.load(model, false, g04_matmul, size_t(capacity * mib), g04_place);
     gws.init(data);
@@ -295,10 +312,19 @@ int main(int argc, char ** argv) {
         basin.init(model, cp.n_ctx, std::stoi(bits), stage_kv);
         memory("basin");
     }
+    llama_sampler_seq_config greedy = {};
+    if (!solo && getenv("G05_GPU_PICK")) {
+        greedy.sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
+        llama_sampler_chain_add(greedy.sampler, llama_sampler_init_greedy());
+        cp.samplers = &greedy;
+        cp.n_samplers = 1;
+    }
     auto * ctx = llama_init_from_model(model, cp);
     GGML_ASSERT(ctx);
     memory("context");
     session s{ctx, vocab, adapter, llama_batch_ext_init(ctx), llama_vocab_n_tokens(vocab), {}, {}, 0.0};
+    s.gpu_pick = greedy.sampler != nullptr;
+    printf("gpu_pick=%d gate_spill=%d ubatch=%d\n", s.gpu_pick, gws.gate_spill, gws.ubatch);
     if (const char * th = getenv("G04_ADAPT_THRESH")) s.adapt_thresh = atof(th);
     if (df) {
         s.dft.init(argv[2], ctx, std::stoi(argv[9]));
@@ -324,6 +350,7 @@ int main(int argc, char ** argv) {
     s.dft.release();
     llama_batch_ext_free(s.b);
     llama_free(ctx);
+    if (greedy.sampler) llama_sampler_free(greedy.sampler);
     if (adapter) llama_adapter_lora_free(adapter);
     basin.release();
     gws.release();

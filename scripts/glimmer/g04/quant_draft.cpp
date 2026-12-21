@@ -50,8 +50,8 @@ static bool is_ffn(const char * name) {
 }
 
 int main(int argc, char ** argv) {
-    if (argc != 6 && argc != 7) {
-        fprintf(stderr, "usage: quant_draft in.gguf out.gguf fq4_type conv_type selector_type [ffn_type]\n");
+    if (argc != 6 && argc != 7 && argc != 11) {
+        fprintf(stderr, "usage: quant_draft in.gguf out.gguf fq4_type conv_type selector_type [ffn_type | ffn0 ffn1 ffn2 ffn3 ffn4]\n");
         return 1;
     }
     const char * in_path = argv[1];
@@ -59,7 +59,10 @@ int main(int argc, char ** argv) {
     const auto t_fq4 = parse_type(argv[3]);
     const auto t_conv = parse_type(argv[4]);
     const auto t_sel = parse_type(argv[5]);
-    const auto t_ffn = argc == 7 ? parse_type(argv[6]) : t_fq4;
+    ggml_type ffn[5];
+    for (int l = 0; l < 5; ++l) {
+        ffn[l] = argc == 6 ? t_fq4 : parse_type(argv[argc == 7 ? 6 : 6 + l]);
+    }
 
     struct ggml_context * src_ctx = nullptr;
     struct gguf_init_params gp = { false, &src_ctx };
@@ -85,9 +88,18 @@ int main(int argc, char ** argv) {
         raw_bytes += ggml_nbytes(t);
 
         enum ggml_type dst_type = t->type;
-        if (t->type == GGML_TYPE_FQ4_G256 && is_ffn(name) && t_ffn != GGML_TYPE_COUNT) dst_type = t_ffn;
-        else if (t->type == GGML_TYPE_FQ4_G256 && t_fq4 != GGML_TYPE_COUNT) dst_type = t_fq4;
-        else if (is_conv_proj(name) && t_conv != GGML_TYPE_COUNT) dst_type = t_conv;
+        if (t->type == GGML_TYPE_FQ4_G256) {
+            auto kind = t_fq4;
+            if (is_ffn(name)) {
+                int layer = -1;
+                if (sscanf(name, "blk.%1d.", &layer) != 1 || layer < 0 || layer >= 5 || name[5] != '.') {
+                    fprintf(stderr, "invalid draft layer: %s\n", name);
+                    return 1;
+                }
+                kind = ffn[layer];
+            }
+            if (kind != GGML_TYPE_COUNT) dst_type = kind;
+        } else if (is_conv_proj(name) && t_conv != GGML_TYPE_COUNT) dst_type = t_conv;
         else if (is_selector(name) && t_sel != GGML_TYPE_COUNT) dst_type = t_sel;
 
         struct ggml_tensor * ot = ggml_new_tensor(meta_ctx, dst_type, ggml_n_dims(t), t->ne);

@@ -1,0 +1,36 @@
+=== pmf ===
+projections=417 weights=26508558336 counts=8230551831,6888392866,4960297916,3123795670,1749558181,880151072,418033711,257777089,
+PMF=0.3104865880,0.2598554315,0.1871206217,0.1178410244,0.0659997484,0.0332025250,0.0157697641,0.0097242968,
+=== convert ===
+checked=81 packed=36 bytes=1764987328 mismatches=0
+wrote /home/zyxciss/.cache/glimmer-g05/mix.gguf: tensors=81 raw=1669.97 MiB out=1044.97 MiB delta=-625.00 MiB
+=== draftlog ===
+wrote /home/zyxciss/.cache/glimmer-g05/32223.gguf: tensors=81 raw=1669.97 MiB out=1122.21 MiB delta=-547.76 MiB
+wrote /home/zyxciss/.cache/glimmer-g05/42224.gguf: tensors=81 raw=1669.97 MiB out=1223.21 MiB delta=-446.76 MiB
+wrote /home/zyxciss/.cache/glimmer-g05/42222.gguf: tensors=81 raw=1669.97 MiB out=1134.09 MiB delta=-535.88 MiB
+wrote /home/zyxciss/.cache/glimmer-g05/22224.gguf: tensors=81 raw=1669.97 MiB out=1134.09 MiB delta=-535.88 MiB
+wrote /home/zyxciss/.cache/glimmer-g05/32222.gguf: tensors=81 raw=1669.97 MiB out=1083.59 MiB delta=-586.38 MiB
+wrote /home/zyxciss/.cache/glimmer-g05/22223.gguf: tensors=81 raw=1669.97 MiB out=1083.59 MiB delta=-586.38 MiB
+wrote /home/zyxciss/.cache/glimmer-g05/43224.gguf: tensors=81 raw=1669.97 MiB out=1261.83 MiB delta=-408.14 MiB
+=== audit ===
+mt_codec(12b) avg_bits/triple=7.3420 mag_bpw=2.4473 (+sign=3.4473)
+codec=MT12 tensors=418 tested=14361904128 raw=13668475392 stored=11992799744 bpw=3.619299 norms=5617664 resident_mib=11442.592
+=== kernel ===
+mt_codec(12b) avg_bits/triple=7.3420 mag_bpw=2.4473 (+sign=3.4473)
+occ blocks/SM: w4_s1=3 w2_s2=4 w2_s4=4
+blk.0.attn_q.weight   B= 6 ref= 163.3  b1= 64.0  w4s1= 98.4  w4s2= 72.9  w4s4= 65.3  w2s2= 89.4  w2s4= 75.5  best=65.3 (189.9 GB/s, 2.50x) maxd=1.5e-07
+blk.0.attn_q.weight   B= 8 ref= 167.2  b1= 63.9  w4s1=100.5  w4s2= 74.9  w4s4= 67.3  w2s2= 91.5  w2s4= 78.2  best=67.3 (184.1 GB/s, 2.48x) maxd=1.5e-07
+blk.0.attn_q.weight   B=11 ref= 174.3  b1= 64.1  w4s1=116.1  w4s2= 83.1  w4s4= 87.1  w2s2= 99.7  w2s4= 85.0  best=83.1 (149.1 GB/s, 2.10x) maxd=1.5e-07
+blk.0.attn_q.weight   B=16 ref= 188.7  b1= 64.1  w4s1=119.2  w4s2= 88.1  w4s4= 93.8  w2s2=103.3  w2s4= 88.6  best=88.1 (140.7 GB/s, 2.14x) maxd=1.5e-07
+blk.0.ffn_gate.weight B= 6 ref= 797.2  b1=271.3  w4s1=269.2  w4s2=272.3  w4s4=270.0  w2s2=295.5  w2s4=299.3  best=269.2 (221.0 GB/s, 2.96x) maxd=1.5e-07
+blk.0.ffn_gate.weight B= 8 ref= 818.5  b1=272.1  w4s1=276.5  w4s2=281.3  w4s4=279.5  w2s2=304.0  w2s4=307.7  best=276.5 (215.2 GB/s, 2.96x) maxd=1.5e-07
+blk.0.ffn_gate.weight B=11 ref= 854.5  b1=271.2  w4s1=311.8  w4s2=322.0  w4s4=319.9  w2s2=332.3  w2s4=336.9  best=311.8 (190.8 GB/s, 2.74x) maxd=1.5e-07
+blk.0.ffn_gate.weight B=16 ref= 927.3  b1=271.9  w4s1=329.4  w4s2=342.3  w4s4=343.1  w2s2=352.0  w2s4=358.7  best=329.4 (180.7 GB/s, 2.82x) maxd=1.5e-07
+blk.0.ffn_down.weight B= 6 ref= 734.0  b1=272.7  w4s1=295.2  w4s2=297.1  w4s4=274.4  w2s2=295.6  w2s4=294.3  best=274.4 (218.3 GB/s, 2.68x) maxd=7.2e-07
+blk.0.ffn_down.weight B= 8 ref= 758.4  b1=273.6  w4s1=300.3  w4s2=303.9  w4s4=282.3  w2s2=302.4  w2s4=302.1  best=282.3 (212.2 GB/s, 2.69x) maxd=9.5e-07
+blk.0.ffn_down.weight B=11 ref= 796.7  b1=273.5  w4s1=349.7  w4s2=363.9  w4s4=321.8  w2s2=329.4  w2s4=331.0  best=321.8 (186.1 GB/s, 2.48x) maxd=9.5e-07
+blk.0.ffn_down.weight B=16 ref= 858.4  b1=273.4  w4s1=361.8  w4s2=384.2  w4s4=340.8  w2s2=345.1  w2s4=347.6  best=340.8 (175.7 GB/s, 2.52x) maxd=9.5e-07
+output.weight         B= 6 ref=1310.9  b1=441.4  w4s1=445.0  w4s2=432.6  w4s4=435.6  w2s2=478.0  w2s4=484.2  best=432.6 (232.9 GB/s, 3.03x) maxd=7.2e-07
+output.weight         B= 8 ref=1347.9  b1=441.7  w4s1=457.3  w4s2=449.0  w4s4=453.2  w2s2=492.9  w2s4=499.0  best=449.0 (224.4 GB/s, 3.00x) maxd=7.2e-07
+output.weight         B=11 ref=1415.5  b1=441.6  w4s1=526.1  w4s2=514.9  w4s4=521.1  w2s2=539.2  w2s4=546.6  best=514.9 (195.7 GB/s, 2.75x) maxd=7.2e-07
+output.weight         B=16 ref=1529.8  b1=442.0  w4s1=557.5  w4s2=551.9  w4s4=558.1  w2s2=567.8  w2s4=579.7  best=551.9 (182.6 GB/s, 2.77x) maxd=9.5e-07

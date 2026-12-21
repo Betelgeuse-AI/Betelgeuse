@@ -62,10 +62,13 @@ constexpr int TBITS = G02E_TBITS;
 using MT = mt_traits<TBITS>;
 
 __device__ u32 mt_enc[512];
+__device__ __align__(16) u32 mt_wide[MT::slots];
+__device__ u32 mt_max_words;
+static int mt_min_length;
 __device__ uint16_t mt_dec[MT::slots];
 
-// Empirical Glimmer centered magnitude pm (measured on blk.0.ffn_gate, rotated by rint(offset+7.5))
-static const double GLIMMER_PM[8] = {0.31735, 0.26531, 0.18783, 0.11465, 0.06171, 0.03000, 0.01419, 0.00895};
+// Centered magnitudes over all 417 resident and streamed projections.
+static const double GLIMMER_PM[8] = {0.3104865880, 0.2598554315, 0.1871206217, 0.1178410244, 0.0659997484, 0.0332025250, 0.0157697641, 0.0097242968};
 
 static void init_mt_codec(const double * pm_override = nullptr) {
     const double * pm = pm_override ? pm_override : GLIMMER_PM;
@@ -111,6 +114,8 @@ static void init_mt_codec(const double * pm_override = nullptr) {
     for (int i = 0; i < n; ++i) counts[len_asc[n - 1 - i]]++;
     u32 enc_h[512];
     uint16_t dec_h[MT::slots];
+    u32 wide[MT::slots];
+    mt_min_length = TBITS;
     int rank = 0, prefix = 0;
     double avg = 0;
     for (int L = 1; L <= Lmax; ++L) {
@@ -123,10 +128,17 @@ static void init_mt_codec(const double * pm_override = nullptr) {
             enc_h[sym] = (code << 8) | L;
             int m0 = (sym >> 6) & 7, m1 = (sym >> 3) & 7, m2 = sym & 7;
             uint16_t v = uint16_t(L | (m0 << 4) | (m1 << 8) | (m2 << 12));
-            for (int i = code; i < MT::slots; i += (1 << L)) dec_h[i] = v;
+            mt_min_length = std::min(mt_min_length, L);
+            for (int i = code; i < MT::slots; i += (1 << L)) {
+                dec_h[i] = v;
+                wide[i] = L | (m0 << 8) | (m1 << 16) | (m2 << 24);
+            }
         }
     }
     if (rank != n || prefix != MT::slots) { fprintf(stderr, "mt tree fail %d %d\n", rank, prefix); exit(1); }
+    const u32 zero = 0;
+    CU(cudaMemcpyToSymbol(mt_max_words, &zero, sizeof(zero)));
+    CU(cudaMemcpyToSymbol(mt_wide, wide, sizeof(wide)));
     CU(cudaMemcpyToSymbol(mt_enc, enc_h, sizeof(enc_h)));
     CU(cudaMemcpyToSymbol(mt_dec, dec_h, sizeof(dec_h)));
     printf("mt_codec(%db) avg_bits/triple=%.4f mag_bpw=%.4f (+sign=%.4f)\n", TBITS, avg, avg / 3.0, 1.0 + avg / 3.0);
@@ -186,6 +198,7 @@ __global__ void pack_mt(const block * __restrict__ src, u32 * __restrict__ dst, 
     int s0_e = sp / 2 - 100, s1_e = (tot - sp) / 2 - 100;
     bool small = __all_sync(~0u, d < 4096 && o < 4096 && s0_e >= 0 && s0_e < 256 && s1_e >= 0 && s1_e < 256);
     if (lane == 31) {
+        atomicMax(&mt_max_words, (sum + 31) / 32);
         base = atomicAdd(cursor, (small ? MT::hdr_c : MT::hdr_f) + 256 + (sum + 31) / 32);
         dst[tile_id] = base | (u32(small) << 31);
     }
@@ -232,8 +245,8 @@ __device__ __forceinline__ u32 nib3_to_u32(u32 v) {
     return ((v & 0x00f0u) | ((v & 0x0f00u) << 4) | ((v & 0xf000u) << 8)) >> 4;
 }
 
-template<bool reverse>
-__device__ __forceinline__ void next12m_nib(const u32 * data, const uint16_t * lut, u32 & p, u32 & w0, u32 & w1, u32 & w2) {
+template<bool reverse, typename entry_t>
+__device__ __forceinline__ void next12m_nib(const u32 * data, const entry_t * lut, u32 & p, u32 & w0, u32 & w1, u32 & w2) {
     int index = ((reverse ? ~p : p) & 65535) >> 5;
     const int step = reverse ? -1 : 1;
     u32 lo = data[index], hi = data[index + step], top = data[index + 2 * step];
@@ -249,21 +262,27 @@ __device__ __forceinline__ void next12m_nib(const u32 * data, const uint16_t * l
     u32 w2_hi = __funnelshift_r(second, top, sh2);
     u32 v3 = lut[__funnelshift_r(mid, w2_hi, l2) & MT::mask];
     p += sh2 + l2 + (v3 & 15u);
-    u32 e0 = nib3_to_u32(v0), e1 = nib3_to_u32(v1), e2 = nib3_to_u32(v2), e3 = nib3_to_u32(v3);
-    w0 = __byte_perm(e0, e1, 0x4210);
-    w1 = __byte_perm(e1, e2, 0x5421);
-    w2 = __byte_perm(e2, e3, 0x6542);
+    if constexpr (sizeof(entry_t) == 4) {
+        w0 = __byte_perm(v0, v1, 0x5321);
+        w1 = __byte_perm(v1, v2, 0x6532);
+        w2 = __byte_perm(v2, v3, 0x7653);
+    } else {
+        u32 e0 = nib3_to_u32(v0), e1 = nib3_to_u32(v1), e2 = nib3_to_u32(v2), e3 = nib3_to_u32(v3);
+        w0 = __byte_perm(e0, e1, 0x4210);
+        w1 = __byte_perm(e1, e2, 0x5421);
+        w2 = __byte_perm(e2, e3, 0x6542);
+    }
 }
 
-template<bool reverse>
-__device__ __forceinline__ u32 next3m_nib(const u32 * data, const uint16_t * lut, u32 & p) {
+template<bool reverse, typename entry_t>
+__device__ __forceinline__ u32 next3m_nib(const u32 * data, const entry_t * lut, u32 & p) {
     int idx = ((reverse ? ~p : p) & 65535) >> 5;
     const int st = reverse ? -1 : 1;
     u32 lo = data[idx], hi = data[idx + st];
     u32 bits = reverse ? __brev(__funnelshift_l(hi, lo, p)) : __funnelshift_r(lo, hi, p);
     u32 v = lut[bits & MT::mask];
     p += v & 15u;
-    return nib3_to_u32(v);
+    return sizeof(entry_t) == 4 ? v >> 8 : nib3_to_u32(v);
 }
 
 // Mode:

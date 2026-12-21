@@ -21,8 +21,12 @@ static float time_ms(int reps, std::function<void()> fn) {
     return ms / reps;
 }
 
-int main() {
-    auto * model = open_model("/home/zyxciss/Models/Muse-Glimmer-1.5-30B-FQ4-G256.gguf", false, false);
+int main(int argc, char ** argv) {
+    if (argc != 2) {
+        fprintf(stderr, "usage: test_zipverify3 target.gguf\n");
+        return 1;
+    }
+    auto * model = open_model(argv[1], false, false);
     init_mt_codec();
     init_zip_verify();
     int b1 = 0, b2 = 0, b4 = 0;
@@ -46,6 +50,9 @@ int main() {
         CU(cudaMalloc(&cursor, 4));
         CU(cudaMemcpy(raw, t->data, size_t(tgroups) * sizeof(block), cudaMemcpyHostToDevice));
         size_t pbytes = encode_mt(raw, scratch, tgroups, cursor, k);
+        u32 max_words;
+        CU(cudaMemcpyFromSymbol(&max_words, mt_max_words, sizeof(max_words)));
+        GGML_ASSERT(mt_min_length >= 5 && max_words + 3 <= MT::scr_words);
         CU(cudaMalloc(&packed, pbytes));
         CU(cudaMemcpy(packed, scratch, pbytes, cudaMemcpyDeviceToDevice));
         CU(cudaFree(raw)); CU(cudaFree(scratch)); CU(cudaFree(cursor));
@@ -64,7 +71,7 @@ int main() {
         CU(cudaMemcpy(x_dev, xh.data(), xh.size() * 4, cudaMemcpyHostToDevice));
         (void)rchunk; (void)groups;
 
-        for (int batch : { 6, 16 }) {
+        for (int batch : { 6, 8, 11, 16 }) {
             quantize<<<batch * kg, 256>>>(x_dev, q_dev, batch * k);
             auto run_ref = [&]() {
                 for (int r0 = 0; r0 < test_rows; r0 += chunk_rows) {
@@ -80,11 +87,17 @@ int main() {
             auto w2s2 = [&]() { if (batch <= 8) launch_zv<8, 2, 2>(packed, q_dev, sparts, y_new, test_rows, k, batch, test_rows, 0); else launch_zv<16, 2, 2>(packed, q_dev, sparts, y_new, test_rows, k, batch, test_rows, 0); };
             auto w2s4 = [&]() { if (batch <= 8) launch_zv<8, 2, 4>(packed, q_dev, sparts, y_new, test_rows, k, batch, test_rows, 0); else launch_zv<16, 2, 4>(packed, q_dev, sparts, y_new, test_rows, k, batch, test_rows, 0); };
             auto run_b1 = [&]() { gemv_mt(packed, q_dev, y_ref, parts, test_rows, k, 0); };
-            run_ref(); w2s4();
+            run_ref();
+            zip_verify(packed, q_dev, sparts, y_new, test_rows, k, batch, test_rows, 0);
             std::vector<float> hr(size_t(batch) * test_rows), hn(size_t(batch) * test_rows);
             CU(cudaMemcpy(hr.data(), y_ref, hr.size() * 4, cudaMemcpyDeviceToHost));
             CU(cudaMemcpy(hn.data(), y_new, hn.size() * 4, cudaMemcpyDeviceToHost));
-            double maxd = 0; for (size_t i = 0; i < hr.size(); ++i) maxd = std::max(maxd, std::abs(double(hr[i]) - double(hn[i])));
+            double maxd = 0;
+            for (size_t i = 0; i < hr.size(); ++i) {
+                GGML_ASSERT(std::isfinite(hr[i]) && std::isfinite(hn[i]));
+                maxd = std::max(maxd, std::abs(double(hr[i]) - double(hn[i])));
+            }
+            GGML_ASSERT(maxd <= 1e-5);
             float t_ref = time_ms(20, run_ref) * 1000.f;
             float t_b1 = time_ms(20, run_b1) * 1000.f;
             float t1 = time_ms(20, w4s1) * 1000.f;

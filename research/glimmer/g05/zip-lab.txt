@@ -1,0 +1,121 @@
+=== z0 ===
+mt_codec(12b) avg_bits/triple=7.2440 mag_bpw=2.4147 (+sign=3.4147)
+occ blocks/SM: w4_s1=3 w2_s2=4 w2_s4=4
+blk.0.attn_q.weight   B= 8 ref= 166.4  b1= 63.1  w4s1=137.2  w4s2= 96.3  w4s4= 85.9 maxd=1.5e-07
+blk.0.attn_q.weight   B=16 ref= 187.5  b1= 63.7  w4s1=150.7  w4s2=110.1  w4s4= 97.5 maxd=1.5e-07
+blk.0.ffn_gate.weight B= 8 ref= 813.2  b1=267.6  w4s1=354.3  w4s2=354.7  w4s4=347.3 maxd=1.5e-07
+blk.0.ffn_gate.weight B=16 ref= 917.5  b1=268.0  w4s1=403.4  w4s2=410.6  w4s4=404.7 maxd=1.5e-07
+blk.0.ffn_down.weight B= 8 ref= 755.3  b1=269.1  w4s1=403.9  w4s2=397.7  w4s4=358.2 maxd=9.5e-07
+blk.0.ffn_down.weight B=16 ref= 852.4  b1=269.1  w4s1=443.9  w4s2=452.7  w4s4=410.8 maxd=9.5e-07
+output.weight         B= 8 ref=1334.5  b1=432.4  w4s1=588.4  w4s2=561.2  w4s4=559.0 maxd=1.9e-06
+output.weight         B=16 ref=1511.2  b1=432.5  w4s1=672.2  w4s2=649.7  w4s4=652.5 maxd=1.9e-06
+=== z1 ===
+mt_codec(12b) avg_bits/triple=7.2440 mag_bpw=2.4147 (+sign=3.4147)
+occ blocks/SM: w4_s1=2 w2_s2=3 w2_s4=3
+blk.0.attn_q.weight   B= 8 ref= 165.6  b1= 63.2  w4s1=111.1  w4s2= 80.6  w4s4= 74.2 maxd=1.5e-07
+blk.0.attn_q.weight   B=16 ref= 187.8  b1= 63.1  w4s1=129.5  w4s2=119.5  w4s4=103.6 maxd=1.5e-07
+blk.0.ffn_gate.weight B= 8 ref= 812.1  b1=267.6  w4s1=293.3  w4s2=298.4  w4s4=294.5 maxd=1.5e-07
+blk.0.ffn_gate.weight B=16 ref= 916.5  b1=267.7  w4s1=371.4  w4s2=387.3  w4s4=408.2 maxd=1.5e-07
+blk.0.ffn_down.weight B= 8 ref= 755.1  b1=269.3  w4s1=328.8  w4s2=327.9  w4s4=298.5 maxd=9.5e-07
+blk.0.ffn_down.weight B=16 ref= 852.5  b1=269.4  w4s1=387.0  w4s2=384.0  w4s4=378.2 maxd=9.5e-07
+output.weight         B= 8 ref=1333.5  b1=435.0  w4s1=489.2  w4s2=472.8  w4s4=476.0 maxd=1.9e-06
+output.weight         B=16 ref=1514.7  b1=435.3  w4s1=611.5  w4s2=635.6  w4s4=656.6 maxd=1.9e-06
+=== z2 ===
+mt_codec(12b) avg_bits/triple=7.2440 mag_bpw=2.4147 (+sign=3.4147)
+occ blocks/SM: w4_s1=3 w2_s2=4 w2_s4=4
+blk.0.attn_q.weight   B= 8 ref= 166.0  b1= 63.4  w4s1=127.2  w4s2= 90.6  w4s4= 81.4 maxd=1.5e-07
+blk.0.attn_q.weight   B=16 ref= 187.9  b1= 63.6  w4s1=146.1  w4s2=103.9  w4s4= 93.2 maxd=1.5e-07
+blk.0.ffn_gate.weight B= 8 ref= 812.1  b1=267.8  w4s1=329.0  w4s2=330.7  w4s4=324.8 maxd=1.5e-07
+blk.0.ffn_gate.weight B=16 ref= 918.6  b1=268.0  w4s1=380.5  w4s2=386.6  w4s4=383.1 maxd=1.5e-07
+blk.0.ffn_down.weight B= 8 ref= 753.8  b1=268.4  w4s1=375.4  w4s2=357.5  w4s4=333.4 maxd=9.5e-07
+blk.0.ffn_down.weight B=16 ref= 852.7  b1=268.7  w4s1=432.0  w4s2=413.3  w4s4=387.2 maxd=9.5e-07
+output.weight         B= 8 ref=1333.6  b1=434.4  w4s1=537.3  w4s2=519.5  w4s4=519.9 maxd=1.9e-06
+output.weight         B=16 ref=1510.0  b1=434.7  w4s1=622.9  w4s2=607.7  w4s4=614.1 maxd=1.9e-06
+=== z3 ===
+mt_codec(12b) avg_bits/triple=7.2440 mag_bpw=2.4147 (+sign=3.4147)
+occ blocks/SM: w4_s1=3 w2_s2=4 w2_s4=4
+blk.0.attn_q.weight   B= 8 ref= 166.0  b1= 63.2  w4s1=124.4  w4s2= 89.7  w4s4= 80.0 maxd=1.5e-07
+blk.0.attn_q.weight   B=16 ref= 187.9  b1= 63.2  w4s1=140.0  w4s2=101.5  w4s4= 90.4 maxd=1.5e-07
+blk.0.ffn_gate.weight B= 8 ref= 823.5  b1=267.8  w4s1=324.8  w4s2=326.3  w4s4=321.0 maxd=1.5e-07
+blk.0.ffn_gate.weight B=16 ref= 916.8  b1=268.4  w4s1=373.0  w4s2=379.4  w4s4=376.0 maxd=1.5e-07
+blk.0.ffn_down.weight B= 8 ref= 755.6  b1=269.3  w4s1=367.2  w4s2=350.1  w4s4=329.3 maxd=9.5e-07
+blk.0.ffn_down.weight B=16 ref= 853.6  b1=269.8  w4s1=413.2  w4s2=400.4  w4s4=380.0 maxd=9.5e-07
+output.weight         B= 8 ref=1333.9  b1=434.1  w4s1=528.6  w4s2=511.6  w4s4=512.8 maxd=1.9e-06
+output.weight         B=16 ref=1512.6  b1=434.0  w4s1=609.3  w4s2=596.5  w4s4=603.9 maxd=1.9e-06
+=== z4 ===
+mt_codec(12b) avg_bits/triple=7.2440 mag_bpw=2.4147 (+sign=3.4147)
+occ blocks/SM: w4_s1=3 w2_s2=4 w2_s4=4
+blk.0.attn_q.weight   B= 8 ref= 166.5  b1= 63.4  w4s1=108.6  w4s2= 79.4  w4s4= 84.0 maxd=1.5e-07
+blk.0.attn_q.weight   B=16 ref= 188.2  b1= 63.5  w4s1=122.3  w4s2= 91.5  w4s4= 95.8 maxd=1.5e-07
+blk.0.ffn_gate.weight B= 8 ref= 813.1  b1=267.5  w4s1=289.6  w4s2=297.1  w4s4=297.5 maxd=1.5e-07
+blk.0.ffn_gate.weight B=16 ref= 918.6  b1=268.0  w4s1=337.9  w4s2=349.2  w4s4=350.5 maxd=1.5e-07
+blk.0.ffn_down.weight B= 8 ref= 755.4  b1=269.2  w4s1=315.2  w4s2=327.4  w4s4=295.8 maxd=9.5e-07
+blk.0.ffn_down.weight B=16 ref= 853.2  b1=269.2  w4s1=359.5  w4s2=372.5  w4s4=344.7 maxd=9.5e-07
+output.weight         B= 8 ref=1335.2  b1=433.5  w4s1=488.3  w4s2=472.7  w4s4=478.4 maxd=1.9e-06
+output.weight         B=16 ref=1512.6  b1=433.5  w4s1=561.6  w4s2=552.1  w4s4=564.6 maxd=1.9e-06
+=== z7 ===
+mt_codec(12b) avg_bits/triple=7.2440 mag_bpw=2.4147 (+sign=3.4147)
+occ blocks/SM: w4_s1=3 w2_s2=4 w2_s4=4
+blk.0.attn_q.weight   B= 8 ref= 166.8  b1= 63.3  w4s1=103.4  w4s2= 76.3  w4s4= 70.5 maxd=1.5e-07
+blk.0.attn_q.weight   B=16 ref= 188.3  b1= 63.2  w4s1=121.8  w4s2= 88.5  w4s4= 93.5 maxd=1.5e-07
+blk.0.ffn_gate.weight B= 8 ref= 814.4  b1=268.1  w4s1=276.7  w4s2=283.5  w4s4=280.4 maxd=1.5e-07
+blk.0.ffn_gate.weight B=16 ref= 920.7  b1=268.1  w4s1=331.2  w4s2=343.5  w4s4=342.0 maxd=1.5e-07
+blk.0.ffn_down.weight B= 8 ref= 756.1  b1=268.9  w4s1=303.1  w4s2=316.4  w4s4=283.3 maxd=9.5e-07
+blk.0.ffn_down.weight B=16 ref= 854.4  b1=269.1  w4s1=364.1  w4s2=384.3  w4s4=339.7 maxd=9.5e-07
+output.weight         B= 8 ref=1336.6  b1=431.6  w4s1=465.3  w4s2=449.2  w4s4=450.0 maxd=1.9e-06
+output.weight         B=16 ref=1517.9  b1=428.8  w4s1=562.9  w4s2=542.7  w4s4=545.9 maxd=1.9e-06
+=== z10 ===
+mt_codec(12b) avg_bits/triple=7.2440 mag_bpw=2.4147 (+sign=3.4147)
+occ blocks/SM: w4_s1=2 w2_s2=3 w2_s4=3
+blk.0.attn_q.weight   B= 8 ref= 166.4  b1= 63.4  w4s1=105.5  w4s2=104.9  w4s4= 88.0 maxd=1.5e-07
+blk.0.attn_q.weight   B=16 ref= 187.8  b1= 63.6  w4s1=120.0  w4s2=118.2  w4s4=102.9 maxd=1.5e-07
+blk.0.ffn_gate.weight B= 8 ref= 813.1  b1=268.0  w4s1=331.8  w4s2=346.1  w4s4=344.0 maxd=1.5e-07
+blk.0.ffn_gate.weight B=16 ref= 918.5  b1=268.5  w4s1=361.2  w4s2=382.0  w4s4=393.8 maxd=1.5e-07
+blk.0.ffn_down.weight B= 8 ref= 755.3  b1=269.1  w4s1=309.1  w4s2=319.9  w4s4=332.1 maxd=9.5e-07
+blk.0.ffn_down.weight B=16 ref= 853.3  b1=269.4  w4s1=356.7  w4s2=365.6  w4s4=368.5 maxd=9.5e-07
+output.weight         B= 8 ref=1333.4  b1=431.8  w4s1=563.5  w4s2=574.8  w4s4=564.9 maxd=1.9e-06
+output.weight         B=16 ref=1509.1  b1=431.8  w4s1=599.7  w4s2=616.6  w4s4=624.4 maxd=1.9e-06
+=== z12 ===
+mt_codec(12b) avg_bits/triple=7.3420 mag_bpw=2.4473 (+sign=3.4473)
+occ blocks/SM: w4_s1=2 w2_s2=3 w2_s4=3
+blk.0.attn_q.weight   B= 8 ref= 166.9  b1= 64.0  w4s1=106.4  w4s2=106.2  w4s4= 87.3 maxd=1.5e-07
+blk.0.attn_q.weight   B=16 ref= 188.3  b1= 64.0  w4s1=120.7  w4s2=117.1  w4s4= 98.7 maxd=1.5e-07
+blk.0.ffn_gate.weight B= 8 ref= 814.5  b1=269.0  w4s1=324.4  w4s2=334.0  w4s4=343.6 maxd=1.5e-07
+blk.0.ffn_gate.weight B=16 ref= 920.7  b1=269.6  w4s1=364.3  w4s2=373.9  w4s4=384.4 maxd=1.5e-07
+blk.0.ffn_down.weight B= 8 ref= 756.4  b1=270.4  w4s1=310.3  w4s2=323.2  w4s4=331.3 maxd=9.5e-07
+blk.0.ffn_down.weight B=16 ref= 854.9  b1=270.7  w4s1=360.4  w4s2=365.8  w4s4=369.6 maxd=9.5e-07
+output.weight         B= 8 ref=1336.1  b1=436.9  w4s1=553.9  w4s2=562.9  w4s4=553.2 maxd=1.9e-06
+output.weight         B=16 ref=1514.3  b1=436.9  w4s1=598.4  w4s2=604.5  w4s4=616.6 maxd=1.9e-06
+=== z15 ===
+mt_codec(12b) avg_bits/triple=7.3420 mag_bpw=2.4473 (+sign=3.4473)
+occ blocks/SM: w4_s1=3 w2_s2=4 w2_s4=4
+blk.0.attn_q.weight   B= 8 ref= 176.3  b1= 70.4  w4s1=140.1  w4s2= 98.6  w4s4= 86.5 maxd=1.5e-07
+blk.0.attn_q.weight   B=16 ref= 200.0  b1= 70.4  w4s1=156.6  w4s2=111.4  w4s4= 98.6 maxd=1.5e-07
+blk.0.ffn_gate.weight B= 8 ref= 862.3  b1=295.3  w4s1=359.3  w4s2=356.8  w4s4=345.8 maxd=1.5e-07
+blk.0.ffn_gate.weight B=16 ref= 965.1  b1=269.4  w4s1=364.0  w4s2=371.5  w4s4=364.8 maxd=1.5e-07
+blk.0.ffn_down.weight B= 8 ref= 757.2  b1=269.6  w4s1=360.9  w4s2=351.1  w4s4=319.6 maxd=9.5e-07
+blk.0.ffn_down.weight B=16 ref= 854.1  b1=270.4  w4s1=410.3  w4s2=411.2  w4s4=369.5 maxd=9.5e-07
+output.weight         B= 8 ref=1335.6  b1=433.3  w4s1=526.9  w4s2=498.6  w4s4=495.6 maxd=1.9e-06
+output.weight         B=16 ref=1517.9  b1=433.3  w4s1=608.3  w4s2=589.8  w4s4=587.8 maxd=1.9e-06
+=== z16 ===
+mt_codec(12b) avg_bits/triple=7.3420 mag_bpw=2.4473 (+sign=3.4473)
+occ blocks/SM: w4_s1=3 w2_s2=4 w2_s4=4
+blk.0.attn_q.weight   B= 8 ref= 166.3  b1= 64.1  w4s1= 99.1  w4s2= 74.3  w4s4= 66.9 maxd=1.5e-07
+blk.0.attn_q.weight   B=16 ref= 188.3  b1= 63.9  w4s1=112.9  w4s2= 85.7  w4s4= 79.4 maxd=1.5e-07
+blk.0.ffn_gate.weight B= 8 ref= 815.4  b1=268.7  w4s1=274.4  w4s2=278.6  w4s4=276.6 maxd=1.5e-07
+blk.0.ffn_gate.weight B=16 ref= 927.0  b1=269.2  w4s1=322.5  w4s2=332.4  w4s4=331.4 maxd=1.5e-07
+blk.0.ffn_down.weight B= 8 ref= 758.0  b1=270.2  w4s1=296.5  w4s2=300.6  w4s4=279.3 maxd=9.5e-07
+blk.0.ffn_down.weight B=16 ref= 856.0  b1=270.7  w4s1=339.5  w4s2=350.9  w4s4=328.9 maxd=9.5e-07
+output.weight         B= 8 ref=1335.9  b1=432.9  w4s1=450.6  w4s2=440.6  w4s4=444.7 maxd=1.9e-06
+output.weight         B=16 ref=1518.6  b1=433.1  w4s1=530.1  w4s2=525.4  w4s4=536.2 maxd=1.9e-06
+=== z17 ===
+mt_codec(12b) avg_bits/triple=7.3420 mag_bpw=2.4473 (+sign=3.4473)
+occ blocks/SM: w4_s1=2 w2_s2=3 w2_s4=3
+blk.0.attn_q.weight   B= 8 ref= 166.2  b1= 63.7  w4s1=100.8  w4s2= 91.9  w4s4= 82.0 maxd=1.5e-07
+blk.0.attn_q.weight   B=16 ref= 188.4  b1= 63.8  w4s1=116.3  w4s2=106.2  w4s4= 96.1 maxd=1.5e-07
+blk.0.ffn_gate.weight B= 8 ref= 812.9  b1=268.0  w4s1=298.1  w4s2=308.8  w4s4=314.3 maxd=1.5e-07
+blk.0.ffn_gate.weight B=16 ref= 919.6  b1=268.3  w4s1=348.2  w4s2=363.5  w4s4=370.8 maxd=1.5e-07
+blk.0.ffn_down.weight B= 8 ref= 755.0  b1=270.0  w4s1=298.6  w4s2=302.4  w4s4=304.2 maxd=9.5e-07
+blk.0.ffn_down.weight B=16 ref= 855.1  b1=270.1  w4s1=348.1  w4s2=353.8  w4s4=355.0 maxd=9.5e-07
+output.weight         B= 8 ref=1336.5  b1=436.2  w4s1=491.9  w4s2=497.8  w4s4=508.6 maxd=1.9e-06
+output.weight         B=16 ref=1516.0  b1=436.5  w4s1=575.0  w4s2=584.0  w4s4=601.1 maxd=1.9e-06
