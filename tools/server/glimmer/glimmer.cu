@@ -1,4 +1,5 @@
 #include "glimmer.h"
+#include "phases.h"
 #include "gguf.h"
 #include "g04/verify.cuh"
 #include "g04/dflash.h"
@@ -337,6 +338,11 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
     }
     const double begin = now_ms();
     stats.prompt_ms = begin - start;
+    const bool trace = setting("BEL_GLIMMER_TRACE") == "1";
+    glimmer_phases phases;
+    if (trace) {
+        for (int i = std::max(0, pp - 64); i < pp; ++i) phases.observe(s.vocab, prompt[i]);
+    }
     controller policy;
     int emitted = 0;
     tokens next;
@@ -368,9 +374,15 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
         stats.verify_ms += elapsed;
         stats.proposed += width;
         ++stats.rounds;
+        auto phase = glimmer_phases::transition;
         int committed = 0;
         bool stop = false;
         do {
+            if (trace) {
+                const auto current = phases.observe(s.vocab, anchor);
+                if (!committed) phase = current;
+                else if (phase != current) phase = glimmer_phases::transition;
+            }
             ++committed;
             ++emitted;
             stop = !emit(anchor) || llama_vocab_is_eog(s.vocab, anchor) || emitted == limit;
@@ -387,6 +399,12 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
         if (s.df) {
             policy.update(width, elapsed);
             s.dft.inject(pos, committed);
+        }
+        if (trace) {
+            const double ms = now_ms() - t;
+            fprintf(stderr, "glimmer_round: phase=%s drafter=%s pos=%d width=%d rows=%zu committed=%d accepted=%d acceptance=%.5f proposal_ms=%.3f verify_ms=%.3f total_ms=%.3f tps=%.2f\n",
+                    phases.name(phase), joint ? "solo" : width ? "dflash" : "base", pos, width, ids.size(), committed, committed - 1,
+                    width ? double(committed - 1) / width : 0., verify - t, elapsed, ms, committed * 1000. / ms);
         }
         if (stop) break;
     }
