@@ -1,0 +1,11 @@
+done_getting_tensors: tensor 'output.weight' (fq4_g256) (and 416 others) cannot be used with preferred buffer type CUDA0, using CPU instead
+mt_codec(12b) avg_bits/triple=7.2440 mag_bpw=2.4147 (+sign=3.4147)
+occ blocks/SM: w4_s1=3 w2_s2=4 w2_s4=4
+blk.0.attn_q.weight   B= 6 ref= 172.1  b1= 69.9  w4s1=158.9  w4s2=110.0  w4s4= 97.2  w2s2=108.5  w2s4=107.1  best=97.2 (127.6 GB/s, 1.77x) maxd=1.5e-07
+blk.0.attn_q.weight   B=16 ref= 198.9  b1= 69.9  w4s1=174.5  w4s2=126.7  w4s4=111.5  w2s2=167.9  w2s4=140.6  best=111.5 (111.3 GB/s, 1.79x) maxd=1.5e-07
+blk.0.ffn_gate.weight B= 6 ref= 842.6  b1=295.8  w4s1=407.0  w4s2=406.1  w4s4=392.6  w2s2=421.5  w2s4=420.1  best=392.6 (151.6 GB/s, 2.15x) maxd=1.5e-07
+blk.0.ffn_gate.weight B=16 ref= 972.9  b1=295.8  w4s1=465.1  w4s2=471.0  w4s4=460.7  w2s2=547.5  w2s4=558.2  best=460.7 (129.2 GB/s, 2.11x) maxd=1.5e-07
+blk.0.ffn_down.weight B= 6 ref= 730.7  b1=267.0  w4s1=402.6  w4s2=393.8  w4s4=354.7  w2s2=398.2  w2s4=367.7  best=354.7 (168.8 GB/s, 2.06x) maxd=7.2e-07
+blk.0.ffn_down.weight B=16 ref= 853.2  b1=267.2  w4s1=446.0  w4s2=451.3  w4s4=408.2  w2s2=454.5  w2s4=465.2  best=408.2 (146.7 GB/s, 2.09x) maxd=9.5e-07
+output.weight         B= 6 ref=1299.0  b1=428.5  w4s1=579.7  w4s2=549.6  w4s4=546.5  w2s2=576.7  w2s4=586.7  best=546.5 (184.4 GB/s, 2.38x) maxd=1.9e-06
+output.weight         B=16 ref=1509.5  b1=428.7  w4s1=666.1  w4s2=643.4  w4s4=646.4  w2s2=784.7  w2s4=809.4  best=643.4 (156.6 GB/s, 2.35x) maxd=1.9e-06

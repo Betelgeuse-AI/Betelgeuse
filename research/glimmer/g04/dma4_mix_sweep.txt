@@ -1,0 +1,97 @@
+wrote /tmp/g04/draft_mix_q2k.gguf: tensors=81 raw=1669.97 MiB out=1044.97 MiB delta=-625.00 MiB
+=== 1: Q2_K + Q4_0, spill=104, DMA4, WARM_DF=1 ===
+arena_mib=10269.800 packed_device_mib=10225.828 arena_slack_mib=43.972 pinned_mib=1214.111 stage_mib=47.319 dma_slots=4 use_zv=1 total_bpw=3.620158
+llama_model_loader: - kv   0:                       general.architecture str              = dflash
+llama_model_loader: - kv   2:                         dflash.block_count u32              = 5
+llama_model_loader: - kv   3:                      dflash.context_length u32              = 1048576
+llama_model_loader: - kv   4:                    dflash.embedding_length u32              = 6656
+llama_model_loader: - kv   5:                 dflash.feed_forward_length u32              = 19968
+llama_model_loader: - kv   6:                dflash.attention.head_count u32              = 32
+llama_model_loader: - kv   7:             dflash.attention.head_count_kv u32              = 8
+llama_model_loader: - kv   8:                dflash.attention.key_length u32              = 128
+llama_model_loader: - kv   9:              dflash.attention.value_length u32              = 128
+llama_model_loader: - kv  10:    dflash.attention.layer_norm_rms_epsilon f32              = 0.000010
+llama_model_loader: - kv  11:                      dflash.rope.freq_base f32              = 500000.000000
+llama_model_loader: - kv  12:            dflash.attention.sliding_window u32              = 2048
+llama_model_loader: - kv  13:    dflash.attention.sliding_window_pattern arr[bool,5]      = [true, true, true, true, true]
+llama_model_loader: - kv  14:                    dflash.attention.causal bool             = false
+llama_model_loader: - kv  15:                         dflash.logit_scale f32              = 1.000000
+llama_model_loader: - kv  16:                          dflash.vocab_size u32              = 202048
+llama_model_loader: - kv  30:                          dflash.block_size u32              = 16
+llama_model_loader: - kv  31:                       dflash.target_layers arr[i32,5]       = [2, 14, 26, 38, 50]
+llama_model_loader: - kv  32:                    dflash.conv_kernel_size u32              = 2
+llama_model_loader: - kv  33:                     dflash.conv_group_size u32              = 16
+llama_model_loader: - kv  34:                       dflash.selector_rank u32              = 256
+llama_model_loader: - kv  35:                      dflash.selector_top_k u32              = 16
+print_info: arch                  = dflash
+load_tensors_dflash2: DFlash2 conv kernel = 2, group = 16, selector rank = 256, top-k = 16
+dflash ngl=6 device_features=1 draft_ctx=2304 draft_kv=q4_0
+mode=d15 pp=64 pp_ms=238.681 pp_tps=268.141 emitted=3 ms=515.885 tps=5.815 rounds=3 proposed=45 accepted=0 commit=1.000 draft_ms=190.925 prop_ms=179.848 inj_ms=11.077 verify_ms=324.124 pick_ms=0.592 rb_ms=0.023 basin_ms=0.001 rows=48 matches=0/0 exact=-1 hist=0:3, widths=15:3,
+mode=d15 pp=128 pp_ms=297.070 pp_tps=430.875 emitted=64 ms=711.446 tps=89.958 rounds=6 proposed=90 accepted=58 commit=10.667 draft_ms=85.728 prop_ms=78.964 inj_ms=6.763 verify_ms=611.001 pick_ms=14.487 rb_ms=0.033 basin_ms=0.001 rows=96 matches=0/0 exact=-1 hist=3:2,10:1,12:1,15:2, widths=15:6,
+mode=d15 pp=128 pp_ms=288.738 pp_tps=443.309 emitted=64 ms=1046.270 tps=61.170 rounds=9 proposed=135 accepted=55 commit=7.111 draft_ms=118.063 prop_ms=108.926 inj_ms=9.137 verify_ms=915.438 pick_ms=12.512 rb_ms=0.054 basin_ms=0.001 rows=144 matches=0/0 exact=-1 hist=0:1,2:1,3:2,6:1,7:1,9:1,11:1,14:1, widths=15:9,
+mode=d15 pp=128 pp_ms=290.449 pp_tps=440.697 emitted=64 ms=817.819 tps=78.257 rounds=7 proposed=105 accepted=57 commit=9.143 draft_ms=92.649 prop_ms=85.475 inj_ms=7.174 verify_ms=710.408 pick_ms=14.153 rb_ms=0.069 basin_ms=0.003 rows=112 matches=0/0 exact=-1 hist=0:2,7:1,10:1,11:1,14:1,15:1, widths=15:7,
+sampled_gpu_peak_mib=12011.06 free_min_mib=276.94 rss_hwm_mib=1403.33 anon_peak_mib=448.14 available_min_mib=5965.66 exit=0
+=== 2: Q2_K + Q4_0, spill=96, DMA4, WARM_DF=1 ===
+arena_mib=10360.200 packed_device_mib=10318.591 arena_slack_mib=41.609 pinned_mib=1121.349 stage_mib=47.319 dma_slots=4 use_zv=1 total_bpw=3.620158
+llama_model_loader: - kv   0:                       general.architecture str              = dflash
+llama_model_loader: - kv   2:                         dflash.block_count u32              = 5
+llama_model_loader: - kv   3:                      dflash.context_length u32              = 1048576
+llama_model_loader: - kv   4:                    dflash.embedding_length u32              = 6656
+llama_model_loader: - kv   5:                 dflash.feed_forward_length u32              = 19968
+llama_model_loader: - kv   6:                dflash.attention.head_count u32              = 32
+llama_model_loader: - kv   7:             dflash.attention.head_count_kv u32              = 8
+llama_model_loader: - kv   8:                dflash.attention.key_length u32              = 128
+llama_model_loader: - kv   9:              dflash.attention.value_length u32              = 128
+llama_model_loader: - kv  10:    dflash.attention.layer_norm_rms_epsilon f32              = 0.000010
+llama_model_loader: - kv  11:                      dflash.rope.freq_base f32              = 500000.000000
+llama_model_loader: - kv  12:            dflash.attention.sliding_window u32              = 2048
+llama_model_loader: - kv  13:    dflash.attention.sliding_window_pattern arr[bool,5]      = [true, true, true, true, true]
+llama_model_loader: - kv  14:                    dflash.attention.causal bool             = false
+llama_model_loader: - kv  15:                         dflash.logit_scale f32              = 1.000000
+llama_model_loader: - kv  16:                          dflash.vocab_size u32              = 202048
+llama_model_loader: - kv  30:                          dflash.block_size u32              = 16
+llama_model_loader: - kv  31:                       dflash.target_layers arr[i32,5]       = [2, 14, 26, 38, 50]
+llama_model_loader: - kv  32:                    dflash.conv_kernel_size u32              = 2
+llama_model_loader: - kv  33:                     dflash.conv_group_size u32              = 16
+llama_model_loader: - kv  34:                       dflash.selector_rank u32              = 256
+llama_model_loader: - kv  35:                      dflash.selector_top_k u32              = 16
+print_info: arch                  = dflash
+load_tensors_dflash2: DFlash2 conv kernel = 2, group = 16, selector rank = 256, top-k = 16
+dflash ngl=6 device_features=1 draft_ctx=2304 draft_kv=q4_0
+mode=d15 pp=64 pp_ms=235.720 pp_tps=271.508 emitted=3 ms=514.022 tps=5.836 rounds=3 proposed=45 accepted=0 commit=1.000 draft_ms=196.230 prop_ms=185.356 inj_ms=10.874 verify_ms=316.959 pick_ms=0.586 rb_ms=0.020 basin_ms=0.001 rows=48 matches=0/0 exact=-1 hist=0:3, widths=15:3,
+mode=d15 pp=128 pp_ms=300.788 pp_tps=425.550 emitted=64 ms=703.235 tps=91.008 rounds=6 proposed=90 accepted=58 commit=10.667 draft_ms=85.965 prop_ms=79.472 inj_ms=6.493 verify_ms=604.251 pick_ms=12.800 rb_ms=0.023 basin_ms=0.001 rows=96 matches=0/0 exact=-1 hist=3:2,10:1,12:1,15:2, widths=15:6,
+mode=d15 pp=128 pp_ms=290.673 pp_tps=440.357 emitted=64 ms=1041.009 tps=61.479 rounds=9 proposed=135 accepted=55 commit=7.111 draft_ms=117.483 prop_ms=108.236 inj_ms=9.247 verify_ms=909.808 pick_ms=13.466 rb_ms=0.054 basin_ms=0.002 rows=144 matches=0/0 exact=-1 hist=0:1,2:1,3:2,6:1,7:1,9:1,11:1,14:1, widths=15:9,
+mode=d15 pp=128 pp_ms=288.518 pp_tps=443.647 emitted=64 ms=820.462 tps=78.005 rounds=7 proposed=105 accepted=57 commit=9.143 draft_ms=91.442 prop_ms=84.688 inj_ms=6.754 verify_ms=716.436 pick_ms=12.347 rb_ms=0.040 basin_ms=0.001 rows=112 matches=0/0 exact=-1 hist=0:2,7:1,10:1,11:1,14:1,15:1, widths=15:7,
+sampled_gpu_peak_mib=12103.06 free_min_mib=184.94 rss_hwm_mib=1687.61 anon_peak_mib=446.30 available_min_mib=6056.80 exit=0
+=== 3: MIX(fc/attn=Q4_0, ffn=Q2_K) + Q4_0, spill=104, DMA4, WARM_DF=1 ===
+arena_mib=10269.800 packed_device_mib=10225.828 arena_slack_mib=43.972 pinned_mib=1214.111 stage_mib=47.319 dma_slots=4 use_zv=1 total_bpw=3.620158
+llama_model_loader: - kv   0:                       general.architecture str              = dflash
+llama_model_loader: - kv   2:                         dflash.block_count u32              = 5
+llama_model_loader: - kv   3:                      dflash.context_length u32              = 1048576
+llama_model_loader: - kv   4:                    dflash.embedding_length u32              = 6656
+llama_model_loader: - kv   5:                 dflash.feed_forward_length u32              = 19968
+llama_model_loader: - kv   6:                dflash.attention.head_count u32              = 32
+llama_model_loader: - kv   7:             dflash.attention.head_count_kv u32              = 8
+llama_model_loader: - kv   8:                dflash.attention.key_length u32              = 128
+llama_model_loader: - kv   9:              dflash.attention.value_length u32              = 128
+llama_model_loader: - kv  10:    dflash.attention.layer_norm_rms_epsilon f32              = 0.000010
+llama_model_loader: - kv  11:                      dflash.rope.freq_base f32              = 500000.000000
+llama_model_loader: - kv  12:            dflash.attention.sliding_window u32              = 2048
+llama_model_loader: - kv  13:    dflash.attention.sliding_window_pattern arr[bool,5]      = [true, true, true, true, true]
+llama_model_loader: - kv  14:                    dflash.attention.causal bool             = false
+llama_model_loader: - kv  15:                         dflash.logit_scale f32              = 1.000000
+llama_model_loader: - kv  16:                          dflash.vocab_size u32              = 202048
+llama_model_loader: - kv  30:                          dflash.block_size u32              = 16
+llama_model_loader: - kv  31:                       dflash.target_layers arr[i32,5]       = [2, 14, 26, 38, 50]
+llama_model_loader: - kv  32:                    dflash.conv_kernel_size u32              = 2
+llama_model_loader: - kv  33:                     dflash.conv_group_size u32              = 16
+llama_model_loader: - kv  34:                       dflash.selector_rank u32              = 256
+llama_model_loader: - kv  35:                      dflash.selector_top_k u32              = 16
+print_info: arch                  = dflash
+load_tensors_dflash2: DFlash2 conv kernel = 2, group = 16, selector rank = 256, top-k = 16
+dflash ngl=6 device_features=1 draft_ctx=2304 draft_kv=q4_0
+mode=d15 pp=64 pp_ms=232.460 pp_tps=275.316 emitted=3 ms=522.577 tps=5.741 rounds=3 proposed=45 accepted=0 commit=1.000 draft_ms=196.711 prop_ms=185.546 inj_ms=11.165 verify_ms=325.034 pick_ms=0.596 rb_ms=0.020 basin_ms=0.000 rows=48 matches=0/0 exact=-1 hist=0:3, widths=15:3,
+mode=d15 pp=128 pp_ms=297.474 pp_tps=430.290 emitted=64 ms=594.380 tps=107.675 rounds=5 proposed=75 accepted=59 commit=12.800 draft_ms=65.778 prop_ms=60.418 inj_ms=5.360 verify_ms=513.925 pick_ms=14.459 rb_ms=0.019 basin_ms=0.002 rows=80 matches=0/0 exact=-1 hist=4:1,10:1,15:3, widths=15:5,
+mode=d15 pp=128 pp_ms=288.804 pp_tps=443.207 emitted=64 ms=1058.103 tps=60.486 rounds=9 proposed=135 accepted=55 commit=7.111 draft_ms=118.692 prop_ms=109.249 inj_ms=9.443 verify_ms=924.526 pick_ms=14.400 rb_ms=0.082 basin_ms=0.003 rows=144 matches=0/0 exact=-1 hist=0:1,2:1,3:2,5:1,7:1,8:1,13:1,14:1, widths=15:9,
+mode=d15 pp=128 pp_ms=290.411 pp_tps=440.755 emitted=64 ms=826.660 tps=77.420 rounds=7 proposed=105 accepted=57 commit=9.143 draft_ms=91.096 prop_ms=84.635 inj_ms=6.461 verify_ms=722.435 pick_ms=12.880 rb_ms=0.046 basin_ms=0.001 rows=112 matches=0/0 exact=-1 hist=0:2,8:1,11:2,12:1,15:1, widths=15:7,
+sampled_gpu_peak_mib=12137.06 free_min_mib=150.94 rss_hwm_mib=2025.86 anon_peak_mib=447.71 available_min_mib=5978.57 exit=0

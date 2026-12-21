@@ -1,0 +1,72 @@
+=== TEST 1: G04 ZipVerify on exact G03 draft.gguf (spill=128) ===
+arena_mib=8949.800 packed_device_mib=8853.743 arena_slack_mib=96.057 pinned_mib=2586.197 stage_mib=57.714 dma_slots=1 use_zv=1 total_bpw=3.620158
+llama_model_loader: - kv   0:                       general.architecture str              = dflash
+llama_model_loader: - kv   2:                         dflash.block_count u32              = 5
+llama_model_loader: - kv   3:                      dflash.context_length u32              = 1048576
+llama_model_loader: - kv   4:                    dflash.embedding_length u32              = 6656
+llama_model_loader: - kv   5:                 dflash.feed_forward_length u32              = 19968
+llama_model_loader: - kv   6:                dflash.attention.head_count u32              = 32
+llama_model_loader: - kv   7:             dflash.attention.head_count_kv u32              = 8
+llama_model_loader: - kv   8:                dflash.attention.key_length u32              = 128
+llama_model_loader: - kv   9:              dflash.attention.value_length u32              = 128
+llama_model_loader: - kv  10:    dflash.attention.layer_norm_rms_epsilon f32              = 0.000010
+llama_model_loader: - kv  11:                      dflash.rope.freq_base f32              = 500000.000000
+llama_model_loader: - kv  12:            dflash.attention.sliding_window u32              = 2048
+llama_model_loader: - kv  13:    dflash.attention.sliding_window_pattern arr[bool,5]      = [true, true, true, true, true]
+llama_model_loader: - kv  14:                    dflash.attention.causal bool             = false
+llama_model_loader: - kv  15:                         dflash.logit_scale f32              = 1.000000
+llama_model_loader: - kv  16:                          dflash.vocab_size u32              = 202048
+llama_model_loader: - kv  30:                          dflash.block_size u32              = 16
+llama_model_loader: - kv  31:                       dflash.target_layers arr[i32,5]       = [2, 14, 26, 38, 50]
+llama_model_loader: - kv  32:                    dflash.conv_kernel_size u32              = 2
+llama_model_loader: - kv  33:                     dflash.conv_group_size u32              = 16
+llama_model_loader: - kv  34:                       dflash.selector_rank u32              = 256
+llama_model_loader: - kv  35:                      dflash.selector_top_k u32              = 16
+print_info: arch                  = dflash
+load_tensors_dflash2: DFlash2 conv kernel = 2, group = 16, selector rank = 256, top-k = 16
+dflash ngl=6 device_features=1 draft_ctx=2304 draft_kv=f16
+mode=base pp=64 pp_ms=423.151 pp_tps=151.246 emitted=3 ms=508.918 tps=5.895 rounds=3 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=508.009 pick_ms=0.627 rb_ms=0.021 basin_ms=0.001 rows=3 matches=0/0 exact=-1 hist=0:3, widths=0:3,
+mode=base pp=128 pp_ms=350.453 pp_tps=365.242 emitted=64 ms=10580.963 tps=6.049 rounds=64 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=10565.334 pick_ms=15.293 rb_ms=0.006 basin_ms=0.018 rows=64 matches=0/0 exact=-1 hist=0:64, widths=0:64,
+mode=d15 pp=128 pp_ms=606.748 pp_tps=210.961 emitted=64 ms=1070.389 tps=59.791 rounds=4 proposed=60 accepted=60 commit=16.000 draft_ms=272.299 prop_ms=255.185 inj_ms=17.114 verify_ms=785.218 pick_ms=12.646 rb_ms=0.014 basin_ms=0.001 rows=64 matches=64/64 exact=1 hist=15:4, widths=15:4,
+mode=base pp=128 pp_ms=336.663 pp_tps=380.202 emitted=64 ms=10575.585 tps=6.052 rounds=64 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=10559.680 pick_ms=15.549 rb_ms=0.006 basin_ms=0.016 rows=64 matches=0/0 exact=-1 hist=0:64, widths=0:64,
+mode=d15 pp=128 pp_ms=306.614 pp_tps=417.463 emitted=64 ms=1905.384 tps=33.589 rounds=8 proposed=120 accepted=56 commit=8.000 draft_ms=335.035 prop_ms=303.470 inj_ms=31.565 verify_ms=1555.702 pick_ms=14.361 rb_ms=0.075 basin_ms=0.003 rows=128 matches=64/64 exact=1 hist=0:1,3:2,6:1,9:2,12:1,14:1, widths=15:8,
+mode=base pp=128 pp_ms=310.983 pp_tps=411.599 emitted=64 ms=10935.774 tps=5.852 rounds=64 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=10921.421 pick_ms=14.057 rb_ms=0.004 basin_ms=0.009 rows=64 matches=0/0 exact=-1 hist=0:64, widths=0:64,
+mode=d15 pp=128 pp_ms=342.435 pp_tps=373.793 emitted=64 ms=1613.881 tps=39.656 rounds=7 proposed=105 accepted=57 commit=9.143 draft_ms=284.152 prop_ms=264.845 inj_ms=19.307 verify_ms=1316.963 pick_ms=12.523 rb_ms=0.043 basin_ms=0.001 rows=112 matches=64/64 exact=1 hist=0:2,7:1,11:1,12:2,15:1, widths=15:7,
+peak_rss_mib=3038.94
+sampled_gpu_peak_mib=11907.06 free_min_mib=380.94 rss_hwm_mib=3039.66 anon_peak_mib=527.48 available_min_mib=1085.04 exit=0
+=== TEST 2: G04 ZipVerify + draft_q3k_q40 + draft_kv=q4_0 (spill=112) ===
+arena_mib=9829.800 packed_device_mib=9768.561 arena_slack_mib=61.239 pinned_mib=1671.378 stage_mib=57.548 dma_slots=1 use_zv=1 total_bpw=3.620158
+llama_model_loader: - kv   0:                       general.architecture str              = dflash
+llama_model_loader: - kv   2:                         dflash.block_count u32              = 5
+llama_model_loader: - kv   3:                      dflash.context_length u32              = 1048576
+llama_model_loader: - kv   4:                    dflash.embedding_length u32              = 6656
+llama_model_loader: - kv   5:                 dflash.feed_forward_length u32              = 19968
+llama_model_loader: - kv   6:                dflash.attention.head_count u32              = 32
+llama_model_loader: - kv   7:             dflash.attention.head_count_kv u32              = 8
+llama_model_loader: - kv   8:                dflash.attention.key_length u32              = 128
+llama_model_loader: - kv   9:              dflash.attention.value_length u32              = 128
+llama_model_loader: - kv  10:    dflash.attention.layer_norm_rms_epsilon f32              = 0.000010
+llama_model_loader: - kv  11:                      dflash.rope.freq_base f32              = 500000.000000
+llama_model_loader: - kv  12:            dflash.attention.sliding_window u32              = 2048
+llama_model_loader: - kv  13:    dflash.attention.sliding_window_pattern arr[bool,5]      = [true, true, true, true, true]
+llama_model_loader: - kv  14:                    dflash.attention.causal bool             = false
+llama_model_loader: - kv  15:                         dflash.logit_scale f32              = 1.000000
+llama_model_loader: - kv  16:                          dflash.vocab_size u32              = 202048
+llama_model_loader: - kv  30:                          dflash.block_size u32              = 16
+llama_model_loader: - kv  31:                       dflash.target_layers arr[i32,5]       = [2, 14, 26, 38, 50]
+llama_model_loader: - kv  32:                    dflash.conv_kernel_size u32              = 2
+llama_model_loader: - kv  33:                     dflash.conv_group_size u32              = 16
+llama_model_loader: - kv  34:                       dflash.selector_rank u32              = 256
+llama_model_loader: - kv  35:                      dflash.selector_top_k u32              = 16
+print_info: arch                  = dflash
+load_tensors_dflash2: DFlash2 conv kernel = 2, group = 16, selector rank = 256, top-k = 16
+dflash ngl=6 device_features=1 draft_ctx=2304 draft_kv=q4_0
+mode=base pp=64 pp_ms=454.586 pp_tps=140.787 emitted=3 ms=348.060 tps=8.619 rounds=3 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=347.263 pick_ms=0.590 rb_ms=0.001 basin_ms=0.001 rows=3 matches=0/0 exact=-1 hist=0:3, widths=0:3,
+mode=base pp=128 pp_ms=310.712 pp_tps=411.957 emitted=64 ms=7359.163 tps=8.697 rounds=64 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=7344.735 pick_ms=14.142 rb_ms=0.005 basin_ms=0.013 rows=64 matches=0/0 exact=-1 hist=0:64, widths=0:64,
+mode=d15 pp=128 pp_ms=326.435 pp_tps=392.115 emitted=64 ms=915.099 tps=69.938 rounds=5 proposed=75 accepted=59 commit=12.800 draft_ms=186.199 prop_ms=181.534 inj_ms=4.665 verify_ms=716.160 pick_ms=12.505 rb_ms=0.021 basin_ms=0.001 rows=80 matches=64/64 exact=1 hist=6:1,10:1,13:1,15:2, widths=15:5,
+mode=base pp=128 pp_ms=311.398 pp_tps=411.049 emitted=64 ms=7353.970 tps=8.703 rounds=64 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=7339.535 pick_ms=14.160 rb_ms=0.002 basin_ms=0.012 rows=64 matches=0/0 exact=-1 hist=0:64, widths=0:64,
+mode=d15 pp=128 pp_ms=293.462 pp_tps=436.173 emitted=64 ms=1453.231 tps=44.040 rounds=9 proposed=135 accepted=55 commit=7.111 draft_ms=103.728 prop_ms=88.153 inj_ms=15.575 verify_ms=1333.684 pick_ms=15.515 rb_ms=0.100 basin_ms=0.003 rows=144 matches=64/64 exact=1 hist=0:1,2:1,3:2,5:1,7:1,9:1,12:1,14:1, widths=15:9,
+mode=base pp=128 pp_ms=309.274 pp_tps=413.873 emitted=64 ms=7342.229 tps=8.717 rounds=64 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=7327.695 pick_ms=14.263 rb_ms=0.002 basin_ms=0.012 rows=64 matches=0/0 exact=-1 hist=0:64, widths=0:64,
+mode=d15 pp=128 pp_ms=301.936 pp_tps=423.931 emitted=64 ms=1100.958 tps=58.131 rounds=7 proposed=105 accepted=57 commit=9.143 draft_ms=74.604 prop_ms=69.377 inj_ms=5.227 verify_ms=1011.674 pick_ms=14.434 rb_ms=0.043 basin_ms=0.001 rows=112 matches=64/64 exact=1 hist=0:2,8:1,11:2,12:1,15:1, widths=15:7,
+peak_rss_mib=3319.91
+sampled_gpu_peak_mib=11829.06 free_min_mib=458.94 rss_hwm_mib=3321.03 anon_peak_mib=582.64 available_min_mib=4677.64 exit=0
