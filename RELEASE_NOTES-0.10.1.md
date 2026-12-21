@@ -40,9 +40,8 @@ Notes:
 - Clean shutdown recovered GPU memory to `15 MiB` used / `11,895 MiB` free on every run.
 - At 261,120 tokens, cold prefill (`295.50 s`), exact cached repeat (`66.28 ms`), and continuation reuse (`164.68 ms`) passed; the harness's second uncached 261K branch query hit its 300 s client timeout.
 - Batch=1 vs batch>1 numerical drift disclosure remains in effect (`docs/glimmer-server.md`): do not assume universal speculative equivalence; use `--glimmer-mode base` for ordinary decoding.
-- Peak predictable-code throughput (~130-159 tok/s) is distinct from mixed agent/reasoning throughput (~45-62 tok/s on matched small Pi replays).
-- Windows CI/CD and packaging are excluded from this release validation pass and handled independently.
-- Note: remote git tag `v0.10.1` already exists on `origin` at `13e4567de9c7c83d2cee8d735ede1d9545cd6232`; this release is staged as a draft pending tag resolution.
+- Peak predictable-code throughput (up to 158.69 tok/s cached) is distinct from real agentic throughput (approx. 60.17 tok/s weighted small Pi replay with agent mix; approx. 51.50 tok/s reasoning with agent mix; approx. 57.85 tok/s reasoning with agent 32223).
+- Windows x86-64 CUDA 12.4 and 13.5 packages ship in this release (ordinary GGUF inference). The packed Muse Glimmer engine is Linux/SM86-only (its build requires Linux) and is not included in the Windows build; Windows GPU runtime validation is pending owner hardware testing (CI runners have no supported GPU).
 
 ### Qwen4-35B-A3B weighted ordinary decode (no speculation)
 
@@ -57,6 +56,18 @@ Notes:
 | 128K host-backed | 31.26 tok/s |
 
 Median/p10 32-token windows on the Pi workloads: 72.00 / 69.65 tok/s. Decode above 32K populated uses host-backed history and slows as indexer scoring and DMA gather grow with history; 262K/512K populated qualification has not been run.
+
+## Contributor credits
+
+Merged pull requests included in this release:
+
+- @thewittyrobin - #50 FWHT null-tensor guards; #51 MUL_MAT_ID ne2==1 shortcut fix (3D LoRA decode corruption); #53 probabilistic MTP rejection sampling on qwen4exp.
+- @onceamore - #30 QSA host stream sync before staging-buffer reuse; #46 skip prompt checkpoints when sequence state I/O is unsupported; #47 direct greedy sampler for pure-greedy configs.
+- @zyxciss - #36 elastic GPU NVFP4 history and 512K memory architecture; #15/#16 Betelgeuse v0.9.0 line and AI-attribution policy.
+- @Finn1510 - #28 installation documentation update for v0.10.0.
+- @Dhruvgera - #8 standalone Inkling2 engine on Windows; #9 Inkling2 local Chat Completions API with tool calling.
+
+Upstream and third-party credit: llama.cpp / ggml-org and the ggml contributors (core engine and CUDA backend lineage); BasinKV by zellige-ai (pinned b57cbb9e32d259c71356d2ab4ae47db08f2a8854, Apache-2.0, bundled LICENSE.BasinKV); DFlash-2 and SoloSpec sources as cited in `tools/server/glimmer/` and the model repository notices; Strata/baptisterajaut for the native Inkling engine provenance (`tools/inkling2/LICENSE.Strata`).
 
 ## Known limitations
 

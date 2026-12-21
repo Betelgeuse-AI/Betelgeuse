@@ -23,7 +23,10 @@ try {
         if (-not (Test-Path $Source -PathType Leaf)) { throw "Required executable missing: $Source" }
         Copy-Item $Source $StageBin
     }
-    Get-ChildItem $BuildBin -Filter "*.dll" -File | Copy-Item -Destination $StageBin
+    # Exclude the CI smoke-test stub nvcuda.dll (built into build\bin): shipping it
+    # would shadow the real NVIDIA driver library (issue #42).
+    Get-ChildItem $BuildBin -Filter "*.dll" -File |
+        Where-Object { $_.Name -ine "nvcuda.dll" } | Copy-Item -Destination $StageBin
 
     $Redist = Get-ChildItem "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -ErrorAction SilentlyContinue
     if ($Redist) {
@@ -103,7 +106,8 @@ try {
         "cpp-httplib and nlohmann/json notices: see LICENSE.cpp-httplib and LICENSE.jsonhpp.",
         "CUDA runtime and cuBLAS redistributables: NVIDIA CUDA Toolkit license terms apply; see NVIDIA-EULA.txt.",
         "The NVIDIA display-driver library nvcuda.dll is not included and must be installed separately.",
-        "This Windows package is GGUF-only. The native Inkling engine is not enabled in this build."
+        "This Windows package is GGUF-only. The native Inkling engine is not enabled in this build.",
+        "The packed Muse Glimmer engine (FQ4_G256/MT12) is Linux/SM86-only and is not included in this Windows build; ordinary GGUF inference is unaffected."
     ) -join "`n"
     Set-Content (Join-Path $Stage "THIRD_PARTY_LICENSES") $Notes -Encoding utf8
 

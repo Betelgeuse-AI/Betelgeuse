@@ -29,13 +29,27 @@ jobs:
             build-essential ccache cmake git libssl-dev liburing-dev python3 python3-venv
           ccache --set-config=max_size=8G
 
+      # Packed Glimmer engine (SM86 Linux release only) needs the pinned BasinKV
+      # checkout; CMake verifies the three integration source hashes against b57cbb9.
+      - name: Fetch BasinKV b57cbb9 (Glimmer dependency)
+        if: ${{ inputs.cuda_arch == '86' }}
+        run: |
+          git clone --quiet https://github.com/zellige-ai/basinkv basinkv
+          git -C basinkv checkout --quiet b57cbb9e32d259c71356d2ab4ae47db08f2a8854
+          test -f basinkv/LICENSE
+
       - name: Restore CUDA compiler cache
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: betelgeuse-linux-cuda13-a${{ inputs.cuda_arch }}-${{ github.sha }}
+          # Stable arch/toolchain prefix + source hash (not commit-sha-only), so
+          # compatible entries restore across releases via the prefix below.
+          key: betelgeuse-linux-cuda13-a${{ inputs.cuda_arch }}-${{ hashFiles('src/**/*.cpp', 'src/**/*.cu', 'src/**/*.h', 'src/**/*.cuh', 'common/**/*.cpp', 'common/**/*.h', 'ggml/src/**/*.cpp', 'ggml/src/**/*.cu', 'ggml/src/**/*.cuh', 'ggml/src/**/*.h', 'tools/server/**/*.cpp', 'tools/qsa-host/**', 'tools/monitor/**', 'CMakeLists.txt', 'ggml/CMakeLists.txt') }}
           restore-keys: |
             betelgeuse-linux-cuda13-a${{ inputs.cuda_arch }}-
+
+      - name: Show restored ccache stats
+        run: ccache --show-stats
 
       - name: Expose CUDA driver stub to the linker
         run: |
@@ -49,10 +63,16 @@ jobs:
 
       - name: Configure SM86 release build
         run: |
+          BASIN_ARG=""
+          if [ "${{ inputs.cuda_arch }}" = "86" ]; then
+            BASIN_ARG="-DBEL_GLIMMER_BASINKV=$GITHUB_WORKSPACE/basinkv"
+          fi
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            $BASIN_ARG \
             -DBETELGEUSE_VERSION='${{ inputs.version }}' \
             -DLLAMA_BUILD_IS_DEV=OFF \
             -DGGML_CUDA=ON \
+            -DGGML_CCACHE=ON \
             -DGGML_CUDA_FA=ON \
             -DGGML_CUDA_GRAPHS=ON \
             -DGGML_CUDA_ARCHITECTURES=${{ inputs.cuda_arch }} \
@@ -79,6 +99,13 @@ jobs:
           cmake --build build --config Release --parallel 2 --target \
             bel-server bel-cli bel-monitor llama-ink2 llama-bench test-arg-parser test-ink2-ngram
           ccache --show-stats
+          if [ "${{ inputs.cuda_arch }}" = "86" ]; then
+            # Fail loudly if the packed Glimmer engine was somehow left out.
+            build/bin/bel-server --help 2>&1 | grep -F -- '--glimmer-mode'
+            test -f build/bin/bel-server
+            nm build/bin/bel-server 2>/dev/null | grep -qi glimmer || \
+              strings build/bin/bel-server | grep -qi glimmer
+          fi
 
       - name: Upload compiled files
         uses: actions/upload-artifact@v4

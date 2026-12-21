@@ -158,7 +158,12 @@ jobs:
         shell: pwsh
         env:
           CCACHE_DIR: ${{ runner.temp }}\ccache
-        run: cmake --build build --config Release --parallel 4 --target bel-server bel-cli bel-monitor test-arg-parser
+        run: |
+          cmake --build build --config Release --parallel 4 --target bel-server bel-cli bel-monitor test-arg-parser
+          Write-Output "=== sccache stats (C/C++) ==="
+          sccache --show-stats
+          Write-Output "=== ccache stats (CUDA) ==="
+          ccache --show-stats
 
       - name: Run Windows smoke checks
         shell: pwsh
@@ -289,6 +294,9 @@ jobs:
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release/* --clobber
+            # Existing release may be a draft (e.g. prepared ahead of the tag move):
+            # refresh its notes from the repo and publish it.
+            gh release edit "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md" --draft=false
           else
             gh release create "$TAG" --title "Betelgeuse v$BETELGEUSE_VERSION | Beyond Inkling" \
               --notes-file "$RUNNER_TEMP/release-notes.md" release/*
@@ -364,6 +372,9 @@ jobs:
           TAG="v$BETELGEUSE_VERSION"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release/* --clobber
+            # Existing release may be a draft (e.g. prepared ahead of the tag move):
+            # refresh its notes from the repo and publish it.
+            gh release edit "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md" --draft=false
           else
             gh release create "$TAG" --title "Betelgeuse v$BETELGEUSE_VERSION | Beyond Inkling" \
               --notes-file "$RUNNER_TEMP/release-notes.md" release/*

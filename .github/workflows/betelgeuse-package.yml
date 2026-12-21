@@ -32,6 +32,11 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
 
+      - name: Fetch BasinKV license (pinned b57cbb9)
+        run: |
+          git clone --quiet https://github.com/zellige-ai/basinkv basinkv
+          git -C basinkv checkout --quiet b57cbb9e32d259c71356d2ab4ae47db08f2a8854
+
       - name: Download tested build
         uses: actions/download-artifact@v4
         with:
@@ -54,7 +59,8 @@ jobs:
             echo "MINISIGN_SECRET_KEY=$RUNNER_TEMP/minisign.key" >> "$GITHUB_ENV"
           fi
           python3 scripts/release/package.py --build-dir build --output-dir release \
-            --version '${{ inputs.version }}' --commit '${{ github.sha }}'
+            --version '${{ inputs.version }}' --commit '${{ github.sha }}' \
+            --basinkv-license "$GITHUB_WORKSPACE/basinkv/LICENSE"
           install -m 0644 scripts/release/install.sh release/install.sh
           install -m 0644 scripts/release/install.ps1 release/install.ps1
           python3 scripts/release/manifests.py --release-dir release \

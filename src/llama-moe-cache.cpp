@@ -1532,7 +1532,12 @@ struct llama_moe_cache::impl {
                         ok = true;
                         for (const std::string & pth : paths) {
                             struct gguf_context * ctx = pth == first ? c0 : gguf_init_from_file(pth.c_str(), gp);
+#ifndef _WIN32
                             const int fd = ::open(pth.c_str(), O_RDONLY);
+#else
+                            const int fd = -1;
+                            GGML_UNUSED(pth);
+#endif
                             if (!ctx || fd < 0) {
                                 if (ctx && ctx != c0) gguf_free(ctx);
                                 ok = false;
