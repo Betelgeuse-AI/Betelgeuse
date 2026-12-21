@@ -5,6 +5,7 @@
 #include "g06/basin.cuh"
 #include <chrono>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
 #include <sys/stat.h>
 
@@ -21,14 +22,12 @@ static double now_ms() {
 
 // Qwen4 be41e92d7 adaptive controller: expected committed prefix per ms, measured cost EMA, switching penalty.
 struct controller {
-    static constexpr int widths[] = {1, 2, 4, 6, 8, 10, 12, 15};
-    double cost[16] = {}, survival[16] = {}, switch_ms = 0;
-    int last = -1, cooldown = 0;
-    void update(int width, int accepted, double ms) {
+    double cost[16] = {}, switch_ms = 0;
+    int last = -1;
+    void update(int width, double ms) {
         if (!cost[width]) cost[width] = ms;
         else if (last == width) cost[width] = .92 * cost[width] + .08 * ms;
         else switch_ms = .92 * switch_ms + .08 * std::max(0., ms - cost[width]);
-        for (int k = 1; k <= width; ++k) survival[k] = .8 * survival[k] + .2 * (k <= accepted);
         last = width;
     }
     int choose_dflash(const double * p) const {
@@ -57,6 +56,9 @@ struct controller {
 };
 
 namespace {
+// The MT12 kernels and BasinKV callbacks share device workspace.
+std::mutex workspace_mutex;
+
 std::string setting(const char * name) {
     const char * value = getenv(name);
     return value ? value : "";
@@ -80,6 +82,7 @@ void restore_state(llama_context * ctx, const std::vector<uint8_t> & data) {
 } // namespace
 
 struct glimmer_engine::impl {
+    std::unique_lock<std::mutex> owner{workspace_mutex, std::try_to_lock};
     residency data;
     llama_model * model = nullptr;
     llama_context * ctx = nullptr;
@@ -99,6 +102,7 @@ struct glimmer_engine::impl {
     std::vector<uint8_t> target_state, draft_state;
 
     ~impl() {
+        if (!owner.owns_lock()) return;
         if (g6basin.pending) g6basin.check(g6basin.pool.sync_background());
         dft.release();
         if (b) llama_batch_ext_free(b);
@@ -114,6 +118,7 @@ struct glimmer_engine::impl {
     }
 
     void init(const std::string & path, int capacity, const std::string & requested) {
+        if (!owner.owns_lock()) throw std::runtime_error("only one Glimmer engine is supported");
         mode = requested;
         const bool solo = mode == "solo";
         df = mode == "da" || mode == "da2";
@@ -133,6 +138,13 @@ struct glimmer_engine::impl {
             struct stat st{};
             mix = !stat(draft.c_str(), &st) && st.st_size == 1109625280;
             if (!mix) check_file(draft, 1337020864, "BEL_GLIMMER_DRAFT=43224.gguf or mix.gguf");
+        }
+        if (df) {
+            std::unique_ptr<gguf_context, decltype(&gguf_free)> meta(gguf_init_from_file(draft.c_str(), {true, nullptr}), gguf_free);
+            if (!meta || gguf_find_tensor(meta.get(), "fc.weight") < 0) throw std::runtime_error("invalid DFlash draft");
+            for (int64_t i = 0; i < gguf_get_n_tensors(meta.get()); ++i) {
+                if (gguf_get_tensor_type(meta.get(), i) == GGML_TYPE_FQ4_G256) throw std::runtime_error("DFlash requires a native MMQ draft");
+            }
         }
         size_t free_b, total_b;
         CU(cudaMemGetInfo(&free_b, &total_b));
@@ -164,6 +176,11 @@ struct glimmer_engine::impl {
         if (llama_vocab_n_tokens(vocab) != nv || strcmp(llama_vocab_get_text(vocab, mask), "<|reserved_special_token_1818|>")) {
             throw std::runtime_error("wrong Glimmer vocabulary");
         }
+        int projections = 0;
+        for (const auto & item : llama_internal_get_tensor_map(model)) {
+            if (item.second->type == GGML_TYPE_FQ4_G256) ++projections;
+        }
+        if (projections != 418) throw std::runtime_error("expected the native FQ4_G256 target");
         data.load(model, false, g04_matmul, size_t(arena * mib), g04_place);
         gws.init(data);
         workspace = true;
@@ -197,7 +214,7 @@ struct glimmer_engine::impl {
         fprintf(stderr, "glimmer: MT12 mode=%s context=%d batch=%d basin=%d DMA=%d ZipVerify=%d\n", mode.c_str(), capacity, gws.ubatch, cold ? bits : 0, gws.n_slots, gws.use_zv);
     }
 
-    void submit(int pos, const tokens & ids, int depth = 0, bool draft = false) {
+    void submit(int pos, const tokens & ids, int depth) {
         llama_batch_ext_clear(b);
         for (int i = 0; i < int(ids.size()); ++i) {
             int p = pos + i;
@@ -205,7 +222,7 @@ struct glimmer_engine::impl {
             GGML_ASSERT(llama_batch_ext_set_pos(b, i, &p));
             GGML_ASSERT(llama_batch_ext_set_output_logits(b, i, true));
         }
-        int rc = depth ? llama_decode_solospec(ctx, b, adapter, depth, draft) :
+        int rc = depth ? llama_decode_solospec(ctx, b, adapter, depth, false) :
                  llama_process(ctx, ids.size() > 1 ? LLAMA_PROCESS_TYPE_VERIFY : LLAMA_PROCESS_TYPE_DECODE, b);
         GGML_ASSERT(rc == 0);
         llama_synchronize(ctx);
@@ -361,13 +378,14 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
         } while (!stop && committed <= width && anchor == ids[committed]);
         stats.accepted += committed - 1;
         next.clear();
+        // Only the causal prefix enters KV. Mask rows predict candidates for the next round.
         if (joint && !stop) {
             for (int k = 0; k < depth; ++k) next.push_back(s.pick(depth + 1 + committed + k, true));
         }
         if (committed < int(ids.size())) s.rollback(pos + committed);
         g6basin.finish(committed);
         if (s.df) {
-            policy.update(width, committed - 1, elapsed);
+            policy.update(width, elapsed);
             s.dft.inject(pos, committed);
         }
         if (stop) break;
