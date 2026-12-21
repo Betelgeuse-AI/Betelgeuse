@@ -1,4 +1,5 @@
 #include "glimmer.h"
+#include "ngram-map.h"
 #include "phases.h"
 #include "gguf.h"
 #include "g04/verify.cuh"
@@ -144,7 +145,8 @@ struct glimmer_engine::impl {
         if (df) {
             struct stat st{};
             mix = !stat(draft.c_str(), &st) && st.st_size == 1109625280;
-            if (!mix) check_file(draft, 1337020864, "BEL_GLIMMER_DRAFT=43224.gguf or mix.gguf");
+            const bool edge_q3 = mode == "agent" && st.st_size == 1190615488;
+            if (!mix && !edge_q3) check_file(draft, 1337020864, "BEL_GLIMMER_DRAFT=43224.gguf or mix.gguf (agent also accepts 32223.gguf)");
         }
         if (df) {
             std::unique_ptr<gguf_context, decltype(&gguf_free)> meta(gguf_init_from_file(draft.c_str(), {true, nullptr}), gguf_free);
@@ -425,10 +427,14 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
     const double begin = now_ms();
     stats.prompt_ms = begin - start;
     const bool trace = setting("BEL_GLIMMER_TRACE") == "1";
+    const bool lookup = s.split && setting("BEL_GLIMMER_NGRAM") == "1";
     glimmer_phases phases;
-    if (trace) {
+    if (trace || lookup) {
         for (int i = std::max(0, pp - 64); i < pp; ++i) phases.observe(s.vocab, prompt[i]);
     }
+    tokens history;
+    if (lookup) history.assign(prompt.end() - std::min(pp, 16384), prompt.end());
+    int retry = 0;
     controller policy;
     int emitted = 0;
     tokens next;
@@ -438,15 +444,26 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
         const int room = s.capacity - pos;
         const double t = now_ms();
         tokens ids(1, anchor);
+        bool copied = false;
         constexpr int depth = 4;
         const bool joint = s.adapter && room >= 3 * depth + 2;
         if (joint) {
             ids.insert(ids.end(), next.begin(), next.end());
             ids.resize(depth + 1, mask);
         } else if (s.df && room >= 16) {
-            s.dft.propose(pos, 15, ids);
-            const int width = s.mode == "da" ? policy.choose_dflash(s.dft.confidence) : policy.choose_dflash_margin(s.dft.confidence, 0.25);
-            ids.resize(width + 1);
+            if (lookup && phases.code && !retry) {
+                const auto match = common_ngram_simple_draft({12, 15}, history, anchor);
+                // Never copy through a Glimmer recipient or turn delimiter.
+                if (match.size() == 15 && std::none_of(match.begin(), match.end(), [](llama_token id) { return id >= 200000; })) {
+                    ids.insert(ids.end(), match.begin(), match.end());
+                    copied = true;
+                }
+            }
+            if (!copied) {
+                s.dft.propose(pos, 15, ids);
+                const int width = s.mode == "da" ? policy.choose_dflash(s.dft.confidence) : policy.choose_dflash_margin(s.dft.confidence, 0.25);
+                ids.resize(width + 1);
+            }
         }
         const int width = int(ids.size()) - 1;
         if (joint) {
@@ -464,7 +481,7 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
         int committed = 0;
         bool stop = false;
         do {
-            if (trace) {
+            if (trace || lookup) {
                 const auto current = phases.observe(s.vocab, anchor);
                 if (!committed) phase = current;
                 else if (phase != current) phase = glimmer_phases::transition;
@@ -487,10 +504,16 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
             policy.update(width, elapsed);
             s.dft.inject(pos, committed);
         }
+        if (lookup) {
+            history.insert(history.end(), ids.begin(), ids.begin() + committed);
+            if (history.size() > 32768) history.erase(history.begin(), history.begin() + 16384);
+            if (retry) --retry;
+            if (copied && committed < 8) retry = 4;
+        }
         if (trace) {
             const double ms = now_ms() - t;
             fprintf(stderr, "glimmer_round: phase=%s drafter=%s pos=%d width=%d rows=%zu committed=%d accepted=%d acceptance=%.5f proposal_ms=%.3f verify_ms=%.3f total_ms=%.3f tps=%.2f\n",
-                    phases.name(phase), joint ? "solo" : width ? "dflash" : "base", pos, width, ids.size(), committed, committed - 1,
+                    phases.name(phase), joint ? "solo" : copied ? "ngram" : width ? "dflash" : "base", pos, width, ids.size(), committed, committed - 1,
                     width ? double(committed - 1) / width : 0., verify - t, elapsed, ms, committed * 1000. / ms);
         }
         if (stop) break;
