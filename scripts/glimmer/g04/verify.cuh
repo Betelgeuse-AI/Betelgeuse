@@ -185,12 +185,18 @@ static void g04_matmul(ggml_tensor * dst, void * stream_ptr, void * user) {
     const bool small = batch <= 47;
     auto * b = reinterpret_cast<uint4 *>(gws.q);
     auto * stats = reinterpret_cast<float2 *>(b + size_t(batch) * kg * 16);
-    if (small) quantize<<<batch * kg, 256, 0, stream>>>(x, gws.q, batch * w.k);
-    else quantize_s8_g256<<<(batch * kg + 7) / 8, 256, 0, stream>>>(x, b, stats, batch, kg);
+    const bool zip = batch > 1 && gws.use_zv && (batch <= 16 || (gws.wide_zip && small));
+    if (zip) {
+        quantize_zip<<<batch * kg, 256, 0, stream>>>(x, gws.q, kg, batch);
+    } else if (small) {
+        quantize<<<batch * kg, 256, 0, stream>>>(x, gws.q, batch * w.k);
+    } else {
+        quantize_s8_g256<<<(batch * kg + 7) / 8, 256, 0, stream>>>(x, b, stats, batch, kg);
+    }
 
     if (batch == 1) {
         gemv_mt(data, gws.q, y, reinterpret_cast<float *>(gws.panel), w.rows, w.k, stream);
-    } else if (gws.use_zv && (batch <= 16 || (gws.wide_zip && small))) {
+    } else if (zip) {
         float * sparts = gws.zv_split ? reinterpret_cast<float *>(gws.panel) : nullptr;
         zip_verify(data, gws.q, sparts, y, w.rows, w.k, batch, w.rows, stream);
     } else {

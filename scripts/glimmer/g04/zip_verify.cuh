@@ -1,13 +1,29 @@
 #pragma once
 // Fused MT12/MT11 decode + SM86 mma.sync.m16n8k32.s8 verification kernel (ZipVerify).
-// Eliminates global w_data panel write/read, split-K ws.parts write/read, and finish_mm launch.
-// Preserves exact G32 activation scaling, sub-block order, and natural ordered group accumulation.
+// The fused path uses G32 activation scaling and split-K reduction. Its addition order differs from GEMV.
 
 #include "../g03/verify.cuh"
 
 namespace g04 {
 using namespace g02e;
 using namespace g03;
+
+// Store the two 16-byte MMA operands across tokens, followed by the G32 scale/sum pairs.
+static_assert(sizeof(activation) == 32 + sizeof(half2));
+__global__ void quantize_zip(const float * x, activation * out, int kg, int batch) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.x / kg;
+    const int sb = (blockIdx.x % kg) * 8 + threadIdx.x / 32;
+    float a = x[i], vmax = fabsf(a);
+    for (int s = 16; s; s >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(~0u, vmax, s));
+    float d = vmax / 127.f;
+    int q = vmax == 0 ? 0 : (int)roundf(a / d);
+    reinterpret_cast<int8_t *>(out)[(sb * 2 + ((i >> 4) & 1)) * batch * 16 + t * 16 + (i & 15)] = q;
+    int sum = __reduce_add_sync(~0u, q);
+    if ((i & 31) == 0) {
+        reinterpret_cast<half2 *>(out)[kg * 64 * batch + sb * batch + t] = __floats2half2_rn(d, d * sum);
+    }
+}
 
 template<int COLS, int WARPS = 4, int SPLITS = 1>
 __global__ void __launch_bounds__(WARPS * 32)
@@ -121,14 +137,16 @@ zip_verify_k(const u32 * __restrict__ packed, const activation * __restrict__ x,
             ldmatrix_x4(v0, u0, v1, u1, &s_q[warp][lane]);
 #pragma unroll
             for (int j = 0; j < NT; ++j) {
-                auto act = [&](int n) -> const activation & { return x[(min(col0 + 8 * j + n, batch - 1) * kg + g) * 8 + sb]; };
-                int b0 = act(r).q[c];
-                int b1 = act(r).q[4 + c];
+                const int * codes = reinterpret_cast<const int *>(x) + (g * 8 + sb) * batch * 8;
+                const int off = 4 * min(col0 + j * 8 + r, batch - 1) + c;
+                int b0 = codes[off];
+                int b1 = codes[off + 4 * batch];
+                const half2 * ds = reinterpret_cast<const half2 *>(x) + kg * 64 * batch + (g * 8 + sb) * batch;
                 int d0[4] = {}, d1[4] = {};
                 mma_s8(d0, v0 & mask, u0 & mask, (v0 >> 4) & mask, (u0 >> 4) & mask, b0, b1);
                 mma_s8(d1, v1 & mask, u1 & mask, (v1 >> 4) & mask, (u1 >> 4) & mask, b0, b1);
-                float2 ds0 = __half22float2(act(2 * c).ds);
-                float2 ds1 = __half22float2(act(2 * c + 1).ds);
+                float2 ds0 = __half22float2(ds[min(col0 + j * 8 + 2 * c, batch - 1)]);
+                float2 ds1 = __half22float2(ds[min(col0 + j * 8 + 2 * c + 1, batch - 1)]);
                 partial[0][j][0] += ds0.x * d0[0] + mo0.y * ds0.y;
                 partial[0][j][1] += ds1.x * d0[1] + mo0.y * ds1.y;
                 partial[0][j][2] += ds0.x * d0[2] + mo1.y * ds0.y;
