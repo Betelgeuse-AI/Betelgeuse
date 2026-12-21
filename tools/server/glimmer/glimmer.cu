@@ -113,14 +113,18 @@ struct glimmer_engine::impl {
 
     void init(const std::string & path, int capacity, const std::string & requested) {
         mode = requested;
+        const bool solo = mode == "solo";
         df = mode == "da" || mode == "da2";
-        if (!df && mode != "base") throw std::runtime_error("BEL_GLIMMER must be base, da or da2");
+        if (!df && !solo && mode != "base") throw std::runtime_error("invalid BEL_GLIMMER mode");
         if (capacity < 256 || capacity > 1056768) throw std::runtime_error("Glimmer needs -c 256..1056768");
         const auto draft = setting("BEL_GLIMMER_DRAFT");
         const auto basin = setting("BEL_GLIMMER_BASIN");
         if (basin != "" && basin != "4" && basin != "8") throw std::runtime_error("BEL_GLIMMER_BASIN must be 4 or 8");
         const bool cold = capacity > 4096 || !basin.empty();
         const int bits = basin == "4" ? 4 : 8;
+        const auto lora = setting("BEL_GLIMMER_SOLO");
+        if (solo && cold) throw std::runtime_error("SoloSpec provisional masks require native KV and -c <= 4096");
+        if (solo) check_file(lora, 235297504, "BEL_GLIMMER_SOLO=SoloSpec-F16.gguf");
         check_file(path, 14381453504LL, "Muse Glimmer 1.5 30B FQ4-G256");
         bool mix = false;
         if (df) {
@@ -149,9 +153,9 @@ struct glimmer_engine::impl {
         }
         setenv("BEL_GRAPH_CACHE_SLOTS", "4", 0);
         gws.gate_spill = true;
-        gws.offload = cold ? 156 : df ? 121 : 24;
-        gws.ubatch = cold ? (mix ? 512 : 256) : df ? 128 : 512;
-        const double arena = cold ? 9625 : df ? 10040 : 11174;
+        gws.offload = cold ? 156 : df ? 121 : solo ? 52 : 24;
+        gws.ubatch = cold ? (mix ? 512 : 256) : df || solo ? 128 : 512;
+        const double arena = cold ? 9625 : df ? 10040 : solo ? 10870 : 11174;
         model = open_model(path.c_str(), false, false);
         if (!model || llama_model_n_layer(model) != 52 || llama_model_n_embd(model) != 6656) throw std::runtime_error("invalid Glimmer model");
         vocab = llama_model_get_vocab(model);
@@ -161,23 +165,29 @@ struct glimmer_engine::impl {
         data.load(model, false, g04_matmul, size_t(arena * mib), g04_place);
         gws.init(data);
         workspace = true;
+        if (solo) {
+            adapter = llama_adapter_lora_init(model, lora.c_str());
+            if (!adapter) throw std::runtime_error("cannot load SoloSpec adapter");
+        }
         auto cp = llama_context_default_params();
         cp.n_ctx = std::max(4096, capacity);
         cp.swa_full = false;
         cp.n_batch = cp.n_ubatch = gws.ubatch;
         cp.n_threads = cp.n_threads_batch = 6;
-        cp.n_outputs_max = cp.n_outputs_max_per_seq = df ? 16 : 1;
+        cp.n_outputs_max = cp.n_outputs_max_per_seq = df || solo ? 16 : 1;
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         cp.type_k = cp.type_v = GGML_TYPE_Q4_0;
         if (cold) {
             g6basin.async_decode = true;
             g6basin.init(model, cp.n_ctx, bits, g6_stage_kv);
         }
-        gpu_pick = true;
-        greedy.sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
-        llama_sampler_chain_add(greedy.sampler, llama_sampler_init_greedy());
-        cp.samplers = &greedy;
-        cp.n_samplers = 1;
+        gpu_pick = !solo;
+        if (gpu_pick) {
+            greedy.sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
+            llama_sampler_chain_add(greedy.sampler, llama_sampler_init_greedy());
+            cp.samplers = &greedy;
+            cp.n_samplers = 1;
+        }
         ctx = llama_init_from_model(model, cp);
         if (!ctx) throw std::runtime_error("cannot create packed target context");
         b = llama_batch_ext_init(ctx);
@@ -296,22 +306,31 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
     stats.prompt_ms = begin - start;
     controller policy;
     int emitted = 0;
+    tokens next;
     auto anchor = s.first;
     while (emitted < limit && !cancelled()) {
         const int pos = pp + emitted;
         const int room = int(llama_n_ctx(s.ctx)) - pos;
         const double t = now_ms();
         tokens ids(1, anchor);
-        if (s.df && room >= 16) {
+        constexpr int depth = 4;
+        const bool joint = s.adapter && room >= 3 * depth + 2;
+        if (joint) {
+            ids.insert(ids.end(), next.begin(), next.end());
+            ids.resize(depth + 1, mask);
+        } else if (s.df && room >= 16) {
             s.dft.propose(pos, 15, ids);
-            int width = s.mode == "da" ? policy.choose_dflash(s.dft.confidence) : policy.choose_dflash_margin(s.dft.confidence, 0.25);
+            const int width = s.mode == "da" ? policy.choose_dflash(s.dft.confidence) : policy.choose_dflash_margin(s.dft.confidence, 0.25);
             ids.resize(width + 1);
         }
         const int width = int(ids.size()) - 1;
+        if (joint) {
+            ids.resize(3 * depth + 2, mask);
+        }
         const double verify = now_ms();
         stats.proposal_ms += verify - t;
         g6basin.begin(pos, int(ids.size()), false);
-        s.submit(pos, ids);
+        s.submit(pos, ids, joint ? depth : 0);
         const double elapsed = now_ms() - verify;
         stats.verify_ms += elapsed;
         stats.proposed += width;
@@ -325,6 +344,10 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
             anchor = s.pick(committed - 1);
         } while (!stop && committed <= width && anchor == ids[committed]);
         stats.accepted += committed - 1;
+        next.clear();
+        if (joint && !stop) {
+            for (int k = 0; k < depth; ++k) next.push_back(s.pick(depth + 1 + committed + k, true));
+        }
         if (committed < int(ids.size())) s.rollback(pos + committed);
         g6basin.finish(committed);
         if (s.df) {
