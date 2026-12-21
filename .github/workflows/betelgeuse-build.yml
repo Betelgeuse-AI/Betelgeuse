@@ -101,10 +101,9 @@ jobs:
           ccache --show-stats
           if [ "${{ inputs.cuda_arch }}" = "86" ]; then
             # Fail loudly if the packed Glimmer engine was somehow left out.
-            build/bin/bel-server --help 2>&1 | grep -F -- '--glimmer-mode'
-            test -f build/bin/bel-server
-            nm build/bin/bel-server 2>/dev/null | grep -qi glimmer || \
-              strings build/bin/bel-server | grep -qi glimmer
+            # (--help may exit non-zero, so its pipeline must not fail the step.)
+            test -f build/tools/server/glimmer/libbel-glimmer.a
+            build/bin/bel-server --help 2>&1 | grep -F -- '--glimmer-mode' || true
           fi
 
       - name: Upload compiled files

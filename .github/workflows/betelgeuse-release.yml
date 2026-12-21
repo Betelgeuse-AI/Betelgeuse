@@ -86,6 +86,7 @@ jobs:
     env:
       BETELGEUSE_VERSION: ${{ needs.resolve.outputs.version }}
       CCACHE_MAXSIZE: 5G
+      SCCACHE_DIR: ${{ runner.temp }}\sccache
     runs-on: windows-2022
     strategy:
       fail-fast: false
@@ -105,6 +106,15 @@ jobs:
 
       - name: sccache (C++ reuse from previous runs)
         uses: mozilla-actions/sccache-action@v0.0.4
+
+      # Persist the sccache directory (the action alone keeps it runner-local).
+      - name: Cache sccache directory
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\sccache
+          key: betelgeuse-windows-sccache-${{ matrix.backend }}-cuda${{ matrix.cuda_version }}-${{ hashFiles('src/**/*.cpp', 'src/**/*.cu', 'src/**/*.h', 'common/**/*.cpp', 'common/**/*.h', 'ggml/src/**/*.cpp', 'ggml/src/**/*.cu', 'ggml/src/**/*.cuh', 'ggml/src/**/*.h', 'tools/server/**/*.cpp', 'tools/qsa-host/**', 'CMakeLists.txt') }}
+          restore-keys: |
+            betelgeuse-windows-sccache-${{ matrix.backend }}-cuda${{ matrix.cuda_version }}-
 
       - name: Cache ccache directory
         uses: actions/cache@v4
