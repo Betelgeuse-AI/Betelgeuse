@@ -1,0 +1,54 @@
+args: /tmp/g03/dfrun /home/zyxciss/Models/Muse-Glimmer-1.5-30B-FQ4-G256.gguf /tmp/g03/draft.gguf 128 20 code base,d1,d2,d4,d6,d8,d10,d12,d15 36 128 0
+load_tensors:   CPU_Mapped model buffer size = 13696.58 MiB
+load_tensors:        CUDA0 model buffer size =     5.36 MiB
+model used_mib=132.19 free_mib=11776.94
+arena_mib=11038.200 packed_device_mib=11017.343 pinned_mib=422.597 stage_mib=11.830 total_bpw=3.620158
+packed used_mib=11214.19 free_mib=694.94
+adapter used_mib=11214.19 free_mib=694.94
+llama_kv_cache: size =   14.62 MiB (  4096 cells,  13 layers,  1/1 seqs), K (q4_0):    7.31 MiB, V (q4_0):    7.31 MiB
+llama_kv_cache: size =   43.88 MiB (  4096 cells,  39 layers,  1/1 seqs), K (q4_0):   21.94 MiB, V (q4_0):   21.94 MiB
+sched_reserve:      CUDA0 compute buffer size =    44.26 MiB
+sched_reserve:  CUDA_Host compute buffer size =    15.01 MiB
+context used_mib=11324.19 free_mib=584.94
+load_tensors:   CPU_Mapped model buffer size =  1669.97 MiB
+llama_kv_cache: size =    0.00 MiB (  2304 cells,   0 layers,  1/1 seqs), K (f16):    0.00 MiB, V (f16):    0.00 MiB
+llama_kv_cache: size =   45.00 MiB (  2304 cells,   5 layers,  1/1 seqs), K (f16):   22.50 MiB, V (f16):   22.50 MiB
+sched_reserve:  CUDA_Host compute buffer size =    58.17 MiB
+dflash ngl=0 device_features=0 draft_ctx=2304
+draft used_mib=11324.19 free_mib=584.94
+sched_reserve:      CUDA0 compute buffer size =    57.26 MiB
+sched_reserve:  CUDA_Host compute buffer size =    15.01 MiB
+mode=base pp=64 pp_ms=258.893 pp_tps=247.206 emitted=3 ms=188.296 tps=15.932 rounds=3 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 verify_ms=187.512 rows=3 matches=0/0 exact=-1 hist=0:3, widths=0:3,
+text= Paris
+post used_mib=11348.19 free_mib=560.94
+task=code
+mode=base pp=128 pp_ms=285.697 pp_tps=448.028 emitted=20 ms=1189.712 tps=16.811 rounds=20 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 verify_ms=1185.629 rows=20 matches=0/0 exact=-1 hist=0:20, widths=0:20,
+text= 0, len(arr) - 1
+post used_mib=11348.19 free_mib=560.94
+sched_reserve:  CUDA_Host compute buffer size =    58.17 MiB
+mode=d1 pp=128 pp_ms=676.163 pp_tps=189.303 emitted=20 ms=4081.534 tps=4.900 rounds=10 proposed=10 accepted=10 commit=2.000 draft_ms=1428.399 verify_ms=2649.007 rows=20 matches=20/20 exact=1 hist=1:10, widths=1:10,
+text= 0, len(arr) - 1
+post used_mib=11348.19 free_mib=560.94
+mode=d2 pp=128 pp_ms=670.075 pp_tps=191.024 emitted=20 ms=2867.526 tps=6.975 rounds=7 proposed=14 accepted=13 commit=2.857 draft_ms=983.501 verify_ms=1879.839 rows=21 matches=20/20 exact=1 hist=1:1,2:6, widths=2:7,
+text= 0, len(arr) - 1
+post used_mib=11348.19 free_mib=560.94
+mode=d4 pp=128 pp_ms=670.002 pp_tps=191.044 emitted=20 ms=1968.197 tps=10.162 rounds=4 proposed=16 accepted=16 commit=5.000 draft_ms=873.597 verify_ms=1090.468 rows=20 matches=20/20 exact=1 hist=4:4, widths=4:4,
+text= 0, len(arr) - 1
+post used_mib=11348.19 free_mib=560.94
+mode=d6 pp=128 pp_ms=671.287 pp_tps=190.679 emitted=20 ms=1727.672 tps=11.576 rounds=3 proposed=18 accepted=17 commit=6.667 draft_ms=892.645 verify_ms=830.862 rows=21 matches=20/20 exact=1 hist=5:1,6:2, widths=6:3,
+text= 0, len(arr) - 1
+post used_mib=11348.19 free_mib=560.94
+mode=d8 pp=128 pp_ms=682.074 pp_tps=187.663 emitted=20 ms=1983.508 tps=10.083 rounds=3 proposed=24 accepted=17 commit=6.667 draft_ms=1117.924 verify_ms=861.452 rows=27 matches=20/20 exact=1 hist=1:1,8:2, widths=8:3,
+text= 0, len(arr) - 1
+post used_mib=11348.19 free_mib=560.94
+mode=d10 pp=128 pp_ms=669.751 pp_tps=191.116 emitted=20 ms=1514.311 tps=13.207 rounds=2 proposed=20 accepted=18 commit=10.000 draft_ms=919.044 verify_ms=591.087 rows=22 matches=20/20 exact=1 hist=8:1,10:1, widths=10:2,
+text= 0, len(arr) - 1
+post used_mib=11348.19 free_mib=560.94
+mode=d12 pp=128 pp_ms=669.773 pp_tps=191.110 emitted=20 ms=1671.301 tps=11.967 rounds=2 proposed=24 accepted=18 commit=10.000 draft_ms=1065.147 verify_ms=601.982 rows=26 matches=20/20 exact=1 hist=6:1,12:1, widths=12:2,
+text= 0, len(arr) - 1
+post used_mib=11348.19 free_mib=560.94
+mode=d15 pp=128 pp_ms=670.140 pp_tps=191.005 emitted=20 ms=1907.544 tps=10.485 rounds=2 proposed=30 accepted=18 commit=10.000 draft_ms=1289.752 verify_ms=613.697 rows=32 matches=20/20 exact=1 hist=3:1,15:1, widths=15:2,
+text= 0, len(arr) - 1
+post used_mib=11348.19 free_mib=560.94
+peak_rss_mib=3579.09
+sampled_gpu_peak_mib=11727.06 free_min_mib=560.94 rss_hwm_mib=3580.22 anon_peak_mib=522.61 available_min_mib=11371.77 exit=0

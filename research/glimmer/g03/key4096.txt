@@ -1,0 +1,25 @@
+args: /tmp/g03/solo /home/zyxciss/Models/Muse-Glimmer-1.5-30B-FQ4-G256.gguf /home/zyxciss/Models/Muse-Glimmer-1.5-30B-SoloSpec-F16.gguf 4096 16 key base,o12 44 512
+load_tensors:   CPU_Mapped model buffer size = 13696.58 MiB
+load_tensors:        CUDA0 model buffer size =     5.36 MiB
+model used_mib=132.19 free_mib=11776.94
+arena_mib=10947.800 packed_device_mib=10923.439 pinned_mib=516.501 stage_mib=11.830 total_bpw=3.620158
+packed used_mib=11130.19 free_mib=778.94
+llama_adapter_lora_init_impl:      CUDA0 LoRA buffer size =   224.25 MiB
+adapter used_mib=11356.19 free_mib=552.94
+llama_kv_cache: size =   15.54 MiB (  4352 cells,  13 layers,  1/1 seqs), K (q4_0):    7.77 MiB, V (q4_0):    7.77 MiB
+llama_kv_cache: size =   46.62 MiB (  4352 cells,  39 layers,  1/1 seqs), K (q4_0):   23.31 MiB, V (q4_0):   23.31 MiB
+sched_reserve:      CUDA0 compute buffer size =   177.52 MiB
+sched_reserve:  CUDA_Host compute buffer size =    60.53 MiB
+context used_mib=11602.19 free_mib=306.94
+mode=base pp=64 pp_ms=366.459 pp_tps=174.644 emitted=3 ms=203.045 tps=14.775 rounds=3 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 verify_ms=202.253 rows=3 matches=0/0 exact=-1 hist=0:3, widths=0:3,
+text= Paris
+post used_mib=11614.19 free_mib=294.94
+task=key
+mode=base pp=4096 pp_ms=4981.850 pp_tps=822.185 emitted=16 ms=1018.729 tps=15.706 rounds=16 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 verify_ms=1015.402 rows=16 matches=0/0 exact=-1 hist=0:16, widths=0:16,
+text= 724913.<|eom|><|start|>assistant to=user<|message|>The secret passkey is
+post used_mib=11614.19 free_mib=294.94
+mode=o12 pp=4096 pp_ms=4975.112 pp_tps=823.298 emitted=16 ms=3184.272 tps=5.025 rounds=9 proposed=108 accepted=7 commit=1.778 draft_ms=0.000 verify_ms=3159.806 rows=342 matches=16/16 exact=1 hist=0:5,1:3,4:1, widths=12:9,
+text= 724913.<|eom|><|start|>assistant to=user<|message|>The secret passkey is
+post used_mib=11628.19 free_mib=280.94
+peak_rss_mib=12360.96
+sampled_gpu_peak_mib=12007.06 free_min_mib=280.94 rss_hwm_mib=12360.96 anon_peak_mib=254.10 available_min_mib=11726.55 exit=0

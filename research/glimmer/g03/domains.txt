@@ -1,0 +1,50 @@
+args: /tmp/g03/dfrun /home/zyxciss/Models/Muse-Glimmer-1.5-30B-FQ4-G256.gguf /tmp/g03/draft.gguf 128 64 code,math,qa base,d10 128 128 6
+load_tensors:   CPU_Mapped model buffer size = 13696.58 MiB
+load_tensors:        CUDA0 model buffer size =     5.36 MiB
+model used_mib=132.19 free_mib=11776.94
+arena_mib=8949.800 packed_device_mib=8853.743 pinned_mib=2586.197 stage_mib=57.714 total_bpw=3.620158
+packed used_mib=9174.19 free_mib=2734.94
+adapter used_mib=9174.19 free_mib=2734.94
+llama_kv_cache: size =   14.62 MiB (  4096 cells,  13 layers,  1/1 seqs), K (q4_0):    7.31 MiB, V (q4_0):    7.31 MiB
+llama_kv_cache: size =   43.88 MiB (  4096 cells,  39 layers,  1/1 seqs), K (q4_0):   21.94 MiB, V (q4_0):   21.94 MiB
+sched_reserve:      CUDA0 compute buffer size =    44.26 MiB
+sched_reserve:  CUDA_Host compute buffer size =    15.01 MiB
+context used_mib=9284.19 free_mib=2624.94
+load_tensors:        CUDA0 model buffer size =  1669.97 MiB
+llama_kv_cache: size =    0.00 MiB (  2304 cells,   0 layers,  1/1 seqs), K (f16):    0.00 MiB, V (f16):    0.00 MiB
+llama_kv_cache: size =   45.00 MiB (  2304 cells,   5 layers,  1/1 seqs), K (f16):   22.50 MiB, V (f16):   22.50 MiB
+sched_reserve:      CUDA0 compute buffer size =    59.79 MiB
+sched_reserve:  CUDA_Host compute buffer size =     1.91 MiB
+layer_inp_dev_alloc:      CUDA0 layer input buffer size =    16.25 MiB (5 layers)
+dflash ngl=6 device_features=1 draft_ctx=2304
+draft used_mib=11078.19 free_mib=830.94
+sched_reserve:      CUDA0 compute buffer size =    57.26 MiB
+sched_reserve:  CUDA_Host compute buffer size =    15.01 MiB
+mode=base pp=64 pp_ms=290.159 pp_tps=220.569 emitted=3 ms=434.390 tps=6.906 rounds=3 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 verify_ms=433.555 rows=3 matches=0/0 exact=-1 hist=0:3, widths=0:3,
+text= Paris
+post used_mib=11102.19 free_mib=806.94
+task=code
+mode=base pp=128 pp_ms=299.534 pp_tps=427.330 emitted=64 ms=9127.887 tps=7.011 rounds=64 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 verify_ms=9115.245 rows=64 matches=0/0 exact=-1 hist=0:64, widths=0:64,
+text= 0, len(arr) - 1
+post used_mib=11102.19 free_mib=806.94
+sched_reserve:      CUDA0 compute buffer size =    59.79 MiB
+sched_reserve:  CUDA_Host compute buffer size =     1.91 MiB
+mode=d10 pp=128 pp_ms=354.702 pp_tps=360.866 emitted=64 ms=2316.983 tps=27.622 rounds=6 proposed=60 accepted=58 commit=10.667 draft_ms=427.708 verify_ms=1876.632 rows=66 matches=64/64 exact=1 hist=8:1,10:5, widths=10:6,
+text= 0, len(arr) - 1
+post used_mib=11544.19 free_mib=364.94
+task=math
+mode=base pp=128 pp_ms=307.172 pp_tps=416.705 emitted=64 ms=9127.695 tps=7.012 rounds=64 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 verify_ms=9115.012 rows=64 matches=0/0 exact=-1 hist=0:64, widths=0:64,
+text= 3x + 7 = 28
+post used_mib=11544.19 free_mib=364.94
+mode=d10 pp=128 pp_ms=306.027 pp_tps=418.264 emitted=64 ms=4130.573 tps=15.494 rounds=11 proposed=110 accepted=53 commit=5.818 draft_ms=552.331 verify_ms=3564.826 rows=121 matches=64/64 exact=1 hist=0:1,2:1,3:4,4:1,6:1,9:1,10:2, widths=10:11,
+text= 3x + 7 = 28
+post used_mib=11544.19 free_mib=364.94
+task=qa
+mode=base pp=128 pp_ms=297.539 pp_tps=430.195 emitted=64 ms=9125.065 tps=7.014 rounds=64 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 verify_ms=9112.351 rows=64 matches=0/0 exact=-1 hist=0:64, widths=0:64,
+text= Paris
+post used_mib=11544.19 free_mib=364.94
+mode=d10 pp=128 pp_ms=306.964 pp_tps=416.986 emitted=64 ms=2918.923 tps=21.926 rounds=8 proposed=80 accepted=56 commit=8.000 draft_ms=405.860 verify_ms=2500.438 rows=88 matches=64/64 exact=1 hist=0:2,8:1,9:2,10:3, widths=10:8,
+text= Paris
+post used_mib=11544.19 free_mib=364.94
+peak_rss_mib=3505.36
+sampled_gpu_peak_mib=11923.06 free_min_mib=364.94 rss_hwm_mib=3505.75 anon_peak_mib=532.91 available_min_mib=8764.72 exit=0

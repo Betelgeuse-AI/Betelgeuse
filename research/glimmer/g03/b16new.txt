@@ -1,0 +1,38 @@
+args: /tmp/g03/brun /home/zyxciss/Models/Muse-Glimmer-1.5-30B-FQ4-G256.gguf /tmp/g03/draft.gguf 16384 16 key base,d10 132 512 6
+load_tensors:   CPU_Mapped model buffer size = 13696.58 MiB
+load_tensors:        CUDA0 model buffer size =     5.36 MiB
+model used_mib=132.19 free_mib=11776.94
+arena_mib=8729.800 packed_device_mib=8626.537 pinned_mib=2813.403 stage_mib=57.714 total_bpw=3.620158
+packed used_mib=8962.19 free_mib=2946.94
+adapter used_mib=8962.19 free_mib=2946.94
+basin layers=13 host_bits=8 hot=8192 capacity=16448 index=sphere4
+basin used_mib=9074.19 free_mib=2834.94
+llama_kv_cache: size =    0.00 MiB ( 16640 cells,   0 layers,  1/1 seqs), K (q4_0):    0.00 MiB, V (q4_0):    0.00 MiB
+llama_kv_cache: size =   27.42 MiB (  2560 cells,  39 layers,  1/1 seqs), K (q4_0):   13.71 MiB, V (q4_0):   13.71 MiB
+sched_reserve:      CUDA0 compute buffer size =   171.51 MiB
+sched_reserve:  CUDA_Host compute buffer size =    54.52 MiB
+context used_mib=9278.19 free_mib=2630.94
+load_tensors:        CUDA0 model buffer size =  1669.97 MiB
+llama_kv_cache: size =    0.00 MiB (  2304 cells,   0 layers,  1/1 seqs), K (f16):    0.00 MiB, V (f16):    0.00 MiB
+llama_kv_cache: size =   45.00 MiB (  2304 cells,   5 layers,  1/1 seqs), K (f16):   22.50 MiB, V (f16):   22.50 MiB
+sched_reserve:      CUDA0 compute buffer size =    59.79 MiB
+sched_reserve:  CUDA_Host compute buffer size =     1.91 MiB
+layer_inp_dev_alloc:      CUDA0 layer input buffer size =    65.00 MiB (5 layers)
+dflash ngl=6 device_features=1 draft_ctx=2304
+draft used_mib=11120.19 free_mib=788.94
+sched_reserve:      CUDA0 compute buffer size =   223.52 MiB
+sched_reserve:  CUDA_Host compute buffer size =    54.52 MiB
+mode=base pp=64 pp_ms=296.703 pp_tps=215.704 emitted=3 ms=461.433 tps=6.501 rounds=3 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 verify_ms=460.381 rows=3 matches=0/0 exact=-1 hist=0:3, widths=0:3,
+text= Paris
+post used_mib=11184.19 free_mib=724.94
+task=key
+mode=base pp=16384 pp_ms=21311.793 pp_tps=768.776 emitted=16 ms=2454.093 tps=6.520 rounds=16 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 verify_ms=2433.018 rows=16 matches=0/0 exact=-1 hist=0:16, widths=0:16,
+text= 724913.<|eom|><|start|>assistant to=user<|message|>The secret passkey is
+post used_mib=11184.19 free_mib=724.94
+sched_reserve:      CUDA0 compute buffer size =    59.79 MiB
+sched_reserve:  CUDA_Host compute buffer size =     1.91 MiB
+mode=d10 pp=16384 pp_ms=21533.162 pp_tps=760.873 emitted=16 ms=1182.145 tps=13.535 rounds=3 proposed=30 accepted=13 commit=5.333 draft_ms=220.950 verify_ms=954.419 rows=33 matches=16/16 exact=1 hist=2:1,4:1,7:1, widths=10:3,
+text= 724913.<|eom|><|start|>assistant to=user<|message|>The secret passkey is
+post used_mib=11626.19 free_mib=282.94
+peak_rss_mib=5236.28
+sampled_gpu_peak_mib=12005.06 free_min_mib=282.94 rss_hwm_mib=5237.30 anon_peak_mib=691.89 available_min_mib=8694.68 exit=0

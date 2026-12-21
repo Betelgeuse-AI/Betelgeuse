@@ -1,0 +1,21 @@
+args: /tmp/g03/dfrun /home/zyxciss/Models/Muse-Glimmer-1.5-30B-FQ4-G256.gguf - 32768 16 key base 56 512
+load_tensors:   CPU_Mapped model buffer size = 13696.58 MiB
+load_tensors:        CUDA0 model buffer size =     5.36 MiB
+model used_mib=132.19 free_mib=11776.94
+arena_mib=10812.200 packed_device_mib=10783.943 pinned_mib=655.996 stage_mib=11.830 total_bpw=3.620158
+packed used_mib=10996.19 free_mib=912.94
+adapter used_mib=10996.19 free_mib=912.94
+llama_kv_cache: size =  117.91 MiB ( 33024 cells,  13 layers,  1/1 seqs), K (q4_0):   58.96 MiB, V (q4_0):   58.96 MiB
+llama_kv_cache: size =  353.74 MiB ( 33024 cells,  39 layers,  1/1 seqs), K (q4_0):  176.87 MiB, V (q4_0):  176.87 MiB
+sched_reserve:      CUDA0 compute buffer size =   233.52 MiB
+sched_reserve:  CUDA_Host compute buffer size =   116.53 MiB
+context used_mib=11706.19 free_mib=202.94
+mode=base pp=64 pp_ms=244.669 pp_tps=261.578 emitted=3 ms=190.723 tps=15.730 rounds=3 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 verify_ms=189.933 rows=3 matches=0/0 exact=-1 hist=0:3, widths=0:3,
+text= Paris
+post used_mib=11718.19 free_mib=190.94
+task=key
+mode=base pp=32768 pp_ms=53571.280 pp_tps=611.671 emitted=16 ms=1458.849 tps=10.968 rounds=16 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 verify_ms=1455.394 rows=16 matches=0/0 exact=-1 hist=0:16, widths=0:16,
+text= 724913.<|eom|><|start|>assistant to=user<|message|>The secret passkey is
+post used_mib=11718.19 free_mib=190.94
+peak_rss_mib=1336.07
+sampled_gpu_peak_mib=12097.06 free_min_mib=190.94 rss_hwm_mib=1337.51 anon_peak_mib=306.57 available_min_mib=11057.35 exit=0
