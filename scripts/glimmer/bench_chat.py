@@ -22,6 +22,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--url', default='http://127.0.0.1:18080')
     parser.add_argument('--cap', type=int, default=768)
+    parser.add_argument('--date', default='2026-12-21', help='pin the ATEM system date for matching across days')
     args = parser.parse_args()
 
     def api(path, body=None):
@@ -35,7 +36,7 @@ def main():
     def run(name, effort, limit, messages, **kwargs):
         start = time.monotonic()
         result = api('/v1/chat/completions', dict(model=model, temperature=0, messages=messages,
-                     max_tokens=min(limit, args.cap), reasoning_effort=effort, **kwargs))
+                     max_tokens=min(limit, args.cap), reasoning_effort=effort, chat_template_kwargs={'current_date': args.date}, **kwargs))
         wall = time.monotonic() - start
         choice = result['choices'][0]
         message = choice['message']
