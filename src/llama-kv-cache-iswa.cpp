@@ -55,6 +55,13 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
             return false;
         }
 
+        // Keep logical positions but do not allocate native KV for externally staged NoPE layers.
+        if (model.arch == LLM_ARCH_MUSE_GLIMMER) {
+            const auto * marker = model.layers[il].attn_k_norm;
+            if (marker && marker->extra && marker->op_params[0] == 0x47303342) {
+                return false;
+            }
+        }
         return !model.hparams.is_swa(il);
     };
 

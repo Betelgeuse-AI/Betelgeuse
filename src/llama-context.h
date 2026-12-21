@@ -171,7 +171,7 @@ struct llama_context {
                        ggml_status & ret, bool verify = false);
 
     int encode(const llama_batch_ext & batch_inp);
-    int decode(const llama_batch_ext & batch_inp, bool verify = false);
+    int decode(const llama_batch_ext & batch_inp, bool verify = false, llama_solo_layout solo = {});
 
     // compat version
     int encode(const llama_batch & batch_inp);

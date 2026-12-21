@@ -3034,7 +3034,28 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
     return false; // all sequences use backend sampling
 }
 
-int llama_context::decode(const llama_batch_ext & batch_inp, bool verify) {
+int llama_context::decode(const llama_batch_ext & batch_inp, bool verify, llama_solo_layout solo) {
+    if (solo.depth) {
+        if (!llama_solo_layout::valid(solo.depth) || model.arch != LLM_ARCH_MUSE_GLIMMER ||
+            !solo.adapter || solo.adapter->model != &model || !loras->empty() ||
+            !cparams.causal_attn || n_seq_max() != 1 || batch_inp.n_pos_per_embd != 1 ||
+            batch_inp.tokens.size() != size_t(solo.rows()) || batch_inp.tokens.size() > cparams.n_ubatch ||
+            batch_inp.tokens.size() > cparams.n_batch || batch_inp.tokens.size() > cparams.n_outputs_max ||
+            !sampling.samplers.empty()) {
+            return -1;
+        }
+        const int64_t base = batch_inp.tokens.front().pos[0];
+        if (base < 0 || base + solo.rows() > n_ctx_seq()) {
+            return -1;
+        }
+        for (int i = 0; i < solo.rows(); ++i) {
+            const auto & t = batch_inp.tokens[i];
+            if (t.pos[0] != base+i || !t.output || t.seq_ids.size() != 1 || !t.seq_ids.count(0) ||
+                t.has_embd || t.has_state || t.embd_row >= 0 || t.state_row >= 0 || t.span || t.attn_scope || t.id == LLAMA_TOKEN_NULL) {
+                return -1;
+            }
+        }
+    }
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -3263,7 +3284,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify) {
     }
 
     do {
-        const auto & ubatch = mctx->get_ubatch();
+        auto ubatch = mctx->get_ubatch();
+        if (solo.depth && ubatch.n_tokens != batch_inp.tokens.size()) {
+            return -1;
+        }
+        ubatch.solo = solo;
 
         // count the outputs in this ubatch
         {
@@ -6755,6 +6780,13 @@ void llama_opt_epoch(
         idata_split,
         callback_train,
         callback_eval);
+}
+
+int32_t llama_decode_solospec(llama_context * ctx, llama_batch_ext * batch, llama_adapter_lora * adapter, int32_t depth, bool draft_only) {
+    if (!ctx || !batch || !adapter || !llama_solo_layout::valid(depth)) {
+        return -1;
+    }
+    return ctx->decode(*batch, !draft_only, {depth, adapter, draft_only});
 }
 
 int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_ext * batch) {

@@ -1,4 +1,5 @@
 #include "models.h"
+#include "../../ggml/src/ggml-cuda/custom-dispatch.h"
 
 void llama_model_muse_glimmer::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -111,9 +112,25 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             cb(Kcur, "Kcur_rope", il);
 
             // SDPA. wo is deferred; the gate goes between attn_out and o_proj.
-            cur = build_attn(inp_attn,
-                    NULL, NULL,
-                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+            const auto * marker = model.layers[il].attn_k_norm;
+            if (marker->extra && marker->op_params[0] == 0x47303342) {
+                GGML_ASSERT(!hparams.is_swa(il) && !ubatch.solo.depth && n_head_kv == 2 && n_embd_head == 128);
+                const int64_t len = GGML_PAD(marker->op_params[1] + n_tokens, 256);
+                const int64_t slab = len * n_head_kv * n_embd_head;
+                ggml_tensor * args[] = {Qcur, Kcur, Vcur};
+                auto unsupported = [](ggml_tensor *, int, int, void *) { GGML_ABORT("Glimmer BasinKV requires CUDA"); };
+                auto * stage = ggml_custom_4d(ctx0, GGML_TYPE_F16, len, 512 + n_tokens, 1, 1, args, 3, unsupported, 1, nullptr);
+                ggml_cuda_custom_dispatch::set(stage, static_cast<ggml_cuda_custom_dispatch *>(marker->extra));
+                auto view = [&](int64_t offset) {
+                    return ggml_view_3d(ctx0, stage, 128, len, 2, 256, 256*len, offset*2);
+                };
+                auto * mask = ggml_view_2d(ctx0, stage, len, n_tokens, len*2, slab*4);
+                cur = ggml_flash_attn_ext(ctx0, ggml_permute(ctx0, Qcur, 0, 2, 1, 3), view(0), view(slab), mask, kq_scale, 0, 0);
+                ggml_prec_set_acc(cur, GGML_PREC_F32);
+                cur = ggml_reshape_2d(ctx0, cur, n_head*n_embd_head, n_tokens);
+            } else {
+                cur = build_attn(inp_attn, nullptr, nullptr, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+            }
             cb(cur, "attn_out", il);
 
             gate = ggml_sigmoid(ctx0, gate);

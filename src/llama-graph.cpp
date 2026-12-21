@@ -304,6 +304,14 @@ void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
 
         const bool has_embd = ubatch->is_mixed() || ubatch->token == nullptr;
         if (rope_section_order == LLAMA_ROPE_SECTION_ORDER_TYXZ || !has_embd) {
+            if (ubatch->solo.depth) {
+                std::vector<llama_pos> logical(n_tokens);
+                for (int i = 0; i < n_tokens; ++i) {
+                    logical[i] = ubatch->pos[0] + ubatch->solo.logical(i);
+                }
+                ggml_backend_tensor_set(pos, logical.data(), 0, logical.size()*sizeof(llama_pos));
+                return;
+            }
             ggml_backend_tensor_set(pos, ubatch->pos, 0, n_tokens*n_pos_per_embd*ggml_element_size(pos));
             return;
         }
@@ -1949,7 +1957,9 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     ggml_tensor * res;
-    if (w->type == GGML_TYPE_FQ4_G256 && w->extra && w->op_params[0] == 0x47303243) {
+    // A CPU draft shares the mapped output head, not the target CUDA callback.
+    if (w->type == GGML_TYPE_FQ4_G256 && w->extra && w->op_params[0] == 0x47303243 &&
+            !(model.arch == LLM_ARCH_DFLASH && model.n_gpu_layers() == 0)) {
         GGML_ASSERT(ggml_is_matrix(cur_mm) && cur_mm->type == GGML_TYPE_F32 && cur_mm->ne[0] == w->ne[0]);
         ggml_tensor * input = ggml_is_contiguous(cur_mm) ? cur_mm : ggml_cont(ctx0, cur_mm);
         auto unsupported = [](ggml_tensor *, int, int, void *) { GGML_ABORT("compressed FQ4 requires SM86"); };
@@ -1964,6 +1974,24 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     }
 
     prec_policy.apply(res, w);
+
+    if (auto * adapter = ubatch.solo.adapter) {
+        if (auto * lw = adapter->get_weight(w)) {
+            if (ubatch.solo.draft_only) {
+                auto * delta = ggml_mul_mat(ctx0, lw->b, ggml_mul_mat(ctx0, lw->a, cur));
+                return ggml_add(ctx0, res, ggml_scale(ctx0, delta, lw->get_scale(adapter->alpha, 1.0f)));
+            }
+            const int v = ubatch.solo.depth + 1;
+            const int d = ubatch.solo.rows() - v;
+            GGML_ASSERT(cur->ne[1] == v+d && ggml_is_matrix(cur) && ggml_is_matrix(res));
+            auto * tail = ggml_view_2d(ctx0, cur, cur->ne[0], d, cur->nb[1], v*cur->nb[1]);
+            auto * delta = ggml_mul_mat(ctx0, lw->b, ggml_mul_mat(ctx0, lw->a, tail));
+            auto * verify = ggml_view_2d(ctx0, res, res->ne[0], v, res->nb[1], 0);
+            auto * draft  = ggml_view_2d(ctx0, res, res->ne[0], d, res->nb[1], v*res->nb[1]);
+            draft = ggml_add(ctx0, draft, ggml_scale(ctx0, delta, lw->get_scale(adapter->alpha, 1.0f)));
+            return ggml_concat(ctx0, verify, draft, 1);
+        }
+    }
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);

@@ -341,6 +341,10 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
         }
 
         auto * buft = ggml_backend_buffer_get_type(model_tensor->buffer);
+        // Packed Glimmer projections use a GPU arena, not the mapped source buffer.
+        if (model_tensor->type == GGML_TYPE_FQ4_G256 && model_tensor->extra && model_tensor->op_params[0] == 0x47303243) {
+            buft = model.select_buft(0);
+        }
 
         // do not load loras to extra buffer types (i.e. bufts for repacking) -> use the CPU in that case
         for (auto & ex : buft_extra) {

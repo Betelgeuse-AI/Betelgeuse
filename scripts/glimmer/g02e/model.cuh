@@ -43,7 +43,9 @@ struct residency {
     u32 * device = nullptr;
     ~residency() { if (device) CU(cudaFree(device)); }
 
-    void load(llama_model * model, bool audit, ggml_cuda_custom_dispatch::callback fn, size_t cap_override = 0) {
+    using place_fn = bool (*)(projection &, ggml_tensor &, const u32 *, size_t);
+
+    void load(llama_model * model, bool audit, ggml_cuda_custom_dispatch::callback fn, size_t cap_override = 0, place_fn place = nullptr) {
         if (cap_override) capacity = cap_override;
         init_mt_codec();
         block * raw, * check;
@@ -109,6 +111,10 @@ struct residency {
                 printf("tensor=%s raw=%zu resident=%zu\n", t->name, ggml_nbytes(t), stored - begin);
             } else {
                 w->dispatch = {fn, w.get(), true};
+                if (place && place(*w, *t, device + w->offset, stored - begin)) {
+                    stored = begin;
+                    w->dispatch.graph_safe = false;
+                }
                 t->extra = &w->dispatch;
                 t->op_params[0] = 0x47303243;
             }
@@ -125,7 +131,7 @@ struct residency {
     }
 };
 
-static llama_model * open_model(const char * path, bool reference) {
+static llama_model * open_model(const char * path, bool reference, bool populate = true) {
     llama_backend_init();
     auto mp = llama_model_default_params();
     llama_model_tensor_buft_override rules[] = {
@@ -136,6 +142,7 @@ static llama_model * open_model(const char * path, bool reference) {
     if (reference) rules[1] = {};
     mp.tensor_buft_overrides = rules;
     mp.load_mode = LLAMA_LOAD_MODE_MMAP;
+    mp.moe_direct_io = !populate; // suppress MAP_POPULATE in init_mappings
     mp.n_gpu_layers = reference ? 44 : 53;
     auto * model = llama_model_load_from_file(path, mp);
     GGML_ASSERT(model);

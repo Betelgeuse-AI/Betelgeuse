@@ -13,6 +13,24 @@
 #include <unordered_map>
 #include <unordered_set>
 
+// An ordinary batch has depth zero. Physical KV cells never alias.
+struct llama_solo_layout {
+    int32_t depth = 0;
+    llama_adapter_lora * adapter = nullptr;
+
+    bool draft_only = false;
+
+    static bool valid(int32_t d) { return d >= 1 && d <= UINT16_MAX; }
+    int32_t rows() const { return draft_only ? depth+1 : 3*depth + 2; }
+    int32_t logical(int32_t row) const { return !draft_only && row > depth ? row - depth : row; }
+    bool visible(int32_t query, int32_t key, int32_t window) const {
+        if (!draft_only && query <= depth && key > query) {
+            return false;
+        }
+        return !window || logical(query) - logical(key) < window;
+    }
+};
+
 // keep this struct lightweight
 struct llama_ubatch {
     bool equal_seqs() const {
@@ -87,6 +105,7 @@ struct llama_ubatch {
 
     // the llama_ubatch pointers above point to this data if set. otherwise - point to external non-owning data
     std::shared_ptr<data_t> data;
+    llama_solo_layout solo = {};
 };
 
 // a span of a ubatch, see llama_batch_ext_set_pool_span()
