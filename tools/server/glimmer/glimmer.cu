@@ -93,6 +93,7 @@ struct glimmer_engine::impl {
     llama_sampler_seq_config greedy = {};
     g04_assistant dft;
     int nv = 202048;
+    int capacity = 0;
     std::string mode;
     bool df = false;
     bool gpu_pick = false;
@@ -121,6 +122,7 @@ struct glimmer_engine::impl {
     void init(const std::string & path, int capacity, const std::string & requested) {
         if (!owner.owns_lock()) throw std::runtime_error("only one Glimmer engine is supported");
         mode = requested;
+        this->capacity = capacity;
         const bool solo = mode == "solo";
         df = mode == "da" || mode == "da2";
         if (!df && !solo && mode != "base") throw std::runtime_error("invalid BEL_GLIMMER mode");
@@ -131,7 +133,6 @@ struct glimmer_engine::impl {
         const bool cold = capacity > 4096 || !basin.empty();
         const int bits = basin == "4" ? 4 : 8;
         const auto lora = setting("BEL_GLIMMER_SOLO");
-        if (solo && cold) throw std::runtime_error("SoloSpec provisional masks require native KV and -c <= 4096");
         if (solo) check_file(lora, 235297504, "BEL_GLIMMER_SOLO=SoloSpec-F16.gguf");
         check_file(path, 14381453504LL, "Muse Glimmer 1.5 30B FQ4-G256");
         bool mix = false;
@@ -170,7 +171,11 @@ struct glimmer_engine::impl {
         gws.gate_spill = true;
         gws.offload = cold ? 156 : df ? 121 : solo ? 52 : 24;
         gws.ubatch = cold ? (mix ? 512 : 256) : df || solo ? 128 : 512;
-        const double arena = cold ? 9625 : df ? 10040 : solo ? 10870 : 11174;
+        double arena = cold ? 9625 : df ? 10040 : solo ? 10870 : 11174;
+        if (cold && solo) {
+            gws.offload = 72;
+            arena = 10620;
+        }
         model = open_model(path.c_str(), false, false);
         if (!model || llama_model_n_layer(model) != 52 || llama_model_n_embd(model) != 6656) throw std::runtime_error("invalid Glimmer model");
         vocab = llama_model_get_vocab(model);
@@ -349,7 +354,7 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
     auto anchor = s.first;
     while (emitted < limit && !cancelled()) {
         const int pos = pp + emitted;
-        const int room = int(llama_n_ctx(s.ctx)) - pos;
+        const int room = s.capacity - pos;
         const double t = now_ms();
         tokens ids(1, anchor);
         constexpr int depth = 4;
@@ -368,7 +373,7 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
         }
         const double verify = now_ms();
         stats.proposal_ms += verify - t;
-        g6basin.begin(pos, int(ids.size()), false);
+        g6basin.begin(pos, int(ids.size()), false, joint ? depth : 0);
         s.submit(pos, ids, joint ? depth : 0);
         const double elapsed = now_ms() - verify;
         stats.verify_ms += elapsed;

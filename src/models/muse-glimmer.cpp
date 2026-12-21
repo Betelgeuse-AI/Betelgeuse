@@ -114,7 +114,7 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             // SDPA. wo is deferred; the gate goes between attn_out and o_proj.
             const auto * marker = model.layers[il].attn_k_norm;
             if (marker->extra && marker->op_params[0] == 0x47303342) {
-                GGML_ASSERT(!hparams.is_swa(il) && !ubatch.solo.depth && n_head_kv == 2 && n_embd_head == 128);
+                GGML_ASSERT(!hparams.is_swa(il) && !ubatch.solo.draft_only && n_head_kv == 2 && n_embd_head == 128);
                 const int64_t len = GGML_PAD(marker->op_params[1] + n_tokens, 256);
                 const int64_t slab = len * n_head_kv * n_embd_head;
                 ggml_tensor * args[] = {Qcur, Kcur, Vcur};

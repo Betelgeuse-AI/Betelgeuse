@@ -17,6 +17,13 @@ __global__ void add_chunk(half * out, const float * k, const float * v, int hot,
     }
 }
 
+// SoloSpec draft queries see the whole provisional block. Target rows stay causal.
+__global__ void solo_tail_mask(half * mask, int hot, int len, int count, int first) {
+    const int q = first + threadIdx.y;
+    const int k = threadIdx.x;
+    if (q < count && k > q && k < count) mask[q * len + hot + k] = __float2half(0.f);
+}
+
 struct g06_basin_cache {
     static constexpr int layers = 13, max_verify = 16, pitch = max_verify * 4608;
     OasisGgmlMultiSlotPool pool;
@@ -26,6 +33,7 @@ struct g06_basin_cache {
     float * pending = nullptr;
     int pos = 0, count = 0, visited = 0;
     bool prefill = false;
+    int solo_depth = 0;
     bool async_decode = getenv("G06_ASYNC_BASIN") != nullptr;
 
     void check(OasisGgmlStatus rc) {
@@ -86,9 +94,11 @@ struct g06_basin_cache {
         }
     }
 
-    void begin(int start, int n, bool pp) {
+    void begin(int start, int n, bool pp, int depth = 0) {
         if (!pending) return;
         GGML_ASSERT(pp || n <= max_verify);
+        GGML_ASSERT(!depth || (!pp && n == 3 * depth + 2));
+        solo_depth = depth;
         pos = start;
         count = n;
         visited = 0;
@@ -114,6 +124,10 @@ struct g06_basin_cache {
             check(pool.append_prefill_chunk_slot_f32(0, l, k, v, pos, count, OasisGgmlLayout::GGML_NHD, stream));
             check(pool.submit_lookahead_slot_f32(0, l, q + (count - 1) * 4096, stream));
         } else {
+            if (solo_depth) {
+                solo_tail_mask<<<1, dim3(max_verify, max_verify), 0, stream>>>(out + 512 * len, cfg.hot_kv_len(), len, count, solo_depth + 1);
+                CU(cudaGetLastError());
+            }
             float * save = pending + l * pitch;
             CU(cudaMemcpyAsync(save, q, count * 4096 * sizeof(float), cudaMemcpyDeviceToDevice, stream));
             CU(cudaMemcpyAsync(save + 4096 * count, k, count * 256 * sizeof(float), cudaMemcpyDeviceToDevice, stream));
@@ -124,6 +138,7 @@ struct g06_basin_cache {
     // Never write a rejected query or KV into the cold tier, hot ring or lookahead index.
     void finish(int committed) {
         if (!pending) return;
+        GGML_ASSERT(!solo_depth || committed <= solo_depth + 1);
         GGML_ASSERT(visited == (1 << layers) - 1 && committed > 0 && committed <= count);
         const int slot = 0;
         for (int l = 0; l < layers; ++l) {
