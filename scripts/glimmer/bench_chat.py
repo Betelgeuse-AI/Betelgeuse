@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+from pathlib import Path
 import time
 import urllib.request
 
@@ -23,7 +24,10 @@ def main():
     parser.add_argument('--url', default='http://127.0.0.1:18080')
     parser.add_argument('--cap', type=int, default=768)
     parser.add_argument('--date', default='2026-12-21', help='pin the ATEM system date for matching across days')
+    parser.add_argument('--suite', choices=['g07', 'reasoning', 'java'], default='g07')
     args = parser.parse_args()
+    if args.cap < 1:
+        parser.error('--cap must be positive')
 
     def api(path, body=None):
         data = None if body is None else json.dumps(body).encode()
@@ -48,8 +52,17 @@ def main():
         return message
 
     run('warm', 'low', 16, [{'role': 'user', 'content': 'Say hello.'}])
+    if args.suite == 'java':
+        text = Path(__file__).with_name('employee_payroll.txt').read_text(encoding='utf-8').removesuffix('\n')
+        run('java', 'low', args.cap, [{'role': 'user', 'content': text}])
+        return
     for name, effort, limit, text in CASES:
+        if args.suite == 'reasoning' and name not in ('story', 'math', 'debug', 'plan'):
+            continue
         run(name, effort, limit, [{'role': 'user', 'content': text}])
+
+    if args.suite == 'reasoning':
+        return
 
     tool = {'type': 'function', 'function': {'name': 'read_file', 'description': 'Read a source file',
             'parameters': {'type': 'object', 'properties': {'path': {'type': 'string'}}, 'required': ['path']}}}
