@@ -19,6 +19,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--url', default='http://127.0.0.1:18080')
     parser.add_argument('--long', action='store_true', help='also populate a 32K prompt with a passkey')
+    parser.add_argument('--agent', action='store_true', help='check live continuation reuse and disconnect recovery on the agent profile')
     parser.add_argument('--tokens', choices=[64, 128], default=64, type=int)
     args = parser.parse_args()
 
@@ -66,6 +67,29 @@ def main():
         assert repeated['tokens'] == first['tokens']
         if task == 'key':
             assert '724913' in first['content']
+
+    if args.agent:
+        def complete(prompt, count=32):
+            return api('/completion', {'prompt': prompt, 'n_predict': count, 'temperature': 0, 'return_tokens': True, 'cache_prompt': True})
+
+        prompt = tokenize('Rust function:' + SUFFIX['code'], True)
+        answer = complete(prompt)['tokens']
+        assert len(answer) == 32
+        # Branch within the last verified block. Discard its remaining accepted tokens.
+        fork = next(t for t in tokenize(' replacement suffix') if t != answer[24])
+        branch = prompt + answer[:24] + [fork] + tokenize(' # updated')
+        changed = complete(branch)
+        assert changed['timings']['cache_n'] == len(prompt) + 24
+        assert complete(branch)['tokens'] == changed['tokens']
+        grown = branch + changed['tokens'] + tokenize(' # next')
+        assert complete(grown)['timings']['cache_n'] == len(branch) + len(changed['tokens'])
+        assert complete(prompt)['tokens'] == answer
+        with request('/completion', {'prompt': prompt, 'n_predict': 512, 'temperature': 0, 'stream': True}) as response:
+            for line in response:
+                if line.startswith(b'data: ') and json.loads(line[6:]).get('content'):
+                    break
+        assert complete(prompt)['tokens'] == answer
+        print('Glimmer live continuation, branch and disconnect checks passed', flush=True)
 
     chat = '/v1/chat/completions'
     body = {'model': model, 'temperature': 0, 'reasoning_effort': 'low', 'max_tokens': 384,
