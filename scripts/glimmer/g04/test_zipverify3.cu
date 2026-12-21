@@ -136,6 +136,9 @@ int main(int argc, char ** argv) {
                 maxd = std::max(maxd, std::abs(double(hr[i]) - double(hn[i])));
             }
             GGML_ASSERT(maxd <= 1e-5);
+            zip_verify(packed, q_zip, sparts, y_new, test_rows, k, batch, test_rows, 0, true);
+            CU(cudaMemcpy(hn.data(), y_new, hn.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            GGML_ASSERT(hr == hn);
             float t_ref = time_ms(20, run_ref) * 1000.f;
             float t_b1 = time_ms(20, run_b1) * 1000.f;
             float t1 = time_ms(20, w4s1) * 1000.f;

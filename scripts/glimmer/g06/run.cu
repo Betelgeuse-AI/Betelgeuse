@@ -428,6 +428,7 @@ struct session {
             }
             printf("teacher mode=%s task=%s compared=%d first_delta=%d max_abs=%.8g first_argmax=%d mismatches=%d verify_ms=%.3f\n",
                    replay ? "fixed8" : "da2", task.c_str(), limit - 1, first_delta, peak, first, mismatches, verify_ms / rounds);
+            if (getenv("G06_ASSERT_PARITY")) GGML_ASSERT(first_delta < 0);
         }
     }
 

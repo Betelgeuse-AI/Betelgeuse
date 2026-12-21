@@ -31,6 +31,7 @@ static struct g04_workspace {
     bool gate_spill = false;
     bool use_zv = true;
     bool zv_split = true;
+    bool zv_ordered = false;
     bool dma_enabled = true;
     std::map<const projection *, int> index;
     std::map<int, g04_spill> host;
@@ -68,6 +69,7 @@ static struct g04_workspace {
         CU(cudaMemcpyFromSymbol(&max_words, mt_max_words, sizeof(max_words)));
         if (max_words + 3 > MT::scr_words || mt_min_length < 5) use_zv = false;
         printf("mt_payload_max=%u min_length=%d\n", max_words, mt_min_length);
+        if (const char * v = getenv("G04_ZV_ORDERED")) zv_ordered = atoi(v) != 0;
         if (const char * v = getenv("G04_ZV_SPLIT")) zv_split = atoi(v) != 0;
         if (const char * v = getenv("G04_PROFILE")) profile = atoi(v) != 0;
         if (const char * v = getenv("G03_SERIAL_K")) {
@@ -198,7 +200,7 @@ static void g04_matmul(ggml_tensor * dst, void * stream_ptr, void * user) {
         gemv_mt(data, gws.q, y, reinterpret_cast<float *>(gws.panel), w.rows, w.k, stream);
     } else if (zip) {
         float * sparts = gws.zv_split ? reinterpret_cast<float *>(gws.panel) : nullptr;
-        zip_verify(data, gws.q, sparts, y, w.rows, w.k, batch, w.rows, stream);
+        zip_verify(data, gws.q, sparts, y, w.rows, w.k, batch, w.rows, stream, gws.zv_ordered);
     } else {
         const int panel_rows = small ? chunk_rows : (max_groups / kg / 128) * 128;
         for (int row = 0; row < w.rows; row += panel_rows) {
