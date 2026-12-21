@@ -30,7 +30,7 @@ Betelgeuse is a C++ inference engine based on llama.cpp, tuned to squeeze real t
 ## Models
 
 <details>
-<summary><img src="assets/muse-glimmer.svg" width="20" alt="" align="middle"> &nbsp;<b>Muse-Glimmer-1.5-30B</b> (GGUF, FQ4_G256 / MT12)</summary>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/64c115d1f661ace7c4022432/EbzfQisFJBEcKWDWLyV5O.png" width="20" alt="" align="middle"> &nbsp;<b>Muse-Glimmer-1.5-30B</b> (GGUF, FQ4_G256 / MT12)</summary>
 
 Bit-exact **FQ4-G256** conversion of [meta-models/Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) (Apache-2.0) paired with quantized DFlash-2 (`mix`, `32223`, `43224`) and SoloSpec F16 drafters in [Betelgeuse-AI/Muse-Glimmer-1.5-30B-Betelgeuse-GGUF](https://huggingface.co/Betelgeuse-AI/Muse-Glimmer-1.5-30B-Betelgeuse-GGUF). Original INT4 codes, FP16 scales, and FP16 offsets are preserved with zero target requantisation. Single-slot Linux x86-64 CUDA SM86 backend with split prefill/decode workspace, live continuation reuse, and BasinKV cold-tier storage up to 1,056,768 positions of context capacity.
 
