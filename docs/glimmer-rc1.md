@@ -1,5 +1,7 @@
 # Betelgeuse Glimmer RC1 - Muse Glimmer 1.5 30B in bel-server
 
+> Historical RC1 baseline. See [the packed Glimmer server guide](glimmer-server.md) for the current opt-in CUDA backend.
+
 Status: release candidate for local user testing. Branch `release/glimmer-rc1`
 (= `research/glimmer-g06` @ `19ff68f4e` + this doc), merged to local `main`.
 Validated 2026-12-21 on RTX 3060 12 GiB (SM86), i5-12400, 16 GiB RAM.
