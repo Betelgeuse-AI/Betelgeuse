@@ -2,7 +2,7 @@
 
 Local `research/glimmer-g05`, based on `research/glimmer-g04` at `6295284f0`. All changes are to the standalone research harness and evidence. No model weights, release changes or remote push.
 
-**106.53 emitted tok/s** on the original three-domain benchmark (`da2`), up from 84.76 on the remeasured G04 commit and 79.27 in its earlier report. Including the much less predictable prose case gives **60.74 tok/s**. Uncached prefill reached 1,037.34 tok/s with the active GPU draft in the sweep and 1,003.09 tok/s at populated 128K. The aggregate goal passed; 1,500 pp/s, 140 coding tok/s, 75 ms three-domain verification and 22 ordinary tok/s did not. No 1M prefill.
+**106.53 emitted tok/s** on the original three-domain benchmark (`da2`), up from 84.76 on the remeasured G04 commit and 79.27 in its earlier report. Including the much less predictable prose case gives **60.74 tok/s**. Uncached prefill reached 1,028.11 tok/s with the active GPU draft in the final rebuild (1,037.34 during tuning) and 1,003.09 tok/s at populated 128K. The aggregate goal passed; 1,500 pp/s, 140 coding tok/s, 75 ms three-domain verification and 22 ordinary tok/s did not. No 1M prefill.
 
 ## Matched generation
 
@@ -31,6 +31,8 @@ All three speculative modes matched the respective base sequences 64/64 in all f
 The three-domain aggregate was 117.539 tok/s (384/384, 348 accepted out of 468 offered, mean verify 78.926 ms, total 90.750 ms). Including prose it was 60.156 tok/s. The first prose mismatch is token 87, base ID 4089 vs da2 ID 21853. This is a later divergence than the G03 control. Exact speculative equivalence is not established. This extends generation length, not prompt diversity or task quality evaluation. Peak sampled VRAM was 12,123.12 MiB, free minimum 164.88 MiB. Raw logs: `matched.txt`.
 
 ## Uncached prefill
+
+**Final independent rebuild** (`reproduce.sh prefill`, `prefill-final.txt`): d15 measured 738.86, 888.83, 961.99, 985.11, **1,028.11** and 1,025.15 pp/s at ubatch 256 through 2,048 in the table order below. Base measured 746.37, 899.82, 973.93, 1,001.80, 1,043.09 and 1,039.18. At 512, this is +13.2% over the matched G04 d15 control. All six d15 checks matched the three-token base continuations and passed both memory guards. The peak d15 profile used 11,799 MiB VRAM and 4,335 MiB RSS. Six separate synthetic panel comparisons with the G04 kernel (including 65, 129, 255 and 513 token tails, all three K dimensions) had zero unequal FP32 outputs.
 
 The sweep used 3,072 actual input tokens, synthetic `code`, tg=3, host INT8 BasinKV, `mix` on GPU, Q4_0 draft KV and one DMA slot. Each mode clears both relevant caches before timing, after warming kernels and allocation. `base` keeps the draft resident; `d15` also injects the last 2,048 prompt features into the draft. Timing includes target attention, stage/commit, and synchronization but not model load, packing or tokenization. The 2,048 case has a 1,024 tail. These are the prefill-stage results (`p1`, before the all-projection codebook and verification updates), not a synthetic GEMM extrapolation.
 

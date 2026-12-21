@@ -1,0 +1,110 @@
+args: /tmp/g05/repro/run /home/zyxciss/Models/Muse-Glimmer-1.5-30B-FQ4-G256.gguf /home/zyxciss/.cache/glimmer-g05/mix.gguf 3072 3 code base,d15 112 256 6
+mt_codec(12b) avg_bits/triple=7.3420 mag_bpw=2.4473 (+sign=3.4473)
+codec=MT12 tensors=417 tested=0 raw=13668475392 stored=10240353152 bpw=3.090429 norms=5617664 resident_mib=9771.329
+mt_payload_max=665 min_length=5
+arena_mib=9820.000 packed_device_mib=9765.962 arena_slack_mib=54.038 pinned_mib=1671.263 stage_mib=57.527 dma_slots=1 use_zv=1 total_bpw=3.619299
+basin layers=13 host_bits=8 hot=8192 capacity=8448 index=sphere4
+gpu_pick=0 gate_spill=0 ubatch=256
+dflash ngl=6 device_features=1 draft_ctx=2304 draft_kv=q4_0
+mode=base pp=64 pp_ms=383.512 pp_tps=166.879 emitted=3 ms=329.037 tps=9.118 rounds=3 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=327.816 pick_ms=0.600 rb_ms=0.000 basin_ms=0.383 rows=3 matches=0/0 exact=-1 hist=0:3, widths=0:3, prefix=0
+mode=d15 pp=64 pp_ms=207.393 pp_tps=308.592 emitted=3 ms=522.501 tps=5.742 rounds=3 proposed=45 accepted=0 commit=1.000 draft_ms=155.686 prop_ms=145.630 inj_ms=10.056 verify_ms=365.768 pick_ms=0.588 rb_ms=0.020 basin_ms=0.224 rows=48 matches=0/0 exact=-1 hist=0:3, widths=15:3, prefix=0
+task=code
+mode=base pp=3072 pp_ms=4115.923 pp_tps=746.370 emitted=3 ms=312.231 tps=9.608 rounds=3 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=309.667 pick_ms=0.598 rb_ms=0.000 basin_ms=1.769 rows=3 matches=0/0 exact=-1 hist=0:3, widths=0:3, prefix=0
+mode=d15 pp=3072 pp_ms=4157.777 pp_tps=738.856 emitted=3 ms=132.214 tps=22.690 rounds=1 proposed=15 accepted=2 commit=3.000 draft_ms=13.719 prop_ms=12.723 inj_ms=0.996 verify_ms=117.025 pick_ms=0.579 rb_ms=0.010 basin_ms=0.686 rows=16 matches=3/3 exact=1 hist=2:1, widths=15:1, prefix=3
+peak_rss_mib=3393.85
+sampled_gpu_peak_mib=11861.06 free_min_mib=426.94 rss_hwm_mib=3394.92 anon_peak_mib=606.02 available_min_mib=11538.39 exit=0
+args: /tmp/g05/repro/run /home/zyxciss/Models/Muse-Glimmer-1.5-30B-FQ4-G256.gguf /home/zyxciss/.cache/glimmer-g05/mix.gguf 3072 3 code base,d15 112 512 6
+mt_codec(12b) avg_bits/triple=7.3420 mag_bpw=2.4473 (+sign=3.4473)
+codec=MT12 tensors=417 tested=0 raw=13668475392 stored=10240353152 bpw=3.090429 norms=5617664 resident_mib=9771.329
+mt_payload_max=665 min_length=5
+arena_mib=9820.000 packed_device_mib=9765.962 arena_slack_mib=54.038 pinned_mib=1671.263 stage_mib=57.527 dma_slots=1 use_zv=1 total_bpw=3.619299
+basin layers=13 host_bits=8 hot=8192 capacity=8448 index=sphere4
+gpu_pick=0 gate_spill=0 ubatch=512
+dflash ngl=6 device_features=1 draft_ctx=2304 draft_kv=q4_0
+mode=base pp=64 pp_ms=396.754 pp_tps=161.309 emitted=3 ms=327.981 tps=9.147 rounds=3 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=326.915 pick_ms=0.585 rb_ms=0.000 basin_ms=0.274 rows=3 matches=0/0 exact=-1 hist=0:3, widths=0:3, prefix=0
+mode=d15 pp=64 pp_ms=206.906 pp_tps=309.320 emitted=3 ms=527.251 tps=5.690 rounds=3 proposed=45 accepted=0 commit=1.000 draft_ms=162.314 prop_ms=150.445 inj_ms=11.870 verify_ms=363.871 pick_ms=0.590 rb_ms=0.020 basin_ms=0.239 rows=48 matches=0/0 exact=-1 hist=0:3, widths=15:3, prefix=0
+task=code
+mode=base pp=3072 pp_ms=3414.033 pp_tps=899.816 emitted=3 ms=308.628 tps=9.720 rounds=3 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=305.999 pick_ms=0.592 rb_ms=0.000 basin_ms=1.818 rows=3 matches=0/0 exact=-1 hist=0:3, widths=0:3, prefix=0
+mode=d15 pp=3072 pp_ms=3456.220 pp_tps=888.832 emitted=3 ms=131.674 tps=22.784 rounds=1 proposed=15 accepted=2 commit=3.000 draft_ms=13.781 prop_ms=12.793 inj_ms=0.987 verify_ms=116.390 pick_ms=0.603 rb_ms=0.010 basin_ms=0.696 rows=16 matches=3/3 exact=1 hist=2:1, widths=15:1, prefix=3
+peak_rss_mib=3421.57
+sampled_gpu_peak_mib=12015.06 free_min_mib=272.94 rss_hwm_mib=3422.77 anon_peak_mib=604.77 available_min_mib=11600.10 exit=0
+args: /tmp/g05/repro/run /home/zyxciss/Models/Muse-Glimmer-1.5-30B-FQ4-G256.gguf /home/zyxciss/.cache/glimmer-g05/mix.gguf 3072 3 code base,d15 115 768 6
+mt_codec(12b) avg_bits/triple=7.3420 mag_bpw=2.4473 (+sign=3.4473)
+codec=MT12 tensors=417 tested=0 raw=13668475392 stored=10060425728 bpw=3.036129 norms=5617664 resident_mib=9599.737
+mt_payload_max=665 min_length=5
+arena_mib=9610.000 packed_device_mib=9594.370 arena_slack_mib=15.630 pinned_mib=1842.855 stage_mib=57.556 dma_slots=1 use_zv=1 total_bpw=3.619299
+basin layers=13 host_bits=8 hot=8192 capacity=8448 index=sphere4
+gpu_pick=0 gate_spill=0 ubatch=768
+dflash ngl=6 device_features=1 draft_ctx=2304 draft_kv=q4_0
+mode=base pp=64 pp_ms=448.789 pp_tps=142.606 emitted=3 ms=349.698 tps=8.579 rounds=3 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=348.619 pick_ms=0.581 rb_ms=0.000 basin_ms=0.273 rows=3 matches=0/0 exact=-1 hist=0:3, widths=0:3, prefix=0
+mode=d15 pp=64 pp_ms=214.520 pp_tps=298.340 emitted=3 ms=546.134 tps=5.493 rounds=3 proposed=45 accepted=0 commit=1.000 draft_ms=161.451 prop_ms=151.134 inj_ms=10.317 verify_ms=383.628 pick_ms=0.590 rb_ms=0.019 basin_ms=0.232 rows=48 matches=0/0 exact=-1 hist=0:3, widths=15:3, prefix=0
+task=code
+mode=base pp=3072 pp_ms=3154.234 pp_tps=973.929 emitted=3 ms=339.226 tps=8.844 rounds=3 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=336.560 pick_ms=0.613 rb_ms=0.000 basin_ms=1.826 rows=3 matches=0/0 exact=-1 hist=0:3, widths=0:3, prefix=0
+mode=d15 pp=3072 pp_ms=3193.396 pp_tps=961.985 emitted=3 ms=138.944 tps=21.591 rounds=1 proposed=15 accepted=2 commit=3.000 draft_ms=13.827 prop_ms=12.841 inj_ms=0.986 verify_ms=123.620 pick_ms=0.600 rb_ms=0.011 basin_ms=0.693 rows=16 matches=3/3 exact=1 hist=2:1, widths=15:1, prefix=3
+peak_rss_mib=3620.92
+sampled_gpu_peak_mib=11959.06 free_min_mib=328.94 rss_hwm_mib=3621.81 anon_peak_mib=604.81 available_min_mib=11363.39 exit=0
+args: /tmp/g05/repro/run /home/zyxciss/Models/Muse-Glimmer-1.5-30B-FQ4-G256.gguf /home/zyxciss/.cache/glimmer-g05/mix.gguf 3072 3 code base,d15 119 1024 6
+mt_codec(12b) avg_bits/triple=7.3420 mag_bpw=2.4473 (+sign=3.4473)
+codec=MT12 tensors=417 tested=0 raw=13668475392 stored=9820387712 bpw=2.963688 norms=5617664 resident_mib=9370.819
+mt_payload_max=665 min_length=5
+arena_mib=9390.000 packed_device_mib=9365.452 arena_slack_mib=24.548 pinned_mib=2071.774 stage_mib=57.556 dma_slots=1 use_zv=1 total_bpw=3.619299
+basin layers=13 host_bits=8 hot=8192 capacity=8448 index=sphere4
+gpu_pick=0 gate_spill=0 ubatch=1024
+dflash ngl=6 device_features=1 draft_ctx=2304 draft_kv=q4_0
+mode=base pp=64 pp_ms=262.496 pp_tps=243.813 emitted=3 ms=365.969 tps=8.197 rounds=3 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=364.920 pick_ms=0.586 rb_ms=0.000 basin_ms=0.260 rows=3 matches=0/0 exact=-1 hist=0:3, widths=0:3, prefix=0
+mode=d15 pp=64 pp_ms=208.189 pp_tps=307.413 emitted=3 ms=516.234 tps=5.811 rounds=3 proposed=45 accepted=0 commit=1.000 draft_ms=112.920 prop_ms=100.938 inj_ms=11.982 verify_ms=402.294 pick_ms=0.585 rb_ms=0.018 basin_ms=0.222 rows=48 matches=0/0 exact=-1 hist=0:3, widths=15:3, prefix=0
+task=code
+mode=base pp=3072 pp_ms=3066.497 pp_tps=1001.795 emitted=3 ms=361.478 tps=8.299 rounds=3 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=358.838 pick_ms=0.581 rb_ms=0.000 basin_ms=1.861 rows=3 matches=0/0 exact=-1 hist=0:3, widths=0:3, prefix=0
+mode=d15 pp=3072 pp_ms=3118.440 pp_tps=985.108 emitted=3 ms=170.786 tps=17.566 rounds=1 proposed=15 accepted=2 commit=3.000 draft_ms=13.898 prop_ms=12.829 inj_ms=1.069 verify_ms=155.314 pick_ms=0.639 rb_ms=0.015 basin_ms=0.710 rows=16 matches=3/3 exact=1 hist=2:1, widths=15:1, prefix=3
+peak_rss_mib=3878.09
+sampled_gpu_peak_mib=11891.06 free_min_mib=396.94 rss_hwm_mib=3878.81 anon_peak_mib=604.90 available_min_mib=10895.39 exit=0
+args: /tmp/g05/repro/run /home/zyxciss/Models/Muse-Glimmer-1.5-30B-FQ4-G256.gguf /home/zyxciss/.cache/glimmer-g05/mix.gguf 3072 3 code base,d15 126 1536 6
+mt_codec(12b) avg_bits/triple=7.3420 mag_bpw=2.4473 (+sign=3.4473)
+codec=MT12 tensors=417 tested=0 raw=13668475392 stored=9401470208 bpw=2.837263 norms=5617664 resident_mib=8971.308
+mt_payload_max=665 min_length=5
+arena_mib=8990.000 packed_device_mib=8965.941 arena_slack_mib=24.059 pinned_mib=2471.284 stage_mib=57.556 dma_slots=1 use_zv=1 total_bpw=3.619299
+basin layers=13 host_bits=8 hot=8192 capacity=8448 index=sphere4
+gpu_pick=0 gate_spill=0 ubatch=1536
+dflash ngl=6 device_features=1 draft_ctx=2304 draft_kv=q4_0
+mode=base pp=64 pp_ms=475.603 pp_tps=134.566 emitted=3 ms=436.159 tps=6.878 rounds=3 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=435.059 pick_ms=0.598 rb_ms=0.000 basin_ms=0.282 rows=3 matches=0/0 exact=-1 hist=0:3, widths=0:3, prefix=0
+mode=d15 pp=64 pp_ms=228.937 pp_tps=279.553 emitted=3 ms=634.836 tps=4.726 rounds=3 proposed=45 accepted=0 commit=1.000 draft_ms=168.666 prop_ms=156.158 inj_ms=12.508 verify_ms=465.103 pick_ms=0.601 rb_ms=0.022 basin_ms=0.231 rows=48 matches=0/0 exact=-1 hist=0:3, widths=15:3, prefix=0
+task=code
+mode=base pp=3072 pp_ms=2945.085 pp_tps=1043.094 emitted=3 ms=419.732 tps=7.147 rounds=3 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=417.031 pick_ms=0.584 rb_ms=0.000 basin_ms=1.918 rows=3 matches=0/0 exact=-1 hist=0:3, widths=0:3, prefix=0
+mode=d15 pp=3072 pp_ms=2988.018 pp_tps=1028.106 emitted=3 ms=164.726 tps=18.212 rounds=1 proposed=15 accepted=2 commit=3.000 draft_ms=13.640 prop_ms=12.662 inj_ms=0.978 verify_ms=149.606 pick_ms=0.582 rb_ms=0.009 basin_ms=0.694 rows=16 matches=3/3 exact=1 hist=2:1, widths=15:1, prefix=3
+peak_rss_mib=4334.54
+sampled_gpu_peak_mib=11799.06 free_min_mib=488.94 rss_hwm_mib=4335.31 anon_peak_mib=606.41 available_min_mib=10654.80 exit=0
+args: /tmp/g05/repro/run /home/zyxciss/Models/Muse-Glimmer-1.5-30B-FQ4-G256.gguf /home/zyxciss/.cache/glimmer-g05/mix.gguf 3072 3 code base,d15 133 2048 6
+mt_codec(12b) avg_bits/triple=7.3420 mag_bpw=2.4473 (+sign=3.4473)
+codec=MT12 tensors=417 tested=0 raw=13668475392 stored=8983113856 bpw=2.711008 norms=5617664 resident_mib=8572.332
+mt_payload_max=665 min_length=5
+arena_mib=8580.000 packed_device_mib=8566.965 arena_slack_mib=13.035 pinned_mib=2870.260 stage_mib=57.686 dma_slots=1 use_zv=1 total_bpw=3.619299
+basin layers=13 host_bits=8 hot=8192 capacity=8448 index=sphere4
+gpu_pick=0 gate_spill=0 ubatch=2048
+dflash ngl=6 device_features=1 draft_ctx=2304 draft_kv=q4_0
+mode=base pp=64 pp_ms=505.970 pp_tps=126.490 emitted=3 ms=487.626 tps=6.152 rounds=3 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=486.551 pick_ms=0.585 rb_ms=0.000 basin_ms=0.279 rows=3 matches=0/0 exact=-1 hist=0:3, widths=0:3, prefix=0
+mode=d15 pp=64 pp_ms=241.151 pp_tps=265.394 emitted=3 ms=681.585 tps=4.402 rounds=3 proposed=45 accepted=0 commit=1.000 draft_ms=163.524 prop_ms=152.139 inj_ms=11.384 verify_ms=516.990 pick_ms=0.615 rb_ms=0.020 basin_ms=0.223 rows=48 matches=0/0 exact=-1 hist=0:3, widths=15:3, prefix=0
+task=code
+mode=base pp=3072 pp_ms=2956.179 pp_tps=1039.179 emitted=3 ms=464.923 tps=6.453 rounds=3 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=462.220 pick_ms=0.600 rb_ms=0.000 basin_ms=1.905 rows=3 matches=0/0 exact=-1 hist=0:3, widths=0:3, prefix=0
+mode=d15 pp=3072 pp_ms=2996.643 pp_tps=1025.147 emitted=3 ms=182.768 tps=16.414 rounds=1 proposed=15 accepted=2 commit=3.000 draft_ms=13.769 prop_ms=12.737 inj_ms=1.032 verify_ms=167.456 pick_ms=0.632 rb_ms=0.013 basin_ms=0.695 rows=16 matches=3/3 exact=1 hist=2:1, widths=15:1, prefix=3
+peak_rss_mib=4790.03
+sampled_gpu_peak_mib=11697.06 free_min_mib=590.94 rss_hwm_mib=4791.11 anon_peak_mib=605.13 available_min_mib=10176.36 exit=0
+=== G04 vs G05 panel checks ===
+rows=576 K=4096 batch=65
+ref                      reg=133 local=0 occ=3*4 us=  23.79 TOPS=12.89 mism=0 err=0
+final                    reg=130 local=0 occ=3*4 us=  16.63 TOPS=18.45 mism=0 err=0
+rows=576 K=6656 batch=129
+ref                      reg=128 local=0 occ=2*8 us=  64.10 TOPS=15.43 mism=0 err=0
+final                    reg=130 local=0 occ=3*4 us=  30.31 TOPS=32.63 mism=0 err=0
+rows=2048 K=19968 batch=513
+ref                      reg=128 local=0 occ=2*8 us= 800.95 TOPS=52.38 mism=0 err=0
+final                    reg=124 local=0 occ=2*8 us= 642.87 TOPS=65.27 mism=0 err=0
+rows=6144 K=6656 batch=1536
+ref                      reg=128 local=0 occ=2*8 us=1829.48 TOPS=68.67 mism=0 err=0
+final                    reg=124 local=0 occ=2*8 us=1660.52 TOPS=75.66 mism=0 err=0
+rows=6144 K=6656 batch=2048
+ref                      reg=128 local=0 occ=2*8 us=2628.40 TOPS=63.73 mism=0 err=0
+final                    reg=124 local=0 occ=2*8 us=2216.63 TOPS=75.57 mism=0 err=0
+rows=6656 K=4096 batch=255
+ref                      reg=128 local=0 occ=2*8 us= 247.19 TOPS=56.25 mism=0 err=0
+final                    reg=124 local=0 occ=2*8 us= 206.99 TOPS=67.17 mism=0 err=0
+status=passed
