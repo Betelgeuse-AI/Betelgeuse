@@ -1736,6 +1736,7 @@ public:
 #ifdef BEL_GLIMMER
     std::unique_ptr<glimmer_engine> glimmer;
     std::atomic<bool> glimmer_ready{false};
+    std::chrono::steady_clock::time_point glimmer_boot_time;
 #endif
     bool direct_backend = false;
     int32_t direct_ctx_train = 0;
@@ -1977,6 +1978,15 @@ public:
 #endif
     }
 
+    double glimmer_uptime_seconds() const {
+#ifdef BEL_GLIMMER
+        if (glimmer_ready.load(std::memory_order_acquire)) {
+            return std::chrono::duration<double>(std::chrono::steady_clock::now() - glimmer_boot_time).count();
+        }
+#endif
+        return 0.0;
+    }
+
     json direct_glimmer_stats() const {
 #ifdef BEL_GLIMMER
         if (glimmer_ready.load(std::memory_order_acquire) && glimmer) {
@@ -2177,6 +2187,7 @@ private:
             cfg.ngram = params.glimmer_ngram > 0;
             cfg.trace = params.glimmer_trace > 0;
             glimmer = std::make_unique<glimmer_engine>(params.model.path, n_ctx, cfg);
+            glimmer_boot_time = std::chrono::steady_clock::now();
             glimmer_ready.store(true, std::memory_order_release);
             model_tgt = glimmer->model();
             ctx_tgt = glimmer->context();
@@ -7990,7 +8001,9 @@ void server_routes::init_routes() {
 
     this->get_betelgeuse_telemetry = [this](const server_http_req & req) {
         static const auto server_boot_time = std::chrono::steady_clock::now();
-        const double uptime_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - server_boot_time).count();
+        const double uptime_seconds = ctx_server.has_glimmer()
+            ? ctx_server.glimmer_uptime_seconds()
+            : std::chrono::duration<double>(std::chrono::steady_clock::now() - server_boot_time).count();
         auto res = create_response(true);
         if (ctx_server.has_glimmer()) {
             const json gl = ctx_server.direct_glimmer_stats();

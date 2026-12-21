@@ -278,6 +278,7 @@ struct glimmer_engine::impl {
         if (!ctx) throw std::runtime_error("cannot create packed target context");
         b = llama_batch_ext_init(ctx);
         if (df) dft.init(draft.c_str(), ctx, 6, GGML_TYPE_Q4_0);
+        CU(cudaMemGetInfo(&free_b, &total_b));
         t_ubatch.store(gws.ubatch, std::memory_order_relaxed);
         t_last_free_mib.store(free_b / mib, std::memory_order_relaxed);
         fprintf(stderr, "glimmer: MT12 mode=%s context=%d batch=%d basin=%d DMA=%d ZipVerify=%d draft=%s ngram=%d trace=%d\n",

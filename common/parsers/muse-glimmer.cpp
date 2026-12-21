@@ -30,6 +30,13 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
         { COMMON_CHAT_ROLE_TOOL,      "<|start|>tool"      },
     };
 
+    const bool disable_reasoning = !inputs.enable_thinking && !inputs.has_continuation();
+    if (disable_reasoning) {
+        for (const char * lvl : {"Reasoning strength: 512.", "Reasoning strength: 256.", "Reasoning strength: 32.", "Reasoning strength: 8."}) {
+            data.prompt.replace_last(lvl, "Reasoning strength: 0.");
+        }
+    }
+
     if (inputs.has_continuation()) {
         const auto & msg = inputs.continue_msg;
 
@@ -41,12 +48,17 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
         data.prompt.append(data.generation_prompt);
     }
 
-    auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
+    auto extract_reasoning = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE && !disable_reasoning;
 
     auto has_tools           = inputs.tools.is_array() && !inputs.tools.empty();
     auto has_response_format = !inputs.json_schema.is_null() && inputs.json_schema.is_object();
     // Constrained grammar whenever tools are offered or a response format is requested.
     auto include_grammar     = has_response_format || (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+
+    if (disable_reasoning && !include_grammar && inputs.add_generation_prompt) {
+        data.generation_prompt = "<|start|>assistant to=user<|message|>";
+        data.prompt.append(" to=user<|message|>");
+    }
 
     data.parser = build_chat_peg_parser(inputs.specials, [&](common_chat_peg_builder & p) {
         auto start_token = p.token("<|start|>");
@@ -54,6 +66,9 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
         auto eom         = p.token("<|eom|>");
         auto start       = p.rule("start", start_token + p.literal("assistant"));
 
+        if (disable_reasoning && !include_grammar) {
+            return start + p.literal(" to=user") + message + p.content(p.until(eom));
+        }
         if (!extract_reasoning && !include_grammar) {
             return start + p.content(p.rest());
         }
@@ -63,7 +78,7 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
         } else {
             p.rule("analysis", p.literal(" to=self") + message + p.content(p.until(eom)) + eom);
         }
-        auto analysis = p.ref("analysis");
+        auto allow_reasoning = disable_reasoning ? p.eps() : p.zero_or_more(start + p.ref("analysis"));
 
         auto recipient  = p.optional(p.literal(" to=user"));
         auto final_msg  = p.rule("final", recipient + message + p.content(p.until(eom)));
@@ -74,7 +89,7 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
                 recipient + message +
                 ((p.literal("```json") + p.space() + response_json + p.space() + p.literal("```")) | response_json));
 
-            return p.zero_or_more(start + analysis) + start + response_format;
+            return allow_reasoning + start + response_format;
         }
 
         if (has_tools && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE) {
@@ -120,13 +135,13 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
             auto tool_calls = p.rule("tool-calls", tool_choice + more);
 
             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
-                return p.zero_or_more(start + analysis) + tool_calls;
+                return allow_reasoning + tool_calls;
             }
             auto trailing_calls = p.optional(eom + tool_calls);
-            return p.zero_or_more(start + analysis) + (tool_calls | (start + final_msg + trailing_calls));
+            return allow_reasoning + (tool_calls | (start + final_msg + trailing_calls));
         }
 
-        return p.zero_or_more(start + analysis) + start + final_msg;
+        return allow_reasoning + start + final_msg;
     });
 
     if (include_grammar) {
