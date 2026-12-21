@@ -26,6 +26,7 @@ struct g06_basin_cache {
     float * pending = nullptr;
     int pos = 0, count = 0, visited = 0;
     bool prefill = false;
+    bool async_decode = getenv("G06_ASYNC_BASIN") != nullptr;
 
     void check(OasisGgmlStatus rc) {
         if (rc != OasisGgmlStatus::OK) GGML_ABORT("BasinKV %d: %s", int(rc), pool.last_error().c_str());
@@ -70,7 +71,10 @@ struct g06_basin_cache {
     }
 
     void reset() {
-        if (pending) check(pool.reset_all());
+        if (pending) {
+            check(pool.sync_background());
+            check(pool.reset_all());
+        }
     }
 
     void truncate(int new_len) {
@@ -129,7 +133,6 @@ struct g06_basin_cache {
             }
             GGML_ASSERT(pool.slot_pool(0)->layer_state(l).seq_len == pos + committed);
         }
-        static const bool async_decode = getenv("G06_ASYNC_BASIN") != nullptr;
         if (prefill || !async_decode) check(pool.sync_background());
     }
 

@@ -16,7 +16,7 @@ struct g04_assistant {
     double confidence[16] = {};
     static constexpr int hidden = 6656, inputs = hidden * 5, top = 16;
 
-    void init(const char * path, llama_context * tgt, int layers) {
+    void init(const char * path, llama_context * tgt, int layers, ggml_type kv_type = GGML_TYPE_COUNT) {
         auto mp = llama_model_default_params();
         mp.n_gpu_layers = layers;
         model = llama_model_load_from_file(path, mp);
@@ -36,7 +36,9 @@ struct g04_assistant {
         cp.offload_kqv = cp.op_offload = layers > 0;
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         cp.type_k = cp.type_v = GGML_TYPE_F16;
-        if (const char * kv = getenv("G04_DRAFT_KV")) {
+        if (kv_type != GGML_TYPE_COUNT) {
+            cp.type_k = cp.type_v = kv_type;
+        } else if (const char * kv = getenv("G04_DRAFT_KV")) {
             if (!strcmp(kv, "q8_0")) cp.type_k = cp.type_v = GGML_TYPE_Q8_0;
             else if (!strcmp(kv, "q4_0")) cp.type_k = cp.type_v = GGML_TYPE_Q4_0;
         }

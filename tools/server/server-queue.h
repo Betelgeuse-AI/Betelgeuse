@@ -170,6 +170,11 @@ private:
     std::condition_variable condition_results;
 
 public:
+    bool is_waiting(int id_task) {
+        std::lock_guard<std::mutex> lock(mutex_results);
+        return running && waiting_task_ids.count(id_task) != 0;
+    }
+
     // add the id_task to the list of tasks waiting for response
     void add_waiting_task_id(int id_task);
 

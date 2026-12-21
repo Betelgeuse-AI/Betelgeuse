@@ -145,7 +145,6 @@ static llama_model * open_model(const char * path, bool reference, bool populate
     mp.moe_direct_io = !populate; // suppress MAP_POPULATE in init_mappings
     mp.n_gpu_layers = reference ? 44 : 53;
     auto * model = llama_model_load_from_file(path, mp);
-    GGML_ASSERT(model);
     return model;
 }
 }

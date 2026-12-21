@@ -1,0 +1,344 @@
+#include "glimmer.h"
+#include "gguf.h"
+#include "g04/verify.cuh"
+#include "g04/dflash.h"
+#include "g06/basin.cuh"
+#include <chrono>
+#include <fstream>
+#include <stdexcept>
+#include <sys/stat.h>
+
+using namespace g02e;
+using namespace g03;
+using namespace g04;
+using namespace g06;
+using tokens = std::vector<llama_token>;
+constexpr int mask = 201818;
+
+static double now_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Qwen4 be41e92d7 adaptive controller: expected committed prefix per ms, measured cost EMA, switching penalty.
+struct controller {
+    static constexpr int widths[] = {1, 2, 4, 6, 8, 10, 12, 15};
+    double cost[16] = {}, survival[16] = {}, switch_ms = 0;
+    int last = -1, cooldown = 0;
+    void update(int width, int accepted, double ms) {
+        if (!cost[width]) cost[width] = ms;
+        else if (last == width) cost[width] = .92 * cost[width] + .08 * ms;
+        else switch_ms = .92 * switch_ms + .08 * std::max(0., ms - cost[width]);
+        for (int k = 1; k <= width; ++k) survival[k] = .8 * survival[k] + .2 * (k <= accepted);
+        last = width;
+    }
+    int choose_dflash(const double * p) const {
+        if (!cost[15]) return 15;
+        double expected = 1., prod = 1., best = cost[0] ? 1. / cost[0] : 0.;
+        int selected = cost[0] ? 0 : 15;
+        for (int k = 1; k <= 15; ++k) {
+            prod *= p[k];
+            expected += prod;
+            if (!cost[k]) continue;
+            double rate = expected / (cost[k] + (last == k ? 0. : .8 * switch_ms));
+            if (rate > best) { selected = k; best = rate; }
+        }
+        return selected;
+    }
+    int choose_dflash_margin(const double * p, double thresh) const {
+        double prod = 1.;
+        int keep = 0;
+        for (int k = 1; k <= 15; ++k) {
+            prod *= p[k];
+            if (prod >= thresh) keep = k;
+        }
+        return keep <= 7 ? 7 : 15;
+    }
+};
+
+namespace {
+std::string setting(const char * name) {
+    const char * value = getenv(name);
+    return value ? value : "";
+}
+
+void check_file(const std::string & path, int64_t bytes, const char * description) {
+    struct stat st{};
+    if (stat(path.c_str(), &st) || st.st_size != bytes) {
+        throw std::runtime_error(std::string("expected ") + description + ": " + path);
+    }
+}
+
+void save_state(llama_context * ctx, std::vector<uint8_t> & data) {
+    data.resize(llama_state_seq_get_size(ctx, 0));
+    GGML_ASSERT(llama_state_seq_get_data(ctx, data.data(), data.size(), 0) == data.size());
+}
+
+void restore_state(llama_context * ctx, const std::vector<uint8_t> & data) {
+    GGML_ASSERT(llama_state_seq_set_data(ctx, data.data(), data.size(), 0) == data.size());
+}
+} // namespace
+
+struct glimmer_engine::impl {
+    residency data;
+    llama_model * model = nullptr;
+    llama_context * ctx = nullptr;
+    llama_adapter_lora * adapter = nullptr;
+    llama_batch_ext * b = nullptr;
+    const llama_vocab * vocab = nullptr;
+    llama_sampler_seq_config greedy = {};
+    g04_assistant dft;
+    int nv = 202048;
+    std::string mode;
+    bool df = false;
+    bool gpu_pick = false;
+    bool workspace = false;
+    tokens prefix;
+    llama_token first = LLAMA_TOKEN_NULL;
+    std::vector<uint8_t> target_state, draft_state;
+
+    ~impl() {
+        if (g6basin.pending) g6basin.check(g6basin.pool.sync_background());
+        dft.release();
+        if (b) llama_batch_ext_free(b);
+        if (ctx) llama_free(ctx);
+        if (greedy.sampler) llama_sampler_free(greedy.sampler);
+        if (adapter) llama_adapter_lora_free(adapter);
+        g6basin.release();
+        if (workspace) {
+            gws.release();
+            gws = g04_workspace{};
+        }
+        if (model) llama_model_free(model);
+    }
+
+    void init(const std::string & path, int capacity, const std::string & requested) {
+        mode = requested;
+        df = mode == "da" || mode == "da2";
+        if (!df && mode != "base") throw std::runtime_error("BEL_GLIMMER must be base, da or da2");
+        if (capacity < 256 || capacity > 1056768) throw std::runtime_error("Glimmer needs -c 256..1056768");
+        const auto draft = setting("BEL_GLIMMER_DRAFT");
+        const auto basin = setting("BEL_GLIMMER_BASIN");
+        if (basin != "" && basin != "4" && basin != "8") throw std::runtime_error("BEL_GLIMMER_BASIN must be 4 or 8");
+        const bool cold = capacity > 4096 || !basin.empty();
+        const int bits = basin == "4" ? 4 : 8;
+        check_file(path, 14381453504LL, "Muse Glimmer 1.5 30B FQ4-G256");
+        bool mix = false;
+        if (df) {
+            struct stat st{};
+            mix = !stat(draft.c_str(), &st) && st.st_size == 1109625280;
+            if (!mix) check_file(draft, 1337020864, "BEL_GLIMMER_DRAFT=43224.gguf or mix.gguf");
+        }
+        size_t free_b, total_b;
+        CU(cudaMemGetInfo(&free_b, &total_b));
+        int device = 0;
+        CU(cudaGetDevice(&device));
+        cudaDeviceProp prop{};
+        CU(cudaGetDeviceProperties(&prop, device));
+        if (prop.major != 8 || prop.minor != 6 || free_b < 11600 * mib) {
+            throw std::runtime_error("Glimmer requires an idle 12 GiB SM86 device");
+        }
+        std::ifstream info("/proc/meminfo");
+        std::string line;
+        while (std::getline(info, line)) {
+            long available;
+            if (sscanf(line.c_str(), "MemAvailable: %ld", &available) == 1) {
+                const double kv = cold ? double(std::max(capacity, 8448)) * (bits == 8 ? 6864 : 3536) / mib : 0;
+                if (available / 1024. < kv + 1828 + 1024 + 2560) throw std::runtime_error("insufficient host memory for Glimmer and KV reserve");
+                break;
+            }
+        }
+        setenv("BEL_GRAPH_CACHE_SLOTS", "4", 0);
+        gws.gate_spill = true;
+        gws.offload = cold ? 156 : df ? 121 : 24;
+        gws.ubatch = cold ? (mix ? 512 : 256) : df ? 128 : 512;
+        const double arena = cold ? 9625 : df ? 10040 : 11174;
+        model = open_model(path.c_str(), false, false);
+        if (!model || llama_model_n_layer(model) != 52 || llama_model_n_embd(model) != 6656) throw std::runtime_error("invalid Glimmer model");
+        vocab = llama_model_get_vocab(model);
+        if (llama_vocab_n_tokens(vocab) != nv || strcmp(llama_vocab_get_text(vocab, mask), "<|reserved_special_token_1818|>")) {
+            throw std::runtime_error("wrong Glimmer vocabulary");
+        }
+        data.load(model, false, g04_matmul, size_t(arena * mib), g04_place);
+        gws.init(data);
+        workspace = true;
+        auto cp = llama_context_default_params();
+        cp.n_ctx = std::max(4096, capacity);
+        cp.swa_full = false;
+        cp.n_batch = cp.n_ubatch = gws.ubatch;
+        cp.n_threads = cp.n_threads_batch = 6;
+        cp.n_outputs_max = cp.n_outputs_max_per_seq = df ? 16 : 1;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        cp.type_k = cp.type_v = GGML_TYPE_Q4_0;
+        if (cold) {
+            g6basin.async_decode = true;
+            g6basin.init(model, cp.n_ctx, bits, g6_stage_kv);
+        }
+        gpu_pick = true;
+        greedy.sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
+        llama_sampler_chain_add(greedy.sampler, llama_sampler_init_greedy());
+        cp.samplers = &greedy;
+        cp.n_samplers = 1;
+        ctx = llama_init_from_model(model, cp);
+        if (!ctx) throw std::runtime_error("cannot create packed target context");
+        b = llama_batch_ext_init(ctx);
+        if (df) dft.init(draft.c_str(), ctx, 6, GGML_TYPE_Q4_0);
+        fprintf(stderr, "glimmer: MT12 mode=%s context=%d batch=%d basin=%d DMA=%d ZipVerify=%d\n", mode.c_str(), capacity, gws.ubatch, cold ? bits : 0, gws.n_slots, gws.use_zv);
+    }
+
+    void submit(int pos, const tokens & ids, int depth = 0, bool draft = false) {
+        llama_batch_ext_clear(b);
+        for (int i = 0; i < int(ids.size()); ++i) {
+            int p = pos + i;
+            GGML_ASSERT(llama_batch_ext_add_token(b, 0, ids[i]) == i);
+            GGML_ASSERT(llama_batch_ext_set_pos(b, i, &p));
+            GGML_ASSERT(llama_batch_ext_set_output_logits(b, i, true));
+        }
+        int rc = depth ? llama_decode_solospec(ctx, b, adapter, depth, draft) :
+                 llama_process(ctx, ids.size() > 1 ? LLAMA_PROCESS_TYPE_VERIFY : LLAMA_PROCESS_TYPE_DECODE, b);
+        GGML_ASSERT(rc == 0);
+        llama_synchronize(ctx);
+    }
+
+    llama_token pick(int row, bool proposal = false) {
+        if (gpu_pick) {
+            const auto id = llama_get_sampled_token_ith(ctx, row);
+            GGML_ASSERT(!proposal && id >= 0 && id < nv);
+            return id;
+        }
+        auto * logits = llama_get_logits_ith(ctx, row);
+        GGML_ASSERT(logits);
+        auto * top = std::max_element(logits, logits + nv);
+        if (proposal && top - logits == mask) {
+            auto * left = std::max_element(logits, logits + mask);
+            auto * right = std::max_element(logits + mask + 1, logits + nv);
+            top = *left >= *right ? left : right;
+        }
+        GGML_ASSERT(std::isfinite(*top));
+        return top - logits;
+    }
+
+    void rollback(int end) {
+        auto mem = llama_get_memory(ctx);
+        GGML_ASSERT(llama_memory_seq_rm(mem, 0, end, -1));
+        GGML_ASSERT(llama_memory_seq_pos_max(mem, 0) == end - 1);
+    }
+
+    bool prefill(const tokens & input, int start, const std::function<bool()> & cancelled) {
+        const int end = int(input.size());
+        const llama_token * data = input.data();
+        if (df && end - start >= 2048) llama_memory_clear(llama_get_memory(dft.ctx), true);
+        for (int i = start; i < end; i += gws.ubatch) {
+            if (cancelled()) return false;
+            int n = std::min(gws.ubatch, end - i);
+            llama_batch_ext_clear(b);
+            for (int j = 0; j < n; ++j) {
+                int p = i + j;
+                GGML_ASSERT(llama_batch_ext_add_token(b, 0, data[p]) == j);
+                GGML_ASSERT(llama_batch_ext_set_pos(b, j, &p));
+                GGML_ASSERT(llama_batch_ext_set_output_logits(b, j, i + n == end && j == n - 1));
+            }
+            g6basin.begin(i, n, true);
+            GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b) == 0);
+            if (g6basin.pending) {
+                llama_synchronize(ctx);
+                g6basin.finish(n);
+            }
+            if (df) {
+                int skip = std::max(0, end - 2048 - i);
+                if (skip < n) dft.inject(i, n, skip);
+            }
+        }
+        llama_synchronize(ctx);
+        return true;
+    }
+};
+
+glimmer_engine::glimmer_engine(const std::string & path, int capacity, const std::string & mode) : state(new impl) {
+    state->init(path, capacity, mode);
+}
+
+glimmer_engine::~glimmer_engine() = default;
+llama_model * glimmer_engine::model() const { return state->model; }
+llama_context * glimmer_engine::context() const { return state->ctx; }
+
+glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool cache,
+                                        const std::function<bool(llama_token)> & emit, const std::function<bool()> & cancelled) {
+    auto & s = *state;
+    glimmer_stats stats;
+    if (prompt.empty() || limit <= 0) return stats;
+    const double start = now_ms();
+    const int pp = int(prompt.size());
+    if (cache && !s.prefix.empty() && prompt.size() >= s.prefix.size() && std::equal(s.prefix.begin(), s.prefix.end(), prompt.begin())) {
+        stats.cached = int(s.prefix.size());
+        g6basin.truncate(stats.cached);
+        restore_state(s.ctx, s.target_state);
+        if (s.df) restore_state(s.dft.ctx, s.draft_state);
+    } else {
+        s.prefix.clear();
+        g6basin.reset();
+        llama_memory_clear(llama_get_memory(s.ctx), true);
+        if (s.df) llama_memory_clear(llama_get_memory(s.dft.ctx), true);
+    }
+    if (stats.cached < pp) {
+        if (!s.prefill(prompt, stats.cached, cancelled)) {
+            s.prefix.clear();
+            llama_synchronize(s.ctx);
+            return stats;
+        }
+        s.first = s.pick(-1);
+        if (cache) {
+            save_state(s.ctx, s.target_state);
+            if (s.df) save_state(s.dft.ctx, s.draft_state);
+            s.prefix = prompt;
+        }
+    }
+    const double begin = now_ms();
+    stats.prompt_ms = begin - start;
+    controller policy;
+    int emitted = 0;
+    auto anchor = s.first;
+    while (emitted < limit && !cancelled()) {
+        const int pos = pp + emitted;
+        const int room = int(llama_n_ctx(s.ctx)) - pos;
+        const double t = now_ms();
+        tokens ids(1, anchor);
+        if (s.df && room >= 16) {
+            s.dft.propose(pos, 15, ids);
+            int width = s.mode == "da" ? policy.choose_dflash(s.dft.confidence) : policy.choose_dflash_margin(s.dft.confidence, 0.25);
+            ids.resize(width + 1);
+        }
+        const int width = int(ids.size()) - 1;
+        const double verify = now_ms();
+        stats.proposal_ms += verify - t;
+        g6basin.begin(pos, int(ids.size()), false);
+        s.submit(pos, ids);
+        const double elapsed = now_ms() - verify;
+        stats.verify_ms += elapsed;
+        stats.proposed += width;
+        ++stats.rounds;
+        int committed = 0;
+        bool stop = false;
+        do {
+            ++committed;
+            ++emitted;
+            stop = !emit(anchor) || llama_vocab_is_eog(s.vocab, anchor) || emitted == limit;
+            anchor = s.pick(committed - 1);
+        } while (!stop && committed <= width && anchor == ids[committed]);
+        stats.accepted += committed - 1;
+        if (committed < int(ids.size())) s.rollback(pos + committed);
+        g6basin.finish(committed);
+        if (s.df) {
+            policy.update(width, committed - 1, elapsed);
+            s.dft.inject(pos, committed);
+        }
+        if (stop) break;
+    }
+    stats.decode_ms = now_ms() - begin;
+    const int rounds = std::max(1, stats.rounds);
+    size_t free_b, total_b;
+    CU(cudaMemGetInfo(&free_b, &total_b));
+    fprintf(stderr, "glimmer: mode=%s pp=%d cached=%d pp_ms=%.2f emitted=%d rounds=%d commit=%.3f proposal_ms/rd=%.3f verify_ms/rd=%.3f decode_ms=%.2f free_mib=%.2f\n",
+            s.mode.c_str(), pp, stats.cached, stats.prompt_ms, emitted, stats.rounds, double(emitted) / rounds,
+            stats.proposal_ms / rounds, stats.verify_ms / rounds, stats.decode_ms, free_b / mib);
+    return stats;
+}

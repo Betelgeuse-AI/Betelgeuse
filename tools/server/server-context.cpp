@@ -3,6 +3,9 @@
 #endif
 
 #include "server-context.h"
+#ifdef BEL_GLIMMER
+#include "glimmer/glimmer.h"
+#endif
 #include <atomic>
 #include <thread>
 #include "base64.hpp"
@@ -1730,6 +1733,9 @@ public:
     std::unique_ptr<llama_vocab> direct_vocab;
     std::unique_ptr<inkling2_server_worker> direct_worker;
 #endif
+#ifdef BEL_GLIMMER
+    std::unique_ptr<glimmer_engine> glimmer;
+#endif
     bool direct_backend = false;
     int32_t direct_ctx_train = 0;
     int32_t direct_n_embd = 0;
@@ -1983,6 +1989,9 @@ private:
     int64_t t_last_load_progress_ms = 0;
 
     void destroy() {
+#ifdef BEL_GLIMMER
+        glimmer.reset();
+#endif
 #ifdef LLAMA_BUILD_INKLING2_ENGINE
         direct_worker.reset();
         direct_vocab.reset();
@@ -2055,6 +2064,78 @@ private:
         }
         return true;
     }
+
+    void start_direct(common_params & params) {
+        slots.clear();
+        slots.emplace_back();
+        auto & slot = slots.back();
+        slot.id = 0;
+        slot.n_ctx = n_ctx;
+        slot.vocab = vocab;
+        slot.callback_on_release = [this](int id_slot) { queue_tasks.pop_deferred_task(id_slot); };
+        slot.callback_on_reset = [this](const server_slot & released) {
+            if (released.stats.n_gen > 0) {
+                metrics_on_prediction(released);
+            }
+        };
+        slot.reset();
+
+        queue_tasks.on_new_task([this](server_task && task, bool is_yielding) {
+            return process_single_task(std::move(task), is_yielding);
+        });
+        queue_tasks.on_update_slots([this]() { update_slots(); });
+        queue_tasks.on_sleeping_state([this](bool sleeping) { handle_sleeping_state(sleeping); });
+        metrics.init();
+
+        params = params_base;
+        if (callback_state) {
+            callback_state(SERVER_STATE_READY, {});
+        }
+    }
+
+#ifdef BEL_GLIMMER
+    bool init_glimmer(common_params & params, const char * mode) {
+        if (!params.mmproj.path.empty() || params.embedding || params.sleep_idle_seconds > 0 ||
+            !params.lora_adapters.empty() || params.speculative.has_dft() ||
+            std::any_of(params.speculative.types.begin(), params.speculative.types.end(), [](auto t) { return t != COMMON_SPECULATIVE_TYPE_NONE; })) {
+            SRV_ERR("%s", "Glimmer uses its own draft and supports single-sequence text generation only\n");
+            return false;
+        }
+        try {
+            if (params_base.n_parallel != 1) SRV_WRN("%s", "Glimmer uses one slot; setting --parallel 1\n");
+            params_base.n_parallel = 1;
+            params_base.sampling.temp = 0;
+            params_base.ctx_shift = false;
+            n_ctx = params_base.n_ctx = params.n_ctx ? params.n_ctx : 4096;
+            glimmer = std::make_unique<glimmer_engine>(params.model.path, n_ctx, mode);
+            model_tgt = glimmer->model();
+            ctx_tgt = glimmer->context();
+            vocab = llama_model_get_vocab(model_tgt);
+            direct_ctx_train = llama_model_n_ctx_train(model_tgt);
+            direct_n_embd = llama_model_n_embd(model_tgt);
+            add_bos_token = llama_vocab_get_add_bos(vocab);
+            auto templates = common_chat_templates_init(model_tgt, params_base.chat_template);
+            const bool thinking = params_base.use_jinja && params_base.enable_reasoning != 0 && common_chat_templates_support_enable_thinking(templates.get());
+            chat_params = {
+                params_base.use_jinja, params_base.prefill_assistant, params_base.reasoning_format,
+                params_base.default_template_kwargs, std::move(templates), false, false, false, thinking,
+                params_base.sampling.reasoning_budget_tokens, params_base.sampling.reasoning_budget_message,
+                params_base.media_path, params_base.media_allow_private_urls, params_base.force_pure_content_parser, {}
+            };
+            model_name = params.model_alias.empty() ? "Muse-Glimmer-1.5-30B" : *params.model_alias.begin();
+            model_aliases = params.model_alias;
+            model_tags = params.model_tags;
+            slot_sched.slot_prompt_similarity = 0.0f;
+            direct_backend = true;
+            mtmd_cap.chat = true;
+            start_direct(params);
+            return true;
+        } catch (const std::exception & e) {
+            SRV_ERR("Glimmer: %s\n", e.what());
+            return false;
+        }
+    }
+#endif
 
     bool init_inkling2_backend(common_params & params) {
         const std::filesystem::path dir(params_base.model.path);
@@ -2312,31 +2393,7 @@ private:
             }
             chat_params.allow_image = direct_worker->images;
 
-            slots.clear();
-            slots.emplace_back();
-            auto & slot = slots.back();
-            slot.id = 0;
-            slot.n_ctx = n_ctx;
-            slot.vocab = vocab;
-            slot.callback_on_release = [this](int id_slot) { queue_tasks.pop_deferred_task(id_slot); };
-            slot.callback_on_reset = [this](const server_slot & released) {
-                if (released.stats.n_gen > 0) {
-                    metrics_on_prediction(released);
-                }
-            };
-            slot.reset();
-
-            queue_tasks.on_new_task([this](server_task && task, bool is_yielding) {
-                return process_single_task(std::move(task), is_yielding);
-            });
-            queue_tasks.on_update_slots([this]() { update_slots(); });
-            queue_tasks.on_sleeping_state([this](bool sleeping) { handle_sleeping_state(sleeping); });
-            metrics.init();
-
-            params = params_base;
-            if (callback_state) {
-                callback_state(SERVER_STATE_READY, {});
-            }
+            start_direct(params);
             SRV_INF("loaded direct Inkling checkpoint '%s' with %s KV and tiled CUDA attention, context %d, route profile %s\n",
                     dir.string().c_str(), direct_kv.c_str(), n_ctx, route_profile.empty() ? "(none)" : route_profile.string().c_str());
             return true;
@@ -2357,6 +2414,15 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
+        if (const char * mode = std::getenv("BEL_GLIMMER")) {
+#ifdef BEL_GLIMMER
+            return init_glimmer(params, mode);
+#else
+            (void) mode;
+            SRV_ERR("%s", "Glimmer requires a build with BEL_GLIMMER_BASINKV\n");
+            return false;
+#endif
+        }
         const std::filesystem::path model_path(params_base.model.path);
         if (!is_resume && std::filesystem::is_directory(model_path) &&
             std::filesystem::exists(model_path / "model-00001-of-00001.safetensors")) {
@@ -3129,6 +3195,13 @@ private:
                 return false;
             }
             const auto & sampling = task.params.sampling;
+#ifdef BEL_GLIMMER
+            if (glimmer && (task.tokens.size() == 0 || sampling.temp > 0 || sampling.penalty_repeat != 1.0f ||
+                            sampling.penalty_freq != 0.0f || sampling.penalty_present != 0.0f || !task.params.lora.empty())) {
+                send_error(task, "Glimmer requires a nonempty prompt, temperature 0 and no penalties or request adapters", ERROR_TYPE_NOT_SUPPORTED);
+                return false;
+            }
+#endif
             const auto & spec_types = params_base.speculative.types;
             const bool native_dspark = std::find(spec_types.begin(), spec_types.end(),
                 COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK) != spec_types.end();
@@ -4941,7 +5014,7 @@ private:
         return false;
     }
 
-#ifdef LLAMA_BUILD_INKLING2_ENGINE
+#if defined(LLAMA_BUILD_INKLING2_ENGINE) || defined(BEL_GLIMMER)
     void update_slots_direct() {
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_STARTED || !slot.task) {
@@ -4958,27 +5031,50 @@ private:
             inkling2_worker_result result;
             std::string error;
             bool invalid_token = false;
-            const bool ok = direct_worker->generate(prompt, max_new, slot.task->params.cache_prompt, slot.task->params.sampling,
-                slot.task->direct_images ? slot.task->direct_images->paths : std::vector<std::string>{},
-                [&](llama_token token) {
-                    if (token < 0 || token >= llama_vocab_n_tokens(vocab)) {
-                        invalid_token = true;
-                        return false;
-                    }
-                    completion_token_output output;
-                    output.tok = token;
-                    const bool accept_special = params_base.special ||
-                        slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
-                    output.text_to_send = common_token_to_piece(vocab, token, accept_special);
-                    output.prob = 1.0f;
-                    ++slot.stats.n_gen;
-                    const int64_t t_now = ggml_time_us();
-                    if (slot.stats.n_gen == 1) {
-                        slot.stats.set_prompt_last(t_now);
-                    }
-                    slot.stats.update_gen_last();
-                    return process_token(output, slot);
-                }, result, error);
+            auto on_token = [&](llama_token token) {
+                if (token < 0 || token >= llama_vocab_n_tokens(vocab)) {
+                    invalid_token = true;
+                    return false;
+                }
+                completion_token_output output;
+                output.tok = token;
+                const bool accept_special = params_base.special ||
+                    slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
+                output.text_to_send = common_token_to_piece(vocab, token, accept_special);
+                output.prob = 1.0f;
+                ++slot.stats.n_gen;
+                const int64_t t_now = ggml_time_us();
+                if (slot.stats.n_gen == 1) {
+                    slot.stats.set_prompt_last(t_now);
+                }
+                slot.stats.update_gen_last();
+                return process_token(output, slot);
+            };
+            bool ok = false;
+#ifdef BEL_GLIMMER
+            if (glimmer) {
+                const auto cancelled = [&]() { return !queue_results.is_waiting(slot.task->id); };
+                const auto stats = glimmer->generate(prompt, max_new, slot.task->params.cache_prompt, on_token, cancelled);
+                if (cancelled()) {
+                    slot.release();
+                    return;
+                }
+                result.prompt_tokens_processed = prompt.size() - stats.cached;
+                result.prompt_tokens_cached = stats.cached;
+                result.prompt_ms = stats.prompt_ms;
+                result.decode_ms = stats.decode_ms;
+                result.draft_tokens = stats.proposed;
+                result.draft_accepted = stats.accepted;
+                result.draft_verifications = stats.proposed ? stats.rounds : 0;
+                ok = true;
+            }
+#endif
+#ifdef LLAMA_BUILD_INKLING2_ENGINE
+            if (direct_worker) {
+                ok = direct_worker->generate(prompt, max_new, slot.task->params.cache_prompt, slot.task->params.sampling,
+                    slot.task->direct_images ? slot.task->direct_images->paths : std::vector<std::string>{}, on_token, result, error);
+            }
+#endif
 
             slot.task->direct_images.reset();   // the engine has read the pictures; do not keep them with task_prev
             if (!ok || invalid_token) {
@@ -5022,7 +5118,7 @@ private:
 #endif
 
     void update_slots() {
-#ifdef LLAMA_BUILD_INKLING2_ENGINE
+#if defined(LLAMA_BUILD_INKLING2_ENGINE) || defined(BEL_GLIMMER)
         if (direct_backend) {
             update_slots_direct();
             return;
@@ -7064,9 +7160,9 @@ server_context_meta server_context::get_meta() const {
     if (impl->direct_backend) {
         const auto bos_id = llama_vocab_bos(impl->vocab);
         const auto eos_id = llama_vocab_eos(impl->vocab);
-        const auto model_file = std::filesystem::path(impl->params_base.model.path) / "model-00001-of-00001.safetensors";
+        const auto model_file = impl->model_tgt ? std::filesystem::path(impl->params_base.model.path) : std::filesystem::path(impl->params_base.model.path) / "model-00001-of-00001.safetensors";
         const uint64_t model_size = std::filesystem::exists(model_file) ? std::filesystem::file_size(model_file) : 0;
-        static const std::string ftype_name = "NVFP4 + MXFP8 safetensors";
+        const std::string ftype_name = impl->model_tgt ? "FQ4_G256 MT12" : "NVFP4 + MXFP8 safetensors";
         return server_context_meta {
             /* build_info              */ std::string(llama_build_info()),
             /* model_name              */ impl->model_name,
@@ -7100,7 +7196,7 @@ server_context_meta server_context::get_meta() const {
             /* model_vocab_n_tokens    */ llama_vocab_n_tokens(impl->vocab),
             /* model_n_ctx_train       */ impl->direct_ctx_train,
             /* model_n_embd_inp        */ impl->direct_n_embd,
-            /* model_n_params          */ 0,
+            /* model_n_params          */ impl->model_tgt ? llama_model_n_params(impl->model_tgt) : 0,
             /* model_size              */ model_size,
             /* model_ftype             */ ftype_name,
         };
