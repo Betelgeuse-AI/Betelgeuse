@@ -1,63 +1,153 @@
 # Glimmer packed server and CLI
 
-This is an opt-in, single-slot Linux CUDA SM86 path. The original [RC1](glimmer-rc1.md) describes the old generic executor. `BEL_GLIMMER` selects the packed engine in the server context used by both products. Leaving it unset preserves the generic executor. No separate process or research binary is needed.
+This is an opt-in, single-slot Linux x86-64 CUDA SM86 backend for `Muse-Glimmer-1.5-30B` (`FQ4_G256`).
+The original [RC1](glimmer-rc1.md) describes the earlier generic executor. Pass `--glimmer-mode` to
+`bel-server` or `bel-cli` to enable the packed MT12 / ZipVerify / BasinKV engine. Omitting
+`--glimmer-mode` keeps the generic executor.
 
-## Build and run
+## Hardware requirements and model download
 
-Use a clean [BasinKV](https://github.com/zellige-ai/basinkv) checkout at `b57cbb9e32d259c71356d2ab4ae47db08f2a8854`. CMake checks the three integration source hashes and builds the CUDA source directly. BasinKV is Apache-2.0; include its LICENSE with redistributed binaries (CMake installs `share/licenses/betelgeuse/LICENSE.BasinKV`). No weights are included.
+Validated reference machine: NVIDIA RTX 3060 12 GiB (SM86), Intel i5-12400, 16 GiB RAM, CUDA 13
+runtime, driver 580+.
+
+- Minimum GPU: idle 12 GiB CUDA SM86 card (startup guard requires >= 11,600 MiB free VRAM).
+- Host RAM: ~4 GiB free for 4K native KV; ~6 GiB free for 256K INT8 BasinKV; ~12.3 GiB free for
+  1,056,768-position INT8 BasinKV (6.92 GiB pinned KV + 1.83 GiB pinned weights + workspace headroom).
+- Windows is not validated for v0.10.1.
+
+Download the verified target and drafters from Hugging Face:
+
+```bash
+hf download Betelgeuse-AI/Muse-Glimmer-1.5-30B-Betelgeuse-GGUF \
+  --local-dir ~/Models/Muse-Glimmer-1.5-30B-Betelgeuse-GGUF
+```
+
+Checksums are in `SHA256SUMS`. Source licenses (all Apache-2.0) and Meta's `USAGE_POLICY.md` and
+the SoloSpec `NOTICE.SoloSpec` are bundled in the model repository.
+
+## Build from source
+
+Use a clean [BasinKV](https://github.com/zellige-ai/basinkv) checkout at
+`b57cbb9e32d259c71356d2ab4ae47db08f2a8854`. CMake verifies the three integration source hashes and
+builds the CUDA source directly. BasinKV is Apache-2.0; CMake installs
+`share/licenses/betelgeuse/LICENSE.BasinKV`. No weights are included.
 
 ```bash
 cd ~/Betelgeuse
 cmake -S . -B build-glimmer-rc1 -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 -DGGML_CCACHE=ON \
+  -DLLAMA_BUILD_IS_DEV=OFF \
   -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
   -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache -DBEL_GLIMMER_BASINKV="$HOME/basinkv"
-cmake --build build-glimmer-rc1 -j4 --target llama-server llama-cli
+cmake --build build-glimmer-rc1 -j4 --target llama-server llama-cli bel-monitor
 ```
 
-Keep the binaries with their build-tree libraries. Both use `libllama-server-impl.so`, `libllama-common.so.1`, `libmtmd.so.1`, `libllama.so.1`, `libggml{,-base,-cpu,-cuda}.so.1`. The CLI also needs `libllama-cli-impl.so`. The test machine uses the NVIDIA driver, CUDA 13 runtime, cuBLAS and cuBLASLt, OpenSSL 3, liburing, OpenMP and system compression and C/C++ libraries. Use `ldd` on each executable to check the local paths.
+CMake target names remain `llama-server` and `llama-cli` for upstream compatibility; product
+binaries emitted in `build-glimmer-rc1/bin/` are `bel-server`, `bel-cli`, and `bel-monitor`.
 
-Bash setup and alternatives (one process at a time):
+## CLI options
+
+| Flag | Values / meaning | Legacy env fallback |
+| --- | --- | --- |
+| `--glimmer-mode MODE` | `base`, `da2`, `agent`, `solo` (or `da` alternate controller) | `BEL_GLIMMER` |
+| `--glimmer-draft PATH` | DFlash-2 draft GGUF (`mix`, `43224`, or `32223` for `agent`) | `BEL_GLIMMER_DRAFT` |
+| `--glimmer-solo PATH` | SoloSpec F16 adapter GGUF (`--glimmer-mode solo` only) | `BEL_GLIMMER_SOLO` |
+| `--glimmer-basin BITS` | Cold BasinKV bit width: `4` (WHT4) or `8` (INT8, default > 4096) | `BEL_GLIMMER_BASIN` |
+| `--glimmer-ngram` / `--no-glimmer-ngram` | Optional code n-gram lookup before DFlash (`agent` only) | `BEL_GLIMMER_NGRAM` |
+| `--glimmer-trace` / `--no-glimmer-trace` | Log per-round timing/phase counters to stderr (no prompt text) | `BEL_GLIMMER_TRACE` |
+
+Explicit CLI flags always override legacy environment variables (a warning is logged). Paths
+containing spaces are supported verbatim; quote them in your shell. Incompatible combinations
+(for example `--glimmer-mode agent --glimmer-basin 4`, `--glimmer-mode base --glimmer-draft ...`,
+or Glimmer options without `--glimmer-mode`) fail immediately at startup.
+
+## Launch commands
 
 ```bash
 B="$HOME/Betelgeuse/build-glimmer-rc1/bin"
-M="$HOME/Models/Muse-Glimmer-1.5-30B-FQ4-G256.gguf"
-D="$HOME/.cache/glimmer-g05"
-S="$HOME/Models/Muse-Glimmer-1.5-30B-SoloSpec-F16.gguf"
-serve() { "$B/bel-server" -m "$M" -c "$1" --parallel 1 --host 127.0.0.1 --port 18080 -a Muse-Glimmer-1.5-30B --temp 0; }
+R="$HOME/Models/Muse-Glimmer-1.5-30B-Betelgeuse-GGUF"
+M="$R/Muse-Glimmer-1.5-30B-FQ4-G256.gguf"
+MIX="$R/drafts/Muse-Glimmer-DFlash-mix.gguf"
+D32223="$R/drafts/Muse-Glimmer-DFlash-32223.gguf"
+D43224="$R/drafts/Muse-Glimmer-DFlash-43224.gguf"
+SOLO="$R/drafts/Muse-Glimmer-SoloSpec-F16.gguf"
 
-# Short, DFlash-2 only. 128-token prefill batches, native Q4_0 KV.
-BEL_GLIMMER=da2 BEL_GLIMMER_DRAFT="$D/43224.gguf" serve 4096
-# Balanced, INT8 BasinKV and 512-token prefill batches.
-BEL_GLIMMER=da2 BEL_GLIMMER_DRAFT="$D/mix.gguf" serve 262144
-# Split prefill/decode for Pi. Trace is optional.
-BEL_GLIMMER=agent BEL_GLIMMER_DRAFT="$D/mix.gguf" BEL_GLIMMER_TRACE=1 serve 262144
-# Selective edge-layer precision or optional prompt lookup.
-BEL_GLIMMER=agent BEL_GLIMMER_DRAFT="$D/32223.gguf" serve 262144
-BEL_GLIMMER=agent BEL_GLIMMER_DRAFT="$D/mix.gguf" BEL_GLIMMER_NGRAM=1 serve 262144
-# Full, INT8 BasinKV and 256-token prefill batches. Includes 8192 positions beyond 1M.
-BEL_GLIMMER=da2 BEL_GLIMMER_DRAFT="$D/43224.gguf" serve 1056768
-# Alternate controller and WHT4 cold tier.
-BEL_GLIMMER=da BEL_GLIMMER_DRAFT="$D/mix.gguf" BEL_GLIMMER_BASIN=4 serve 131072
-# SoloSpec only, one-pass depth four, native or INT8 BasinKV.
-BEL_GLIMMER=solo BEL_GLIMMER_SOLO="$S" serve 4096
-BEL_GLIMMER=solo BEL_GLIMMER_SOLO="$S" serve 262144
-# No speculation or draft allocation.
-BEL_GLIMMER=base serve 4096
-# CLI, after stopping the server.
-BEL_GLIMMER=da2 BEL_GLIMMER_DRAFT="$D/43224.gguf" "$B/bel-cli" -m "$M" -c 4096 --temp 0 --single-turn --simple-io -n 32 -p 'Implement binary search in Python.'
+# Recommended daily agentic configuration (256K INT8 BasinKV, split prefill/decode, Pi-ready)
+"$B/bel-server" -m "$M" -c 262144 --parallel 1 --host 127.0.0.1 --port 18080 \
+  -a Muse-Glimmer-1.5-30B --temp 0 \
+  --glimmer-mode agent --glimmer-draft "$MIX"
+
+# Reasoning completely disabled (server-wide; also works per-request via reasoning_effort: "none")
+"$B/bel-server" -m "$M" -c 262144 --parallel 1 --host 127.0.0.1 --port 18080 \
+  -a Muse-Glimmer-1.5-30B --temp 0 --reasoning off \
+  --glimmer-mode agent --glimmer-draft "$MIX"
+
+# Agent profile with edge Q3_K draft, optional prompt lookup, or stderr round trace
+"$B/bel-server" -m "$M" -c 262144 --parallel 1 --host 127.0.0.1 --port 18080 \
+  -a Muse-Glimmer-1.5-30B --temp 0 \
+  --glimmer-mode agent --glimmer-draft "$D32223" --glimmer-ngram --glimmer-trace
+
+# Short context, DFlash-2 only (native Q4_0 KV)
+"$B/bel-server" -m "$M" -c 4096 --parallel 1 --host 127.0.0.1 --port 18080 \
+  -a Muse-Glimmer-1.5-30B --temp 0 \
+  --glimmer-mode da2 --glimmer-draft "$D43224"
+
+# Maximum supported capacity (1,056,768 positions, INT8 BasinKV, 256-row prefill)
+"$B/bel-server" -m "$M" -c 1056768 --parallel 1 --host 127.0.0.1 --port 18080 \
+  -a Muse-Glimmer-1.5-30B --temp 0 \
+  --glimmer-mode da2 --glimmer-draft "$D43224"
+
+# Alternate controller + WHT4 cold tier
+"$B/bel-server" -m "$M" -c 131072 --parallel 1 --host 127.0.0.1 --port 18080 \
+  -a Muse-Glimmer-1.5-30B --temp 0 \
+  --glimmer-mode da --glimmer-draft "$MIX" --glimmer-basin 4
+
+# SoloSpec F16 fallback (one-pass depth 4)
+"$B/bel-server" -m "$M" -c 4096 --parallel 1 --host 127.0.0.1 --port 18080 \
+  -a Muse-Glimmer-1.5-30B --temp 0 \
+  --glimmer-mode solo --glimmer-solo "$SOLO"
+
+# Ordinary decode (no speculation, no draft allocation)
+"$B/bel-server" -m "$M" -c 4096 --parallel 1 --host 127.0.0.1 --port 18080 \
+  -a Muse-Glimmer-1.5-30B --temp 0 --glimmer-mode base
+
+# CLI (stop bel-server first; single GPU process at a time)
+"$B/bel-cli" -m "$M" -c 4096 --glimmer-mode da2 --glimmer-draft "$D43224" \
+  --temp 0 --single-turn --simple-io -n 32 -p 'Implement binary search in Python.'
 ```
 
-The server binds loopback without authentication. Use `http://127.0.0.1:18080/v1`, model `Muse-Glimmer-1.5-30B`. Give reasoning sufficient output budget; `reasoning_effort: low` shortens simple answers.
+Attach the redesigned terminal monitor in a second shell while `bel-server` runs:
+
+```bash
+"$B/bel-monitor" --url http://127.0.0.1:18080
+```
+
+## Disabling reasoning and Pi integration
+
+Muse Glimmer's native ATEM chat template uses `to=self` for private reasoning and `to=user` (or
+`to=<tool_name>`) for output, and only accepts `reasoning_effort` values `low`, `medium`, `high`,
+and `xhigh` inside Jinja. Passing `--reasoning off` on `bel-server`/`bel-cli` (or sending
+`"reasoning_effort": "none"` / `"chat_template_kwargs": {"enable_thinking": false}` per request)
+disables reasoning generation itself rather than merely hiding `reasoning_content`:
+
+- The template system directive is rewritten to `Reasoning strength: 0.`.
+- Without tools or response schema, the prompt prefills `<|start|>assistant to=user<|message|>` so
+  the model immediately generates the answer on the user channel with zero `to=self` tokens.
+- With tools or response schema, the PEG grammar removes the `to=self` rule so the model emits
+  tool calls or `to=user` responses directly without generating reasoning tokens.
+
+For Pi, point the OpenAI-compatible provider at `http://127.0.0.1:18080/v1` with model ID
+`Muse-Glimmer-1.5-30B` and any dummy API key (loopback server binds without auth). Use
+`--glimmer-mode agent --glimmer-draft "$MIX"` at `-c 262144`. Use `reasoning_effort: "low"` for
+concise thinking, or `reasoning_effort: "none"` (or server-side `--reasoning off`) to disable
+reasoning completely.
 
 ```bash
 curl -sS http://127.0.0.1:18080/health
 curl -sS http://127.0.0.1:18080/v1/models
 curl -sS -N http://127.0.0.1:18080/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"Muse-Glimmer-1.5-30B","messages":[{"role":"user","content":"Say hello in one short sentence."}],"reasoning_effort":"low","temperature":0,"max_tokens":384,"stream":true}'
-python3 scripts/glimmer/validate_server.py --tokens 64
-# On a long-context server only:
-python3 scripts/glimmer/validate_server.py --long --tokens 128
+python3 scripts/glimmer/validate_server.py --agent --tokens 64
 ```
 
 ## Execution and limits
@@ -66,7 +156,7 @@ python3 scripts/glimmer/validate_server.py --long --tokens 128
 - Use the specified mixed-precision drafts, not the original FQ4 assistant. The engine refuses other file sizes and FQ4 draft projections to avoid the large cuBLAS dequantization allocation. Do not also pass generic speculative flags. The profile owns layer placement, KV formats, batches and graph workspace. Use trusted local weights and leave research environment overrides unset.
 - DMA4 and BasinKV use the existing non-capturable custom-op dispatch markers. There is no process-wide CUDA graph disable. Grouped prefill, compressed GEMV and ZipVerify reuse the G02E-G06 kernel headers. `da2` selects 7 or 15 proposals via cumulative confidence; `da` measures verification costs. Each accepted token must match the target sampler. Failed suffixes are removed from target KV before committed rows update BasinKV and the assistant.
 - One active sequence. Requests beyond capacity are rejected or capped to remaining space, not shifted. Cancellation is polled between prefill chunks and verification rounds. A single in-memory prompt checkpoint can be restored for matching or extending prompts; unrelated prefixes reset all tiers. Exact repeats needing a fresh host sample are recomputed. This is not a general multi-prefix or disk KV cache.
-- Native KV through 4096 positions. Above 4096, 13 global layers use async BasinKV (INT8 by default, WHT4 with `BEL_GLIMMER_BASIN=4`). SoloSpec opens the provisional mask only for draft queries and commits only verified causal rows. Budget checks are conservative startup checks, not an OOM recovery system. No multimodal, embeddings, arbitrary LoRA, logprobs, user grammars or JSON schema mode. Tool-call grammar uses the common target sampler.
+- Native KV through 4096 positions. Above 4096, 13 global layers use async BasinKV (INT8 by default, WHT4 with `--glimmer-basin 4`). SoloSpec opens the provisional mask only for draft queries and commits only verified causal rows. Budget checks are conservative startup checks, not an OOM recovery system. No multimodal, embeddings, arbitrary LoRA, logprobs, user grammars or JSON schema mode. Tool-call grammar uses the common target sampler.
 
 ## Agent profile and round telemetry
 
@@ -74,10 +164,27 @@ python3 scripts/glimmer/validate_server.py --long --tokens 128
 
 - Prefill uses 512 rows. After prefill, the target scheduler releases its graph buffers and reserves 64 rows, without rebuilding the model, sampler, draft context or KV. The engine promotes a variable number of already packed gate projections into the freed space and rebuilds the DMA queue. It budgets 192 MiB of slack before allocator rounding and subsequent allocations, not a guaranteed minimum. Requests with larger uncached suffixes release the promoted copies before reserving prefill workspace again. Small suffixes keep the decode reservation. The agent profile extends ZipVerify through 47 rows for incremental prefill.
 - Exact extensions can reuse the previous generated continuation up to the common prefix, checking the target and assistant windows first. On divergence the engine truncates all tiers together. It leaves one prompt token to regenerate logits. If the live range no longer covers the window, it restores the original prompt checkpoint instead. Unrelated requests still start clean.
-- `BEL_GLIMMER_NGRAM=1` optionally tries the existing simple lookup before DFlash in fenced source and code-like tool fields. It requires a 12-token match with 15 following non-special tokens in bounded request history. Only one drafter runs per round. The same target sampler verifies the proposal, and only committed features enter DFlash KV. A poor match disables lookup for four rounds. This is not a persistent prompt database or a second model. Disable by omitting the variable.
-- `BEL_GLIMMER_TRACE=1` adds one `glimmer_round:` line per round to server stderr. It logs counts and timing, not token IDs or text. Keep server logs private. Capture stderr and run `python3 scripts/glimmer/rounds.py server.log` (optionally `--skip 1` to exclude a warmup). `python3 scripts/glimmer/validate_server.py --agent --tokens 64` checks HTTP, continuation branching, cancellation recovery and tools. Add `--long` for a bounded 32K passkey check.
+- `--glimmer-ngram` optionally tries the existing simple lookup before DFlash in fenced source and code-like tool fields. It requires a 12-token match with 15 following non-special tokens in bounded request history. Only one drafter runs per round. The same target sampler verifies the proposal, and only committed features enter DFlash KV. A poor match disables lookup for four rounds. This is not a persistent prompt database or a second model. Disable by omitting the flag (or passing `--no-glimmer-ngram`).
+- `--glimmer-trace` adds one `glimmer_round:` line per round to server stderr. It logs counts and timing, not token IDs or text. Keep server logs private. Capture stderr and run `python3 scripts/glimmer/rounds.py server.log` (optionally `--skip 1` to exclude a warmup). `python3 scripts/glimmer/validate_server.py --agent --tokens 64` checks HTTP, continuation branching, cancellation recovery and tools. Add `--long` for a bounded 32K passkey check.
 
 Phase names use Glimmer recipient headers, code fences and tool content/newText fields, not a language classifier. Mixed rounds count as transitions, not as whole reasoning or code rounds. Source includes tool code, final content includes fenced code, natural language includes commentary, and tool arguments include their syntax. These groups overlap. Acceptance divides verified proposal matches by offered tokens, including unused suffixes. Throughput divides all committed tokens, including anchors and control tokens, by total round time including emission callbacks, rollback and draft injection. It is not client-visible text throughput. Timing covers proposal and target submission separately; SoloSpec proposals are fused into verification. Report whole-request wall time separately.
+
+### Production long-context validation (v0.10.1, 2026-12-21)
+
+Measured live over HTTP on `bel-server` (RTX 3060 12 GiB SM86, i5-12400, 16 GiB RAM, greedy, INT8 BasinKV, `mix` draft). Counts reflect actual populated tokens, not configured capacity alone.
+
+| Populated tokens | Profile / capacity | Cold prefill (pp/s) | Repeat decode (tok/s) | Passkeys | Repeat cache | NVML used / free min | Peak RSS / avail min |
+| ---: | --- | ---: | ---: | --- | --- | ---: | ---: |
+| 32,768 | `agent` + `mix` (`-c 262144`) | 894.06 | 49.19 | 3/3 (15/50/85%) | Exact (`32,768`) | 11,731 / 179 MiB | 4,598.8 / 9,169.1 MiB |
+| 131,072 | `agent` + `mix` (`-c 262144`) | 890.67 | 63.03 | 3/3 (15/50/85%) | Exact (`131,072`) | 11,731 / 179 MiB | 4,676.1 / 9,122.3 MiB |
+| 261,120 | `agent` + `mix` (`-c 262144`) | 883.67 | 62.03 | see note | Exact (`261,120`) + cont. | 11,731 / 179 MiB | 4,676.1 / 9,122.3 MiB |
+| 524,306 | `da2` + `mix` (`-c 1056768`) | 874.66 | 40.55 | 2/2 (12.5/37.5%) | Exact (`524,306`) | 11,599 / 311 MiB | 9,569.6 / 4,197.8 MiB |
+| 1,048,576 | `da2` + `mix` (`-c 1056768`) | 858.47 (ext.) | 49.74 | 3/3 (12.5/37.5/85%) | Exact (`1,048,576`) | 11,599 / 311 MiB | 9,569.6 / 4,050.3 MiB |
+
+- 261,120 cold prefill (`295.50 s`), exact cached repeat (`66.28 ms`), and live continuation reuse (`164.68 ms`, `+14` tokens) completed; the harness's second uncached 261K branch request hit its 300 s client timeout.
+- 1,048,576 extended the cached 524,306-token prefix (`+524,270` new tokens in `611.69 s`), hit all three passkeys (`724913`, `381642`, `905274`), and matched exactly on repeat (`328.22 ms`).
+- Every run recovered GPU memory to `15 MiB` used / `11,895 MiB` free after shutdown.
+- `validate_server.py --agent --tokens 64`: three-domain emitted `94.39 tok/s`, SWA-boundary `2040` code `156.64` cold / `158.69` cached (`30/30` accepted), continuation/branch/disconnect/tool-call checks passed.
 
 ### Small Pi requests, 2026-12-21
 

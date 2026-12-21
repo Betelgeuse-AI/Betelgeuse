@@ -1,8 +1,19 @@
 # Betelgeuse v0.10.1
 
-v0.10.1 ships the qualified ordinary Qwen4 route-pipeline profile: unified VMM expert addressing with permanent-plus-dynamic expert banks, elastic NVFP4 history with direct-to-host migration, and improved SM86 CUDA kernels. Ordinary (non-speculative) decode measures about 72 tok/s on the reference RTX 3060 12 GB system, independently reproduced on six genuine Pi coding tasks.
+v0.10.1 ships the qualified ordinary Qwen4 route-pipeline profile and the production Muse-Glimmer-1.5-30B packed CUDA SM86 backend (`FQ4_G256` / `MT12` / `ZipVerify` / `BasinKV` / DFlash-2 / SoloSpec) with first-class CLI flags, true reasoning disabling, Hugging Face GGUF packaging, and the redesigned `bel-monitor`.
 
 ## Highlights
+
+### Muse-Glimmer-1.5-30B (packed CUDA SM86)
+
+- **Bit-exact model release**: [Betelgeuse-AI/Muse-Glimmer-1.5-30B-Betelgeuse-GGUF](https://huggingface.co/Betelgeuse-AI/Muse-Glimmer-1.5-30B-Betelgeuse-GGUF) bundles the exact `FQ4_G256` target (zero target requantisation; verified SHA256 match between Modal conversion and local validated weights), DFlash-2 drafts (`mix`, `32223`, `43224`), SoloSpec F16 fallback adapter, Apache-2.0 `LICENSE`, Meta `USAGE_POLICY.md`, `NOTICE.SoloSpec`, and `SHA256SUMS`.
+- **Production CLI interface** (`bel-server` and `bel-cli`): `--glimmer-mode base|da2|agent|solo` (plus `da` alternate controller), `--glimmer-draft PATH`, `--glimmer-solo PATH`, `--glimmer-basin 4|8`, `--glimmer-ngram` / `--no-glimmer-ngram`, and `--glimmer-trace` / `--no-glimmer-trace`. Explicit CLI flags override legacy `BEL_GLIMMER*` environment variables, validate incompatible combinations at startup, and handle paths containing spaces verbatim.
+- **Recommended daily agentic profile**: `--glimmer-mode agent --glimmer-draft .../Muse-Glimmer-DFlash-mix.gguf` at `-c 262144` (INT8 BasinKV, split prefill/decode workspace, live continuation reuse).
+- **True reasoning disabling**: `--reasoning off` (or per-request `"reasoning_effort": "none"` / `"chat_template_kwargs": {"enable_thinking": false}`) disables reasoning generation itself rather than hiding `reasoning_content`: rewrites `Reasoning strength` to `0.`, prefills `<|start|>assistant to=user<|message|>` on non-tool turns (2 tokens for `"17 + 25?"`, `reasoning_content: null`, 0 reasoning rounds), and removes `to=self` from tool/schema grammars.
+- **Redesigned `bel-monitor`**: compact Betelgeuse obsidian/crimson/amber dashboard with live phase badge, uptime, context occupancy and BasinKV tier, 4x2 metric grid with sparklines (decode, prefill, VRAM headroom, host RAM, acceptance, commit/round, proposal/verify latency, cache reuse), hardware bars, lock-free polling during long prefills, resize handling, and optional non-blocking GitHub PR/issue tab (`gh`).
+- **Stable release versioning**: `LLAMA_BUILD_IS_DEV` defaults to `OFF`; `bel-server`, `bel-cli`, and `bel-monitor` report `0.10.1` (not `-dev`).
+
+### Qwen4-35B-A3B ordinary route-pipeline profile
 
 - **Ordinary profile**: `scripts/qwen4/route-pipeline.sh ordinary` assembles the full measured configuration (VMM banks, 1000 permanent + 327 dynamic slots per ten-layer group, pinned backing, direct NVFP4 history, backend sampling, memory governor) behind one launch command.
 - **Unified VMM expert addressing**: permanent and dynamic experts share one logical slot space per projection, removing the split-bank graph penalty while keeping elastic resize.
@@ -12,7 +23,28 @@ v0.10.1 ships the qualified ordinary Qwen4 route-pipeline profile: unified VMM e
 
 ## Performance (reference system: RTX 3060 12 GB, Intel i5-12400, 16 GB DDR4)
 
-Weighted ordinary decode by populated context, without speculative decoding:
+### Muse-Glimmer-1.5-30B long-context validation (`FQ4_G256` / `MT12`)
+
+Measured over live HTTP on `bel-server`. Populated counts below reflect actual filled tokens, not configured capacity alone.
+
+| Populated tokens | Profile / capacity | Cold prefill (pp/s) | Repeat decode (tok/s) | Passkeys | Repeat cache | NVML used / free min | Peak RSS / avail min |
+| ---: | --- | ---: | ---: | --- | --- | ---: | ---: |
+| 32,768 | `agent` + `mix` (`-c 262144`) | 894.06 | 49.19 | 3/3 (15/50/85%) | Exact (`32,768`) | 11,731 / 179 MiB | 4,598.8 / 9,169.1 MiB |
+| 131,072 | `agent` + `mix` (`-c 262144`) | 890.67 | 63.03 | 3/3 (15/50/85%) | Exact (`131,072`) | 11,731 / 179 MiB | 4,676.1 / 9,122.3 MiB |
+| 261,120 | `agent` + `mix` (`-c 262144`) | 883.67 | 62.03 | see note | Exact (`261,120`) + cont. | 11,731 / 179 MiB | 4,676.1 / 9,122.3 MiB |
+| 524,306 | `da2` + `mix` (`-c 1056768`) | 874.66 | 40.55 | 2/2 (12.5/37.5%) | Exact (`524,306`) | 11,599 / 311 MiB | 9,569.6 / 4,197.8 MiB |
+| 1,048,576 | `da2` + `mix` (`-c 1056768`) | 858.47 (ext.) | 49.74 | 3/3 (12.5/37.5/85%) | Exact (`1,048,576`) | 11,599 / 311 MiB | 9,569.6 / 4,050.3 MiB |
+
+Notes:
+- At 1,048,576 populated tokens (extending the cached 524,306-token prefix by `+524,270` tokens in 611.69 s), all three passkeys (`724913`, `381642`, `905274`) were retrieved accurately with exact cached repeat (`328.22 ms`), `311 MiB` NVML free min, and `4,050.3 MiB` host RAM available min.
+- Clean shutdown recovered GPU memory to `15 MiB` used / `11,895 MiB` free on every run.
+- At 261,120 tokens, cold prefill (`295.50 s`), exact cached repeat (`66.28 ms`), and continuation reuse (`164.68 ms`) passed; the harness's second uncached 261K branch query hit its 300 s client timeout.
+- Batch=1 vs batch>1 numerical drift disclosure remains in effect (`docs/glimmer-server.md`): do not assume universal speculative equivalence; use `--glimmer-mode base` for ordinary decoding.
+- Peak predictable-code throughput (~130-159 tok/s) is distinct from mixed agent/reasoning throughput (~45-62 tok/s on matched small Pi replays).
+- Windows CI/CD and packaging are excluded from this release validation pass and handled independently.
+- Note: remote git tag `v0.10.1` already exists on `origin` at `13e4567de9c7c83d2cee8d735ede1d9545cd6232`; this release is staged as a draft pending tag resolution.
+
+### Qwen4-35B-A3B weighted ordinary decode (no speculation)
 
 | Populated context | Weighted ordinary decode |
 |---|---:|

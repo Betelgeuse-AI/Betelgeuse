@@ -25,9 +25,30 @@ High-performance local inference on the hardware you already own.</p>
 
 <p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
 
-Betelgeuse is a C++ inference engine based on llama.cpp, tuned to squeeze real throughput and very long context out of consumer GPUs. It runs Qwen4 GGUF models with host-backed NVFP4 KV cache (BasinKV) at up to 512K context on a 12 GB card, and Inkling 2 Mini natively from its original safetensors checkpoint — no conversion, no extra quantisation of target weights.
+Betelgeuse is a C++ inference engine based on llama.cpp, tuned to squeeze real throughput and very long context out of consumer GPUs. It runs Qwen4 GGUF models with host-backed NVFP4 KV cache (BasinKV) at up to 512K context on a 12 GB card, Muse Glimmer 1.5 30B INT4 with packed MT12 weights and DFlash-2 / SoloSpec decoding at up to 1,056,768 positions of context capacity, and Inkling 2 Mini natively from its original safetensors checkpoint — no conversion, no extra quantisation of target weights.
 
 ## Models
+
+<details>
+<summary><img src="assets/muse-glimmer.svg" width="20" alt="" align="middle"> &nbsp;<b>Muse-Glimmer-1.5-30B</b> (GGUF, FQ4_G256 / MT12)</summary>
+
+Bit-exact **FQ4-G256** conversion of [meta-models/Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) (Apache-2.0) paired with quantized DFlash-2 (`mix`, `32223`, `43224`) and SoloSpec F16 drafters in [Betelgeuse-AI/Muse-Glimmer-1.5-30B-Betelgeuse-GGUF](https://huggingface.co/Betelgeuse-AI/Muse-Glimmer-1.5-30B-Betelgeuse-GGUF). Original INT4 codes, FP16 scales, and FP16 offsets are preserved with zero target requantisation. Single-slot Linux x86-64 CUDA SM86 backend with split prefill/decode workspace, live continuation reuse, and BasinKV cold-tier storage up to 1,056,768 positions of context capacity.
+
+```sh
+hf download Betelgeuse-AI/Muse-Glimmer-1.5-30B-Betelgeuse-GGUF \
+  --local-dir ~/Models/Muse-Glimmer-1.5-30B-Betelgeuse-GGUF
+
+bel-server -m ~/Models/Muse-Glimmer-1.5-30B-Betelgeuse-GGUF/Muse-Glimmer-1.5-30B-FQ4-G256.gguf \
+  -c 262144 --parallel 1 --host 127.0.0.1 --port 18080 -a Muse-Glimmer-1.5-30B --temp 0 \
+  --glimmer-mode agent \
+  --glimmer-draft ~/Models/Muse-Glimmer-1.5-30B-Betelgeuse-GGUF/drafts/Muse-Glimmer-DFlash-mix.gguf
+```
+
+Add `--reasoning off` to disable reasoning generation completely (or send `"reasoning_effort": "none"` per request).
+
+[Glimmer launch guide](docs/glimmer-server.md) · [Model catalogue](docs/models.md#muse-glimmer-15-30b-gguf-fq4_g256--mt12)
+
+</details>
 
 <details open>
 <summary><img src="assets/qwen.svg" width="20" alt="" align="middle"> &nbsp;<b>Qwen4-35B-A3B</b> (GGUF)</summary>

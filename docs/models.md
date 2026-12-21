@@ -1,8 +1,36 @@
 # Supported models
 
 Betelgeuse is model-agnostic at the CLI (`betelgeuse run|serve <alias|path|hf-repository>`)
-but validated end-to-end only for the two model families below. Other GGUF models load
+but validated end-to-end only for the three model families below. Other GGUF models load
 through the standard llama.cpp path without Betelgeuse acceleration guarantees.
+
+## Muse-Glimmer-1.5-30B (GGUF, FQ4_G256 / MT12)
+
+| Artifact | Source | Size | Status |
+| --- | --- | --- | --- |
+| Target (`FQ4-G256`, bit-exact INT4) | [Betelgeuse-AI/Muse-Glimmer-1.5-30B-Betelgeuse-GGUF](https://huggingface.co/Betelgeuse-AI/Muse-Glimmer-1.5-30B-Betelgeuse-GGUF) | 14.38 GB (13.39 GiB) | Validated (Linux CUDA SM86) |
+| DFlash-2 `mix` draft (recommended agentic) | `drafts/Muse-Glimmer-DFlash-mix.gguf` | 1.11 GB | Validated (`agent` / `da2`) |
+| DFlash-2 `32223` draft (edge Q3_K) | `drafts/Muse-Glimmer-DFlash-32223.gguf` | 1.19 GB | Validated (`agent`) |
+| DFlash-2 `43224` draft (short / 1M) | `drafts/Muse-Glimmer-DFlash-43224.gguf` | 1.34 GB | Validated (`da2` 4K..1,056,768) |
+| SoloSpec F16 adapter (fallback) | `drafts/Muse-Glimmer-SoloSpec-F16.gguf` | 235 MB | Validated (`solo`) |
+
+All upstream inputs are Apache-2.0 (`meta-models/Muse-Glimmer-1.5-30B-INT4`,
+`meta-models/Muse-Glimmer-1.5-30B-INT4-assistant`, and
+`oneiron-dev/Muse-Glimmer-1.5-30B-SoloSpec-GGUF`). The FQ4-G256 target preserves the exact
+original packed INT4 codes, FP16 scales, and FP16 fractional offsets with no target requantization.
+
+Recommended daily agentic launch (`agent` + `mix`, 256K capacity):
+
+```sh
+bel-server -m ~/Models/Muse-Glimmer-1.5-30B-FQ4-G256.gguf \
+  -c 262144 --parallel 1 --host 127.0.0.1 --port 18080 -a Muse-Glimmer-1.5-30B --temp 0 \
+  --glimmer-mode agent --glimmer-draft ~/Models/drafts/Muse-Glimmer-DFlash-mix.gguf
+```
+
+Disable reasoning completely (prefills `to=user<|message|>` when no tools are active, and bans
+`to=self` via grammar when tools are active): add `--reasoning off` to `bel-server` / `bel-cli`, or
+send `"reasoning_effort": "none"` per request. See [the Glimmer server guide](glimmer-server.md)
+for hardware requirements, Pi setup, benchmark methodology, and limitations.
 
 ## Qwen4-35B-A3B (GGUF)
 

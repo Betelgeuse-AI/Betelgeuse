@@ -1,4 +1,4 @@
-"""Summarize BEL_GLIMMER_TRACE=1 server stderr without reading prompt text."""
+"""Summarize --glimmer-trace server stderr without reading prompt text."""
 
 import argparse
 from collections import defaultdict

@@ -133,7 +133,7 @@ common_chat_params common_chat_params_init_muse_spark(const common_chat_template
                 }
 
                 auto tool_parser = p.tool(
-                    p.tool_open(p.literal(" to=") + p.until("<|message|>") +
+                    p.tool_open(p.literal(" to=") + (disable_reasoning ? p.literal(name) : p.until("<|message|>")) +
                                 p.literal("<|message|><atem:function_calls>") + p.space() +
                                 p.literal("<atem:invoke name=\"") + p.tool_name(p.literal(name)) + p.literal("\">") + p.space())
                     << p.tool_args(args)
