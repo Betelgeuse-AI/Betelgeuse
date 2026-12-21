@@ -1664,6 +1664,7 @@ uint32_t store::load_layer(uint32_t layer, uint32_t first_cell, cudaStream_t con
                 }
                 cu(cudaMemcpyAsync(dev + size_t(base)*p.cfg.row_bytes, p.stage.p,
                         size_t(rows)*p.cfg.row_bytes, cudaMemcpyHostToDevice, p.sync.stream));
+                cu(cudaStreamSynchronize(p.sync.stream));
                 p.metrics.h2d_bytes += size_t(rows)*p.cfg.row_bytes;
                 p.metrics.h2d_gather_row_bytes += size_t(rows)*p.cfg.row_bytes;
             }
@@ -1692,6 +1693,7 @@ uint32_t store::load_layer(uint32_t layer, uint32_t first_cell, cudaStream_t con
             }
             cu(cudaMemcpyAsync(dev + size_t(base)*p.cfg.row_bytes, p.stage.p,
                     size_t(rows)*p.cfg.row_bytes, cudaMemcpyHostToDevice, p.sync.stream));
+            cu(cudaStreamSynchronize(p.sync.stream));
             p.metrics.h2d_bytes += size_t(rows)*p.cfg.row_bytes;
             p.metrics.h2d_gather_row_bytes += size_t(rows)*p.cfg.row_bytes;
         }
