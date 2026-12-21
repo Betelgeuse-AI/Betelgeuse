@@ -2272,7 +2272,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
 
-            if (!dp.drafting || (greedy_only && !dp.target_greedy)) {
+            if (!dp.drafting || (greedy_only && !dp.target_greedy && !params.probabilistic)) {
                 continue;
             }
 
