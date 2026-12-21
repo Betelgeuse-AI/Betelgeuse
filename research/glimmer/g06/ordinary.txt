@@ -1,0 +1,6 @@
+arena_mib=11173.800 packed_device_mib=11154.780 arena_slack_mib=19.020 pinned_mib=282.445 stage_mib=47.296 dma_slots=4 use_zv=1 total_bpw=3.619299
+text= Paris Question
+task=qa mode=base pp=2048 pp_ms=2117.742 pp_tps=967.068 emitted=64 ms=4023.110 tps=15.908 rounds=64 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=4023.006 pick_ms=0.084 rb_ms=0.001 basin_ms=0.004 rows=64 matches=0/0 exact=-1 prefix=0 hist=0:64, widths=0:64,
+text= Paris  We need to parse task. The user prompt includes many records, then Question: What is the capital of France? Answer: Paris  Probably this is a test of something? The system instruction? We have no system instruction besides default. The user provided a bunch of records identical, then question answer.  What is
+peak_rss_mib=1093.31
+sampled_gpu_peak_mib=12007.06 free_min_mib=280.94 rss_hwm_mib=1093.31 anon_peak_mib=253.80 available_min_mib=13389.59 exit=0

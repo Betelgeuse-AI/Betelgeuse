@@ -1,0 +1,66 @@
+Duration: 1m6s
+Command exited with code 0.
+
+Command output:
+=== PREFLIGHT 1M: draft=mix ubatch=512 spill=156 gate_spill=1 dma=4 ===
+mem tag=model vram_used_mib=132.19 vram_free_mib=11776.94 rss_hwm_mib=470.73 anon_mib=234.59 avail_mib=13529.18
+arena_mib=9697.800 packed_device_mib=9609.844 arena_slack_mib=87.956 pinned_mib=1827.381 stage_mib=47.490 dma_slots=4 use_zv=1 total_bpw=3.619299
+mem tag=packed vram_used_mib=9918.19 vram_free_mib=1990.94 rss_hwm_mib=2342.32 anon_mib=234.60 avail_mib=11734.87
+basin_est gpu_hot_mib=104.00 gpu_index_mib=117.04 gpu_meta_mib=7.63 gpu_total_mib=228.67 host_pinned_mib=6866.51 max_blocks=65560
+basin layers=13 host_bits=8 hot=8192 capacity=1048960 index=sphere4
+mem tag=basin vram_used_mib=10196.19 vram_free_mib=1712.94 rss_hwm_mib=9153.03 anon_mib=253.79 avail_mib=4797.84
+mem tag=context vram_used_mib=10400.19 vram_free_mib=1508.94 rss_hwm_mib=9266.02 anon_mib=310.27 avail_mib=4691.25
+print_info: arch                  = dflash
+load_tensors_dflash2: DFlash2 conv kernel = 2, group = 16, selector rank = 256, top-k = 16
+dflash ngl=6 device_features=1 draft_ctx=2304 draft_kv=q4_0
+mem tag=draft vram_used_mib=11588.19 vram_free_mib=320.94 rss_hwm_mib=10437.43 anon_mib=426.07 avail_mib=4536.23
+mem tag=post_warm vram_used_mib=11670.19 vram_free_mib=238.94 rss_hwm_mib=10437.43 anon_mib=651.98 avail_mib=4258.91
+PREFLIGHT_OK pp=1048576 n_ctx=1048960
+sampled_gpu_peak_mib=12049.06 free_min_mib=238.94 rss_hwm_mib=10438.17 anon_peak_mib=651.98 available_min_mib=4258.81 exit=0
+=== PREFLIGHT 1M: draft=mix ubatch=768 spill=156 gate_spill=1 dma=4 ===
+mem tag=model vram_used_mib=132.19 vram_free_mib=11776.94 rss_hwm_mib=453.75 anon_mib=234.59 avail_mib=13605.86
+arena_mib=9697.800 packed_device_mib=9609.844 arena_slack_mib=87.956 pinned_mib=1827.381 stage_mib=47.490 dma_slots=4 use_zv=1 total_bpw=3.619299
+mem tag=packed vram_used_mib=9924.19 vram_free_mib=1984.94 rss_hwm_mib=1950.04 anon_mib=3.31 avail_mib=12065.84
+basin_est gpu_hot_mib=104.00 gpu_index_mib=117.04 gpu_meta_mib=7.63 gpu_total_mib=228.67 host_pinned_mib=6866.51 max_blocks=65560
+basin layers=13 host_bits=8 hot=8192 capacity=1048960 index=sphere4
+mem tag=basin vram_used_mib=10202.19 vram_free_mib=1706.94 rss_hwm_mib=7456.01 anon_mib=25.09 avail_mib=5099.56
+mem tag=context vram_used_mib=10496.19 vram_free_mib=1412.94 rss_hwm_mib=7599.03 anon_mib=82.09 avail_mib=4946.11
+print_info: arch                  = dflash
+load_tensors_dflash2: DFlash2 conv kernel = 2, group = 16, selector rank = 256, top-k = 16
+dflash ngl=6 device_features=1 draft_ctx=2304 draft_kv=q4_0
+mem tag=draft vram_used_mib=11716.19 vram_free_mib=192.94 rss_hwm_mib=8772.44 anon_mib=198.12 avail_mib=4791.21
+mem tag=post_warm vram_used_mib=11824.19 vram_free_mib=84.94 rss_hwm_mib=8772.44 anon_mib=431.81 avail_mib=4470.85
+PREFLIGHT_OK pp=1048576 n_ctx=1048960
+sampled_gpu_peak_mib=12203.06 free_min_mib=84.94 rss_hwm_mib=8773.38 anon_peak_mib=491.66 available_min_mib=4470.68 exit=0
+Disqualify run: less than 128 MiB GPU or 2.5 GiB available RAM headroom
+=== PREFLIGHT 1M: draft=mix ubatch=1536 spill=126 gate_spill=0 dma=1 ===
+mem tag=model vram_used_mib=132.19 vram_free_mib=11776.94 rss_hwm_mib=454.11 anon_mib=234.59 avail_mib=13711.13
+arena_mib=9059.800 packed_device_mib=8965.941 arena_slack_mib=93.859 pinned_mib=2471.284 stage_mib=57.556 dma_slots=1 use_zv=1 total_bpw=3.619299
+mem tag=packed vram_used_mib=9314.19 vram_free_mib=2594.94 rss_hwm_mib=2965.96 anon_mib=234.61 avail_mib=11231.39
+basin_est gpu_hot_mib=104.00 gpu_index_mib=117.04 gpu_meta_mib=7.63 gpu_total_mib=228.67 host_pinned_mib=6866.51 max_blocks=65560
+basin layers=13 host_bits=8 hot=8192 capacity=1048960 index=sphere4
+mem tag=basin vram_used_mib=9592.19 vram_free_mib=2316.94 rss_hwm_mib=9246.20 anon_mib=34.36 avail_mib=4496.39
+mem tag=context vram_used_mib=10154.19 vram_free_mib=1754.94 rss_hwm_mib=9473.71 anon_mib=91.33 avail_mib=4256.39
+print_info: arch                  = dflash
+load_tensors_dflash2: DFlash2 conv kernel = 2, group = 16, selector rank = 256, top-k = 16
+dflash ngl=6 device_features=1 draft_ctx=2304 draft_kv=q4_0
+mem tag=draft vram_used_mib=11472.19 vram_free_mib=436.94 rss_hwm_mib=10648.07 anon_mib=207.36 avail_mib=4123.90
+mem tag=post_warm vram_used_mib=11658.19 vram_free_mib=250.94 rss_hwm_mib=10648.07 anon_mib=438.09 avail_mib=3844.19
+PREFLIGHT_OK pp=1048576 n_ctx=1048960
+sampled_gpu_peak_mib=12037.06 free_min_mib=250.94 rss_hwm_mib=10648.07 anon_peak_mib=497.26 available_min_mib=3844.19 exit=0
+=== PREFLIGHT 1M: draft=43224 ubatch=512 spill=156 gate_spill=1 dma=4 ===
+mem tag=model vram_used_mib=132.19 vram_free_mib=11776.94 rss_hwm_mib=452.66 anon_mib=235.05 avail_mib=13772.28
+arena_mib=9697.800 packed_device_mib=9609.844 arena_slack_mib=87.956 pinned_mib=1827.381 stage_mib=47.490 dma_slots=4 use_zv=1 total_bpw=3.619299
+mem tag=packed vram_used_mib=9918.19 vram_free_mib=1990.94 rss_hwm_mib=2316.50 anon_mib=235.07 avail_mib=11984.24
+basin_est gpu_hot_mib=104.00 gpu_index_mib=117.04 gpu_meta_mib=7.63 gpu_total_mib=228.67 host_pinned_mib=6866.51 max_blocks=65560
+basin layers=13 host_bits=8 hot=8192 capacity=1048960 index=sphere4
+mem tag=basin vram_used_mib=10196.19 vram_free_mib=1712.94 rss_hwm_mib=9145.46 anon_mib=254.27 avail_mib=5035.99
+mem tag=context vram_used_mib=10400.19 vram_free_mib=1508.94 rss_hwm_mib=9260.42 anon_mib=310.73 avail_mib=4911.90
+print_info: arch                  = dflash
+load_tensors_dflash2: DFlash2 conv kernel = 2, group = 16, selector rank = 256, top-k = 16
+dflash ngl=6 device_features=1 draft_ctx=2304 draft_kv=q4_0
+mem tag=draft vram_used_mib=11804.19 vram_free_mib=104.94 rss_hwm_mib=10650.25 anon_mib=426.54 avail_mib=4768.03
+mem tag=post_warm vram_used_mib=11886.19 vram_free_mib=22.94 rss_hwm_mib=10650.25 anon_mib=657.98 avail_mib=4477.72
+PREFLIGHT_OK pp=1048576 n_ctx=1048960
+sampled_gpu_peak_mib=12265.06 free_min_mib=22.94 rss_hwm_mib=10651.37 anon_peak_mib=657.98 available_min_mib=4477.45 exit=0
+Disqualify run: less than 128 MiB GPU or 2.5 GiB available RAM headroom

@@ -1,0 +1,167 @@
+0.00.052.915 I ggml_cuda_init: found 1 CUDA devices (Total VRAM: 11909 MiB):
+0.00.062.837 I   Device 0: NVIDIA GeForce RTX 3060, compute capability 8.6, VMM: yes, VRAM: 11909 MiB
+0.00.065.109 I main: using seed 77724202, stdev 0.100000
+|     Model arch.|                                   Device|Config|   NMSE vs. CPU|Roundtrip|    Mixed batch|
+|----------------|-----------------------------------------|------|---------------|---------|---------------|
+|            clip|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|            clip|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|            clip|                                     Meta| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|           llama|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|  [1;32mOK[0m (2.54e-07)|       [1;32mOK[0m|  [1;32mOK[0m (1.36e-07)|
+|           llama|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (4.44e-13)|
+|           llama|                                     Meta| Dense|  [1;32mOK[0m (2.54e-07)|     [1;33mSKIP[0m|  [1;32mOK[0m (1.36e-07)|
+|           llama|          NVIDIA GeForce RTX 3060 (CUDA0)|   MoE|  [1;32mOK[0m (2.52e-07)|       [1;32mOK[0m|  [1;32mOK[0m (1.41e-07)|
+|           llama|12th Gen Intel(R) Core(TM) i5-12400 (CPU)|   MoE|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (7.95e-13)|
+|           llama|                                     Meta|   MoE|  [1;32mOK[0m (2.52e-07)|     [1;33mSKIP[0m|  [1;32mOK[0m (1.41e-07)|
+|          llama4|          NVIDIA GeForce RTX 3060 (CUDA0)|   MoE|  [1;32mOK[0m (4.48e-07)|       [1;32mOK[0m|  [1;32mOK[0m (2.91e-07)|
+|          llama4|12th Gen Intel(R) Core(TM) i5-12400 (CPU)|   MoE|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (4.58e-11)|
+|          llama4|                                     Meta|   MoE|  [1;32mOK[0m (4.48e-07)|     [1;33mSKIP[0m|  [1;32mOK[0m (2.91e-07)|
+|            deci|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|  [1;32mOK[0m (2.54e-07)|       [1;32mOK[0m|  [1;32mOK[0m (1.36e-07)|
+|            deci|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (4.44e-13)|
+|            deci|                                     Meta| Dense|  [1;32mOK[0m (2.54e-07)|     [1;33mSKIP[0m|  [1;32mOK[0m (1.36e-07)|
+|          falcon|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|  [1;32mOK[0m (2.42e-07)|       [1;32mOK[0m|  [1;32mOK[0m (9.86e-08)|
+|          falcon|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (2.42e-12)|
+|          falcon|                                     Meta| Dense|  [1;32mOK[0m (2.42e-07)|     [1;33mSKIP[0m|  [1;32mOK[0m (9.86e-08)|
+|        baichuan|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|  [1;32mOK[0m (2.89e-07)|       [1;32mOK[0m|  [1;32mOK[0m (1.56e-07)|
+|        baichuan|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (2.88e-11)|
+|        baichuan|                                     Meta| Dense|  [1;32mOK[0m (2.89e-07)|     [1;33mSKIP[0m|  [1;32mOK[0m (1.56e-07)|
+|            grok|          NVIDIA GeForce RTX 3060 (CUDA0)|   MoE|  [1;32mOK[0m (8.54e-08)|       [1;32mOK[0m|  [1;32mOK[0m (4.21e-08)|
+|            grok|12th Gen Intel(R) Core(TM) i5-12400 (CPU)|   MoE|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (0.00e+00)|
+|            grok|                                     Meta|   MoE|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|            gpt2|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|  [1;32mOK[0m (2.08e-07)|       [1;32mOK[0m|  [1;32mOK[0m (9.74e-08)|
+|            gpt2|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (2.63e-11)|
+|            gpt2|                                     Meta| Dense|  [1;32mOK[0m (2.08e-07)|     [1;33mSKIP[0m|  [1;32mOK[0m (9.74e-08)|
+|            gptj|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|            gptj|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|            gptj|                                     Meta| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|         gptneox|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|  [1;32mOK[0m (2.25e-07)|       [1;32mOK[0m|  [1;32mOK[0m (1.05e-07)|
+|         gptneox|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (9.75e-11)|
+|         gptneox|                                     Meta| Dense|  [1;32mOK[0m (2.25e-07)|     [1;33mSKIP[0m|  [1;32mOK[0m (1.05e-07)|
+|             mpt|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|  [1;32mOK[0m (2.10e-07)|       [1;32mOK[0m|  [1;32mOK[0m (1.01e-07)|
+|             mpt|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (3.43e-11)|
+|             mpt|                                     Meta| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|       starcoder|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|  [1;32mOK[0m (2.14e-07)|       [1;32mOK[0m|  [1;32mOK[0m (1.00e-07)|
+|       starcoder|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (2.70e-11)|
+|       starcoder|                                     Meta| Dense|  [1;32mOK[0m (2.14e-07)|     [1;33mSKIP[0m|  [1;32mOK[0m (1.00e-07)|
+|          refact|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|  [1;32mOK[0m (2.66e-07)|       [1;32mOK[0m|  [1;32mOK[0m (1.41e-07)|
+|          refact|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (7.26e-13)|
+|          refact|                                     Meta| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|          refact|          NVIDIA GeForce RTX 3060 (CUDA0)|   MoE|  [1;32mOK[0m (2.42e-07)|       [1;32mOK[0m|  [1;32mOK[0m (1.41e-07)|
+|          refact|12th Gen Intel(R) Core(TM) i5-12400 (CPU)|   MoE|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (7.12e-12)|
+|          refact|                                     Meta|   MoE|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|            bert|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|            bert|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|            bert|                                     Meta| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|     modern-bert|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|     modern-bert|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|     modern-bert|                                     Meta| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|      nomic-bert|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|      nomic-bert|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|      nomic-bert|                                     Meta| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|  nomic-bert-moe|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|  nomic-bert-moe|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|  nomic-bert-moe|                                     Meta| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|        neo-bert|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|        neo-bert|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|        neo-bert|                                     Meta| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|    jina-bert-v2|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|    jina-bert-v2|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|    jina-bert-v2|                                     Meta| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|    jina-bert-v3|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|    jina-bert-v3|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|    jina-bert-v3|                                     Meta| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|        eurobert|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|        eurobert|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|        eurobert|                                     Meta| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|           bloom|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|  [1;32mOK[0m (2.25e-07)|       [1;32mOK[0m|  [1;32mOK[0m (9.64e-08)|
+|           bloom|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (3.70e-11)|
+|           bloom|                                     Meta| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|        stablelm|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|  [1;32mOK[0m (1.66e-07)|       [1;32mOK[0m|  [1;32mOK[0m (9.67e-08)|
+|        stablelm|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (4.61e-13)|
+|        stablelm|                                     Meta| Dense|  [1;32mOK[0m (1.66e-07)|     [1;33mSKIP[0m|  [1;32mOK[0m (9.67e-08)|
+|            qwen|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|  [1;32mOK[0m (3.57e-07)|       [1;32mOK[0m|  [1;32mOK[0m (2.03e-07)|
+|            qwen|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (3.05e-12)|
+|            qwen|                                     Meta| Dense|  [1;32mOK[0m (3.57e-07)|     [1;33mSKIP[0m|  [1;32mOK[0m (2.03e-07)|
+|           qwen2|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|  [1;32mOK[0m (2.11e-07)|       [1;32mOK[0m|  [1;32mOK[0m (1.12e-07)|
+|           qwen2|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (1.90e-12)|
+|           qwen2|                                     Meta| Dense|  [1;32mOK[0m (2.11e-07)|     [1;33mSKIP[0m|  [1;32mOK[0m (1.12e-07)|
+|        qwen2moe|          NVIDIA GeForce RTX 3060 (CUDA0)|   MoE|  [1;32mOK[0m (3.18e-07)|       [1;32mOK[0m|  [1;32mOK[0m (1.66e-07)|
+|        qwen2moe|12th Gen Intel(R) Core(TM) i5-12400 (CPU)|   MoE|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (3.02e-13)|
+|        qwen2moe|                                     Meta|   MoE|  [1;32mOK[0m (3.17e-07)|     [1;33mSKIP[0m|  [1;32mOK[0m (1.66e-07)|
+|         qwen2vl|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|  [1;32mOK[0m (2.69e-07)|       [1;32mOK[0m|  [1;32mOK[0m (1.56e-07)|
+|         qwen2vl|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (2.78e-12)|
+|         qwen2vl|                                     Meta| Dense|  [1;32mOK[0m (2.69e-07)|     [1;33mSKIP[0m|  [1;32mOK[0m (1.56e-07)|
+|    sensenova_u1|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|  [1;32mOK[0m (2.91e-07)|     [1;33mSKIP[0m|  [1;32mOK[0m (7.31e-07)|
+|    sensenova_u1|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|  [1;32mOK[0m (0.00e+00)|     [1;33mSKIP[0m|  [1;32mOK[0m (4.72e-07)|
+|    sensenova_u1|                                     Meta| Dense|  [1;32mOK[0m (2.91e-07)|     [1;33mSKIP[0m|  [1;32mOK[0m (7.31e-07)|
+|           qwen3|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|  [1;32mOK[0m (3.45e-07)|       [1;32mOK[0m|  [1;32mOK[0m (4.67e-08)|
+|           qwen3|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (3.14e-14)|
+|           qwen3|                                     Meta| Dense|  [1;32mOK[0m (3.45e-07)|     [1;33mSKIP[0m|  [1;32mOK[0m (4.67e-08)|
+|        qwen3moe|          NVIDIA GeForce RTX 3060 (CUDA0)|   MoE|  [1;32mOK[0m (2.97e-07)|       [1;32mOK[0m|  [1;32mOK[0m (1.46e-07)|
+|        qwen3moe|12th Gen Intel(R) Core(TM) i5-12400 (CPU)|   MoE|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (1.42e-13)|
+|        qwen3moe|                                     Meta|   MoE|  [1;32mOK[0m (2.97e-07)|     [1;33mSKIP[0m|  [1;32mOK[0m (1.46e-07)|
+|           flint|          NVIDIA GeForce RTX 3060 (CUDA0)|   MoE|  [1;32mOK[0m (2.71e-07)|       [1;32mOK[0m|  [1;32mOK[0m (1.27e-07)|
+|           flint|12th Gen Intel(R) Core(TM) i5-12400 (CPU)|   MoE|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (2.98e-13)|
+|           flint|                                     Meta|   MoE|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|       qwen3next|          NVIDIA GeForce RTX 3060 (CUDA0)|   MoE|  [1;32mOK[0m (3.81e-07)|       [1;32mOK[0m|  [1;32mOK[0m (1.17e-07)|
+|       qwen3next|12th Gen Intel(R) Core(TM) i5-12400 (CPU)|   MoE|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (1.46e-14)|
+|       qwen3next|                                     Meta|   MoE|  [1;32mOK[0m (3.81e-07)|     [1;33mSKIP[0m|  [1;32mOK[0m (1.18e-07)|
+|         qwen3vl|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|  [1;32mOK[0m (2.81e-07)|       [1;32mOK[0m|  [1;32mOK[0m (1.58e-07)|
+|         qwen3vl|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (3.48e-13)|
+|         qwen3vl|                                     Meta| Dense|  [1;32mOK[0m (2.81e-07)|     [1;33mSKIP[0m|  [1;32mOK[0m (1.58e-07)|
+|      qwen3vlmoe|          NVIDIA GeForce RTX 3060 (CUDA0)|   MoE|  [1;32mOK[0m (2.97e-07)|       [1;32mOK[0m|  [1;32mOK[0m (1.46e-07)|
+|      qwen3vlmoe|12th Gen Intel(R) Core(TM) i5-12400 (CPU)|   MoE|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (1.42e-13)|
+|      qwen3vlmoe|                                     Meta|   MoE|  [1;32mOK[0m (2.97e-07)|     [1;33mSKIP[0m|  [1;32mOK[0m (1.46e-07)|
+|          qwen35|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|  [1;32mOK[0m (1.86e-07)|       [1;32mOK[0m|  [1;32mOK[0m (7.42e-08)|
+|          qwen35|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (1.42e-14)|
+|          qwen35|                                     Meta| Dense|  [1;32mOK[0m (1.86e-07)|     [1;33mSKIP[0m|  [1;32mOK[0m (7.42e-08)|
+|       qwen35moe|          NVIDIA GeForce RTX 3060 (CUDA0)|   MoE|  [1;32mOK[0m (3.84e-07)|       [1;32mOK[0m|  [1;32mOK[0m (1.16e-07)|
+|       qwen35moe|12th Gen Intel(R) Core(TM) i5-12400 (CPU)|   MoE|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (1.52e-14)|
+|       qwen35moe|                                     Meta|   MoE|  [1;32mOK[0m (3.84e-07)|     [1;33mSKIP[0m|  [1;32mOK[0m (1.16e-07)|
+|            clef|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|            clef|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|            clef|                                     Meta| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|       clef-omni|          NVIDIA GeForce RTX 3060 (CUDA0)|   MoE|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|       clef-omni|12th Gen Intel(R) Core(TM) i5-12400 (CPU)|   MoE|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|       clef-omni|                                     Meta|   MoE|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|  vllm-decision2|          NVIDIA GeForce RTX 3060 (CUDA0)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|  vllm-decision2|12th Gen Intel(R) Core(TM) i5-12400 (CPU)| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|  vllm-decision2|                                     Meta| Dense|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|      clover_moe|          NVIDIA GeForce RTX 3060 (CUDA0)|   MoE|  [1;32mOK[0m (3.82e-07)|       [1;32mOK[0m|  [1;32mOK[0m (1.14e-07)|
+|      clover_moe|12th Gen Intel(R) Core(TM) i5-12400 (CPU)|   MoE|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (1.45e-14)|
+|      clover_moe|                                     Meta|   MoE|[1;33mSKIP[0m           |     [1;33mSKIP[0m|[1;33mSKIP[0m           |
+|        qwen4exp|          NVIDIA GeForce RTX 3060 (CUDA0)|   MoE|  [1;32mOK[0m (9.36e-08)|       [1;32mOK[0m|  [1;32mOK[0m (4.66e-08)|
+|        qwen4exp|12th Gen Intel(R) Core(TM) i5-12400 (CPU)|   MoE|  [1;32mOK[0m (0.00e+00)|       [1;32mOK[0m|  [1;32mOK[0m (4.35e-15)|
+|        qwen4exp|                                     Meta|   MoE|/home/zyxciss/Betelgeuse/ggml/src/ggml-backend-meta.cpp:742: fatal error
+⚠️ warning: The current terminal doesn't support styling.  Styled output might not appear as expected.
+[New LWP 34004]
+[New LWP 34003]
+[New LWP 34002]
+[New LWP 34001]
+[New LWP 34000]
+[New LWP 33999]
+[New LWP 33998]
+[New LWP 33982]
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/usr/lib/libthread_db.so.1".
+0x00007ff378ab4b42 in ?? () from /usr/lib/libc.so.6
+#0  0x00007ff378ab4b42 in ?? () from /usr/lib/libc.so.6
+#1  0x00007ff378aa7e78 in ?? () from /usr/lib/libc.so.6
+#2  0x00007ff378b2f46b in wait4 () from /usr/lib/libc.so.6
+#3  0x00007ff385a2cd1b in ggml_print_backtrace () from /home/zyxciss/Betelgeuse/build-glimmer/bin/libggml-base.so.1
+#4  0x00007ff385a2ceae in ggml_abort () from /home/zyxciss/Betelgeuse/build-glimmer/bin/libggml-base.so.1
+#5  0x00007ff385a563f1 in ggml_backend_meta_get_split_state(ggml_backend_meta_simple_tensor_container&, ggml_tensor const*, bool)::{lambda(std::vector<ggml_backend_meta_split_state, std::allocator<ggml_backend_meta_split_state> > const&)#7}::operator()(std::vector<ggml_backend_meta_split_state, std::allocator<ggml_backend_meta_split_state> > const&) const () from /home/zyxciss/Betelgeuse/build-glimmer/bin/libggml-base.so.1
+#6  0x00007ff385a5b691 in ggml_backend_meta_get_split_state(ggml_backend_meta_simple_tensor_container&, ggml_tensor const*, bool)::{lambda()#1}::operator()() const () from /home/zyxciss/Betelgeuse/build-glimmer/bin/libggml-base.so.1
+#7  0x00007ff385a57efb in ggml_backend_meta_get_split_state(ggml_backend_meta_simple_tensor_container&, ggml_tensor const*, bool) () from /home/zyxciss/Betelgeuse/build-glimmer/bin/libggml-base.so.1
+#8  0x00007ff385a6618b in ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_meta_simple_tensor_container&, ggml_tensor*) [clone .isra.0] () from /home/zyxciss/Betelgeuse/build-glimmer/bin/libggml-base.so.1
+#9  0x00007ff385a6751a in ggml_backend_meta_buffer_init_tensor(ggml_backend_buffer*, ggml_tensor*) () from /home/zyxciss/Betelgeuse/build-glimmer/bin/libggml-base.so.1
+#10 0x00007ff385a45c93 in ggml_gallocr_alloc_graph () from /home/zyxciss/Betelgeuse/build-glimmer/bin/libggml-base.so.1
+#11 0x00007ff385a4ecaa in ggml_backend_sched_alloc_graph () from /home/zyxciss/Betelgeuse/build-glimmer/bin/libggml-base.so.1
+#12 0x00007ff384ec8ee1 in llama_context::build_and_alloc_graph(llama_context::gf_cache_slot*, ggml_backend_sched*, llama_ubatch const&, llm_graph_type, llama_memory_context_i const*, bool, ggml_status&) () from /home/zyxciss/Betelgeuse/build-glimmer/bin/libllama.so.1
+#13 0x00007ff384ec935a in llama_context::process_ubatch(llama_ubatch const&, llm_graph_type, llama_memory_context_i*, ggml_status&, bool) () from /home/zyxciss/Betelgeuse/build-glimmer/bin/libllama.so.1
+#14 0x00007ff384edb981 in llama_context::decode(llama_batch_ext const&, bool, llama_solo_layout) () from /home/zyxciss/Betelgeuse/build-glimmer/bin/libllama.so.1
+#15 0x00007ff384edda77 in llama_process () from /home/zyxciss/Betelgeuse/build-glimmer/bin/libllama.so.1
+#16 0x00005582c08a4e3a in get_logits(llama_model*, llama_context*, std::vector<int, std::allocator<int> > const&, bool) ()
+#17 0x00005582c08aed00 in test_backends(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, unsigned long, float, int, char const*) ()
+#18 0x00005582c08a0511 in main ()
+[Inferior 1 (process 33979) detached]
+timeout: the monitored command dumped core
