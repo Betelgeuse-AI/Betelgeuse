@@ -9,7 +9,7 @@ namespace g03 {
 using namespace g02e;
 
 // Use the GEMV activation scales, sub-block order and group rounding for every verifier row.
-template<int cols>
+template<int cols, bool split>
 __global__ void verify_mm(const uint4 * panel, const half2 * meta, const activation * q, float * y,
                           int kg, int batch, int stride) {
     const int lane = threadIdx.x % 32, r = lane / 4, c = lane % 4;
@@ -17,7 +17,7 @@ __global__ void verify_mm(const uint4 * panel, const half2 * meta, const activat
     const int col = blockIdx.y * cols;
     constexpr int n = cols / 8;
     float sum[n][4] = {};
-    for (int g = 0; g < kg; ++g) {
+    for (int g = split ? int(blockIdx.z) : 0; g < kg; g += split ? kg : 1) {
         const auto * m = meta + ((tile / 2) * kg + g) * 32 + (tile % 2) * 16 + r;
         float2 mo[2] = {__half22float2(m[0]), __half22float2(m[8])};
         float partial[n][4] = {};
@@ -53,9 +53,21 @@ __global__ void verify_mm(const uint4 * panel, const half2 * meta, const activat
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             int t = col + 8*j + 2*c + i%2;
-            if (t < batch) y[t*stride + tile*16 + r + 8*(i/2)] = sum[j][i];
+            int row = tile*16 + r + 8*(i/2);
+            if (t < batch) {
+                if (split) y[(t*kg + blockIdx.z)*stride + row] = sum[j][i];
+                else y[t*stride + row] = sum[j][i];
+            }
         }
     }
+}
+
+__global__ void finish_mm(const float * parts, float * dst, int rows, int kg, int stride) {
+    int row = blockIdx.x*blockDim.x + threadIdx.x;
+    if (row >= rows) return;
+    float acc = 0;
+    for (int g=0; g<kg; ++g) acc += parts[(blockIdx.y*kg+g)*rows+row];
+    dst[blockIdx.y*stride + row] = acc;
 }
 
 struct spill {
@@ -67,6 +79,7 @@ struct spill {
 static struct workspace {
     const u32 * arena = nullptr;
     activation * q = nullptr;
+    float * parts = nullptr;
     uint4 * panel = nullptr;
     half2 * meta = nullptr;
     u32 * slot = nullptr;
@@ -86,6 +99,7 @@ static struct workspace {
 
     void init(const residency & data) {
         arena = data.device;
+        if (!getenv("G03_SERIAL_K")) CU(cudaMalloc(&parts, size_t(max_groups)*47*sizeof(float)));
         CU(cudaMalloc(&panel, std::max(size_t(max_groups) * 128, size_t(202048) * 26 * 4)));
         CU(cudaMalloc(&meta, max_groups * sizeof(half2)));
         CU(cudaMalloc(&q, size_t(ubatch) * (19968 / 32) * sizeof(activation)));
@@ -110,6 +124,7 @@ static struct workspace {
             for (auto & it : host) CU(cudaFreeHost(it.second.pinned));
         }
         CU(cudaFree(slot));
+        CU(cudaFree(parts));
         CU(cudaFree(q));
         CU(cudaFree(panel));
         CU(cudaFree(meta));
@@ -167,8 +182,11 @@ static void matmul(ggml_tensor * dst, void * stream_ptr, void * user) {
         for (int row = 0; row < w.rows; row += chunk_rows) {
             int rows = std::min(chunk_rows, w.rows - row);
             unpack_mt_s8panel(data, ws.panel, ws.meta, row, rows, w.k, stream);
-            if (small) {
-                verify_mm<16><<<dim3(rows/64, (batch+15)/16), 128, 0, stream>>>(ws.panel, ws.meta, ws.q, y+row, kg, batch, w.rows);
+            if (small && ws.parts) {
+                verify_mm<16,true><<<dim3(rows/64, (batch+15)/16, kg), 128, 0, stream>>>(ws.panel, ws.meta, ws.q, ws.parts, kg, batch, rows);
+                finish_mm<<<dim3((rows+127)/128,batch),128,0,stream>>>(ws.parts, y+row, rows, kg, w.rows);
+            } else if (small) {
+                verify_mm<16,false><<<dim3(rows/64, (batch+15)/16), 128, 0, stream>>>(ws.panel, ws.meta, ws.q, y+row, kg, batch, w.rows);
             } else {
                 zip_s8_mm(ws.panel, ws.meta, b, stats, y+row, w.k, rows, batch, w.rows, stream);
             }

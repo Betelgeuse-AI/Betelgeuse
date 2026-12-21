@@ -56,6 +56,20 @@ struct controller {
         for (int k=1; k<=width; ++k) survival[k] = .8*survival[k] + .2*(k<=accepted);
         last = width;
     }
+    int choose_dflash(const double * p) const {
+        // Compare only measured shapes. The full proposal cost is already sunk.
+        if (!cost[15]) return 15;
+        double expected = 1., prod = 1., best = 1./cost[0];
+        int selected = 0;
+        for (int k=1; k<=15; ++k) {
+            prod *= p[k];
+            expected += prod;
+            if (!cost[k]) continue;
+            double rate = expected/(cost[k]+(last==k ? 0. : .8*switch_ms));
+            if (rate > best) { selected = k; best = rate; }
+        }
+        return selected;
+    }
     int choose() {
         if (cooldown > 0) { --cooldown; return 0; }
         int best = 0;
@@ -115,11 +129,11 @@ struct session {
     }
 
     tokens run(tokens & input, int limit, const std::string & mode, const tokens & reference) {
-        const bool adaptive = mode=="adaptive", two = mode[0]=='t';
+        const bool adaptive = mode=="adaptive" || mode=="da", two = mode[0]=='t';
         const bool df = mode[0]=='d';
         if (df) llama_memory_clear(llama_get_memory(dft.ctx), true);
         int fixed = adaptive || mode=="base" ? 0 : std::stoi(mode.substr(1));
-        GGML_ASSERT(fixed >= 0 && fixed <= 15);
+        GGML_ASSERT((adaptive || mode=="base" || fixed>0) && fixed <= 15);
         llama_memory_clear(llama_get_memory(ctx), true);
         basin.reset();
         const int pp = input.size();
@@ -134,7 +148,7 @@ struct session {
                 llama_synchronize(ctx);
                 basin.finish(batch.n_tokens);
             }
-            if (df) dft.inject(i, batch.n_tokens);
+            if (df) dft.inject(i, batch.n_tokens, std::max(0, pp-2048-i));
         }
         llama_synchronize(ctx);
         GGML_ASSERT(llama_memory_seq_pos_max(llama_get_memory(ctx), 0)==pp-1);
@@ -146,11 +160,15 @@ struct session {
         double draft_ms=0, verify_ms=0;
         while (int(result.size()) < limit) {
             const int pos = pp + result.size();
-            const int w = adaptive ? policy.choose() : fixed;
+            int w = adaptive ? (df ? 15 : policy.choose()) : fixed;
             const double start = now();
             tokens ids(1, anchor);
             if (df) {
                 dft.propose(pos, w, ids);
+                if (adaptive) {
+                    w = policy.choose_dflash(dft.confidence);
+                    ids.resize(w+1);
+                }
             } else if (two) {
                 ids.resize(w+1, mask);
                 submit(pos, ids, w, true);
@@ -181,6 +199,7 @@ struct session {
             next.clear();
             if (df) {
                 const double inject_start = now();
+                policy.update(w, accepted, inject_start-verify);
                 dft.inject(pos, accepted+1);
                 draft_ms += now()-inject_start;
             } else if (!two) {
@@ -237,6 +256,7 @@ int main(int argc, char ** argv) {
     memory("adapter");
     auto cp = llama_context_default_params();
     cp.n_ctx = std::max(4096, pp+tg+48);
+    cp.swa_full = false;
     cp.n_batch = cp.n_ubatch = ws.ubatch;
     cp.n_threads = cp.n_threads_batch = 6;
     cp.n_outputs_max = cp.n_outputs_max_per_seq = solo ? 47 : df ? 16 : 1;

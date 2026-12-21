@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Run one local GPU experiment and sample whole-device and process memory."""
 import ctypes as ct
-import os
 import subprocess
 import sys
 import time
@@ -42,4 +41,6 @@ while p.poll() is None:
 print(f'sampled_gpu_peak_mib={peak_gpu/2**20:.2f} free_min_mib={low_gpu/2**20:.2f} '
       f'rss_hwm_mib={peak_rss/1024:.2f} anon_peak_mib={peak_anon/1024:.2f} '
       f'available_min_mib={low_ram/1024:.2f} exit={p.wait()}')
+if not p.returncode and (low_gpu < 128*2**20 or low_ram < 2560*1024):
+    sys.exit('Disqualify run: less than 128 MiB GPU or 2.5 GiB available RAM headroom')
 sys.exit(p.returncode)

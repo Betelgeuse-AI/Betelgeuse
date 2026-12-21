@@ -13,6 +13,7 @@ struct assistant {
     const int32_t * taps = nullptr;
     std::vector<float> features;
     bool device = false;
+    double confidence[16] = {};
     static constexpr int hidden = 6656, inputs = hidden*5, top = 16;
 
     void init(const char * path, llama_context * tgt, int layers) {
@@ -28,6 +29,7 @@ struct assistant {
         auto cp = llama_context_default_params();
         cp.ctx_other = target;
         cp.n_ctx = 2304;
+        cp.swa_full = false;
         cp.n_batch = cp.n_ubatch = 64;
         cp.n_threads = cp.n_threads_batch = 6;
         cp.n_outputs_max = cp.n_outputs_max_per_seq = 16;
@@ -52,8 +54,10 @@ struct assistant {
         printf("dflash ngl=%d device_features=%d draft_ctx=%d\n", layers, device, llama_n_ctx(ctx));
     }
 
-    void inject(int pos, int count) {
-        for (int start=0; start<count; start+=64) {
+    void inject(int pos, int count, int skip = 0) {
+        // The layer-free base cache also tracks slots. Retire positions outside every draft layer's window.
+        for (int start=skip; start<count; start+=64) {
+            if (pos+start>2048) GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, 0, pos+start-2048));
             int rows = std::min(64, count-start);
             llama_batch_ext_clear(batch);
             if (!device) {
@@ -94,6 +98,9 @@ struct assistant {
             auto * scores = row+top+prev*top;
             prev = std::max_element(scores, scores+top)-scores;
             GGML_ASSERT(std::isfinite(scores[prev]) && row[prev]>=0 && row[prev]<202048);
+            double sum = 0.;
+            for (int k=0; k<top; ++k) sum += std::exp(scores[k]-scores[prev]);
+            confidence[i] = 1./sum;
             ids.push_back(llama_token(row[prev]));
         }
         GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, pos, -1));
