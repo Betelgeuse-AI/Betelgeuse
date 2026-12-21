@@ -15,6 +15,7 @@ using namespace g03;
 using namespace g04;
 using namespace g06;
 using tokens = std::vector<llama_token>;
+void llama_internal_glimmer_reserve(llama_context * ctx, uint32_t rows);
 constexpr int mask = 201818;
 
 static double now_ms() {
@@ -99,6 +100,9 @@ struct glimmer_engine::impl {
     bool gpu_pick = false;
     bool cached_greedy = false;
     bool workspace = false;
+    bool split = false;
+    u32 * extra = nullptr;
+    static constexpr int small_batch = 64;
     tokens prefix, continuation;
     llama_token first = LLAMA_TOKEN_NULL;
     std::vector<uint8_t> target_state, draft_state;
@@ -112,6 +116,7 @@ struct glimmer_engine::impl {
         if (greedy.sampler) llama_sampler_free(greedy.sampler);
         if (adapter) llama_adapter_lora_free(adapter);
         g6basin.release();
+        if (extra) CU(cudaFree(extra));
         if (workspace) {
             gws.release();
             gws = g04_workspace{};
@@ -172,9 +177,13 @@ struct glimmer_engine::impl {
         gws.offload = cold ? 156 : df ? 121 : solo ? 52 : 24;
         gws.ubatch = cold ? (mix ? 512 : 256) : df || solo ? 128 : 512;
         double arena = cold ? 9625 : df ? 10040 : solo ? 10870 : 11174;
-        if (cold && mode == "agent" && capacity <= 262144) {
-            gws.offload = mix ? 132 : 137;
-            arena = mix ? 9900 : 9840;
+        if (mode == "agent") {
+            if (capacity <= 4096 || capacity > 262144 || bits != 8) {
+                throw std::runtime_error("BEL_GLIMMER=agent needs 4097..262144 positions and INT8 BasinKV; use da2 for other profiles");
+            }
+            split = true;
+            gws.wide_zip = true;
+            gws.ubatch = 512;
         }
         if (cold && solo) {
             gws.offload = 72;
@@ -262,6 +271,46 @@ struct glimmer_engine::impl {
         GGML_ASSERT(llama_memory_seq_pos_max(mem, 0) == end - 1);
     }
 
+    void set_phase(bool decode) {
+        const int rows = decode ? small_batch : gws.ubatch;
+        if (!split || int(llama_n_ubatch(ctx)) == rows) return;
+        const double start = now_ms();
+        llama_synchronize(ctx);
+        CU(cudaStreamSynchronize(gws.dma));
+        if (extra) {
+            CU(cudaFree(extra));
+            extra = nullptr;
+            std::fill_n(gws.promoted, 4 * 52, nullptr);
+        }
+        llama_internal_glimmer_reserve(ctx, rows);
+        size_t free_b, total_b;
+        CU(cudaMemGetInfo(&free_b, &total_b));
+        int count = 0;
+        if (decode && free_b > 192 * mib) {
+            // All 52 attention gates are pinned. Distribute the remaining DMA across layers.
+            count = std::min(52, int((free_b - 192 * mib) / gws.largest));
+            if (count && cudaMalloc(&extra, count * gws.largest) != cudaSuccess) {
+                cudaGetLastError();
+                count = 0;
+            }
+            for (int i = 0; i < count; ++i) {
+                const int id = 4 * (i * 52 / count) + 1;
+                const auto & h = gws.host.at(id);
+                auto * dst = extra + i * (gws.largest / sizeof(u32));
+                CU(cudaMemcpyAsync(dst, h.pinned, h.bytes, cudaMemcpyHostToDevice, gws.dma));
+                gws.promoted[id] = dst;
+            }
+        }
+        gws.ring_head = 0;
+        gws.ring_enq = -1;
+        for (int i = 0; i < gws.n_slots; ++i) {
+            gws.ring_enq = gws.next_after(gws.ring_enq);
+            gws.prefetch_into(i, gws.ring_enq);
+        }
+        CU(cudaStreamSynchronize(gws.dma));
+        if (setting("BEL_GLIMMER_TRACE") == "1") fprintf(stderr, "glimmer_phase: rows=%d promoted=%d free_before=%.2f ms=%.2f\n", rows, count, free_b / mib, now_ms() - start);
+    }
+
     int reuse_continuation(const tokens & input) {
         const int start = int(prefix.size());
         int end = start;
@@ -343,7 +392,7 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
     const int pp = int(prompt.size());
     const bool reusable = prompt.size() > s.prefix.size() || (prompt.size() == s.prefix.size() && s.cached_greedy && !sample);
     if (cache && reusable && !s.prefix.empty() && std::equal(s.prefix.begin(), s.prefix.end(), prompt.begin())) {
-        if (s.mode == "agent") stats.cached = s.reuse_continuation(prompt);
+        if (s.split) stats.cached = s.reuse_continuation(prompt);
         if (!stats.cached) {
             stats.cached = int(s.prefix.size());
             g6basin.truncate(stats.cached);
@@ -358,6 +407,7 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
     }
     s.continuation.clear();
     if (stats.cached < pp) {
+        if (pp - stats.cached > s.small_batch) s.set_phase(false);
         if (!s.prefill(prompt, stats.cached, cancelled)) {
             s.prefix.clear();
             llama_synchronize(s.ctx);
@@ -371,6 +421,7 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
             s.prefix = prompt;
         }
     }
+    s.set_phase(true);
     const double begin = now_ms();
     stats.prompt_ms = begin - start;
     const bool trace = setting("BEL_GLIMMER_TRACE") == "1";
@@ -418,7 +469,7 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
                 if (!committed) phase = current;
                 else if (phase != current) phase = glimmer_phases::transition;
             }
-            if (cache && s.mode == "agent") s.continuation.push_back(anchor);
+            if (cache && s.split) s.continuation.push_back(anchor);
             ++committed;
             ++emitted;
             stop = !emit(anchor) || llama_vocab_is_eog(s.vocab, anchor) || emitted == limit;

@@ -65,6 +65,7 @@ struct llama_context {
     //   - changing attention type
     //   - etc.
     void sched_reserve();
+    friend void llama_internal_glimmer_reserve(llama_context * ctx, uint32_t rows);
 
     void synchronize();
 

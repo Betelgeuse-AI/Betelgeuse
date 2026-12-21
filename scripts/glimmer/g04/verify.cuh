@@ -23,6 +23,8 @@ static struct g04_workspace {
     u32 * slots[4] = { nullptr, nullptr, nullptr, nullptr };
     int slot_id[4] = { -1, -1, -1, -1 };
     bool has_consumed[4] = { false, false, false, false };
+    const u32 * promoted[4 * 52] = {};
+    bool wide_zip = false;
     int n_slots = 0;
     int ring_head = 0;   // oldest in-flight slot
     int ring_enq = -1;   // last enqueued host id
@@ -44,7 +46,11 @@ static struct g04_workspace {
 
     int next_after(int id) const {
         auto next = host.upper_bound(id);
-        return (next == host.end() ? host.begin() : next)->first;
+        if (next == host.end()) next = host.begin();
+        while (promoted[next->first]) {
+            if (++next == host.end()) next = host.begin();
+        }
+        return next->first;
     }
 
     void prefetch_into(int s, int id) {
@@ -69,7 +75,7 @@ static struct g04_workspace {
         } else if (!use_zv) {
             CU(cudaMalloc(&parts, size_t(max_groups) * 47 * sizeof(float)));
         }
-        // panel is reused as ZipVerify split-K scratch (<= 4.88 MiB for rows<=19968, B<=16, splits=4).
+        // Reuse the panel for up to 47 x 4 x 19968 floats of ZipVerify split-K scratch.
         CU(cudaMalloc(&panel, std::max(size_t(max_groups) * 128, size_t(202048) * 26 * 4)));
         CU(cudaMalloc(&meta, max_groups * sizeof(half2)));
         CU(cudaMalloc(&q, size_t(ubatch) * (19968 / 32) * sizeof(activation)));
@@ -156,7 +162,9 @@ static void g04_matmul(ggml_tensor * dst, void * stream_ptr, void * user) {
     auto it = gws.index.find(&w);
     if (it != gws.index.end()) {
         const int id = it->second;
-        if (gws.n_slots >= 2) {
+        if (gws.promoted[id]) {
+            data = gws.promoted[id];
+        } else if (gws.n_slots >= 2) {
             for (int s = 0; s < gws.n_slots; ++s) {
                 if (gws.slot_id[s] == id) { hit_slot = s; break; }
             }
@@ -182,7 +190,7 @@ static void g04_matmul(ggml_tensor * dst, void * stream_ptr, void * user) {
 
     if (batch == 1) {
         gemv_mt(data, gws.q, y, reinterpret_cast<float *>(gws.panel), w.rows, w.k, stream);
-    } else if (gws.use_zv && batch <= 16) {
+    } else if (gws.use_zv && (batch <= 16 || (gws.wide_zip && small))) {
         float * sparts = gws.zv_split ? reinterpret_cast<float *>(gws.panel) : nullptr;
         zip_verify(data, gws.q, sparts, y, w.rows, w.k, batch, w.rows, stream);
     } else {
