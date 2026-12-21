@@ -33,6 +33,7 @@ struct controller {
     }
     int choose_dflash(const double * p) const {
         if (!cost[15]) return 15;
+        if (!cost[7]) return 7;
         double expected = 1., prod = 1., best = cost[0] ? 1. / cost[0] : 0.;
         int selected = cost[0] ? 0 : 15;
         for (int k = 1; k <= 15; ++k) {
@@ -91,6 +92,7 @@ struct glimmer_engine::impl {
     std::string mode;
     bool df = false;
     bool gpu_pick = false;
+    bool cached_greedy = false;
     bool workspace = false;
     tokens prefix;
     llama_token first = LLAMA_TOKEN_NULL;
@@ -272,13 +274,26 @@ llama_model * glimmer_engine::model() const { return state->model; }
 llama_context * glimmer_engine::context() const { return state->ctx; }
 
 glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool cache,
-                                        const std::function<bool(llama_token)> & emit, const std::function<bool()> & cancelled) {
+                                        const std::function<bool(llama_token)> & emit, const std::function<bool()> & cancelled,
+                                        const std::function<llama_token(int)> & sample) {
     auto & s = *state;
     glimmer_stats stats;
     if (prompt.empty() || limit <= 0) return stats;
     const double start = now_ms();
+    const bool gpu = !sample && !s.adapter;
+    if (gpu != s.gpu_pick) {
+        if (gpu) {
+            llama_sampler_free(s.greedy.sampler);
+            s.greedy.sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
+            llama_sampler_chain_add(s.greedy.sampler, llama_sampler_init_greedy());
+        }
+        GGML_ASSERT(llama_set_sampler(s.ctx, 0, gpu ? s.greedy.sampler : nullptr));
+        s.gpu_pick = gpu;
+    }
+    auto target_pick = [&](int row) { return sample ? sample(row) : s.pick(row); };
     const int pp = int(prompt.size());
-    if (cache && !s.prefix.empty() && prompt.size() >= s.prefix.size() && std::equal(s.prefix.begin(), s.prefix.end(), prompt.begin())) {
+    const bool reusable = prompt.size() > s.prefix.size() || (prompt.size() == s.prefix.size() && s.cached_greedy && !sample);
+    if (cache && reusable && !s.prefix.empty() && std::equal(s.prefix.begin(), s.prefix.end(), prompt.begin())) {
         stats.cached = int(s.prefix.size());
         g6basin.truncate(stats.cached);
         restore_state(s.ctx, s.target_state);
@@ -295,7 +310,8 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
             llama_synchronize(s.ctx);
             return stats;
         }
-        s.first = s.pick(-1);
+        s.first = target_pick(-1);
+        s.cached_greedy = !sample;
         if (cache) {
             save_state(s.ctx, s.target_state);
             if (s.df) save_state(s.dft.ctx, s.draft_state);
@@ -341,7 +357,7 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
             ++committed;
             ++emitted;
             stop = !emit(anchor) || llama_vocab_is_eog(s.vocab, anchor) || emitted == limit;
-            anchor = s.pick(committed - 1);
+            if (!stop) anchor = target_pick(committed - 1);
         } while (!stop && committed <= width && anchor == ids[committed]);
         stats.accepted += committed - 1;
         next.clear();

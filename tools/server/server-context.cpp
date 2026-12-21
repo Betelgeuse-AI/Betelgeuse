@@ -3196,9 +3196,8 @@ private:
             }
             const auto & sampling = task.params.sampling;
 #ifdef BEL_GLIMMER
-            if (glimmer && (task.tokens.size() == 0 || sampling.temp > 0 || sampling.penalty_repeat != 1.0f ||
-                            sampling.penalty_freq != 0.0f || sampling.penalty_present != 0.0f || !task.params.lora.empty())) {
-                send_error(task, "Glimmer requires a nonempty prompt, temperature 0 and no penalties or request adapters", ERROR_TYPE_NOT_SUPPORTED);
+            if (glimmer && (task.tokens.size() == 0 || !task.params.lora.empty())) {
+                send_error(task, "Glimmer requires a nonempty prompt and no request adapters", ERROR_TYPE_NOT_SUPPORTED);
                 return false;
             }
 #endif
@@ -3240,6 +3239,22 @@ private:
                 return false;
             }
 
+#ifdef BEL_GLIMMER
+            if (glimmer) {
+                slot.smpl.reset();
+                if (sampling.temp > 0 || sampling.penalty_repeat != 1.0f || sampling.penalty_freq != 0.0f ||
+                    sampling.penalty_present != 0.0f || !sampling.grammar.empty() || sampling.reasoning_budget_tokens >= 0) {
+                    try {
+                        slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+                        if (!slot.smpl) throw std::runtime_error("failed to initialize sampler");
+                        for (const auto token : task.tokens.get_tokens()) common_sampler_accept(slot.smpl.get(), token, false);
+                    } catch (const std::exception & e) {
+                        send_error(task, e.what(), ERROR_TYPE_INVALID_REQUEST);
+                        return false;
+                    }
+                }
+            }
+#endif
             slot.prompt_clear();
             slot.prompt.tokens.insert(task.tokens.get_text_tokens());
             slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
@@ -5054,7 +5069,15 @@ private:
 #ifdef BEL_GLIMMER
             if (glimmer) {
                 const auto cancelled = [&]() { return !queue_results.is_waiting(slot.task->id); };
-                const auto stats = glimmer->generate(prompt, max_new, slot.task->params.cache_prompt, on_token, cancelled);
+                std::function<llama_token(int)> sample;
+                if (slot.smpl) {
+                    sample = [&](int row) {
+                        const auto token = common_sampler_sample(slot.smpl.get(), ctx_tgt, row);
+                        common_sampler_accept(slot.smpl.get(), token, true);
+                        return token;
+                    };
+                }
+                const auto stats = glimmer->generate(prompt, max_new, slot.task->params.cache_prompt, on_token, cancelled, sample);
                 if (cancelled()) {
                     slot.release();
                     return;

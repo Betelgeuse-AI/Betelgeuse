@@ -26,5 +26,6 @@ struct glimmer_engine {
     llama_model * model() const;
     llama_context * context() const;
     glimmer_stats generate(const std::vector<llama_token> & prompt, int limit, bool cache,
-                           const std::function<bool(llama_token)> & emit, const std::function<bool()> & cancelled);
+                           const std::function<bool(llama_token)> & emit, const std::function<bool()> & cancelled,
+                           const std::function<llama_token(int)> & sample);
 };
