@@ -110,16 +110,42 @@ struct glimmer_engine::impl {
     llama_token first = LLAMA_TOKEN_NULL;
     std::vector<uint8_t> target_state, draft_state;
 
+    // Static compression / KV residency snapshots set once in init().
+    std::string draft_type = "none";
+    uint64_t s_mt12_raw_bytes = 0;
+    uint64_t s_mt12_stored_bytes = 0;
+    uint64_t s_mt12_pinned_bytes = 0;
+    uint64_t s_mt12_arena_bytes = 0;
+    uint64_t s_mt12_arena_slack_bytes = 0;
+    uint64_t s_mt12_packed_tensors = 0;
+    int s_spilled_tensors = 0;
+    int s_dma_slots = 0;
+    uint64_t s_dma_stage_bytes = 0;
+    bool s_zip_verify = false;
+    int s_basin_hot_len = 0;
+    int s_basin_layers = 0;
+    uint64_t s_basin_gpu_hot_bytes = 0;
+    uint64_t s_basin_gpu_index_bytes = 0;
+    uint64_t s_basin_gpu_meta_bytes = 0;
+    uint64_t s_basin_gpu_total_bytes = 0;
+    uint64_t s_basin_host_pinned_bytes = 0;
+
     // Lock-free telemetry counters updated at chunk/round boundaries.
     std::atomic<int> t_phase{0}; // 0=idle, 1=prefill, 2=decode
     std::atomic<int> t_pos{0};
     std::atomic<int> t_ubatch{0};
     std::atomic<int> t_promoted{0};
+    std::atomic<int> t_last_width{0};
+    std::atomic<int> t_last_drafter{0}; // 0=base, 1=dflash, 2=solo, 3=ngram
+    std::atomic<int> t_last_token_phase{0}; // glimmer_phases::phase
     std::atomic<uint64_t> t_requests{0};
     std::atomic<uint64_t> t_prompt_tokens_total{0};
     std::atomic<uint64_t> t_prompt_cached_total{0};
     std::atomic<uint64_t> t_continuation_reuses{0};
     std::atomic<uint64_t> t_emitted_total{0};
+    std::atomic<uint64_t> t_current_generated{0};
+    std::atomic<uint64_t> t_reasoning_tokens_total{0};
+    std::atomic<uint64_t> t_output_tokens_total{0};
     std::atomic<uint64_t> t_rounds_total{0};
     std::atomic<uint64_t> t_proposed_total{0};
     std::atomic<uint64_t> t_accepted_total{0};
@@ -128,6 +154,15 @@ struct glimmer_engine::impl {
     std::atomic<double> t_decode_ms_total{0.0};
     std::atomic<double> t_proposal_ms_total{0.0};
     std::atomic<double> t_verify_ms_total{0.0};
+    std::atomic<double> t_reasoning_ms_total{0.0};
+    std::atomic<double> t_output_ms_total{0.0};
+    std::atomic<double> t_rolling_decode_tps{0.0};
+    std::atomic<double> t_rolling_prefill_tps{0.0};
+    std::atomic<double> t_last_round_tps{0.0};
+    std::atomic<double> t_last_prefill_tps{0.0};
+    std::atomic<double> t_last_req_prompt_tps{0.0};
+    std::atomic<double> t_last_req_decode_tps{0.0};
+    std::atomic<int> t_last_req_generated{0};
     std::atomic<int> t_last_prompt_tokens{0};
     std::atomic<int> t_last_cached_tokens{0};
     std::atomic<int> t_last_prefill_done{0};
@@ -279,6 +314,27 @@ struct glimmer_engine::impl {
         b = llama_batch_ext_init(ctx);
         if (df) dft.init(draft.c_str(), ctx, 6, GGML_TYPE_Q4_0);
         CU(cudaMemGetInfo(&free_b, &total_b));
+        draft_type = df ? "dflash" : (solo ? "solospec" : "none");
+        s_mt12_raw_bytes = data.logical;
+        s_mt12_stored_bytes = data.stored;
+        s_mt12_pinned_bytes = gws.pinned;
+        s_mt12_arena_bytes = data.capacity;
+        s_mt12_arena_slack_bytes = data.capacity > data.stored ? data.capacity - data.stored : 0;
+        s_mt12_packed_tensors = data.weights.size();
+        s_spilled_tensors = int(gws.host.size());
+        s_dma_slots = gws.n_slots;
+        s_dma_stage_bytes = uint64_t(gws.largest) * uint64_t(gws.n_slots);
+        s_zip_verify = gws.use_zv;
+        if (cold) {
+            const auto est = oasiskv::OasisGgmlPool::estimate_memory_footprint(g6basin.cfg);
+            s_basin_hot_len = g6basin.cfg.hot_kv_len();
+            s_basin_layers = g6basin.layers;
+            s_basin_gpu_hot_bytes = est.gpu_hot_kv_bytes;
+            s_basin_gpu_index_bytes = est.gpu_index_bytes;
+            s_basin_gpu_meta_bytes = est.gpu_metadata_bytes;
+            s_basin_gpu_total_bytes = est.gpu_total_bytes;
+            s_basin_host_pinned_bytes = est.host_pinned_kv_bytes;
+        }
         t_ubatch.store(gws.ubatch, std::memory_order_relaxed);
         t_last_free_mib.store(free_b / mib, std::memory_order_relaxed);
         fprintf(stderr, "glimmer: MT12 mode=%s context=%d batch=%d basin=%d DMA=%d ZipVerify=%d draft=%s ngram=%d trace=%d\n",
@@ -395,6 +451,7 @@ struct glimmer_engine::impl {
         if (df && end - start >= 2048) llama_memory_clear(llama_get_memory(dft.ctx), true);
         for (int i = start; i < end; i += gws.ubatch) {
             if (cancelled()) return false;
+            const double chunk_t0 = now_ms();
             int n = std::min(gws.ubatch, end - i);
             llama_batch_ext_clear(b);
             for (int j = 0; j < n; ++j) {
@@ -412,6 +469,13 @@ struct glimmer_engine::impl {
             if (df) {
                 int skip = std::max(0, end - 2048 - i);
                 if (skip < n) dft.inject(i, n, skip);
+            }
+            const double chunk_ms = now_ms() - chunk_t0;
+            if (chunk_ms > 0.0) {
+                const double chunk_tps = 1000.0 * n / chunk_ms;
+                t_last_prefill_tps.store(chunk_tps, std::memory_order_relaxed);
+                const double prev = t_rolling_prefill_tps.load(std::memory_order_relaxed);
+                t_rolling_prefill_tps.store(prev > 0.0 ? 0.35 * chunk_tps + 0.65 * prev : chunk_tps, std::memory_order_relaxed);
             }
             t_last_prefill_done.store(i + n, std::memory_order_relaxed);
             t_pos.store(i + n, std::memory_order_relaxed);
@@ -435,19 +499,45 @@ glimmer_telemetry glimmer_engine::telemetry() const {
     out.active = true;
     out.mode = s.mode;
     out.draft_name = s.draft_name;
+    out.draft_type = s.draft_type;
     const int p = s.t_phase.load(std::memory_order_relaxed);
     out.phase = p == 1 ? "prefill" : (p == 2 ? "decode" : "idle");
+    const int dr = s.t_last_drafter.load(std::memory_order_relaxed);
+    out.last_drafter = dr == 1 ? "dflash" : (dr == 2 ? "solo" : (dr == 3 ? "ngram" : "base"));
+    const int tp = s.t_last_token_phase.load(std::memory_order_relaxed);
+    out.last_token_phase = glimmer_phases::name(static_cast<glimmer_phases::phase>(tp >= 0 && tp <= 6 ? tp : 0));
     out.capacity = s.capacity;
     out.pos = s.t_pos.load(std::memory_order_relaxed);
     out.basin_bits = s.basin_bits;
+    out.basin_hot_len = s.s_basin_hot_len;
+    out.basin_layers = s.s_basin_layers;
     out.ubatch = s.t_ubatch.load(std::memory_order_relaxed);
     out.promoted = s.t_promoted.load(std::memory_order_relaxed);
+    out.last_width = s.t_last_width.load(std::memory_order_relaxed);
+    out.spilled_tensors = s.s_spilled_tensors;
+    out.dma_slots = s.s_dma_slots;
+    out.zip_verify = s.s_zip_verify;
     out.ngram = s.ngram;
+    out.mt12_raw_bytes = s.s_mt12_raw_bytes;
+    out.mt12_stored_bytes = s.s_mt12_stored_bytes;
+    out.mt12_pinned_bytes = s.s_mt12_pinned_bytes;
+    out.mt12_arena_bytes = s.s_mt12_arena_bytes;
+    out.mt12_arena_slack_bytes = s.s_mt12_arena_slack_bytes;
+    out.mt12_packed_tensors = s.s_mt12_packed_tensors;
+    out.dma_stage_bytes = s.s_dma_stage_bytes;
+    out.basin_gpu_hot_bytes = s.s_basin_gpu_hot_bytes;
+    out.basin_gpu_index_bytes = s.s_basin_gpu_index_bytes;
+    out.basin_gpu_meta_bytes = s.s_basin_gpu_meta_bytes;
+    out.basin_gpu_total_bytes = s.s_basin_gpu_total_bytes;
+    out.basin_host_pinned_bytes = s.s_basin_host_pinned_bytes;
     out.requests = s.t_requests.load(std::memory_order_relaxed);
     out.prompt_tokens_total = s.t_prompt_tokens_total.load(std::memory_order_relaxed);
     out.prompt_tokens_cached_total = s.t_prompt_cached_total.load(std::memory_order_relaxed);
     out.continuation_reuses = s.t_continuation_reuses.load(std::memory_order_relaxed);
     out.emitted_total = s.t_emitted_total.load(std::memory_order_relaxed);
+    out.current_generated_tokens = s.t_current_generated.load(std::memory_order_relaxed);
+    out.reasoning_tokens_total = s.t_reasoning_tokens_total.load(std::memory_order_relaxed);
+    out.output_tokens_total = s.t_output_tokens_total.load(std::memory_order_relaxed);
     out.rounds_total = s.t_rounds_total.load(std::memory_order_relaxed);
     out.proposed_total = s.t_proposed_total.load(std::memory_order_relaxed);
     out.accepted_total = s.t_accepted_total.load(std::memory_order_relaxed);
@@ -456,6 +546,15 @@ glimmer_telemetry glimmer_engine::telemetry() const {
     out.decode_ms_total = s.t_decode_ms_total.load(std::memory_order_relaxed);
     out.proposal_ms_total = s.t_proposal_ms_total.load(std::memory_order_relaxed);
     out.verify_ms_total = s.t_verify_ms_total.load(std::memory_order_relaxed);
+    out.reasoning_ms_total = s.t_reasoning_ms_total.load(std::memory_order_relaxed);
+    out.output_ms_total = s.t_output_ms_total.load(std::memory_order_relaxed);
+    out.rolling_decode_tps = s.t_rolling_decode_tps.load(std::memory_order_relaxed);
+    out.rolling_prefill_tps = s.t_rolling_prefill_tps.load(std::memory_order_relaxed);
+    out.last_round_tps = s.t_last_round_tps.load(std::memory_order_relaxed);
+    out.last_prefill_tps = s.t_last_prefill_tps.load(std::memory_order_relaxed);
+    out.last_req_prompt_tps = s.t_last_req_prompt_tps.load(std::memory_order_relaxed);
+    out.last_req_decode_tps = s.t_last_req_decode_tps.load(std::memory_order_relaxed);
+    out.last_req_generated_tokens = s.t_last_req_generated.load(std::memory_order_relaxed);
     out.last_prompt_tokens = s.t_last_prompt_tokens.load(std::memory_order_relaxed);
     out.last_cached_tokens = s.t_last_cached_tokens.load(std::memory_order_relaxed);
     out.last_prefill_done = s.t_last_prefill_done.load(std::memory_order_relaxed);
@@ -488,6 +587,7 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
     const int pp = int(prompt.size());
     s.t_requests.fetch_add(1, std::memory_order_relaxed);
     s.t_last_prompt_tokens.store(pp, std::memory_order_relaxed);
+    s.t_current_generated.store(0, std::memory_order_relaxed);
     s.t_phase.store(1, std::memory_order_relaxed);
     const bool reusable = prompt.size() > s.prefix.size() || (prompt.size() == s.prefix.size() && s.cached_greedy && !sample);
     if (cache && reusable && !s.prefix.empty() && std::equal(s.prefix.begin(), s.prefix.end(), prompt.begin())) {
@@ -534,12 +634,13 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
     impl::atomic_add(s.t_prompt_ms_total, stats.prompt_ms);
     s.t_prompt_tokens_total.fetch_add(uint64_t(pp - stats.cached), std::memory_order_relaxed);
     s.t_prompt_cached_total.fetch_add(uint64_t(stats.cached), std::memory_order_relaxed);
+    if (stats.prompt_ms > 0.0 && pp > stats.cached) {
+        s.t_last_req_prompt_tps.store(1000.0 * (pp - stats.cached) / stats.prompt_ms, std::memory_order_relaxed);
+    }
     const bool trace = s.trace;
     const bool lookup = s.split && s.ngram;
     glimmer_phases phases;
-    if (trace || lookup) {
-        for (int i = std::max(0, pp - 64); i < pp; ++i) phases.observe(s.vocab, prompt[i]);
-    }
+    for (int i = std::max(0, pp - 64); i < pp; ++i) phases.observe(s.vocab, prompt[i]);
     tokens history;
     if (lookup) history.assign(prompt.end() - std::min(pp, 16384), prompt.end());
     int retry = 0;
@@ -587,13 +688,17 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
         ++stats.rounds;
         auto phase = glimmer_phases::transition;
         int committed = 0;
+        int rd_reasoning = 0;
+        int rd_output = 0;
+        int rd_last_phase = int(phases.channel);
         bool stop = false;
         do {
-            if (trace || lookup) {
-                const auto current = phases.observe(s.vocab, anchor);
-                if (!committed) phase = current;
-                else if (phase != current) phase = glimmer_phases::transition;
-            }
+            const auto current = phases.observe(s.vocab, anchor);
+            if (!committed) phase = current;
+            else if (phase != current) phase = glimmer_phases::transition;
+            if (current == glimmer_phases::reasoning) ++rd_reasoning;
+            else if (current != glimmer_phases::transition) ++rd_output;
+            rd_last_phase = int(current);
             if (cache && s.split) s.continuation.push_back(anchor);
             ++committed;
             ++emitted;
@@ -620,10 +725,34 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
         }
         const double round_end = now_ms();
         const double rd_ms = round_end - t;
+        const double rd_tps = rd_ms > 0.0 ? 1000.0 * committed / rd_ms : 0.0;
+        const double prev_rd_tps = s.t_rolling_decode_tps.load(std::memory_order_relaxed);
+        if (rd_tps > 0.0) {
+            s.t_last_round_tps.store(rd_tps, std::memory_order_relaxed);
+            s.t_rolling_decode_tps.store(prev_rd_tps > 0.0 ? 0.25 * rd_tps + 0.75 * prev_rd_tps : rd_tps, std::memory_order_relaxed);
+        }
+        if (rd_reasoning > 0 && committed > 0) {
+            const double slice_ms = rd_ms * double(rd_reasoning) / committed;
+            stats.reasoning_tokens += rd_reasoning;
+            stats.reasoning_ms += slice_ms;
+            s.t_reasoning_tokens_total.fetch_add(uint64_t(rd_reasoning), std::memory_order_relaxed);
+            impl::atomic_add(s.t_reasoning_ms_total, slice_ms);
+        }
+        if (rd_output > 0 && committed > 0) {
+            const double slice_ms = rd_ms * double(rd_output) / committed;
+            stats.output_tokens += rd_output;
+            stats.output_ms += slice_ms;
+            s.t_output_tokens_total.fetch_add(uint64_t(rd_output), std::memory_order_relaxed);
+            impl::atomic_add(s.t_output_ms_total, slice_ms);
+        }
         s.t_rounds_total.fetch_add(1, std::memory_order_relaxed);
         s.t_proposed_total.fetch_add(uint64_t(width), std::memory_order_relaxed);
         s.t_accepted_total.fetch_add(uint64_t(committed - 1), std::memory_order_relaxed);
         s.t_emitted_total.fetch_add(uint64_t(committed), std::memory_order_relaxed);
+        s.t_current_generated.store(uint64_t(emitted), std::memory_order_relaxed);
+        s.t_last_width.store(width, std::memory_order_relaxed);
+        s.t_last_drafter.store(joint ? 2 : copied ? 3 : width ? 1 : 0, std::memory_order_relaxed);
+        s.t_last_token_phase.store(rd_last_phase, std::memory_order_relaxed);
         if (copied) s.t_ngram_rounds_total.fetch_add(1, std::memory_order_relaxed);
         impl::atomic_add(s.t_proposal_ms_total, verify - t);
         impl::atomic_add(s.t_verify_ms_total, elapsed);
@@ -640,7 +769,12 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
         }
         if (stop) break;
     }
+    stats.emitted = emitted;
     stats.decode_ms = now_ms() - begin;
+    s.t_last_req_generated.store(emitted, std::memory_order_relaxed);
+    if (stats.decode_ms > 0.0 && emitted > 0) {
+        s.t_last_req_decode_tps.store(1000.0 * emitted / stats.decode_ms, std::memory_order_relaxed);
+    }
     s.t_phase.store(0, std::memory_order_relaxed);
     const int rounds = std::max(1, stats.rounds);
     size_t free_b, total_b;

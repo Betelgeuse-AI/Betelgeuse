@@ -1737,6 +1737,8 @@ public:
     std::unique_ptr<glimmer_engine> glimmer;
     std::atomic<bool> glimmer_ready{false};
     std::chrono::steady_clock::time_point glimmer_boot_time;
+    mutable std::mutex glimmer_recent_mutex;
+    std::deque<json> glimmer_recent_requests;
 #endif
     bool direct_backend = false;
     int32_t direct_ctx_train = 0;
@@ -1987,34 +1989,84 @@ public:
         return 0.0;
     }
 
+    json direct_glimmer_recent_requests() const {
+        json arr = json::array();
+#ifdef BEL_GLIMMER
+        std::lock_guard<std::mutex> lock(glimmer_recent_mutex);
+        for (auto it = glimmer_recent_requests.rbegin(); it != glimmer_recent_requests.rend(); ++it) {
+            arr.push_back(*it);
+        }
+#endif
+        return arr;
+    }
+
     json direct_glimmer_stats() const {
 #ifdef BEL_GLIMMER
         if (glimmer_ready.load(std::memory_order_acquire) && glimmer) {
             const auto t = glimmer->telemetry();
             const double pp_tps = t.prompt_ms_total > 0.0 ? 1000.0 * t.prompt_tokens_total / t.prompt_ms_total : 0.0;
             const double tg_tps = t.decode_ms_total > 0.0 ? 1000.0 * t.emitted_total / t.decode_ms_total : 0.0;
+            const double reason_tps = t.reasoning_ms_total > 0.0 ? 1000.0 * t.reasoning_tokens_total / t.reasoning_ms_total : 0.0;
+            const double output_tps = t.output_ms_total > 0.0 ? 1000.0 * t.output_tokens_total / t.output_ms_total : 0.0;
             const double commit_rd = t.rounds_total > 0 ? double(t.emitted_total) / t.rounds_total : 0.0;
             const double prop_rd = t.rounds_total > 0 ? t.proposal_ms_total / t.rounds_total : 0.0;
             const double ver_rd = t.rounds_total > 0 ? t.verify_ms_total / t.rounds_total : 0.0;
             const uint64_t pp_all = t.prompt_tokens_total + t.prompt_tokens_cached_total;
             const double cache_hit = pp_all > 0 ? double(t.prompt_tokens_cached_total) / pp_all : 0.0;
+            const uint64_t mt12_total = t.mt12_stored_bytes + t.mt12_pinned_bytes;
+            const json mt12_ratio = mt12_total > 0 ? json(double(t.mt12_raw_bytes) / mt12_total) : json(nullptr);
+            const json mt12_bpw = t.mt12_raw_bytes > 0 ? json(4.125 * double(mt12_total) / t.mt12_raw_bytes) : json(nullptr);
+            const int64_t remaining = std::max<int64_t>(0, int64_t(t.capacity) - int64_t(t.pos));
+            const bool is_prefill = t.phase == "prefill";
+            const bool is_decode = t.phase == "decode";
             return {
                 {"active", true},
                 {"mode", t.mode},
                 {"draft_name", t.draft_name},
+                {"draft_type", t.draft_type},
                 {"phase", t.phase},
+                {"last_drafter", t.last_drafter},
+                {"last_token_phase", t.last_token_phase},
                 {"capacity", t.capacity},
                 {"pos", t.pos},
+                {"context_remaining", remaining},
                 {"basin_bits", t.basin_bits},
+                {"basin_hot_len", t.basin_hot_len},
+                {"basin_layers", t.basin_layers},
+                {"basin_gpu_hot_bytes", t.basin_gpu_hot_bytes},
+                {"basin_gpu_index_bytes", t.basin_gpu_index_bytes},
+                {"basin_gpu_meta_bytes", t.basin_gpu_meta_bytes},
+                {"basin_gpu_total_bytes", t.basin_gpu_total_bytes},
+                {"basin_host_pinned_bytes", t.basin_host_pinned_bytes},
                 {"ubatch", t.ubatch},
                 {"promoted", t.promoted},
+                {"last_width", t.last_width},
+                {"spilled_tensors", t.spilled_tensors},
+                {"dma_slots", t.dma_slots},
+                {"dma_stage_bytes", t.dma_stage_bytes},
+                {"zip_verify", t.zip_verify},
                 {"ngram", t.ngram},
+                {"mt12_raw_bytes", t.mt12_raw_bytes},
+                {"mt12_stored_bytes", t.mt12_stored_bytes},
+                {"mt12_pinned_bytes", t.mt12_pinned_bytes},
+                {"mt12_arena_bytes", t.mt12_arena_bytes},
+                {"mt12_arena_slack_bytes", t.mt12_arena_slack_bytes},
+                {"mt12_packed_tensors", t.mt12_packed_tensors},
+                {"mt12_compression_ratio", mt12_ratio},
+                {"mt12_effective_bpw", mt12_bpw},
                 {"requests", t.requests},
                 {"prompt_tokens_total", t.prompt_tokens_total},
                 {"prompt_tokens_cached_total", t.prompt_tokens_cached_total},
                 {"cache_hit_rate", cache_hit},
                 {"continuation_reuses", t.continuation_reuses},
                 {"emitted_total", t.emitted_total},
+                {"current_generated_tokens", t.current_generated_tokens},
+                {"reasoning_tokens_total", t.reasoning_tokens_total},
+                {"reasoning_ms_total", t.reasoning_ms_total},
+                {"reasoning_tokens_per_second", t.reasoning_ms_total > 0.0 ? json(reason_tps) : json(nullptr)},
+                {"output_tokens_total", t.output_tokens_total},
+                {"output_ms_total", t.output_ms_total},
+                {"output_tokens_per_second", t.output_ms_total > 0.0 ? json(output_tps) : json(nullptr)},
                 {"rounds_total", t.rounds_total},
                 {"proposed_total", t.proposed_total},
                 {"accepted_total", t.accepted_total},
@@ -2022,6 +2074,15 @@ public:
                 {"ngram_rounds_total", t.ngram_rounds_total},
                 {"prompt_tokens_per_second", pp_tps},
                 {"generation_tokens_per_second", tg_tps},
+                {"instant_prefill_tps", is_prefill ? t.last_prefill_tps : 0.0},
+                {"instant_decode_tps", is_decode ? t.last_round_tps : 0.0},
+                {"rolling_prefill_tps", t.rolling_prefill_tps},
+                {"rolling_decode_tps", t.rolling_decode_tps},
+                {"last_prefill_tps", t.last_prefill_tps},
+                {"last_round_tps", t.last_round_tps},
+                {"last_req_prompt_tps", t.last_req_prompt_tps},
+                {"last_req_decode_tps", t.last_req_decode_tps},
+                {"last_req_generated_tokens", t.last_req_generated_tokens},
                 {"commit_per_round", commit_rd},
                 {"proposal_ms_per_round", prop_rd},
                 {"verify_ms_per_round", ver_rd},
@@ -5213,6 +5274,34 @@ private:
                 slot.stop = STOP_TYPE_LIMIT;
                 slot.has_next_token = false;
             }
+#ifdef BEL_GLIMMER
+            if (glimmer && ok && !invalid_token) {
+                const char * stop_str = slot.stop == STOP_TYPE_EOS   ? "eos"   :
+                                        slot.stop == STOP_TYPE_WORD  ? "word"  :
+                                        slot.stop == STOP_TYPE_LIMIT ? "limit" : "none";
+                const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                const int64_t gen_n = slot.stats.n_gen;
+                const double pp_tps = result.prompt_ms > 0.0 ? 1000.0 * result.prompt_tokens_processed / result.prompt_ms : 0.0;
+                const double tg_tps = result.decode_ms > 0.0 ? 1000.0 * gen_n / result.decode_ms : 0.0;
+                std::lock_guard<std::mutex> lock(glimmer_recent_mutex);
+                glimmer_recent_requests.push_back({
+                    {"finished_at_ms", now_ms},
+                    {"task_id", slot.task->id},
+                    {"stop", stop_str},
+                    {"prompt_tokens", result.prompt_tokens_processed + result.prompt_tokens_cached},
+                    {"cached_tokens", result.prompt_tokens_cached},
+                    {"generated_tokens", gen_n},
+                    {"prompt_ms", result.prompt_ms},
+                    {"generation_ms", result.decode_ms},
+                    {"prompt_tokens_per_second", pp_tps},
+                    {"generation_tokens_per_second", tg_tps},
+                    {"draft_tokens", result.draft_tokens},
+                    {"draft_accepted", result.draft_accepted},
+                });
+                while (glimmer_recent_requests.size() > 32) glimmer_recent_requests.pop_front();
+            }
+#endif
             slot.print_timings();
             send_final_response(slot);
             slot.release();
@@ -8009,10 +8098,28 @@ void server_routes::init_routes() {
         auto res = create_response(true);
         if (ctx_server.has_glimmer()) {
             const json gl = ctx_server.direct_glimmer_stats();
+            const json gl_recent = ctx_server.direct_glimmer_recent_requests();
             const json gpu_memory = server_gpu_memory();
             const json host_memory = server_host_memory();
             const json gpu_hardware = server_gpu_sensors(gpu_memory);
             const json cpu_utilization = server_cpu_load();
+            static const json cpu_model = []() -> json {
+#ifdef __linux__
+                std::ifstream f("/proc/cpuinfo");
+                std::string line;
+                while (std::getline(f, line)) {
+                    if (line.rfind("model name", 0) == 0) {
+                        const auto colon = line.find(':');
+                        if (colon != std::string::npos) {
+                            auto name = line.substr(colon + 1);
+                            name.erase(0, name.find_first_not_of(" \t"));
+                            if (!name.empty()) return name;
+                        }
+                    }
+                }
+#endif
+                return nullptr;
+            }();
             const std::string phase = gl.value("phase", "idle");
             const std::string mode = gl.value("mode", "base");
             const std::string draft_name = gl.value("draft_name", "none");
@@ -8020,6 +8127,15 @@ void server_routes::init_routes() {
             const int64_t pos = gl.value("pos", int64_t(0));
             const bool active = phase != "idle";
             const std::string method_label = mode == "base" ? "none" : ("glimmer-" + mode);
+            const uint64_t basin_gpu = gl.value("basin_gpu_total_bytes", uint64_t(0));
+            const uint64_t basin_host = gl.value("basin_host_pinned_bytes", uint64_t(0));
+            const uint64_t kv_total = basin_gpu + basin_host;
+            const double slot_gen_tps = active
+                ? gl.value("rolling_decode_tps", 0.0)
+                : gl.value("last_req_decode_tps", 0.0);
+            const int64_t slot_gen_toks = active
+                ? gl.value("current_generated_tokens", int64_t(0))
+                : gl.value("last_req_generated_tokens", int64_t(0));
             json active_device = nullptr;
             if (gpu_memory.contains("device_name")) active_device = gpu_memory.at("device_name");
             const json payload = {
@@ -8037,11 +8153,19 @@ void server_routes::init_routes() {
                     {"name", meta->model_name},
                     {"path", meta->model_path},
                     {"format", "GGUF (FQ4_G256 / MT12)"},
+                    {"architecture", "muse-glimmer"},
+                    {"is_moe", false},
                     {"context_capacity_tokens", cap},
                 }},
                 {"performance", {
                     {"prompt_tokens_per_second", gl.value("prompt_tokens_per_second", 0.0)},
                     {"generation_tokens_per_second", gl.value("generation_tokens_per_second", 0.0)},
+                    {"instant_prompt_tokens_per_second", gl.value("instant_prefill_tps", 0.0)},
+                    {"instant_generation_tokens_per_second", gl.value("instant_decode_tps", 0.0)},
+                    {"rolling_prompt_tokens_per_second", gl.value("rolling_prefill_tps", 0.0)},
+                    {"rolling_generation_tokens_per_second", gl.value("rolling_decode_tps", 0.0)},
+                    {"reasoning_tokens_per_second", gl.value("reasoning_tokens_per_second", json(nullptr))},
+                    {"output_tokens_per_second", gl.value("output_tokens_per_second", json(nullptr))},
                     {"generation_speed_vs_ordinary", nullptr},
                     {"effective_generation_tokens_per_second", gl.value("generation_tokens_per_second", 0.0)},
                     {"prompt_tokens_total", gl.value("prompt_tokens_total", uint64_t(0))},
@@ -8052,13 +8176,24 @@ void server_routes::init_routes() {
                 {"context", {
                     {"capacity_tokens", cap},
                     {"active_tokens", pos},
+                    {"remaining_tokens", std::max<int64_t>(0, cap - pos)},
                     {"utilization", cap > 0 ? json((double) pos / cap) : json(nullptr)},
                 }},
                 {"memory", {
                     {"vram", gpu_memory},
                     {"system_ram", host_memory},
-                    {"context_buffers", json::object()},
-                    {"kv_cache", {{"available", true}, {"basin_bits", gl.value("basin_bits", 0)}, {"allocated_bytes", nullptr}}},
+                    {"context_buffers", {
+                        {"mt12_stored_bytes", gl.value("mt12_stored_bytes", uint64_t(0))},
+                        {"mt12_pinned_bytes", gl.value("mt12_pinned_bytes", uint64_t(0))},
+                        {"dma_stage_bytes", gl.value("dma_stage_bytes", uint64_t(0))},
+                    }},
+                    {"kv_cache", {
+                        {"available", true},
+                        {"basin_bits", gl.value("basin_bits", 0)},
+                        {"gpu_bytes", basin_gpu},
+                        {"host_bytes", basin_host},
+                        {"allocated_bytes", kv_total > 0 ? json(kv_total) : json(nullptr)},
+                    }},
                 }},
                 {"experts", {{"available", false}, {"resident", nullptr}, {"total", nullptr}, {"cpu_offloaded", nullptr}}},
                 {"backend", {
@@ -8070,6 +8205,7 @@ void server_routes::init_routes() {
                 }},
                 {"hardware", {
                     {"gpu", gpu_hardware},
+                    {"cpu_name", cpu_model},
                     {"cpu_utilization_percent", cpu_utilization},
                 }},
                 {"speculative", {
@@ -8077,6 +8213,8 @@ void server_routes::init_routes() {
                     {"supported_methods", json::array({method_label})},
                     {"configured_method", method_label},
                     {"restart_required", false},
+                    {"draft_type", gl.value("draft_type", "none")},
+                    {"last_width", gl.value("last_width", 0)},
                     {"drafted_tokens", gl.value("proposed_total", uint64_t(0))},
                     {"accepted_tokens", gl.value("accepted_total", uint64_t(0))},
                     {"acceptance_rate", gl.value("acceptance_rate", json(nullptr))},
@@ -8092,21 +8230,28 @@ void server_routes::init_routes() {
                 {"slots", json::array({{
                     {"id", 0},
                     {"active", active},
+                    {"phase", phase},
                     {"prompt_tokens", gl.value("last_prompt_tokens", 0)},
-                    {"generated_tokens", gl.value("last_committed", 0)},
+                    {"generated_tokens", slot_gen_toks},
                     {"context_tokens", pos},
                     {"context_capacity_tokens", cap},
-                    {"timings", json::object()},
+                    {"timings", {
+                        {"predicted_per_second", slot_gen_tps > 0.0 ? json(slot_gen_tps) : json(nullptr)},
+                        {"prompt_per_second", gl.value("last_req_prompt_tps", 0.0) > 0.0 ? json(gl.value("last_req_prompt_tps", 0.0)) : json(nullptr)},
+                    }},
                 }})},
                 {"requests", active ? json::array({{
                     {"id", 0},
-                    {"task_id", 0},
+                    {"task_id", gl.value("requests", uint64_t(0))},
+                    {"phase", phase},
                     {"prompt_tokens", gl.value("last_prompt_tokens", 0)},
-                    {"generated_tokens", 0},
+                    {"generated_tokens", gl.value("current_generated_tokens", uint64_t(0))},
                     {"context_capacity_tokens", cap},
-                    {"timings", json::object()},
+                    {"timings", {
+                        {"predicted_per_second", gl.value("rolling_decode_tps", 0.0) > 0.0 ? json(gl.value("rolling_decode_tps", 0.0)) : json(nullptr)},
+                    }},
                 }}) : json::array()},
-                {"recent_requests", json::array()},
+                {"recent_requests", gl_recent},
             };
             res->ok(payload);
             return res;
