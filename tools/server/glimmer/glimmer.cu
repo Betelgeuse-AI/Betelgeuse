@@ -99,7 +99,7 @@ struct glimmer_engine::impl {
     bool gpu_pick = false;
     bool cached_greedy = false;
     bool workspace = false;
-    tokens prefix;
+    tokens prefix, continuation;
     llama_token first = LLAMA_TOKEN_NULL;
     std::vector<uint8_t> target_state, draft_state;
 
@@ -124,7 +124,7 @@ struct glimmer_engine::impl {
         mode = requested;
         this->capacity = capacity;
         const bool solo = mode == "solo";
-        df = mode == "da" || mode == "da2";
+        df = mode == "da" || mode == "da2" || mode == "agent";
         if (!df && !solo && mode != "base") throw std::runtime_error("invalid BEL_GLIMMER mode");
         if (capacity < 256 || capacity > 1056768) throw std::runtime_error("Glimmer needs -c 256..1056768");
         const auto draft = setting("BEL_GLIMMER_DRAFT");
@@ -172,6 +172,10 @@ struct glimmer_engine::impl {
         gws.offload = cold ? 156 : df ? 121 : solo ? 52 : 24;
         gws.ubatch = cold ? (mix ? 512 : 256) : df || solo ? 128 : 512;
         double arena = cold ? 9625 : df ? 10040 : solo ? 10870 : 11174;
+        if (cold && mode == "agent" && capacity <= 262144) {
+            gws.offload = mix ? 132 : 137;
+            arena = mix ? 9900 : 9840;
+        }
         if (cold && solo) {
             gws.offload = 72;
             arena = 10620;
@@ -258,6 +262,28 @@ struct glimmer_engine::impl {
         GGML_ASSERT(llama_memory_seq_pos_max(mem, 0) == end - 1);
     }
 
+    int reuse_continuation(const tokens & input) {
+        const int start = int(prefix.size());
+        int end = start;
+        // Leave one token to produce fresh next-token logits.
+        while (end + 1 < int(input.size()) && end - start < int(continuation.size()) &&
+               input[end] == continuation[end - start]) ++end;
+        if (end == start) return 0;
+        auto covers = [&](llama_context * context, int window) {
+            const auto mem = llama_get_memory(context);
+            const auto first_pos = llama_memory_seq_pos_min(mem, 0);
+            return first_pos >= 0 && first_pos <= std::max(0, end - window) &&
+                   llama_memory_seq_pos_max(mem, 0) == start + int(continuation.size()) - 1;
+        };
+        if (!covers(ctx, llama_model_n_swa(model)) || !covers(dft.ctx, 2048)) return 0;
+        if (end < start + int(continuation.size())) {
+            g6basin.truncate(end);
+            rollback(end);
+            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(dft.ctx), 0, end, -1));
+        }
+        return end;
+    }
+
     bool prefill(const tokens & input, int start, const std::function<bool()> & cancelled) {
         const int end = int(input.size());
         const llama_token * data = input.data();
@@ -317,16 +343,20 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
     const int pp = int(prompt.size());
     const bool reusable = prompt.size() > s.prefix.size() || (prompt.size() == s.prefix.size() && s.cached_greedy && !sample);
     if (cache && reusable && !s.prefix.empty() && std::equal(s.prefix.begin(), s.prefix.end(), prompt.begin())) {
-        stats.cached = int(s.prefix.size());
-        g6basin.truncate(stats.cached);
-        restore_state(s.ctx, s.target_state);
-        if (s.df) restore_state(s.dft.ctx, s.draft_state);
+        if (s.mode == "agent") stats.cached = s.reuse_continuation(prompt);
+        if (!stats.cached) {
+            stats.cached = int(s.prefix.size());
+            g6basin.truncate(stats.cached);
+            restore_state(s.ctx, s.target_state);
+            if (s.df) restore_state(s.dft.ctx, s.draft_state);
+        }
     } else {
         s.prefix.clear();
         g6basin.reset();
         llama_memory_clear(llama_get_memory(s.ctx), true);
         if (s.df) llama_memory_clear(llama_get_memory(s.dft.ctx), true);
     }
+    s.continuation.clear();
     if (stats.cached < pp) {
         if (!s.prefill(prompt, stats.cached, cancelled)) {
             s.prefix.clear();
@@ -388,6 +418,7 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
                 if (!committed) phase = current;
                 else if (phase != current) phase = glimmer_phases::transition;
             }
+            if (cache && s.mode == "agent") s.continuation.push_back(anchor);
             ++committed;
             ++emitted;
             stop = !emit(anchor) || llama_vocab_is_eog(s.vocab, anchor) || emitted == limit;
