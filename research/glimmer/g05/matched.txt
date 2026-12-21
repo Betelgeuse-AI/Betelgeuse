@@ -30,3 +30,27 @@ mode=da pp=128 pp_ms=225.524 pp_tps=567.567 emitted=64 ms=2410.090 tps=26.555 ro
 mode=da2 pp=128 pp_ms=225.455 pp_tps=567.741 emitted=64 ms=2412.391 tps=26.530 rounds=30 proposed=210 accepted=34 commit=2.133 draft_ms=345.154 prop_ms=323.239 inj_ms=21.915 verify_ms=2067.045 pick_ms=0.070 rb_ms=0.108 basin_ms=0.004 rows=240 matches=64/64 exact=1 hist=0:11,1:10,2:5,3:3,5:1, widths=7:30, prefix=64
 peak_rss_mib=3241.09
 sampled_gpu_peak_mib=12123.06 free_min_mib=164.94 rss_hwm_mib=3242.37 anon_peak_mib=583.27 available_min_mib=11801.81 exit=0
+=== final128 ===
+args: /tmp/g05/final /home/zyxciss/Models/Muse-Glimmer-1.5-30B-FQ4-G256.gguf /home/zyxciss/.cache/glimmer-g05/43224.gguf 128 128 code,math,qa,prose base,da2 121 128 6
+mt_codec(12b) avg_bits/triple=7.3420 mag_bpw=2.4473 (+sign=3.4473)
+codec=MT12 tensors=417 tested=0 raw=13668475392 stored=10509444608 bpw=3.171638 norms=5617664 resident_mib=10027.955
+mt_payload_max=665 min_length=5
+arena_mib=10040.000 packed_device_mib=10022.587 arena_slack_mib=17.413 pinned_mib=1414.638 stage_mib=47.342 dma_slots=4 use_zv=1 total_bpw=3.619299
+gpu_pick=1 gate_spill=1 ubatch=128
+dflash ngl=6 device_features=1 draft_ctx=2304 draft_kv=q4_0
+mode=base pp=64 pp_ms=324.373 pp_tps=197.304 emitted=3 ms=212.137 tps=14.142 rounds=3 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=212.097 pick_ms=0.006 rb_ms=0.000 basin_ms=0.000 rows=3 matches=0/0 exact=-1 hist=0:3, widths=0:3, prefix=0
+mode=d15 pp=64 pp_ms=177.955 pp_tps=359.641 emitted=3 ms=398.122 tps=7.535 rounds=3 proposed=45 accepted=0 commit=1.000 draft_ms=126.243 prop_ms=115.553 inj_ms=10.689 verify_ms=271.850 pick_ms=0.007 rb_ms=0.018 basin_ms=0.000 rows=48 matches=0/0 exact=-1 hist=0:3, widths=15:3, prefix=0
+task=code
+mode=base pp=128 pp_ms=231.221 pp_tps=553.582 emitted=128 ms=8592.608 tps=14.897 rounds=128 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=8592.384 pick_ms=0.158 rb_ms=0.003 basin_ms=0.009 rows=128 matches=0/0 exact=-1 hist=0:128, widths=0:128, prefix=0
+mode=da2 pp=128 pp_ms=224.409 pp_tps=570.388 emitted=128 ms=925.887 tps=138.246 rounds=10 proposed=142 accepted=118 commit=12.800 draft_ms=118.024 prop_ms=107.686 inj_ms=10.338 verify_ms=807.788 pick_ms=0.048 rb_ms=0.023 basin_ms=0.001 rows=152 matches=128/128 exact=1 hist=3:2,9:1,14:2,15:5, widths=7:1,15:9, prefix=128
+task=math
+mode=base pp=128 pp_ms=221.491 pp_tps=577.902 emitted=128 ms=8541.878 tps=14.985 rounds=128 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=8541.660 pick_ms=0.162 rb_ms=0.002 basin_ms=0.007 rows=128 matches=0/0 exact=-1 hist=0:128, widths=0:128, prefix=0
+mode=da2 pp=128 pp_ms=224.900 pp_tps=569.142 emitted=128 ms=1237.676 tps=103.420 rounds=14 proposed=162 accepted=114 commit=9.143 draft_ms=165.948 prop_ms=151.251 inj_ms=14.698 verify_ms=1071.628 pick_ms=0.057 rb_ms=0.037 basin_ms=0.001 rows=176 matches=128/128 exact=1 hist=0:1,3:2,5:1,6:2,7:1,8:1,9:1,10:1,12:1,15:3, widths=7:6,15:8, prefix=128
+task=qa
+mode=base pp=128 pp_ms=222.250 pp_tps=575.929 emitted=128 ms=8554.271 tps=14.963 rounds=128 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=8554.068 pick_ms=0.153 rb_ms=0.002 basin_ms=0.007 rows=128 matches=0/0 exact=-1 hist=0:128, widths=0:128, prefix=0
+mode=da2 pp=128 pp_ms=225.330 pp_tps=568.056 emitted=128 ms=1103.446 tps=116.000 rounds=12 proposed=164 accepted=116 commit=10.667 draft_ms=141.422 prop_ms=129.962 inj_ms=11.460 verify_ms=961.927 pick_ms=0.057 rb_ms=0.035 basin_ms=0.001 rows=176 matches=128/128 exact=1 hist=0:2,7:1,11:4,12:2,13:2,15:1, widths=7:2,15:10, prefix=128
+task=prose
+mode=base pp=128 pp_ms=229.994 pp_tps=556.535 emitted=128 ms=8632.130 tps=14.828 rounds=128 proposed=0 accepted=0 commit=1.000 draft_ms=0.000 prop_ms=0.000 inj_ms=0.000 verify_ms=8631.863 pick_ms=0.193 rb_ms=0.002 basin_ms=0.010 rows=128 matches=0/0 exact=-1 hist=0:128, widths=0:128, prefix=0
+mode=da2 pp=128 pp_ms=225.479 pp_tps=567.679 emitted=128 ms=5244.222 tps=24.408 rounds=64 proposed=488 accepted=64 commit=2.000 draft_ms=738.989 prop_ms=694.157 inj_ms=44.832 verify_ms=4504.838 pick_ms=0.135 rb_ms=0.239 basin_ms=0.006 rows=552 matches=87/128 exact=0 hist=0:29,1:22,2:6,3:3,5:3,6:1, widths=7:59,15:5, prefix=86 mismatch=4089/21853
+peak_rss_mib=1851.73
+sampled_gpu_peak_mib=12123.12 free_min_mib=164.88 rss_hwm_mib=1851.73 anon_peak_mib=452.09 available_min_mib=11997.79 exit=0

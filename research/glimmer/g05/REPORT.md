@@ -19,6 +19,17 @@ One timed sequence per task and mode after warmup. Same pp=128, tg=64, ubatch=12
 
 All three speculative modes matched the respective base sequences 64/64 in all four cases. Three-domain da2 accepted 172/252 proposals over 20 rounds vs 172/300 for d15. Mean da2 ms/round: **78.318 verify**, 10.786 proposal, 1.000 injection, 0.004 host pick, 0.003 rollback, 90.113 total. Fixed d15 took 82.813 verify and 94.621 total. Verification includes the other target operations, overlapped DMA and backend sampling. The final larger draft placement sacrifices ordinary speed vs the remeasured 16.40 G04 ordinary control, despite exceeding the previously published 14.37.
 
+### Extended check: same prompts, 128 emitted tokens
+
+| Task | base tok/s | da2 tok/s | rounds | positions matching base | common prefix |
+|---|---:|---:|---:|---:|---:|
+| Code | 14.897 | 138.246 | 10 | 128/128 | 128 |
+| Math | 14.985 | 103.420 | 14 | 128/128 | 128 |
+| Factual QA | 14.963 | 116.000 | 12 | 128/128 | 128 |
+| Prose | 14.828 | 24.408 | 64 | 87/128 | 86 |
+
+The three-domain aggregate was 117.539 tok/s (384/384, 348 accepted out of 468 offered, mean verify 78.926 ms, total 90.750 ms). Including prose it was 60.156 tok/s. The first prose mismatch is token 87, base ID 4089 vs da2 ID 21853. This is a later divergence than the G03 control. Exact speculative equivalence is not established. This extends generation length, not prompt diversity or task quality evaluation. Peak sampled VRAM was 12,123.12 MiB, free minimum 164.88 MiB. Raw logs: `matched.txt`.
+
 ## Uncached prefill
 
 The sweep used 3,072 actual input tokens, synthetic `code`, tg=3, host INT8 BasinKV, `mix` on GPU, Q4_0 draft KV and one DMA slot. Each mode clears both relevant caches before timing, after warming kernels and allocation. `base` keeps the draft resident; `d15` also injects the last 2,048 prompt features into the draft. Timing includes target attention, stage/commit, and synchronization but not model load, packing or tokenization. The 2,048 case has a 1,024 tail. These are the prefill-stage results (`p1`, before the all-projection codebook and verification updates), not a synthetic GEMM extrapolation.
