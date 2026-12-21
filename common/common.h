@@ -670,6 +670,15 @@ struct common_params {
     int32_t cuda_graph_min_free_mib = -1; // --cuda-graph-min-free-mib
     int32_t canonical_arithmetic   = -1;  // --canonical-arithmetic / --no-canonical-arithmetic
 
+    // Muse Glimmer packed CUDA engine (CLI > legacy BEL_GLIMMER* env > unset)
+    std::string glimmer_mode;             // --glimmer-mode: "" unset | "base" | "da" | "da2" | "agent" | "solo"
+    std::string glimmer_draft;            // --glimmer-draft PATH
+    std::string glimmer_solo;             // --glimmer-solo PATH
+    int32_t glimmer_basin          = 0;   // --glimmer-basin 4|8 (0 = auto)
+    int32_t glimmer_ngram          = -1;  // --glimmer-ngram / --no-glimmer-ngram (-1 = unset)
+    int32_t glimmer_trace          = -1;  // --glimmer-trace / --no-glimmer-trace (-1 = unset)
+    bool    bel_env_resolved       = false;
+
     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
 

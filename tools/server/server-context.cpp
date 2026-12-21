@@ -1735,6 +1735,7 @@ public:
 #endif
 #ifdef BEL_GLIMMER
     std::unique_ptr<glimmer_engine> glimmer;
+    std::atomic<bool> glimmer_ready{false};
 #endif
     bool direct_backend = false;
     int32_t direct_ctx_train = 0;
@@ -1968,6 +1969,66 @@ public:
         return {{"available", false}};
     }
 
+    bool has_glimmer() const {
+#ifdef BEL_GLIMMER
+        return glimmer_ready.load(std::memory_order_acquire);
+#else
+        return false;
+#endif
+    }
+
+    json direct_glimmer_stats() const {
+#ifdef BEL_GLIMMER
+        if (glimmer_ready.load(std::memory_order_acquire) && glimmer) {
+            const auto t = glimmer->telemetry();
+            const double pp_tps = t.prompt_ms_total > 0.0 ? 1000.0 * t.prompt_tokens_total / t.prompt_ms_total : 0.0;
+            const double tg_tps = t.decode_ms_total > 0.0 ? 1000.0 * t.emitted_total / t.decode_ms_total : 0.0;
+            const double commit_rd = t.rounds_total > 0 ? double(t.emitted_total) / t.rounds_total : 0.0;
+            const double prop_rd = t.rounds_total > 0 ? t.proposal_ms_total / t.rounds_total : 0.0;
+            const double ver_rd = t.rounds_total > 0 ? t.verify_ms_total / t.rounds_total : 0.0;
+            const uint64_t pp_all = t.prompt_tokens_total + t.prompt_tokens_cached_total;
+            const double cache_hit = pp_all > 0 ? double(t.prompt_tokens_cached_total) / pp_all : 0.0;
+            return {
+                {"active", true},
+                {"mode", t.mode},
+                {"draft_name", t.draft_name},
+                {"phase", t.phase},
+                {"capacity", t.capacity},
+                {"pos", t.pos},
+                {"basin_bits", t.basin_bits},
+                {"ubatch", t.ubatch},
+                {"promoted", t.promoted},
+                {"ngram", t.ngram},
+                {"requests", t.requests},
+                {"prompt_tokens_total", t.prompt_tokens_total},
+                {"prompt_tokens_cached_total", t.prompt_tokens_cached_total},
+                {"cache_hit_rate", cache_hit},
+                {"continuation_reuses", t.continuation_reuses},
+                {"emitted_total", t.emitted_total},
+                {"rounds_total", t.rounds_total},
+                {"proposed_total", t.proposed_total},
+                {"accepted_total", t.accepted_total},
+                {"acceptance_rate", t.proposed_total > 0 ? json(double(t.accepted_total) / t.proposed_total) : json(nullptr)},
+                {"ngram_rounds_total", t.ngram_rounds_total},
+                {"prompt_tokens_per_second", pp_tps},
+                {"generation_tokens_per_second", tg_tps},
+                {"commit_per_round", commit_rd},
+                {"proposal_ms_per_round", prop_rd},
+                {"verify_ms_per_round", ver_rd},
+                {"last_prompt_tokens", t.last_prompt_tokens},
+                {"last_cached_tokens", t.last_cached_tokens},
+                {"last_prefill_done", t.last_prefill_done},
+                {"last_committed", t.last_committed},
+                {"last_proposal_ms", t.last_proposal_ms},
+                {"last_verify_ms", t.last_verify_ms},
+                {"last_round_ms", t.last_round_ms},
+                {"last_free_mib", t.last_free_mib},
+            };
+        }
+#endif
+        return {{"active", false}};
+    }
+
 private:
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
@@ -1990,6 +2051,7 @@ private:
 
     void destroy() {
 #ifdef BEL_GLIMMER
+        glimmer_ready.store(false, std::memory_order_release);
         glimmer.reset();
 #endif
 #ifdef LLAMA_BUILD_INKLING2_ENGINE
@@ -2094,7 +2156,7 @@ private:
     }
 
 #ifdef BEL_GLIMMER
-    bool init_glimmer(common_params & params, const char * mode) {
+    bool init_glimmer(common_params & params) {
         if (!params.mmproj.path.empty() || params.embedding || params.sleep_idle_seconds > 0 ||
             !params.lora_adapters.empty() || params.speculative.has_dft() ||
             std::any_of(params.speculative.types.begin(), params.speculative.types.end(), [](auto t) { return t != COMMON_SPECULATIVE_TYPE_NONE; })) {
@@ -2107,7 +2169,15 @@ private:
             params_base.sampling.temp = 0;
             params_base.ctx_shift = false;
             n_ctx = params_base.n_ctx = params.n_ctx ? params.n_ctx : 4096;
-            glimmer = std::make_unique<glimmer_engine>(params.model.path, n_ctx, mode);
+            glimmer_config cfg;
+            cfg.mode = params.glimmer_mode;
+            cfg.draft_path = params.glimmer_draft;
+            cfg.solo_path = params.glimmer_solo;
+            cfg.basin_bits = params.glimmer_basin;
+            cfg.ngram = params.glimmer_ngram > 0;
+            cfg.trace = params.glimmer_trace > 0;
+            glimmer = std::make_unique<glimmer_engine>(params.model.path, n_ctx, cfg);
+            glimmer_ready.store(true, std::memory_order_release);
             model_tgt = glimmer->model();
             ctx_tgt = glimmer->context();
             vocab = llama_model_get_vocab(model_tgt);
@@ -2414,11 +2484,10 @@ private:
         const bool is_resume = sleeping;
 
         params_base = params;
-        if (const char * mode = std::getenv("BEL_GLIMMER")) {
+        if (!params.glimmer_mode.empty()) {
 #ifdef BEL_GLIMMER
-            return init_glimmer(params, mode);
+            return init_glimmer(params);
 #else
-            (void) mode;
             SRV_ERR("%s", "Glimmer requires a build with BEL_GLIMMER_BASINKV\n");
             return false;
 #endif
@@ -7920,7 +7989,113 @@ void server_routes::init_routes() {
     };
 
     this->get_betelgeuse_telemetry = [this](const server_http_req & req) {
+        static const auto server_boot_time = std::chrono::steady_clock::now();
+        const double uptime_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - server_boot_time).count();
         auto res = create_response(true);
+        if (ctx_server.has_glimmer()) {
+            const json gl = ctx_server.direct_glimmer_stats();
+            const json gpu_memory = server_gpu_memory();
+            const json host_memory = server_host_memory();
+            const json gpu_hardware = server_gpu_sensors(gpu_memory);
+            const json cpu_utilization = server_cpu_load();
+            const std::string phase = gl.value("phase", "idle");
+            const std::string mode = gl.value("mode", "base");
+            const std::string draft_name = gl.value("draft_name", "none");
+            const int64_t cap = gl.value("capacity", int64_t(meta->slot_n_ctx));
+            const int64_t pos = gl.value("pos", int64_t(0));
+            const bool active = phase != "idle";
+            const std::string method_label = mode == "base" ? "none" : ("glimmer-" + mode);
+            json active_device = nullptr;
+            if (gpu_memory.contains("device_name")) active_device = gpu_memory.at("device_name");
+            const json payload = {
+                {"schema_version", 1},
+                {"timestamp_unix_ms", (int64_t) std::time(nullptr) * 1000},
+                {"server", {
+                    {"state", active ? "processing" : "idle"},
+                    {"phase", phase},
+                    {"version", BETELGEUSE_VERSION},
+                    {"uptime_seconds", uptime_seconds},
+                    {"active_requests", active ? 1 : 0},
+                    {"queued_requests", 0},
+                }},
+                {"model", {
+                    {"name", meta->model_name},
+                    {"path", meta->model_path},
+                    {"format", "GGUF (FQ4_G256 / MT12)"},
+                    {"context_capacity_tokens", cap},
+                }},
+                {"performance", {
+                    {"prompt_tokens_per_second", gl.value("prompt_tokens_per_second", 0.0)},
+                    {"generation_tokens_per_second", gl.value("generation_tokens_per_second", 0.0)},
+                    {"generation_speed_vs_ordinary", nullptr},
+                    {"effective_generation_tokens_per_second", gl.value("generation_tokens_per_second", 0.0)},
+                    {"prompt_tokens_total", gl.value("prompt_tokens_total", uint64_t(0))},
+                    {"prompt_tokens_cached_total", gl.value("prompt_tokens_cached_total", uint64_t(0))},
+                    {"cache_hit_rate", gl.value("cache_hit_rate", 0.0)},
+                    {"generated_tokens_total", gl.value("emitted_total", uint64_t(0))},
+                }},
+                {"context", {
+                    {"capacity_tokens", cap},
+                    {"active_tokens", pos},
+                    {"utilization", cap > 0 ? json((double) pos / cap) : json(nullptr)},
+                }},
+                {"memory", {
+                    {"vram", gpu_memory},
+                    {"system_ram", host_memory},
+                    {"context_buffers", json::object()},
+                    {"kv_cache", {{"available", true}, {"basin_bits", gl.value("basin_bits", 0)}, {"allocated_bytes", nullptr}}},
+                }},
+                {"experts", {{"available", false}, {"resident", nullptr}, {"total", nullptr}, {"cpu_offloaded", nullptr}}},
+                {"backend", {
+                    {"name", "glimmer-cuda"},
+                    {"profile", mode},
+                    {"draft", draft_name},
+                    {"active_device", active_device},
+                    {"gpu_layers_requested", params.n_gpu_layers},
+                }},
+                {"hardware", {
+                    {"gpu", gpu_hardware},
+                    {"cpu_utilization_percent", cpu_utilization},
+                }},
+                {"speculative", {
+                    {"methods", mode == "base" ? json::array() : json::array({method_label})},
+                    {"supported_methods", json::array({method_label})},
+                    {"configured_method", method_label},
+                    {"restart_required", false},
+                    {"drafted_tokens", gl.value("proposed_total", uint64_t(0))},
+                    {"accepted_tokens", gl.value("accepted_total", uint64_t(0))},
+                    {"acceptance_rate", gl.value("acceptance_rate", json(nullptr))},
+                    {"commit_per_round", gl.value("commit_per_round", 0.0)},
+                    {"proposal_ms_per_round", gl.value("proposal_ms_per_round", 0.0)},
+                    {"verify_ms_per_round", gl.value("verify_ms_per_round", 0.0)},
+                    {"last_proposal_ms", gl.value("last_proposal_ms", 0.0)},
+                    {"last_verify_ms", gl.value("last_verify_ms", 0.0)},
+                    {"last_round_ms", gl.value("last_round_ms", 0.0)},
+                }},
+                {"glimmer", gl},
+                {"mla", {{"available", false}, {"enabled", nullptr}, {"visits", nullptr}}},
+                {"slots", json::array({{
+                    {"id", 0},
+                    {"active", active},
+                    {"prompt_tokens", gl.value("last_prompt_tokens", 0)},
+                    {"generated_tokens", gl.value("last_committed", 0)},
+                    {"context_tokens", pos},
+                    {"context_capacity_tokens", cap},
+                    {"timings", json::object()},
+                }})},
+                {"requests", active ? json::array({{
+                    {"id", 0},
+                    {"task_id", 0},
+                    {"prompt_tokens", gl.value("last_prompt_tokens", 0)},
+                    {"generated_tokens", 0},
+                    {"context_capacity_tokens", cap},
+                    {"timings", json::object()},
+                }}) : json::array()},
+                {"recent_requests", json::array()},
+            };
+            res->ok(payload);
+            return res;
+        }
         auto make_payload = [&](const server_metrics & metrics, const json & slots, const json & memory_breakdown,
                                 const json & recent_requests, int active_slots, int deferred, bool sleeping) {
             json methods = json::array();
@@ -8018,7 +8193,9 @@ void server_routes::init_routes() {
                 {"timestamp_unix_ms", timestamp},
                 {"server", {
                     {"state", sleeping ? "sleeping" : (active_slots > 0 ? "processing" : "idle")},
+                    {"phase", sleeping ? "sleeping" : (active_slots > 0 ? "processing" : "idle")},
                     {"version", BETELGEUSE_VERSION},
+                    {"uptime_seconds", uptime_seconds},
                     {"active_requests", active_slots},
                     {"queued_requests", deferred},
                 }},
@@ -8074,6 +8251,7 @@ void server_routes::init_routes() {
                     {"speedup_over_ordinary", ngram_speedup},
                     {"performance_improvement_over_ordinary", ngram_improvement},
                 }},
+                {"glimmer", {{"active", false}}},
                 {"mla", {{"available", false}, {"enabled", nullptr}, {"visits", nullptr}}},
                 {"slots", slot_states},
                 {"requests", requests},

@@ -5,7 +5,10 @@
 #include "g04/verify.cuh"
 #include "g04/dflash.h"
 #include "g06/basin.cuh"
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <stdexcept>
@@ -62,11 +65,6 @@ namespace {
 // The MT12 kernels and BasinKV callbacks share device workspace.
 std::mutex workspace_mutex;
 
-std::string setting(const char * name) {
-    const char * value = getenv(name);
-    return value ? value : "";
-}
-
 void check_file(const std::string & path, int64_t bytes, const char * description) {
     struct stat st{};
     if (stat(path.c_str(), &st) || st.st_size != bytes) {
@@ -97,6 +95,10 @@ struct glimmer_engine::impl {
     int nv = 202048;
     int capacity = 0;
     std::string mode;
+    std::string draft_name = "none";
+    int basin_bits = 0;
+    bool ngram = false;
+    bool trace = false;
     bool df = false;
     bool gpu_pick = false;
     bool cached_greedy = false;
@@ -107,6 +109,38 @@ struct glimmer_engine::impl {
     tokens prefix, continuation;
     llama_token first = LLAMA_TOKEN_NULL;
     std::vector<uint8_t> target_state, draft_state;
+
+    // Lock-free telemetry counters updated at chunk/round boundaries.
+    std::atomic<int> t_phase{0}; // 0=idle, 1=prefill, 2=decode
+    std::atomic<int> t_pos{0};
+    std::atomic<int> t_ubatch{0};
+    std::atomic<int> t_promoted{0};
+    std::atomic<uint64_t> t_requests{0};
+    std::atomic<uint64_t> t_prompt_tokens_total{0};
+    std::atomic<uint64_t> t_prompt_cached_total{0};
+    std::atomic<uint64_t> t_continuation_reuses{0};
+    std::atomic<uint64_t> t_emitted_total{0};
+    std::atomic<uint64_t> t_rounds_total{0};
+    std::atomic<uint64_t> t_proposed_total{0};
+    std::atomic<uint64_t> t_accepted_total{0};
+    std::atomic<uint64_t> t_ngram_rounds_total{0};
+    std::atomic<double> t_prompt_ms_total{0.0};
+    std::atomic<double> t_decode_ms_total{0.0};
+    std::atomic<double> t_proposal_ms_total{0.0};
+    std::atomic<double> t_verify_ms_total{0.0};
+    std::atomic<int> t_last_prompt_tokens{0};
+    std::atomic<int> t_last_cached_tokens{0};
+    std::atomic<int> t_last_prefill_done{0};
+    std::atomic<int> t_last_committed{0};
+    std::atomic<double> t_last_proposal_ms{0.0};
+    std::atomic<double> t_last_verify_ms{0.0};
+    std::atomic<double> t_last_round_ms{0.0};
+    std::atomic<double> t_last_free_mib{0.0};
+
+    static void atomic_add(std::atomic<double> & dst, double delta) {
+        double cur = dst.load(std::memory_order_relaxed);
+        while (!dst.compare_exchange_weak(cur, cur + delta, std::memory_order_relaxed)) {}
+    }
 
     ~impl() {
         if (!owner.owns_lock()) return;
@@ -125,28 +159,37 @@ struct glimmer_engine::impl {
         if (model) llama_model_free(model);
     }
 
-    void init(const std::string & path, int capacity, const std::string & requested) {
+    void init(const std::string & path, int capacity, const glimmer_config & cfg) {
         if (!owner.owns_lock()) throw std::runtime_error("only one Glimmer engine is supported");
-        mode = requested;
+        mode = cfg.mode;
+        ngram = cfg.ngram;
+        trace = cfg.trace;
         this->capacity = capacity;
         const bool solo = mode == "solo";
         df = mode == "da" || mode == "da2" || mode == "agent";
-        if (!df && !solo && mode != "base") throw std::runtime_error("invalid BEL_GLIMMER mode");
+        if (!df && !solo && mode != "base") throw std::runtime_error("invalid --glimmer-mode (expected base, da2, agent, solo, or da)");
         if (capacity < 256 || capacity > 1056768) throw std::runtime_error("Glimmer needs -c 256..1056768");
-        const auto draft = setting("BEL_GLIMMER_DRAFT");
-        const auto basin = setting("BEL_GLIMMER_BASIN");
-        if (basin != "" && basin != "4" && basin != "8") throw std::runtime_error("BEL_GLIMMER_BASIN must be 4 or 8");
-        const bool cold = capacity > 4096 || !basin.empty();
-        const int bits = basin == "4" ? 4 : 8;
-        const auto lora = setting("BEL_GLIMMER_SOLO");
-        if (solo) check_file(lora, 235297504, "BEL_GLIMMER_SOLO=SoloSpec-F16.gguf");
+        const auto & draft = cfg.draft_path;
+        if (cfg.basin_bits != 0 && cfg.basin_bits != 4 && cfg.basin_bits != 8) {
+            throw std::runtime_error("--glimmer-basin must be 4 or 8");
+        }
+        const bool cold = capacity > 4096 || cfg.basin_bits != 0;
+        const int bits = cfg.basin_bits == 4 ? 4 : 8;
+        basin_bits = cold ? bits : 0;
+        const auto & lora = cfg.solo_path;
+        if (solo) {
+            check_file(lora, 235297504, "--glimmer-solo (Muse-Glimmer-SoloSpec-F16.gguf)");
+            draft_name = std::filesystem::path(lora).filename().string();
+        }
         check_file(path, 14381453504LL, "Muse Glimmer 1.5 30B FQ4-G256");
         bool mix = false;
         if (df) {
             struct stat st{};
-            mix = !stat(draft.c_str(), &st) && st.st_size == 1109625280;
-            const bool edge_q3 = mode == "agent" && st.st_size == 1190615488;
-            if (!mix && !edge_q3) check_file(draft, 1337020864, "BEL_GLIMMER_DRAFT=43224.gguf or mix.gguf (agent also accepts 32223.gguf)");
+            const bool exists = stat(draft.c_str(), &st) == 0;
+            mix = exists && st.st_size == 1109625280;
+            const bool edge_q3 = mode == "agent" && exists && st.st_size == 1190615488;
+            if (!mix && !edge_q3) check_file(draft, 1337020864, "--glimmer-draft (43224/mix, or 32223 for agent)");
+            draft_name = std::filesystem::path(draft).filename().string();
         }
         if (df) {
             std::unique_ptr<gguf_context, decltype(&gguf_free)> meta(gguf_init_from_file(draft.c_str(), {true, nullptr}), gguf_free);
@@ -181,11 +224,14 @@ struct glimmer_engine::impl {
         double arena = cold ? 9625 : df ? 10040 : solo ? 10870 : 11174;
         if (mode == "agent") {
             if (capacity <= 4096 || capacity > 262144 || bits != 8) {
-                throw std::runtime_error("BEL_GLIMMER=agent needs 4097..262144 positions and INT8 BasinKV; use da2 for other profiles");
+                throw std::runtime_error("--glimmer-mode agent needs -c 4097..262144 and INT8 BasinKV; use --glimmer-mode da2 for other profiles");
             }
             split = true;
             gws.wide_zip = true;
             gws.ubatch = 512;
+        }
+        if (ngram && !split) {
+            throw std::runtime_error("--glimmer-ngram requires --glimmer-mode agent");
         }
         if (cold && solo) {
             gws.offload = 72;
@@ -232,7 +278,11 @@ struct glimmer_engine::impl {
         if (!ctx) throw std::runtime_error("cannot create packed target context");
         b = llama_batch_ext_init(ctx);
         if (df) dft.init(draft.c_str(), ctx, 6, GGML_TYPE_Q4_0);
-        fprintf(stderr, "glimmer: MT12 mode=%s context=%d batch=%d basin=%d DMA=%d ZipVerify=%d\n", mode.c_str(), capacity, gws.ubatch, cold ? bits : 0, gws.n_slots, gws.use_zv);
+        t_ubatch.store(gws.ubatch, std::memory_order_relaxed);
+        t_last_free_mib.store(free_b / mib, std::memory_order_relaxed);
+        fprintf(stderr, "glimmer: MT12 mode=%s context=%d batch=%d basin=%d DMA=%d ZipVerify=%d draft=%s ngram=%d trace=%d\n",
+                mode.c_str(), capacity, gws.ubatch, cold ? bits : 0, gws.n_slots, gws.use_zv,
+                draft_name.c_str(), ngram ? 1 : 0, trace ? 1 : 0);
     }
 
     void submit(int pos, const tokens & ids, int depth) {
@@ -310,7 +360,10 @@ struct glimmer_engine::impl {
             gws.prefetch_into(i, gws.ring_enq);
         }
         CU(cudaStreamSynchronize(gws.dma));
-        if (setting("BEL_GLIMMER_TRACE") == "1") fprintf(stderr, "glimmer_phase: rows=%d promoted=%d free_before=%.2f ms=%.2f\n", rows, count, free_b / mib, now_ms() - start);
+        t_ubatch.store(rows, std::memory_order_relaxed);
+        t_promoted.store(count, std::memory_order_relaxed);
+        t_last_free_mib.store(free_b / mib, std::memory_order_relaxed);
+        if (trace) fprintf(stderr, "glimmer_phase: rows=%d promoted=%d free_before=%.2f ms=%.2f\n", rows, count, free_b / mib, now_ms() - start);
     }
 
     int reuse_continuation(const tokens & input) {
@@ -359,19 +412,59 @@ struct glimmer_engine::impl {
                 int skip = std::max(0, end - 2048 - i);
                 if (skip < n) dft.inject(i, n, skip);
             }
+            t_last_prefill_done.store(i + n, std::memory_order_relaxed);
+            t_pos.store(i + n, std::memory_order_relaxed);
         }
         llama_synchronize(ctx);
         return true;
     }
 };
 
-glimmer_engine::glimmer_engine(const std::string & path, int capacity, const std::string & mode) : state(new impl) {
-    state->init(path, capacity, mode);
+glimmer_engine::glimmer_engine(const std::string & path, int capacity, const glimmer_config & cfg) : state(new impl) {
+    state->init(path, capacity, cfg);
 }
 
 glimmer_engine::~glimmer_engine() = default;
 llama_model * glimmer_engine::model() const { return state->model; }
 llama_context * glimmer_engine::context() const { return state->ctx; }
+
+glimmer_telemetry glimmer_engine::telemetry() const {
+    const auto & s = *state;
+    glimmer_telemetry out;
+    out.active = true;
+    out.mode = s.mode;
+    out.draft_name = s.draft_name;
+    const int p = s.t_phase.load(std::memory_order_relaxed);
+    out.phase = p == 1 ? "prefill" : (p == 2 ? "decode" : "idle");
+    out.capacity = s.capacity;
+    out.pos = s.t_pos.load(std::memory_order_relaxed);
+    out.basin_bits = s.basin_bits;
+    out.ubatch = s.t_ubatch.load(std::memory_order_relaxed);
+    out.promoted = s.t_promoted.load(std::memory_order_relaxed);
+    out.ngram = s.ngram;
+    out.requests = s.t_requests.load(std::memory_order_relaxed);
+    out.prompt_tokens_total = s.t_prompt_tokens_total.load(std::memory_order_relaxed);
+    out.prompt_tokens_cached_total = s.t_prompt_cached_total.load(std::memory_order_relaxed);
+    out.continuation_reuses = s.t_continuation_reuses.load(std::memory_order_relaxed);
+    out.emitted_total = s.t_emitted_total.load(std::memory_order_relaxed);
+    out.rounds_total = s.t_rounds_total.load(std::memory_order_relaxed);
+    out.proposed_total = s.t_proposed_total.load(std::memory_order_relaxed);
+    out.accepted_total = s.t_accepted_total.load(std::memory_order_relaxed);
+    out.ngram_rounds_total = s.t_ngram_rounds_total.load(std::memory_order_relaxed);
+    out.prompt_ms_total = s.t_prompt_ms_total.load(std::memory_order_relaxed);
+    out.decode_ms_total = s.t_decode_ms_total.load(std::memory_order_relaxed);
+    out.proposal_ms_total = s.t_proposal_ms_total.load(std::memory_order_relaxed);
+    out.verify_ms_total = s.t_verify_ms_total.load(std::memory_order_relaxed);
+    out.last_prompt_tokens = s.t_last_prompt_tokens.load(std::memory_order_relaxed);
+    out.last_cached_tokens = s.t_last_cached_tokens.load(std::memory_order_relaxed);
+    out.last_prefill_done = s.t_last_prefill_done.load(std::memory_order_relaxed);
+    out.last_committed = s.t_last_committed.load(std::memory_order_relaxed);
+    out.last_proposal_ms = s.t_last_proposal_ms.load(std::memory_order_relaxed);
+    out.last_verify_ms = s.t_last_verify_ms.load(std::memory_order_relaxed);
+    out.last_round_ms = s.t_last_round_ms.load(std::memory_order_relaxed);
+    out.last_free_mib = s.t_last_free_mib.load(std::memory_order_relaxed);
+    return out;
+}
 
 glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool cache,
                                         const std::function<bool(llama_token)> & emit, const std::function<bool()> & cancelled,
@@ -392,9 +485,15 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
     }
     auto target_pick = [&](int row) { return sample ? sample(row) : s.pick(row); };
     const int pp = int(prompt.size());
+    s.t_requests.fetch_add(1, std::memory_order_relaxed);
+    s.t_last_prompt_tokens.store(pp, std::memory_order_relaxed);
+    s.t_phase.store(1, std::memory_order_relaxed);
     const bool reusable = prompt.size() > s.prefix.size() || (prompt.size() == s.prefix.size() && s.cached_greedy && !sample);
     if (cache && reusable && !s.prefix.empty() && std::equal(s.prefix.begin(), s.prefix.end(), prompt.begin())) {
-        if (s.split) stats.cached = s.reuse_continuation(prompt);
+        if (s.split) {
+            stats.cached = s.reuse_continuation(prompt);
+            if (stats.cached) s.t_continuation_reuses.fetch_add(1, std::memory_order_relaxed);
+        }
         if (!stats.cached) {
             stats.cached = int(s.prefix.size());
             g6basin.truncate(stats.cached);
@@ -407,12 +506,16 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
         llama_memory_clear(llama_get_memory(s.ctx), true);
         if (s.df) llama_memory_clear(llama_get_memory(s.dft.ctx), true);
     }
+    s.t_last_cached_tokens.store(stats.cached, std::memory_order_relaxed);
+    s.t_last_prefill_done.store(stats.cached, std::memory_order_relaxed);
+    s.t_pos.store(stats.cached, std::memory_order_relaxed);
     s.continuation.clear();
     if (stats.cached < pp) {
         if (pp - stats.cached > s.small_batch) s.set_phase(false);
         if (!s.prefill(prompt, stats.cached, cancelled)) {
             s.prefix.clear();
             llama_synchronize(s.ctx);
+            s.t_phase.store(0, std::memory_order_relaxed);
             return stats;
         }
         s.first = target_pick(-1);
@@ -424,10 +527,14 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
         }
     }
     s.set_phase(true);
+    s.t_phase.store(2, std::memory_order_relaxed);
     const double begin = now_ms();
     stats.prompt_ms = begin - start;
-    const bool trace = setting("BEL_GLIMMER_TRACE") == "1";
-    const bool lookup = s.split && setting("BEL_GLIMMER_NGRAM") == "1";
+    impl::atomic_add(s.t_prompt_ms_total, stats.prompt_ms);
+    s.t_prompt_tokens_total.fetch_add(uint64_t(pp - stats.cached), std::memory_order_relaxed);
+    s.t_prompt_cached_total.fetch_add(uint64_t(stats.cached), std::memory_order_relaxed);
+    const bool trace = s.trace;
+    const bool lookup = s.split && s.ngram;
     glimmer_phases phases;
     if (trace || lookup) {
         for (int i = std::max(0, pp - 64); i < pp; ++i) phases.observe(s.vocab, prompt[i]);
@@ -510,18 +617,34 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
             if (retry) --retry;
             if (copied && committed < 8) retry = 4;
         }
+        const double round_end = now_ms();
+        const double rd_ms = round_end - t;
+        s.t_rounds_total.fetch_add(1, std::memory_order_relaxed);
+        s.t_proposed_total.fetch_add(uint64_t(width), std::memory_order_relaxed);
+        s.t_accepted_total.fetch_add(uint64_t(committed - 1), std::memory_order_relaxed);
+        s.t_emitted_total.fetch_add(uint64_t(committed), std::memory_order_relaxed);
+        if (copied) s.t_ngram_rounds_total.fetch_add(1, std::memory_order_relaxed);
+        impl::atomic_add(s.t_proposal_ms_total, verify - t);
+        impl::atomic_add(s.t_verify_ms_total, elapsed);
+        impl::atomic_add(s.t_decode_ms_total, rd_ms);
+        s.t_pos.store(pos + committed, std::memory_order_relaxed);
+        s.t_last_committed.store(committed, std::memory_order_relaxed);
+        s.t_last_proposal_ms.store(verify - t, std::memory_order_relaxed);
+        s.t_last_verify_ms.store(elapsed, std::memory_order_relaxed);
+        s.t_last_round_ms.store(rd_ms, std::memory_order_relaxed);
         if (trace) {
-            const double ms = now_ms() - t;
             fprintf(stderr, "glimmer_round: phase=%s drafter=%s pos=%d width=%d rows=%zu committed=%d accepted=%d acceptance=%.5f proposal_ms=%.3f verify_ms=%.3f total_ms=%.3f tps=%.2f\n",
                     phases.name(phase), joint ? "solo" : copied ? "ngram" : width ? "dflash" : "base", pos, width, ids.size(), committed, committed - 1,
-                    width ? double(committed - 1) / width : 0., verify - t, elapsed, ms, committed * 1000. / ms);
+                    width ? double(committed - 1) / width : 0., verify - t, elapsed, rd_ms, committed * 1000. / rd_ms);
         }
         if (stop) break;
     }
     stats.decode_ms = now_ms() - begin;
+    s.t_phase.store(0, std::memory_order_relaxed);
     const int rounds = std::max(1, stats.rounds);
     size_t free_b, total_b;
     CU(cudaMemGetInfo(&free_b, &total_b));
+    s.t_last_free_mib.store(free_b / mib, std::memory_order_relaxed);
     fprintf(stderr, "glimmer: mode=%s pp=%d cached=%d pp_ms=%.2f emitted=%d rounds=%d commit=%.3f proposal_ms/rd=%.3f verify_ms/rd=%.3f decode_ms=%.2f free_mib=%.2f\n",
             s.mode.c_str(), pp, stats.cached, stats.prompt_ms, emitted, stats.rounds, double(emitted) / rounds,
             stats.proposal_ms / rounds, stats.verify_ms / rounds, stats.decode_ms, free_b / mib);

@@ -1035,8 +1035,8 @@ static void common_params_print_usage(common_params_context & ctx_arg) {
         print_options(options);
     };
     for (const char * sec : {"model loading", "context and kv cache", "expert offloading",
-                             "prefill optimisation", "speculative decoding", "multimodal inference",
-                             "advanced options"}) {
+                             "prefill optimisation", "speculative decoding", "muse glimmer",
+                             "multimodal inference", "advanced options"}) {
         auto it = section_options.find(sec);
         if (it != section_options.end()) {
             print_section(sec, it->second);
@@ -1329,6 +1329,7 @@ bool common_params_parse(int argc, char ** argv, common_params & params, llama_e
             exit(0);
         }
         params.lr.init();
+        common_params_resolve_bel_env(params);
     } catch (const std::invalid_argument & ex) {
         fprintf(stderr, "%s\n", ex.what());
         ctx_arg.params = params_org;
@@ -2954,6 +2955,63 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cuda_graph_min_free_mib = value;
         }
     ).set_section("advanced options"));
+    add_opt(common_arg(
+        {"--glimmer-mode"}, "MODE",
+        "enable the packed Muse Glimmer CUDA engine: base, da2, agent, solo (or da alternate controller). "
+        "Recommended daily agentic mode: agent with mix draft. Legacy env: BEL_GLIMMER",
+        [](common_params & params, const std::string & value) {
+            if (value != "base" && value != "da" && value != "da2" && value != "agent" && value != "solo") {
+                throw std::invalid_argument("--glimmer-mode must be one of: base, da2, agent, solo (or da)");
+            }
+            params.glimmer_mode = value;
+        }
+    ).set_section("muse glimmer").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--glimmer-draft"}, "PATH",
+        "path to a quantized DFlash-2 draft GGUF for Glimmer (mix.gguf, 43224.gguf, or 32223.gguf for agent). Legacy env: BEL_GLIMMER_DRAFT",
+        [](common_params & params, const std::string & value) {
+            if (value.empty()) {
+                throw std::invalid_argument("--glimmer-draft requires a non-empty file path");
+            }
+            params.glimmer_draft = value;
+        }
+    ).set_section("muse glimmer").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--glimmer-solo"}, "PATH",
+        "path to the SoloSpec F16 adapter GGUF for --glimmer-mode solo. Legacy env: BEL_GLIMMER_SOLO",
+        [](common_params & params, const std::string & value) {
+            if (value.empty()) {
+                throw std::invalid_argument("--glimmer-solo requires a non-empty file path");
+            }
+            params.glimmer_solo = value;
+        }
+    ).set_section("muse glimmer").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--glimmer-basin"}, "BITS",
+        "BasinKV cold-tier bit width for Glimmer: 4 (WHT4) or 8 (INT8; default above 4096 positions). Legacy env: BEL_GLIMMER_BASIN",
+        [](common_params & params, int value) {
+            if (value != 4 && value != 8) {
+                throw std::invalid_argument("--glimmer-basin must be 4 or 8");
+            }
+            params.glimmer_basin = value;
+        }
+    ).set_section("muse glimmer").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--glimmer-ngram"},
+        {"--no-glimmer-ngram"},
+        "enable optional prompt n-gram lookup before DFlash in --glimmer-mode agent (default: disabled). Legacy env: BEL_GLIMMER_NGRAM",
+        [](common_params & params, bool value) {
+            params.glimmer_ngram = value ? 1 : 0;
+        }
+    ).set_section("muse glimmer").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--glimmer-trace"},
+        {"--no-glimmer-trace"},
+        "log per-round Glimmer timing and phase counters to stderr without prompt text (default: disabled). Legacy env: BEL_GLIMMER_TRACE",
+        [](common_params & params, bool value) {
+            params.glimmer_trace = value ? 1 : 0;
+        }
+    ).set_section("muse glimmer").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
         {"--canonical-arithmetic"},
         {"--no-canonical-arithmetic"},

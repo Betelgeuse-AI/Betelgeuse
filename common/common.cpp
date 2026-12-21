@@ -1848,6 +1848,9 @@ struct llama_model * common_model_load(const std::vector<std::string> & paths, c
 }
 
 void common_params_resolve_bel_env(common_params & params) {
+    if (params.bel_env_resolved) {
+        return;
+    }
     auto env_str = [](const char * name) -> const char * {
         const char * e = std::getenv(name);
         return (e != nullptr && *e != '\0') ? e : nullptr;
@@ -1859,7 +1862,7 @@ void common_params_resolve_bel_env(common_params & params) {
             LOG_WRN("%s is deprecated, use %s (value '%s' from environment)\n", env_name, cli_name, value.c_str());
         }
     };
-    auto parse_int_env = [&](const char * env_name, const char * cli_name) -> int {
+    auto parse_int_env = [&](const char * env_name) -> int {
         const std::string v = env_str(env_name);
         return std::stoi(v);
     };
@@ -1961,6 +1964,104 @@ void common_params_resolve_bel_env(common_params & params) {
         throw std::invalid_argument("--spec-verify must be 'batched' or 'sequential'");
     }
 
+    // Muse Glimmer packed CUDA engine: CLI overrides legacy BEL_GLIMMER* env vars
+    auto parse_bool_env = [](const char * name, const char * val) -> int {
+        const std::string s(val);
+        if (s == "1" || s == "true" || s == "yes" || s == "on") return 1;
+        if (s == "0" || s == "false" || s == "no" || s == "off") return 0;
+        throw std::invalid_argument(std::string(name) + " must be 0 or 1");
+    };
+    if (params.glimmer_mode.empty()) {
+        if (const char * e = env_str("BEL_GLIMMER")) {
+            params.glimmer_mode = e;
+            from_env("BEL_GLIMMER", "--glimmer-mode", e, false);
+        }
+    } else if (const char * e = env_str("BEL_GLIMMER")) {
+        from_env("BEL_GLIMMER", "--glimmer-mode", e, true);
+    }
+    if (params.glimmer_draft.empty()) {
+        if (const char * e = env_str("BEL_GLIMMER_DRAFT")) {
+            params.glimmer_draft = e;
+            from_env("BEL_GLIMMER_DRAFT", "--glimmer-draft", e, false);
+        }
+    } else if (const char * e = env_str("BEL_GLIMMER_DRAFT")) {
+        from_env("BEL_GLIMMER_DRAFT", "--glimmer-draft", e, true);
+    }
+    if (params.glimmer_solo.empty()) {
+        if (const char * e = env_str("BEL_GLIMMER_SOLO")) {
+            params.glimmer_solo = e;
+            from_env("BEL_GLIMMER_SOLO", "--glimmer-solo", e, false);
+        }
+    } else if (const char * e = env_str("BEL_GLIMMER_SOLO")) {
+        from_env("BEL_GLIMMER_SOLO", "--glimmer-solo", e, true);
+    }
+    if (params.glimmer_basin == 0) {
+        if (const char * e = env_str("BEL_GLIMMER_BASIN")) {
+            const int v = std::stoi(e);
+            if (v != 4 && v != 8) throw std::invalid_argument("BEL_GLIMMER_BASIN must be 4 or 8");
+            params.glimmer_basin = v;
+            from_env("BEL_GLIMMER_BASIN", "--glimmer-basin", e, false);
+        }
+    } else if (const char * e = env_str("BEL_GLIMMER_BASIN")) {
+        from_env("BEL_GLIMMER_BASIN", "--glimmer-basin", e, true);
+    }
+    if (params.glimmer_ngram < 0) {
+        if (const char * e = env_str("BEL_GLIMMER_NGRAM")) {
+            params.glimmer_ngram = parse_bool_env("BEL_GLIMMER_NGRAM", e);
+            from_env("BEL_GLIMMER_NGRAM", "--glimmer-ngram/--no-glimmer-ngram", e, false);
+        }
+    } else if (const char * e = env_str("BEL_GLIMMER_NGRAM")) {
+        from_env("BEL_GLIMMER_NGRAM", "--glimmer-ngram/--no-glimmer-ngram", e, true);
+    }
+    if (params.glimmer_trace < 0) {
+        if (const char * e = env_str("BEL_GLIMMER_TRACE")) {
+            params.glimmer_trace = parse_bool_env("BEL_GLIMMER_TRACE", e);
+            from_env("BEL_GLIMMER_TRACE", "--glimmer-trace/--no-glimmer-trace", e, false);
+        }
+    } else if (const char * e = env_str("BEL_GLIMMER_TRACE")) {
+        from_env("BEL_GLIMMER_TRACE", "--glimmer-trace/--no-glimmer-trace", e, true);
+    }
+    if (params.glimmer_mode.empty()) {
+        if (!params.glimmer_draft.empty() || !params.glimmer_solo.empty() ||
+                params.glimmer_basin != 0 || params.glimmer_ngram > 0 || params.glimmer_trace > 0) {
+            throw std::invalid_argument("Glimmer options (--glimmer-draft, --glimmer-solo, --glimmer-basin, --glimmer-ngram, --glimmer-trace) require --glimmer-mode");
+        }
+    } else {
+        const auto & m = params.glimmer_mode;
+        const bool is_df = m == "da" || m == "da2" || m == "agent";
+        if (!is_df && m != "solo" && m != "base") {
+            throw std::invalid_argument("--glimmer-mode must be one of: base, da2, agent, solo (or da)");
+        }
+        if (params.glimmer_basin != 0 && params.glimmer_basin != 4 && params.glimmer_basin != 8) {
+            throw std::invalid_argument("--glimmer-basin must be 4 or 8");
+        }
+        if (m == "base" && (!params.glimmer_draft.empty() || !params.glimmer_solo.empty() || params.glimmer_ngram > 0)) {
+            throw std::invalid_argument("--glimmer-mode base cannot be combined with --glimmer-draft, --glimmer-solo, or --glimmer-ngram");
+        }
+        if (m == "solo") {
+            if (params.glimmer_solo.empty()) {
+                throw std::invalid_argument("--glimmer-mode solo requires --glimmer-solo PATH");
+            }
+            if (!params.glimmer_draft.empty() || params.glimmer_ngram > 0) {
+                throw std::invalid_argument("--glimmer-mode solo cannot be combined with --glimmer-draft or --glimmer-ngram");
+            }
+        }
+        if (is_df) {
+            if (params.glimmer_draft.empty()) {
+                throw std::invalid_argument("--glimmer-mode " + m + " requires --glimmer-draft PATH");
+            }
+            if (!params.glimmer_solo.empty()) {
+                throw std::invalid_argument("--glimmer-mode " + m + " cannot be combined with --glimmer-solo");
+            }
+        }
+        if (m == "agent" && params.glimmer_basin == 4) {
+            throw std::invalid_argument("--glimmer-mode agent requires INT8 BasinKV (omit --glimmer-basin or set --glimmer-basin 8)");
+        }
+        if (params.glimmer_ngram > 0 && m != "agent") {
+            throw std::invalid_argument("--glimmer-ngram is only supported with --glimmer-mode agent");
+        }
+    }
+
     // public NVFP4 KV: both K and V, host-backed placement by default
     const bool nv_k = params.cache_type_k == GGML_TYPE_NVFP4;
     const bool nv_v = params.cache_type_v == GGML_TYPE_NVFP4;
@@ -1985,6 +2086,7 @@ void common_params_resolve_bel_env(common_params & params) {
         if (!params.speculative.draft.cache_type_v_set) params.speculative.draft.cache_type_v = GGML_TYPE_BF16;
     }
 
+    params.bel_env_resolved = true;
     LOG_INF("bel config: ctx=%d kv=%s/%s placement=%s host_mib=%d hot_mib=%d expert_cache_mib=%zu prefill_min=%d prefill_ubatch=%d graph_min_free_mib=%d verify=%s\n",
             params.n_ctx, ggml_type_name(params.cache_type_k), ggml_type_name(params.cache_type_v),
             params.kv_placement.empty() ? "host" : params.kv_placement.c_str(),
