@@ -32,7 +32,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('log', type=argparse.FileType('r', errors='replace'))
     parser.add_argument('--skip', type=int, default=0, help='ignore this many warmup requests')
-    parser.add_argument('--positions', action='store_true', help='also show per-position matches and low-percentile round speed')
+    parser.add_argument('--positions', action='store_true', help='also show positional matches, round speed and latency')
     args = parser.parse_args()
     print('group             rounds tokens commit  accept  prop_ms verify_ms    tok/s')
     groups = summarize(args.log, args.skip)
@@ -50,6 +50,9 @@ def main():
         rows = groups['all']
         rates = sorted(float(row['tps']) for row in rows)
         print(f'round_p10_tok_s={rates[(len(rates) - 1) // 10]:.2f}')
+        times = sorted(float(row['total_ms']) for row in rows)
+        other = sum(float(row['total_ms']) - float(row['proposal_ms']) - float(row['verify_ms']) for row in rows)
+        print(f'round_mean_ms={sum(times) / len(rows):.3f} round_p90_ms={times[9 * (len(times) - 1) // 10]:.3f} other_mean_ms={other / len(rows):.3f}')
         print('position matched offered matched/offered')
         for pos in range(1, max(int(row['width']) for row in rows) + 1):
             offered = sum(int(row['width']) >= pos for row in rows)

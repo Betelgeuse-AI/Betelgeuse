@@ -22,6 +22,25 @@ using tokens = std::vector<llama_token>;
 void llama_internal_glimmer_reserve(llama_context * ctx, uint32_t rows);
 constexpr int mask = 201818;
 
+// Test a block in parallel, then resolve improvements in token order to keep the first maximum.
+static const float * first_max(const float * begin, const float * end) {
+    const float * best = begin;
+    while (end - begin >= 16) {
+        unsigned better = 0;
+        for (int i = 0; i < 16; ++i) better |= begin[i] > *best;
+        if (better) {
+            for (int i = 0; i < 16; ++i) {
+                if (begin[i] > *best) best = begin + i;
+            }
+        }
+        begin += 16;
+    }
+    for (; begin != end; ++begin) {
+        if (*begin > *best) best = begin;
+    }
+    return best;
+}
+
 static double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -364,10 +383,10 @@ struct glimmer_engine::impl {
         }
         auto * logits = llama_get_logits_ith(ctx, row);
         GGML_ASSERT(logits);
-        auto * top = std::max_element(logits, logits + nv);
+        auto * top = first_max(logits, logits + nv);
         if (proposal && top - logits == mask) {
-            auto * left = std::max_element(logits, logits + mask);
-            auto * right = std::max_element(logits + mask + 1, logits + nv);
+            auto * left = first_max(logits, logits + mask);
+            auto * right = first_max(logits + mask + 1, logits + nv);
             top = *left >= *right ? left : right;
         }
         GGML_ASSERT(std::isfinite(*top));
