@@ -30,12 +30,18 @@ serve() { "$B/bel-server" -m "$M" -c "$1" --parallel 1 --host 127.0.0.1 --port 1
 BEL_GLIMMER=da2 BEL_GLIMMER_DRAFT="$D/43224.gguf" serve 4096
 # Balanced, INT8 BasinKV and 512-token prefill batches.
 BEL_GLIMMER=da2 BEL_GLIMMER_DRAFT="$D/mix.gguf" serve 262144
+# Split prefill/decode for Pi. Trace is optional.
+BEL_GLIMMER=agent BEL_GLIMMER_DRAFT="$D/mix.gguf" BEL_GLIMMER_TRACE=1 serve 262144
+# Selective edge-layer precision or optional prompt lookup.
+BEL_GLIMMER=agent BEL_GLIMMER_DRAFT="$D/32223.gguf" serve 262144
+BEL_GLIMMER=agent BEL_GLIMMER_DRAFT="$D/mix.gguf" BEL_GLIMMER_NGRAM=1 serve 262144
 # Full, INT8 BasinKV and 256-token prefill batches. Includes 8192 positions beyond 1M.
 BEL_GLIMMER=da2 BEL_GLIMMER_DRAFT="$D/43224.gguf" serve 1056768
 # Alternate controller and WHT4 cold tier.
 BEL_GLIMMER=da BEL_GLIMMER_DRAFT="$D/mix.gguf" BEL_GLIMMER_BASIN=4 serve 131072
-# SoloSpec only, one-pass depth four, short context only.
+# SoloSpec only, one-pass depth four, native or INT8 BasinKV.
 BEL_GLIMMER=solo BEL_GLIMMER_SOLO="$S" serve 4096
+BEL_GLIMMER=solo BEL_GLIMMER_SOLO="$S" serve 262144
 # No speculation or draft allocation.
 BEL_GLIMMER=base serve 4096
 # CLI, after stopping the server.
@@ -60,9 +66,39 @@ python3 scripts/glimmer/validate_server.py --long --tokens 128
 - Use the specified mixed-precision drafts, not the original FQ4 assistant. The engine refuses other file sizes and FQ4 draft projections to avoid the large cuBLAS dequantization allocation. Do not also pass generic speculative flags. The profile owns layer placement, KV formats, batches and graph workspace. Use trusted local weights and leave research environment overrides unset.
 - DMA4 and BasinKV use the existing non-capturable custom-op dispatch markers. There is no process-wide CUDA graph disable. Grouped prefill, compressed GEMV and ZipVerify reuse the G02E-G06 kernel headers. `da2` selects 7 or 15 proposals via cumulative confidence; `da` measures verification costs. Each accepted token must match the target sampler. Failed suffixes are removed from target KV before committed rows update BasinKV and the assistant.
 - One active sequence. Requests beyond capacity are rejected or capped to remaining space, not shifted. Cancellation is polled between prefill chunks and verification rounds. A single in-memory prompt checkpoint can be restored for matching or extending prompts; unrelated prefixes reset all tiers. Exact repeats needing a fresh host sample are recomputed. This is not a general multi-prefix or disk KV cache.
-- Native KV through 4096 positions. Above 4096, 13 global layers use async BasinKV (INT8 by default, WHT4 with `BEL_GLIMMER_BASIN=4`). SoloSpec uses provisional noncausal rows and cannot use this tier. Budget checks are conservative startup checks, not an OOM recovery system. No multimodal, embeddings, arbitrary LoRA, logprobs, user grammars or JSON schema mode. Tool-call grammar uses the common target sampler.
+- Native KV through 4096 positions. Above 4096, 13 global layers use async BasinKV (INT8 by default, WHT4 with `BEL_GLIMMER_BASIN=4`). SoloSpec opens the provisional mask only for draft queries and commits only verified causal rows. Budget checks are conservative startup checks, not an OOM recovery system. No multimodal, embeddings, arbitrary LoRA, logprobs, user grammars or JSON schema mode. Tool-call grammar uses the common target sampler.
 
-## Local HTTP measurements, 2026-12-21
+## Agent profile and round telemetry
+
+`agent` is opt-in for INT8 BasinKV, 4097 through 262144 positions. It uses the same lossless target, four DMA slots, GPU DFlash and 7/15 confidence policy as `da2`. Keep `da2` for native short context, WHT4, the full 1056768-position profile or the original memory margin. The profiles use the same HTTP endpoints and Pi configuration.
+
+- Prefill uses 512 rows. After prefill, the target scheduler releases its graph buffers and reserves 64 rows, without rebuilding the model, sampler, draft context or KV. The engine promotes a variable number of already packed gate projections into the freed space and rebuilds the DMA queue. It budgets 192 MiB of slack before allocator rounding and subsequent allocations, not a guaranteed minimum. Requests with larger uncached suffixes release the promoted copies before reserving prefill workspace again. Small suffixes keep the decode reservation. The agent profile extends ZipVerify through 47 rows for incremental prefill.
+- Exact extensions can reuse the previous generated continuation up to the common prefix, checking the target and assistant windows first. On divergence the engine truncates all tiers together. It leaves one prompt token to regenerate logits. If the live range no longer covers the window, it restores the original prompt checkpoint instead. Unrelated requests still start clean.
+- `BEL_GLIMMER_NGRAM=1` optionally tries the existing simple lookup before DFlash in fenced source and code-like tool fields. It requires a 12-token match with 15 following non-special tokens in bounded request history. Only one drafter runs per round. The same target sampler verifies the proposal, and only committed features enter DFlash KV. A poor match disables lookup for four rounds. This is not a persistent prompt database or a second model. Disable by omitting the variable.
+- `BEL_GLIMMER_TRACE=1` adds one `glimmer_round:` line per round to server stderr. It logs counts and timing, not token IDs or text. Keep server logs private. Capture stderr and run `python3 scripts/glimmer/rounds.py server.log` (optionally `--skip 1` to exclude a warmup). `python3 scripts/glimmer/validate_server.py --agent --tokens 64` checks HTTP, continuation branching, cancellation recovery and tools. Add `--long` for a bounded 32K passkey check.
+
+Phase names use Glimmer recipient headers, code fences and tool content/newText fields, not a language classifier. Mixed rounds count as transitions, not as whole reasoning or code rounds. Source includes tool code, final content includes fenced code, natural language includes commentary, and tool arguments include their syntax. These groups overlap. Acceptance divides verified proposal matches by offered tokens, including unused suffixes. Throughput divides all committed tokens, including anchors and control tokens, by total round time including emission callbacks, rollback and draft injection. It is not client-visible text throughput. Timing covers proposal and target submission separately; SoloSpec proposals are fused into verification. Report whole-request wall time separately.
+
+### Small Pi requests, 2026-12-21
+
+One matched replay per profile on the RTX 3060 over streaming `/v1/chat/completions`, 262144 positions, one warmup, Pi low thinking, no reduction of the model's reasoning budget. Six turns covered algorithm choice, a small Rust example, a file-writing tool call and its follow-up, overflow and loop bounds. No private trace is distributed. These are short turns, not long-running agent throughput. The `mix` comparison returned matching hashes of reasoning, answer and tool argument fields across all six turns.
+
+| Profile | Reasoning tok/s | Source tok/s | Total decode tok/s | Commit/round | Proposal / verify ms | Wall s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ordinary | 11.47 | 11.61 | 11.47 | 1.00 | 0 / 86.89 | 109.56 |
+| SoloSpec F16 | 29.25 | 34.79 | 28.61 | 2.53 | fused / 86.75 | 49.54 |
+| Reasoning-only SoloSpec switching trial | 40.66 | 84.16 | 45.29 | 4.87 | 10.14 / 94.75 | 38.12 |
+| da2 mix | 45.23 | 105.62 | 53.22 | 5.34 | 11.69 / 86.97 | 26.92 |
+| da2 43224 | 52.33 | 113.18 | 57.40 | 5.72 | 10.93 / 87.03 | 28.53 |
+| agent mix | 51.50 | 111.00 | 60.17 | 5.39 | 11.81 / 76.04 | 24.41 |
+| agent 32223 | 57.85 | 108.02 | 62.27 | 5.59 | 11.00 / 77.11 | 28.38 |
+| agent 43224 | 47.29 | 121.23 | 54.20 | 5.02 | 10.98 / 80.11 | 30.54 |
+
+- On `mix`, eight-row verification improved from 86.12 to 69.18 ms, 16 rows from 88.03 to 84.88 ms. A Pi tool follow-up reused 1383 rather than 1149 of 1407 prompt tokens, cutting prompt time from 394 to 152 ms. Cold prompts can pay extra reservation and copy time. Total prompt time was flat at 5.14 s; uncached tokens processed per second fell from 716 to 670 as the number of tokens processed fell from 3679 to 3445. The 1158 generated tokens across the six turns went from 43.01 to 47.44 tok/s including prefill and HTTP.
+- With both `da2` drafts at 256 prefill rows, `43224` achieved 40.4% reasoning acceptance against `mix` at 35.2%. With `agent` at 512 rows, `32223` (Q3_K at the first and last draft blocks) reached 40.2% against 35.7% for `mix`. Draft changes produced different continuations and lengths. This is not fixed-token attribution or an equivalence guarantee.
+- Switching used short SoloSpec probes only after low measured reasoning rates, with a minimum dwell and cooldown. The 45 fused probe rounds managed 18.32 tok/s. An alternative rolling width threshold also lost to the existing policy on `mix` (50.04 vs 51.50 reasoning tok/s). Neither is enabled. A separate small Pi edit with the gated n-gram shortcut verified two full copied blocks, cutting decode from 1737 to 1714 ms at identical output; not a general speedup claim.
+
+## Original local HTTP measurements, 2026-12-21
 
 RTX 3060 SM86, i5-12400, 16 GiB. Single local runs, not a distribution. `/completion` with G06 synthetic tokenized prompts, greedy, one warmup, 128 uncached input tokens per task. The API reports `(predicted_n - 1) / predicted_seconds`. Emitted rates below count all generated tokens as G06 does. Aggregates divide summed counts by summed times. These are not chat-agent rates.
 
