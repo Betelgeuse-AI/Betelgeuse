@@ -204,6 +204,18 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         const auto & l = model.layers[il];
         auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
+        // opt-in: build router logits from the shortcut stream before the mixer
+        // so topk/slot-lookup nodes can be scheduled (and fills issued) early
+        static const bool early_route = []() {
+            const char * e = std::getenv("BEL_NEMO_EARLY_ROUTE");
+            return e && std::atoi(e) != 0;
+        }();
+        ggml_tensor * shortcut_logits = nullptr;
+        if (early_route && shortcut) {
+            shortcut_logits = build_lora_mm(l.ffn_gate_inp, shortcut);
+            cb(shortcut_logits, "ffn_moe_logits", il);
+            ggml_build_forward_expand(gf, shortcut_logits);
+        }
         cb(cur, "attn_norm", il);
         ggml_build_forward_expand(gf, cur);
         if (hparams.is_recr(il)) {
@@ -215,7 +227,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         if (l.ffn_norm) {
             cur = read(l.hc_ffn_read, l.ffn_norm, il);
             if (shortcut) {
-                cur = build_moe(cur, shortcut, il);
+                cur = build_moe(cur, shortcut, il, shortcut_logits);
             } else {
                 auto * ffn_win = build_ffn_bf16win(cur, l.ffn_up, l.ffn_down, il);
                 cur = ffn_win ? ffn_win : build_ffn(cur,
@@ -241,9 +253,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, mask);
 }
 
-ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
+ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il, ggml_tensor * probs_in) {
     const auto & l = model.layers[il];
-    auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
+    auto * logits = probs_in ? probs_in : build_lora_mm(l.ffn_gate_inp, routed);
     auto * latent = mm_bf16win(l.ffn_latent_down, routed);
     latent = build_moe_ffn(latent,
             l.ffn_gate_inp,
