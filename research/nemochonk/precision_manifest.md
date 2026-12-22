@@ -32,10 +32,10 @@
 
 ## qscale_weight Audit (CRITICAL)
 
-- Total `.qscale_weight` tensors in checkpoint: 112
+- Total `.qscale_weight` tensors in checkpoint: 104
 - Weight dtypes: ['BF16']
-- All-one count: 0, Non-one count: 112
-- Global min/max: 4.235164736271502e-22 / 0.015625
+- All-one count: 0, Non-one count: 104
+- Global min/max: 4.235164736271502e-22 / 0.0078125
 
 Sample non-one qscale tensors:
 - `layers.1.ffn.ffn.w1.qscale_weight` (BF16 [12288, 3072]): min=4.23516e-22 max=0.000976562 n_unique=62

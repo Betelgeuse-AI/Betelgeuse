@@ -35,9 +35,9 @@
     "embedding": 1610612736
   },
   "qscale_summary": {
-    "total": 112,
+    "total": 104,
     "all_one": 0,
-    "non_one": 112,
+    "non_one": 104,
     "weight_dtypes": [
       "BF16"
     ],
@@ -224,7 +224,7 @@
       }
     ],
     "global_min": 4.235164736271502e-22,
-    "global_max": 0.015625
+    "global_max": 0.0078125
   },
   "direct_bytes_checks": {
     "checked": 326,

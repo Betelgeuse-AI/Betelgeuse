@@ -54,6 +54,8 @@ class SafetensorsReader:
             self.mmaps[shard.name] = mm
             self.headers[shard.name] = (8 + hdr_len, hdr)
             for name in hdr:
+                if name.startswith(("mtp_", "vision_encoder.", "patch_merger.", "pre_mm_projector_norm.", "vision_language_adapter.")):
+                    continue
                 self.tensor_to_shard[name] = shard.name
 
     def close(self) -> None:
