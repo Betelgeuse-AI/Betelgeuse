@@ -1,6 +1,7 @@
 #include "models.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-nemo-bf16win.h"
 
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
@@ -180,7 +181,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     }
     cb(x, "result_norm", -1);
     res->t_embd = x;
-    res->t_logits = build_lora_mm(model.output, x);
+    res->t_logits = mm_bf16win(model.output, x);
     cb(res->t_logits, "result_output", -1);
 }
 
@@ -216,7 +217,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
             if (shortcut) {
                 cur = build_moe(cur, shortcut, il);
             } else {
-                cur = build_ffn(cur,
+                auto * ffn_win = build_ffn_bf16win(cur, l.ffn_up, l.ffn_down, il);
+                cur = ffn_win ? ffn_win : build_ffn(cur,
                         l.ffn_up,   nullptr,
                         nullptr,    nullptr,
                         l.ffn_down, nullptr,
@@ -242,7 +244,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
 ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il) {
     const auto & l = model.layers[il];
     auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
-    auto * latent = build_lora_mm(l.ffn_latent_down, routed);
+    auto * latent = mm_bf16win(l.ffn_latent_down, routed);
     latent = build_moe_ffn(latent,
             l.ffn_gate_inp,
             l.ffn_up_exps,
@@ -255,13 +257,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
             (llama_expert_gating_func_type) hparams.expert_gating_func,
             il, logits);
     latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
-    auto * shared = build_ffn(x,
+    auto * shared_win = build_ffn_bf16win(x, l.ffn_up_shexp, l.ffn_down_shexp, il);
+    auto * shared = shared_win ? shared_win : build_ffn(x,
             l.ffn_up_shexp,   nullptr,
             nullptr,          nullptr,
             l.ffn_down_shexp, nullptr,
             nullptr,
             LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
-    return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
+    return ggml_add(ctx0, shared, mm_bf16win(l.ffn_latent_up, latent));
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
@@ -348,4 +351,45 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);
     out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v*h, n_tokens), l.ssm_norm);
     return build_lora_mm(l.wo, out);
+}
+
+ggml_tensor * llama_model_nemochonk::graph::mm_bf16win(ggml_tensor * w, ggml_tensor * x) {
+    const llama_nemo_bf16win_entry * e = nullptr;
+    if (nemo_bf16win != nullptr && loras->empty() && x->type == GGML_TYPE_F32) {
+        e = nemo_bf16win->get(w);
+    }
+    if (e == nullptr) {
+        return build_lora_mm(w, x);
+    }
+    if (!ggml_is_contiguous(x)) {
+        x = ggml_cont(ctx0, x);
+    }
+    ggml_tensor * args[5] = { x, e->raw, e->codes, e->offsets, e->escapes };
+    static const char * op_id = "nemo_bf16win_mm";
+    auto * dst = ggml_custom_4d(ctx0, GGML_TYPE_F32, w->ne[1], x->ne[1], 1, 1, args, 5, nullptr, 1, (void *) op_id);
+    dst->op_params[GGML_INTERNAL_OP_PARAMS] = (int32_t) e->base;
+    dst->op_params[GGML_INTERNAL_OP_PARAMS + 1] = (int32_t) e->padded;
+    return dst;
+}
+
+// relu-sqr FFN via the window op; nullptr when neither projection is packed
+ggml_tensor * llama_model_nemochonk::graph::build_ffn_bf16win(ggml_tensor * x, ggml_tensor * up, ggml_tensor * down, int il) {
+    const bool packed = nemo_bf16win != nullptr && loras->empty() &&
+        (nemo_bf16win->get(up) != nullptr || nemo_bf16win->get(down) != nullptr);
+    if (!packed) {
+        return nullptr;
+    }
+    auto * tmp = mm_bf16win(up, x);
+    cb(tmp, "ffn_up", il);
+    auto * act = tmp;
+    if (hparams.relu_clamp > 0) {
+        act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, act, 1.0f / hparams.relu_clamp)), hparams.relu_clamp);
+    }
+    act = ggml_relu(ctx0, act);
+    cb(act, "ffn_relu", il);
+    act = ggml_sqr(ctx0, act);
+    cb(act, "ffn_sqr(relu)", il);
+    auto * out = mm_bf16win(down, act);
+    cb(out, "ffn_down", il);
+    return out;
 }

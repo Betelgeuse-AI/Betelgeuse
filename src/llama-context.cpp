@@ -15,6 +15,7 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-nemo-bf16win.h"
 #include "llama-nemochonk-trace.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
@@ -1659,6 +1660,16 @@ llama_context::llama_context(
         }
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+        }
+
+        if (model.arch == LLM_ARCH_NEMOCHONK) {
+            const char * win_env = std::getenv("BEL_NEMO_BF16_WINDOW");
+            const char * dense_env = std::getenv("BEL_NEMO_BF16_DENSE");
+            const bool pack_head = win_env && std::atoi(win_env) != 0;
+            const bool pack_dense = dense_env && std::atoi(dense_env) != 0;
+            if (pack_head || pack_dense) {
+                nemo_bf16win = std::make_unique<llama_nemo_bf16win>(model, backend_ptrs, backend_buft, pack_head, pack_dense, model.no_alloc());
+            }
         }
 
         orig_n_batch  = cparams.n_batch;
@@ -4526,6 +4537,7 @@ llm_graph_params llama_context::graph_params(
         /*.moe_n_layer =*/ 0,
         /*.prefill_stage_map =*/ prefill_phase_active && !prefill_stage_map.empty() ? &prefill_stage_map : nullptr,
         /*.verify =*/ verify,
+        /*.nemo_bf16win =*/ nemo_bf16win.get(),
     };
 }
 
