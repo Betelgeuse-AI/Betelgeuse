@@ -5894,8 +5894,15 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             if (ggml_cuda_internal_op_supported(op)) {
                 return true;
             }
-            return ggml_cuda_info().devices[dev_ctx->device].cc == GGML_CUDA_CC_AMPERE_GA10X &&
-                ggml_cuda_custom_dispatch::get(op).compute != nullptr;
+            // Custom-dispatch engines are GA10X-only unless they opt in to
+            // Blackwell (SM120) via ggml_cuda_custom_dispatch::blackwell_supported.
+            {
+                const ggml_cuda_custom_dispatch dispatch = ggml_cuda_custom_dispatch::get(op);
+                const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
+                return dispatch.compute != nullptr &&
+                    (cc == GGML_CUDA_CC_AMPERE_GA10X ||
+                     (cc == GGML_CUDA_CC_BLACKWELL && dispatch.blackwell_supported));
+            }
         case GGML_OP_MOE_EXPERT_PP:
             return ggml_cuda_moe_expert_pp_fetch != nullptr;
         case GGML_OP_MOE_SLOT_RESOLVE:

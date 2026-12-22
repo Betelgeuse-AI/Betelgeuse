@@ -54,7 +54,7 @@ struct basin_cache {
             auto * t = item.second;
             GGML_ASSERT(l>=0 && l<layers && !t->extra);
             indices[l] = l;
-            ops[l] = {callback, &indices[l], false};
+            ops[l] = {callback, &indices[l], false, true};
             t->extra = &ops[l];
             t->op_params[0] = 0x47303342;
             t->op_params[1] = cfg.hot_kv_len();
