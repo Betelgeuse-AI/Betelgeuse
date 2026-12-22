@@ -18,3 +18,6 @@ for tool in n02-dense n02-mma; do
     ccache nvcc -arch=sm_86 "${flags[@]}" -c "$s/$tool.cu" -o "$t/$tool.o"
     ccache g++ "$t/$tool.o" "${libs[@]}" -lggml -lggml-cuda -L/opt/cuda/lib64 -lcudart -o "$t/$tool"
 done
+ccache g++ "${flags[@]}" -DGGML_USE_CUDA -Isrc -march=native -c "$s/test_bf16win.cpp" -o "$t/test_bf16win.o"
+ccache g++ "${flags[@]}" -Isrc -march=native -c src/nemochonk-bf16win.cpp -o "$t/nemochonk-bf16win.o"
+ccache g++ "$t/test_bf16win.o" "$t/nemochonk-bf16win.o" "${libs[@]}" -lggml -lggml-cuda -o "$t/test_bf16win"
