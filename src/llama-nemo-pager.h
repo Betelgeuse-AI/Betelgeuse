@@ -21,6 +21,10 @@ struct llama_nemo_pager {
     std::array<char *, 2> banks;
     std::vector<int> directory, keys, free_slots;
     std::vector<uint8_t> second_chance;
+    std::vector<uint8_t> shadow;
+    size_t shadow_hand = 0;
+    size_t shadow_count = 0;
+    size_t shadow_limit = 0;
     size_t hand = 0;
     size_t bytes = 0;
     char * memory = nullptr;
@@ -62,6 +66,11 @@ struct llama_nemo_pager {
         directory.assign(lru.crf.size(), -1);
         keys.assign(slots, -1);
         second_chance.resize(slots);
+        const char * flag = std::getenv("BEL_NEMO_SHADOW");
+        if (flag && std::atoi(flag) != 0) {
+            shadow_limit = std::min(lru.n_slots / 3, slots / 8);
+            shadow.resize(slots);
+        }
         for (int i = slots - 1; i >= 0; --i) free_slots.push_back(i);
         if (io_uring_queue_init(depth, &ring, 0) < 0) {
             throw std::runtime_error("Nemo io_uring setup failed");
@@ -84,11 +93,37 @@ struct llama_nemo_pager {
         return memory + depth * stride + (size_t(slot) * 2 + part) * projection;
     }
 
-    int reserve(const moe_cache_lru & lru, int layer, int key) {
+    int reserve(const moe_cache_lru & lru, int layer, int key, bool promotion) {
         int slot;
         if (!free_slots.empty()) {
             slot = free_slots.back();
             free_slots.pop_back();
+        } else if (shadow_count > (promotion ? shadow_limit : shadow_limit / 2)) {
+            // Reclaim duplicates first under SSD pressure. Their H2Ds precede this save on the same stream.
+            while (!shadow[shadow_hand]) {
+                shadow_hand = (shadow_hand + 1) % keys.size();
+            }
+            slot = shadow_hand;
+            shadow_hand = (shadow_hand + 1) % keys.size();
+            directory[keys[slot]] = -1;
+        } else if (shadow_limit) {
+            // Sample last demand times, not the order in which pairs left the GPU.
+            int64_t oldest = -1;
+            slot = -1;
+            for (int i = 0; i < 64 || slot < 0; ++i) {
+                const int candidate = hand;
+                hand = (hand + 1) % keys.size();
+                const int cached = keys[candidate];
+                if (lru.is_selected(layer, cached) || shadow[candidate]) {
+                    continue;
+                }
+                const int64_t age = lru.eff_age(cached);
+                if (age > oldest) {
+                    oldest = age;
+                    slot = candidate;
+                }
+            }
+            directory[keys[slot]] = -1;
         } else {
             // A second chance for recurring experts. Never evict a pending promotion.
             for (;;) {
@@ -99,6 +134,10 @@ struct llama_nemo_pager {
                 second_chance[slot] = 0;
             }
             directory[keys[slot]] = -1;
+        }
+        if (shadow_limit && shadow[slot]) {
+            shadow[slot] = 0;
+            --shadow_count;
         }
         GGML_ASSERT(directory[key] == -1);
         directory[key] = slot;
@@ -141,7 +180,17 @@ struct llama_nemo_pager {
             const int key = lru.make_key(layer, f.expert);
             const int src = directory[key];
             const int victim = previous[f.slot];
-            const int dst = victim < 0 ? -1 : reserve(lru, layer, victim);
+            int dst = -1;
+            if (victim >= 0 && directory[victim] >= 0) {
+                // The immutable pair still has its original host copy.
+                const int slot = directory[victim];
+                GGML_ASSERT(shadow_limit && shadow[slot]);
+                shadow[slot] = 0;
+                --shadow_count;
+                second_chance[slot] = lru.crf[victim] >= 1.5f;
+            } else if (victim >= 0) {
+                dst = reserve(lru, layer, victim, src >= 0);
+            }
             if (dst >= 0) ++saves;
             if (src >= 0) ++host_hits;
             for (int part = 0; part < 2; ++part) {
@@ -169,7 +218,12 @@ struct llama_nemo_pager {
                 }
             }
             // A later D2H on the same stream can reuse this slot after both H2Ds.
-            if (src >= 0) {
+            if (src >= 0 && shadow_limit) {
+                GGML_ASSERT(!shadow[src]);
+                shadow[src] = 1;
+                second_chance[src] = 0;
+                ++shadow_count;
+            } else if (src >= 0) {
                 directory[key] = -1;
                 keys[src] = -1;
                 free_slots.push_back(src);
