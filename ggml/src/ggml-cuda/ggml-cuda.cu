@@ -5890,12 +5890,14 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 && (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32) &&
                 op->type == GGML_TYPE_F32;
-        case GGML_OP_CUSTOM:
+        case GGML_OP_CUSTOM: {
             if (ggml_cuda_internal_op_supported(op)) {
                 return true;
             }
-            return ggml_cuda_info().devices[dev_ctx->device].cc == GGML_CUDA_CC_AMPERE_GA10X &&
+            const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
+            return (cc == GGML_CUDA_CC_AMPERE_GA10X || cc == GGML_CUDA_CC_ADA_LOVELACE) &&
                 ggml_cuda_custom_dispatch::get(op).compute != nullptr;
+        }
         case GGML_OP_MOE_EXPERT_PP:
             return ggml_cuda_moe_expert_pp_fetch != nullptr;
         case GGML_OP_MOE_SLOT_RESOLVE:
