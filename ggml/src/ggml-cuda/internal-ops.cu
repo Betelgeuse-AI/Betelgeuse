@@ -96,6 +96,46 @@ static __global__ void nemo_bf16win_mm_kernel(const uint8_t * __restrict__ raw,
     }
 }
 
+// Decode only. Keep the same lane order and FMA chain as the tiled kernel.
+static __global__ void nemo_bf16win_mv_kernel(const uint8_t * __restrict__ raw,
+        const uint8_t * __restrict__ codes, const uint32_t * __restrict__ offsets,
+        const uint8_t * __restrict__ escapes, const float * __restrict__ x,
+        float * __restrict__ dst, int rows, int cols, unsigned base) {
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (row >= rows) {
+        return;
+    }
+    const unsigned lane = threadIdx.x % 32;
+    const int blocks_per_row = cols / 256;
+    float dot = 0.0f;
+#pragma unroll 1
+    for (int j = 0; j < blocks_per_row; ++j) {
+        const int blk = row * blocks_per_row + j;
+        const unsigned cursor = offsets[blk];
+        const uint8_t * c = codes + blk * 96 + lane;
+        const uint8_t * r = raw + blk * 256 + lane;
+        const unsigned bits = c[0] | (c[32] << 8) | (c[64] << 16);
+        unsigned offset = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const unsigned code = (bits >> (3 * i)) & 7;
+            const unsigned mask = __ballot_sync(~0u, code == 7);
+            const unsigned pos = offset + __popc(mask & ((1u << lane) - 1));
+            const unsigned e = code == 7 ? escapes[cursor + pos] : base + code;
+            const unsigned sm = r[32 * i];
+            offset += __popc(mask);
+            const unsigned v = ((sm & 128) << 24) | (e << 23) | ((sm & 127) << 16);
+            dot = fmaf(__uint_as_float(v), x[j * 256 + 32 * i + lane], dot);
+        }
+    }
+    for (int i = 16; i > 0; i >>= 1) {
+        dot += __shfl_down_sync(~0u, dot, i);
+    }
+    if (lane == 0) {
+        dst[row] = dot;
+    }
+}
+
 static bool nemo_bf16win_mm_supported(const ggml_tensor * op) {
     const ggml_tensor * x = op->src[0];
     return x != nullptr && op->src[1] != nullptr && op->src[2] != nullptr &&
@@ -124,6 +164,15 @@ static void nemo_bf16win_mm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const uint8_t * escs_p = (const uint8_t *) dst->src[4]->data;
     const float * x_p = (const float *) x->data;
     float * dst_p = (float *) dst->data;
+    static const bool use_mv = [] {
+        const char * flag = std::getenv("BEL_NEMO_BF16_GEMV");
+        return flag && std::atoi(flag) != 0;
+    }();
+    if (use_mv && tokens == 1 && padded == cols && cols % 256 == 0 && rows <= INT32_MAX / cols) {
+        nemo_bf16win_mv_kernel<<<blocks, threads, 0, ctx.stream()>>>(
+            raw_p, codes_p, offs_p, escs_p, x_p, dst_p, (int) rows, (int) cols, base);
+        return;
+    }
     auto launch = [&](auto bt) {
         if (padded == cols) {
             nemo_bf16win_mm_kernel<decltype(bt)::value, true><<<blocks, threads, 0, ctx.stream()>>>(
