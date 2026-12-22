@@ -1,5 +1,7 @@
 # Betelgeuse NemoChonk N01 - Pause & Resume Checkpoint
 
+Current research: [N02 results and reproduction](N02.md). This file records the historical N01 state.
+
 Paused on 2026-12-20 to prioritize Muse Glimmer INT4. No remote push was made. All completed implementations, measurements, regression tests, corpus files, and partial traces are preserved.
 
 ## 1. Branch, Commit, and Preserved Work
