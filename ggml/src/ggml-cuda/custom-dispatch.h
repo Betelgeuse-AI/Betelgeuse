@@ -14,6 +14,9 @@ struct ggml_cuda_custom_dispatch {
     callback compute;
     void * data;
     bool graph_safe = false;
+    // Only set by engines whose kernels are built for Blackwell (SM120);
+    // other custom-dispatch engines remain GA10X-only.
+    bool blackwell_supported = false;
 
     static ggml_cuda_custom_dispatch get(const ggml_tensor * tensor) {
         if (tensor->op != GGML_OP_CUSTOM || !tensor->extra) {

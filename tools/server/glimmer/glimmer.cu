@@ -258,8 +258,12 @@ struct glimmer_engine::impl {
         CU(cudaGetDevice(&device));
         cudaDeviceProp prop{};
         CU(cudaGetDeviceProperties(&prop, device));
-        if (prop.major != 8 || prop.minor != 6 || free_b < 11600 * mib) {
-            throw std::runtime_error("Glimmer requires an idle 12 GiB SM86 device");
+        if (prop.major != 12 || prop.minor != 0) {
+            throw std::runtime_error("Glimmer build targets SM120 (Blackwell); device is SM"
+                + std::to_string(prop.major) + "." + std::to_string(prop.minor));
+        }
+        if (free_b < 11600 * mib) {
+            throw std::runtime_error("Glimmer requires an idle 12 GiB device (insufficient free VRAM)");
         }
         std::ifstream info("/proc/meminfo");
         std::string line;
