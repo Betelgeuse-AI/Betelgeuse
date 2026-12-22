@@ -15,6 +15,7 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-nemochonk-trace.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -705,7 +706,342 @@ static void bel_q4_trace_close() {
     }
 }
 
+struct bel_nemo_trace_writer {
+    std::mutex mu;
+    FILE * fp = nullptr;
+    FILE * ev_fp = nullptr;
+    bool active = false;
+    bool with_scores = false;
+    bool with_events = false;
+    uint32_t session_id = 1;
+    uint32_t request_id = 0;
+    int32_t cur_n_tokens = 0;
+    uint8_t cur_phase = 0;
+    uint16_t n_blocks = 40;
+    std::vector<uint16_t> moe_blocks;
+    std::vector<int32_t> cur_toks;
+    std::vector<int32_t> cur_pos;
+    std::vector<int32_t> cur_req;
+    std::vector<std::vector<uint16_t>> cur_ids;    // [layer][n_tokens * 10]
+    std::vector<std::vector<float>>    cur_scores; // [layer][n_tokens * 10]
+    std::vector<uint8_t>               cur_has_ids;
+    std::vector<uint8_t>               cur_has_scores;
+    uint64_t n_records = 0;
+    uint64_t n_events = 0;
+
+    // Optional Phase F node timestamping (BEL_NEMO_PROFILE_NODES=<path.json>)
+    FILE * node_fp = nullptr;
+    bool node_first = true;
+    int32_t node_step = 0;
+};
+
+static bel_nemo_trace_writer g_nemo_trace;
+
+static const char * bel_nemo_trace_path() {
+    static const std::string p = []() {
+        const char * v = std::getenv("BEL_NEMO_TRACE");
+        return v ? std::string(v) : std::string();
+    }();
+    return p.empty() ? nullptr : p.c_str();
+}
+
+static const char * bel_nemo_profile_nodes_path() {
+    static const std::string p = []() {
+        const char * v = std::getenv("BEL_NEMO_PROFILE_NODES");
+        return v ? std::string(v) : std::string();
+    }();
+    return p.empty() ? nullptr : p.c_str();
+}
+
+static bool bel_nemo_trace_enabled() {
+    return bel_nemo_trace_path() != nullptr;
+}
+
+static bool bel_nemo_node_prof_enabled() {
+    return bel_nemo_profile_nodes_path() != nullptr;
+}
+
+static void bel_nemo_ensure_open_locked(const llama_model & model) {
+    if (g_nemo_trace.fp == nullptr && bel_nemo_trace_path() != nullptr) {
+        const char * path = bel_nemo_trace_path();
+        const char * sc_env = std::getenv("BEL_NEMO_TRACE_SCORES");
+        const char * ev_env = std::getenv("BEL_NEMO_TRACE_EVENTS");
+        const char * ss_env = std::getenv("BEL_NEMO_TRACE_SESSION");
+        g_nemo_trace.with_scores = sc_env && std::atoi(sc_env) != 0;
+        g_nemo_trace.with_events = ev_env && std::atoi(ev_env) != 0;
+        g_nemo_trace.session_id = (ss_env && *ss_env) ? (uint32_t) std::strtoul(ss_env, nullptr, 10) : 1u;
+        g_nemo_trace.n_blocks = (uint16_t) model.hparams.n_layer();
+        g_nemo_trace.moe_blocks.clear();
+        for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+            if (model.hparams.n_ff_exp(il) > 0) {
+                g_nemo_trace.moe_blocks.push_back((uint16_t) il);
+            }
+        }
+        g_nemo_trace.fp = std::fopen(path, "wb+");
+        if (g_nemo_trace.fp) {
+            bel_nct1_header hdr{};
+            std::memcpy(hdr.magic, "NCT1", 4);
+            hdr.version = 1;
+            hdr.hdr_bytes = sizeof(hdr);
+            hdr.flags = BEL_NEMO_FLAG_TOKID | (g_nemo_trace.with_scores ? BEL_NEMO_FLAG_SCORES : 0u) | (g_nemo_trace.with_events ? BEL_NEMO_FLAG_EVENTS : 0u);
+            hdr.n_blocks = g_nemo_trace.n_blocks;
+            hdr.n_moe_layers = (uint16_t) g_nemo_trace.moe_blocks.size();
+            hdr.n_expert = (uint16_t) model.hparams.n_expert;
+            hdr.topk = (uint16_t) model.hparams.n_expert_used_max();
+            hdr.expert_bytes = BEL_NEMO_EXPERT_BYTES;
+            hdr.session_id = g_nemo_trace.session_id;
+            hdr.n_records = 0;
+            std::fwrite(&hdr, sizeof(hdr), 1, g_nemo_trace.fp);
+            std::fwrite(g_nemo_trace.moe_blocks.data(), sizeof(uint16_t), g_nemo_trace.moe_blocks.size(), g_nemo_trace.fp);
+            std::fflush(g_nemo_trace.fp);
+            LLAMA_LOG_INFO("%s: NCT1 trace enabled -> %s (moe_layers=%zu, scores=%d, events=%d, session=%u)\n",
+                    __func__, path, g_nemo_trace.moe_blocks.size(), (int) g_nemo_trace.with_scores, (int) g_nemo_trace.with_events, g_nemo_trace.session_id);
+        }
+        if (g_nemo_trace.with_events && g_nemo_trace.ev_fp == nullptr) {
+            std::string ev_path = std::string(path) + ".events.bin";
+            g_nemo_trace.ev_fp = std::fopen(ev_path.c_str(), "wb+");
+            if (g_nemo_trace.ev_fp) {
+                bel_nce1_header eh{};
+                std::memcpy(eh.magic, "NCE1", 4);
+                eh.version = 1;
+                eh.rec_bytes = sizeof(bel_nce1_event);
+                eh.n_events = 0;
+                std::fwrite(&eh, sizeof(eh), 1, g_nemo_trace.ev_fp);
+                std::fflush(g_nemo_trace.ev_fp);
+            }
+        }
+    }
+    if (g_nemo_trace.node_fp == nullptr && bel_nemo_profile_nodes_path() != nullptr) {
+        g_nemo_trace.node_fp = std::fopen(bel_nemo_profile_nodes_path(), "w");
+        if (g_nemo_trace.node_fp) {
+            std::fprintf(g_nemo_trace.node_fp, "{\"events\":[\n");
+            g_nemo_trace.node_first = true;
+        }
+    }
+}
+
+static void bel_nemo_trace_begin(const llama_model & model, const llama_ubatch & ubatch) {
+    std::lock_guard<std::mutex> lk(g_nemo_trace.mu);
+    bel_nemo_ensure_open_locked(model);
+    if ((!g_nemo_trace.fp && !g_nemo_trace.node_fp) || ubatch.n_tokens <= 0) {
+        g_nemo_trace.active = false;
+        return;
+    }
+    if (ubatch.pos && ubatch.pos[0] == 0) {
+        g_nemo_trace.request_id++;
+    } else if (g_nemo_trace.request_id == 0) {
+        g_nemo_trace.request_id = 1;
+    }
+    g_nemo_trace.active = true;
+    g_nemo_trace.node_step++;
+    const int32_t nt = ubatch.n_tokens;
+    g_nemo_trace.cur_n_tokens = nt;
+    g_nemo_trace.cur_phase = nt > 1 ? 1 : 0;
+    g_nemo_trace.cur_toks.resize((size_t) nt);
+    g_nemo_trace.cur_pos.resize((size_t) nt);
+    g_nemo_trace.cur_req.resize((size_t) nt);
+    for (int32_t b = 0; b < nt; ++b) {
+        g_nemo_trace.cur_toks[b] = ubatch.token ? (int32_t) ubatch.token[b] : -1;
+        g_nemo_trace.cur_pos[b]  = ubatch.pos ? (int32_t) ubatch.pos[b] : -1;
+        g_nemo_trace.cur_req[b]  = g_nemo_trace.request_id;
+    }
+    const size_t nb = g_nemo_trace.n_blocks;
+    if (g_nemo_trace.cur_ids.size() != nb) {
+        g_nemo_trace.cur_ids.resize(nb);
+        g_nemo_trace.cur_scores.resize(nb);
+        g_nemo_trace.cur_has_ids.assign(nb, 0);
+        g_nemo_trace.cur_has_scores.assign(nb, 0);
+    } else {
+        std::fill(g_nemo_trace.cur_has_ids.begin(), g_nemo_trace.cur_has_ids.end(), 0);
+        std::fill(g_nemo_trace.cur_has_scores.begin(), g_nemo_trace.cur_has_scores.end(), 0);
+    }
+}
+
+static bool bel_nemo_parse_il(const char * name, const char * prefix, int & il_out) {
+    const size_t plen = std::strlen(prefix);
+    if (std::strncmp(name, prefix, plen) != 0) {
+        return false;
+    }
+    char * end = nullptr;
+    const long v = std::strtol(name + plen, &end, 10);
+    if (end == name + plen || *end != '\0' || v < 0) {
+        return false;
+    }
+    il_out = (int) v;
+    return true;
+}
+
+static bool bel_nemo_trace_cb(struct ggml_tensor * t, bool ask, void *) {
+    if (ask) {
+        if (!g_nemo_trace.active) {
+            return false;
+        }
+        int il = 0;
+        if (g_nemo_trace.fp) {
+            if (bel_nemo_parse_il(t->name, "ffn_moe_topk-", il)) return true;
+            if (g_nemo_trace.with_scores && bel_nemo_parse_il(t->name, "ffn_moe_weights-", il)) return true;
+        }
+        if (g_nemo_trace.node_fp) {
+            if (bel_nemo_parse_il(t->name, "attn_norm-", il) ||
+                bel_nemo_parse_il(t->name, "ffn_moe_logits-", il) ||
+                bel_nemo_parse_il(t->name, "ffn_moe_topk-", il) ||
+                bel_nemo_parse_il(t->name, "ffn_moe_slots-", il) ||
+                bel_nemo_parse_il(t->name, "ffn_moe_down-", il) ||
+                bel_nemo_parse_il(t->name, "ffn_moe_out-", il) ||
+                bel_nemo_parse_il(t->name, "l_out-", il) ||
+                std::strcmp(t->name, "result_output--1") == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(g_nemo_trace.mu);
+    if (!g_nemo_trace.active) {
+        return true;
+    }
+    int il = -1;
+    if (g_nemo_trace.node_fp) {
+        const uint64_t ts_ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::fprintf(g_nemo_trace.node_fp, "%s{\"step\":%d,\"nt\":%d,\"name\":\"%s\",\"ts_ns\":%llu}\n",
+                g_nemo_trace.node_first ? "" : ",", g_nemo_trace.node_step, g_nemo_trace.cur_n_tokens,
+                t->name, (unsigned long long) ts_ns);
+        g_nemo_trace.node_first = false;
+    }
+    if (g_nemo_trace.fp && bel_nemo_parse_il(t->name, "ffn_moe_topk-", il) && il < (int) g_nemo_trace.n_blocks) {
+        const int32_t nt = g_nemo_trace.cur_n_tokens;
+        if (t->type == GGML_TYPE_I32 && t->ne[0] == BEL_NEMO_TOPK && t->ne[1] == nt) {
+            auto & dst = g_nemo_trace.cur_ids[il];
+            dst.resize((size_t) nt * BEL_NEMO_TOPK);
+            if (ggml_is_contiguous(t)) {
+                std::vector<int32_t> tmp((size_t) nt * BEL_NEMO_TOPK);
+                ggml_backend_tensor_get(t, tmp.data(), 0, tmp.size() * sizeof(int32_t));
+                for (size_t i = 0; i < tmp.size(); ++i) dst[i] = (uint16_t) tmp[i];
+            } else {
+                // Handle row-strided argsort_top_k views without overflowing or misaligning rows.
+                const size_t row_b = BEL_NEMO_TOPK * sizeof(int32_t);
+                int32_t row[BEL_NEMO_TOPK];
+                for (int32_t b = 0; b < nt; ++b) {
+                    ggml_backend_tensor_get(t, row, (size_t) b * t->nb[1], row_b);
+                    for (int k = 0; k < BEL_NEMO_TOPK; ++k) dst[(size_t) b * BEL_NEMO_TOPK + k] = (uint16_t) row[k];
+                }
+            }
+            g_nemo_trace.cur_has_ids[il] = 1;
+        }
+    } else if (g_nemo_trace.fp && g_nemo_trace.with_scores && bel_nemo_parse_il(t->name, "ffn_moe_weights-", il) && il < (int) g_nemo_trace.n_blocks) {
+        const int32_t nt = g_nemo_trace.cur_n_tokens;
+        if (t->type == GGML_TYPE_F32 && t->ne[0] == 1 && t->ne[1] == BEL_NEMO_TOPK && t->ne[2] == nt) {
+            auto & dst = g_nemo_trace.cur_scores[il];
+            dst.resize((size_t) nt * BEL_NEMO_TOPK);
+            if (ggml_is_contiguous(t)) {
+                ggml_backend_tensor_get(t, dst.data(), 0, dst.size() * sizeof(float));
+            } else {
+                for (int32_t b = 0; b < nt; ++b) {
+                    ggml_backend_tensor_get(t, dst.data() + (size_t) b * BEL_NEMO_TOPK, (size_t) b * t->nb[2], BEL_NEMO_TOPK * sizeof(float));
+                }
+            }
+            g_nemo_trace.cur_has_scores[il] = 1;
+        }
+    }
+    return true;
+}
+
+static void bel_nemo_trace_flush_headers_locked() {
+    if (g_nemo_trace.fp) {
+        std::fflush(g_nemo_trace.fp);
+        const long cur = std::ftell(g_nemo_trace.fp);
+        std::fseek(g_nemo_trace.fp, (long) offsetof(bel_nct1_header, n_records), SEEK_SET);
+        std::fwrite(&g_nemo_trace.n_records, sizeof(uint64_t), 1, g_nemo_trace.fp);
+        std::fseek(g_nemo_trace.fp, cur, SEEK_SET);
+        std::fflush(g_nemo_trace.fp);
+    }
+    if (g_nemo_trace.ev_fp) {
+        std::fflush(g_nemo_trace.ev_fp);
+        const long cur = std::ftell(g_nemo_trace.ev_fp);
+        std::fseek(g_nemo_trace.ev_fp, (long) offsetof(bel_nce1_header, n_events), SEEK_SET);
+        std::fwrite(&g_nemo_trace.n_events, sizeof(uint64_t), 1, g_nemo_trace.ev_fp);
+        std::fseek(g_nemo_trace.ev_fp, cur, SEEK_SET);
+        std::fflush(g_nemo_trace.ev_fp);
+    }
+}
+
+static void bel_nemo_trace_end(ggml_status status) {
+    std::lock_guard<std::mutex> lk(g_nemo_trace.mu);
+    if (!g_nemo_trace.active) {
+        return;
+    }
+    if (status == GGML_STATUS_SUCCESS && g_nemo_trace.fp) {
+        const int32_t nt = g_nemo_trace.cur_n_tokens;
+        for (int32_t b = 0; b < nt; ++b) {
+            for (uint16_t il : g_nemo_trace.moe_blocks) {
+                if (!g_nemo_trace.cur_has_ids[il]) {
+                    continue;
+                }
+                bel_nct1_rec_base rec{};
+                rec.session_id = g_nemo_trace.session_id;
+                rec.request_id = (uint32_t) g_nemo_trace.cur_req[b];
+                rec.pos        = g_nemo_trace.cur_pos[b];
+                rec.token_id   = g_nemo_trace.cur_toks[b];
+                rec.layer      = il;
+                rec.phase      = g_nemo_trace.cur_phase;
+                rec.flags      = g_nemo_trace.cur_has_scores[il] ? 1u : 0u;
+                std::memcpy(rec.ids, g_nemo_trace.cur_ids[il].data() + (size_t) b * BEL_NEMO_TOPK, sizeof(rec.ids));
+                std::fwrite(&rec, sizeof(rec), 1, g_nemo_trace.fp);
+                if (g_nemo_trace.with_scores) {
+                    static const float zeros[BEL_NEMO_TOPK] = {};
+                    const float * sc = g_nemo_trace.cur_has_scores[il] ? (g_nemo_trace.cur_scores[il].data() + (size_t) b * BEL_NEMO_TOPK) : zeros;
+                    std::fwrite(sc, sizeof(float), BEL_NEMO_TOPK, g_nemo_trace.fp);
+                }
+                g_nemo_trace.n_records++;
+            }
+        }
+        std::fflush(g_nemo_trace.fp);
+        if ((g_nemo_trace.n_records % 2800) == 0) {
+            bel_nemo_trace_flush_headers_locked();
+        }
+    }
+    g_nemo_trace.active = false;
+}
+
+static void bel_nemo_trace_close() {
+    std::lock_guard<std::mutex> lk(g_nemo_trace.mu);
+    bel_nemo_trace_flush_headers_locked();
+    if (g_nemo_trace.fp) {
+        std::fclose(g_nemo_trace.fp);
+        g_nemo_trace.fp = nullptr;
+        LLAMA_LOG_INFO("%s: closed NCT1 trace (%llu records, %llu events)\n",
+                __func__, (unsigned long long) g_nemo_trace.n_records, (unsigned long long) g_nemo_trace.n_events);
+    }
+    if (g_nemo_trace.ev_fp) {
+        std::fclose(g_nemo_trace.ev_fp);
+        g_nemo_trace.ev_fp = nullptr;
+    }
+    if (g_nemo_trace.node_fp) {
+        std::fprintf(g_nemo_trace.node_fp, "\n]}\n");
+        std::fclose(g_nemo_trace.node_fp);
+        g_nemo_trace.node_fp = nullptr;
+    }
+}
+
 } // namespace
+
+bool bel_nemo_events_enabled() {
+    return g_nemo_trace.ev_fp != nullptr;
+}
+
+void bel_nemo_event_ctx(uint32_t & session_id, uint32_t & request_id) {
+    session_id = g_nemo_trace.session_id;
+    request_id = g_nemo_trace.request_id;
+}
+
+void bel_nemo_emit_event(const bel_nce1_event & ev) {
+    std::lock_guard<std::mutex> lk(g_nemo_trace.mu);
+    if (!g_nemo_trace.ev_fp) {
+        return;
+    }
+    std::fwrite(&ev, sizeof(ev), 1, g_nemo_trace.ev_fp);
+    g_nemo_trace.n_events++;
+}
 
 //
 // llama_context
@@ -1438,6 +1774,9 @@ llama_context::~llama_context() {
     }
     if (bel_q4_trace_enabled() && model.arch == LLM_ARCH_QWEN4EXP) {
         bel_q4_trace_close();
+    }
+    if ((bel_nemo_trace_enabled() || bel_nemo_node_prof_enabled()) && model.arch == LLM_ARCH_NEMOCHONK) {
+        bel_nemo_trace_close();
     }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
@@ -2760,6 +3099,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (q4_trace) {
         bel_q4_trace_begin(cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP, ubatch);
     }
+    const bool nemo_trace = (bel_nemo_trace_enabled() || bel_nemo_node_prof_enabled()) && model.arch == LLM_ARCH_NEMOCHONK;
+    if (nemo_trace) {
+        bel_nemo_trace_begin(model, ubatch);
+    }
     const int prof_level = bel_op_prof_level();
     if (prof_level > 0) {
         bel_op_prof_begin(this, cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP, ubatch.n_tokens);
@@ -2773,6 +3116,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
     if (q4_trace) {
         bel_q4_trace_end(status);
+    }
+    if (nemo_trace) {
+        bel_nemo_trace_end(status);
     }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
@@ -3922,6 +4268,8 @@ void llama_context::invalidate_graph_cache(bool free_sched, bool resize_max_node
 void llama_context::set_sched_eval_callback(ggml_backend_sched_t target_sched) {
     if (cparams.cb_eval == nullptr && bel_q4_trace_enabled() && model.arch == LLM_ARCH_QWEN4EXP) {
         ggml_backend_sched_set_eval_callback(target_sched, bel_q4_trace_cb, nullptr);
+    } else if (cparams.cb_eval == nullptr && (bel_nemo_trace_enabled() || bel_nemo_node_prof_enabled()) && model.arch == LLM_ARCH_NEMOCHONK) {
+        ggml_backend_sched_set_eval_callback(target_sched, bel_nemo_trace_cb, nullptr);
     } else if (cparams.cb_eval == nullptr && bel_op_prof_level() >= 2) {
         ggml_backend_sched_set_eval_callback(target_sched, bel_op_prof_cb, bel_op_prof_state_ptr(this));
     } else {
@@ -5474,12 +5822,14 @@ bool llama_context::enter_prefill_phase(int32_t n_prompt_tokens) {
         // fall back to a single staging slot when the double buffer plus
         // headroom does not fit (e.g. 512K context): streaming without
         // prefetch overlap beats no streaming at all
-        if ((size_t) n_slots * max_slot_bytes + 512ULL * 1024 * 1024 > free_mem) {
+        const int default_headroom_mib = (model.arch == LLM_ARCH_NEMOCHONK) ? 1792 : 512;
+        const size_t headroom_bytes = (size_t) std::max<int>(512, bel_env_int("BEL_PREFILL_HEADROOM_MIB", default_headroom_mib)) * 1024ULL * 1024ULL;
+        if ((size_t) n_slots * max_slot_bytes + headroom_bytes > free_mem) {
             n_slots = 1;
         }
         prefill_stream_n_slots = n_slots;
         const size_t need_buf = (size_t) n_slots * max_slot_bytes;
-        if (need_buf + 512ULL * 1024 * 1024 <= free_mem) {
+        if (need_buf + headroom_bytes <= free_mem) {
             ggml_backend_buffer_t raw_buf = ggml_backend_buft_alloc_buffer(gpu_buft, need_buf);
             if (raw_buf != nullptr) {
                 prefill_stage_buf.reset(raw_buf);

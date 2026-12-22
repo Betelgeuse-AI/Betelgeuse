@@ -1,5 +1,6 @@
 #include "llama-moe-cache.h"
 #include "llama-moe-cache-lru.h"
+#include "llama-nemochonk-trace.h"
 
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -731,6 +732,38 @@ struct llama_moe_cache::impl {
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
     bool telemetry_enabled = false;
+    FILE * nemo_prof_fp = nullptr;
+    bool nemo_prof_first = true;
+    uint64_t nemo_last_copy_end_ns = 0;
+    uint64_t nemo_sum_d2h_sync_ns = 0;
+    uint64_t nemo_sum_plan_ns = 0;
+    uint64_t nemo_sum_fill_upload_ns = 0;
+    uint64_t nemo_sum_wait_ns = 0;
+    uint64_t nemo_sum_between_ns = 0;
+    uint64_t nemo_sum_phys_read_bytes = 0;
+    uint64_t nemo_sum_minor_faults = 0;
+    uint64_t nemo_sum_major_faults = 0;
+    uint64_t nemo_lookups = 0;
+    uint64_t nemo_hits = 0;
+    uint64_t nemo_misses = 0;
+    uint64_t nemo_h2d_bytes = 0;
+
+    static uint64_t read_proc_io_bytes() {
+#ifndef _WIN32
+        std::ifstream f("/proc/self/io");
+        std::string k;
+        uint64_t v = 0;
+        while (f >> k >> v) {
+            if (k == "read_bytes:") return v;
+        }
+#endif
+        return 0;
+    }
+
+    static uint64_t now_ns() {
+        return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
 
     // slot maps in host memory
     ggml_context_ptr ctx_host;
@@ -814,6 +847,12 @@ struct llama_moe_cache::impl {
             }
         }
         telemetry_enabled = std::getenv("BEL_EXEC_TELEMETRY_JSONL") != nullptr && *std::getenv("BEL_EXEC_TELEMETRY_JSONL") != '\0';
+        if (const char * np = std::getenv("BEL_NEMO_PROFILE"); np != nullptr && *np != '\0') {
+            nemo_prof_fp = std::fopen(np, "w");
+            if (nemo_prof_fp) {
+                std::fprintf(nemo_prof_fp, "{\"lookups\":[\n");
+            }
+        }
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -1799,6 +1838,19 @@ struct llama_moe_cache::impl {
         if (trace != nullptr) {
             fclose(trace);
         }
+        if (nemo_prof_fp != nullptr) {
+            std::fprintf(nemo_prof_fp,
+                "\n],\"summary\":{\"lookups\":%llu,\"hits\":%llu,\"misses\":%llu,"
+                "\"h2d_bytes\":%llu,\"phys_read_bytes\":%llu,\"minor_faults\":%llu,\"major_faults\":%llu,"
+                "\"d2h_sync_ms\":%.3f,\"plan_ms\":%.3f,\"fill_upload_ms\":%.3f,\"exposed_wait_ms\":%.3f,\"between_lookups_ms\":%.3f}}\n",
+                (unsigned long long) nemo_lookups, (unsigned long long) nemo_hits, (unsigned long long) nemo_misses,
+                (unsigned long long) nemo_h2d_bytes, (unsigned long long) nemo_sum_phys_read_bytes,
+                (unsigned long long) nemo_sum_minor_faults, (unsigned long long) nemo_sum_major_faults,
+                nemo_sum_d2h_sync_ns / 1e6, nemo_sum_plan_ns / 1e6, nemo_sum_fill_upload_ns / 1e6,
+                nemo_sum_wait_ns / 1e6, nemo_sum_between_ns / 1e6);
+            std::fclose(nemo_prof_fp);
+            nemo_prof_fp = nullptr;
+        }
     }
 
     void init_oracle(const llama_model & model) {
@@ -2256,11 +2308,26 @@ struct llama_moe_cache::impl {
             const device & d = devices[groups[l.ig].id];
             GGML_ASSERT(backend == d.backend);
             if (l.has_fills && d.wait_copy != nullptr) {
-                if (telemetry_enabled) {
-                    const auto wait_start = std::chrono::steady_clock::now();
+                if (telemetry_enabled || nemo_prof_fp != nullptr || bel_nemo_events_enabled()) {
+                    const uint64_t wait_t0 = now_ns();
                     d.wait_copy(backend);
-                    l.telemetry_exposed_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now() - wait_start).count();
+                    const uint64_t wait_dt = now_ns() - wait_t0;
+                    l.telemetry_exposed_wait_us += wait_dt / 1000;
+                    nemo_sum_wait_ns += wait_dt;
+                    if (bel_nemo_events_enabled()) {
+                        uint32_t sid = 0, rid = 0;
+                        bel_nemo_event_ctx(sid, rid);
+                        bel_nce1_event ev{};
+                        ev.session_id = sid;
+                        ev.request_id = rid;
+                        ev.layer = it_fill->second;
+                        ev.expert_id = 0xffff;
+                        ev.evicted_layer = 0xffff;
+                        ev.tier = 0;
+                        ev.flags = 1u << 2; // overlap_fill wait
+                        ev.t_fill_wait_ns = wait_dt;
+                        bel_nemo_emit_event(ev);
+                    }
                 } else {
                     d.wait_copy(backend);
                 }
@@ -2336,7 +2403,11 @@ struct llama_moe_cache::impl {
                 cur_copied = true;
             }
         }
+        const bool nemo_obs = (nemo_prof_fp != nullptr) || bel_nemo_events_enabled();
+        const uint64_t nemo_t0 = nemo_obs ? now_ns() : 0;
+        const uint64_t nemo_between = (nemo_obs && nemo_last_copy_end_ns > 0 && nemo_t0 > nemo_last_copy_end_ns) ? (nemo_t0 - nemo_last_copy_end_ns) : 0;
         ggml_backend_synchronize(backend);
+        const uint64_t nemo_t_sync = nemo_obs ? now_ns() : 0;
 
         if (trace != nullptr) {
             if (ids_ptr != ids.data()) {
@@ -2360,10 +2431,15 @@ struct llama_moe_cache::impl {
             l.cpu_acc = acc & 0xffff;
             return (size_t) (acc >> 16);
         };
+        std::vector<int32_t> nemo_old_keys;
+        if (bel_nemo_events_enabled()) {
+            nemo_old_keys = g.lru.key_of;
+        }
         size_t n_hit = 0;
         if (!g.lru.plan(il, ids_ptr, (size_t) n_elem, n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
+        const uint64_t nemo_t_plan = nemo_obs ? now_ns() : 0;
         if (!l.pf_inflight.empty()) {
             for (const auto & pf : l.pf_inflight) {
                 if (pf.expert >= 0 && pf.expert < g.lru.n_expert && g.lru.seen[pf.expert] == g.lru.seen_gen) {
@@ -2395,10 +2471,76 @@ struct llama_moe_cache::impl {
 
         l.compact_fill = compact;
         l.has_fills = overlap && (!fills.empty() || !pf_still_copying.empty());
+        long nemo_min0 = 0, nemo_maj0 = 0, nemo_min1 = 0, nemo_maj1 = 0;
+        uint64_t nemo_io0 = 0;
+        if (nemo_obs) {
+            selective_backing::tm_faults(nemo_min0, nemo_maj0);
+            nemo_io0 = read_proc_io_bytes();
+        }
         // upload missing demand experts; if in-flight prefetches still run on copy_stream, record copy_event for fill wait
         const size_t bytes = upload_fills(il, l, g, d, overlap && !fills.empty());
         if (overlap && l.has_fills && d.copy_record != nullptr) {
             d.copy_record(backend);
+        }
+        if (nemo_obs) {
+            const uint64_t nemo_t_up = now_ns();
+            const uint64_t nemo_phys = read_proc_io_bytes() - nemo_io0;
+            selective_backing::tm_faults(nemo_min1, nemo_maj1);
+            const uint64_t d_min = (uint64_t) std::max(0L, nemo_min1 - nemo_min0);
+            const uint64_t d_maj = (uint64_t) std::max(0L, nemo_maj1 - nemo_maj0);
+            nemo_sum_d2h_sync_ns += (nemo_t_sync - nemo_t0);
+            nemo_sum_plan_ns += (nemo_t_plan - nemo_t_sync);
+            nemo_sum_fill_upload_ns += (nemo_t_up - nemo_t_plan);
+            nemo_sum_between_ns += nemo_between;
+            nemo_sum_phys_read_bytes += nemo_phys;
+            nemo_sum_minor_faults += d_min;
+            nemo_sum_major_faults += d_maj;
+            nemo_lookups++;
+            nemo_hits += n_hit;
+            nemo_misses += fills.size() + cpu.size();
+            nemo_h2d_bytes += bytes;
+            nemo_last_copy_end_ns = nemo_t_up;
+            if (nemo_prof_fp != nullptr) {
+                std::fprintf(nemo_prof_fp,
+                    "%s{\"il\":%d,\"nt\":%lld,\"hits\":%zu,\"misses\":%zu,\"h2d_b\":%zu,\"phys_b\":%llu,"
+                    "\"minflt\":%llu,\"majflt\":%llu,\"between_us\":%.1f,\"d2h_sync_us\":%.1f,\"plan_us\":%.1f,\"upload_us\":%.1f}\n",
+                    nemo_prof_first ? "" : ",", il, (long long) n_tokens, n_hit, fills.size() + cpu.size(), bytes,
+                    (unsigned long long) nemo_phys, (unsigned long long) d_min, (unsigned long long) d_maj,
+                    nemo_between / 1000.0, (nemo_t_sync - nemo_t0) / 1000.0, (nemo_t_plan - nemo_t_sync) / 1000.0, (nemo_t_up - nemo_t_plan) / 1000.0);
+                nemo_prof_first = false;
+            }
+            if (bel_nemo_events_enabled()) {
+                uint32_t sid = 0, rid = 0;
+                bel_nemo_event_ctx(sid, rid);
+                for (int64_t i = 0; i < n_elem; ++i) {
+                    const int32_t e = ids_ptr[i];
+                    const bool is_fill = std::any_of(fills.begin(), fills.end(), [&](const auto & f) { return f.expert == e; });
+                    if (!is_fill) {
+                        bel_nce1_event ev{};
+                        ev.session_id = sid; ev.request_id = rid; ev.layer = il;
+                        ev.expert_id = (uint16_t) e; ev.slot = (uint16_t) g.lru.slot_map[il][e];
+                        ev.evicted_layer = 0xffff; ev.tier = 0;
+                        ev.t_lookup_start_ns = nemo_t0; ev.t_route_ready_ns = nemo_t_sync;
+                        bel_nemo_emit_event(ev);
+                    }
+                }
+                for (const auto & f : fills) {
+                    bel_nce1_event ev{};
+                    ev.session_id = sid; ev.request_id = rid; ev.layer = il;
+                    ev.expert_id = (uint16_t) f.expert; ev.slot = (uint16_t) f.slot;
+                    const int32_t oldk = (f.slot >= 0 && (size_t) f.slot < nemo_old_keys.size()) ? nemo_old_keys[f.slot] : -1;
+                    ev.evicted_layer = oldk >= 0 ? (uint16_t) g.lru.key_layer(oldk) : 0xffff;
+                    ev.evicted_expert = oldk >= 0 ? (uint16_t) g.lru.key_expert(oldk) : 0xffff;
+                    ev.tier = (nemo_phys > 0 || d_maj > 0) ? 2u : 1u;
+                    ev.flags = 1u | (oldk >= 0 ? 2u : 0u) | (overlap ? 4u : 0u);
+                    ev.phys_bytes_read = fills.empty() ? 0 : nemo_phys / fills.size();
+                    ev.t_route_ready_ns = nemo_t_sync; ev.t_lookup_start_ns = nemo_t0;
+                    ev.t_read_done_ns = nemo_t_up; ev.t_h2d_done_ns = nemo_t_up;
+                    ev.minor_faults = fills.empty() ? 0 : d_min / fills.size();
+                    ev.major_faults = fills.empty() ? 0 : d_maj / fills.size();
+                    bel_nemo_emit_event(ev);
+                }
+            }
         }
 
         stats & st = (size_t) n_elem <= (size_t) 8*n_expert_used ? stats_small : stats_large;
