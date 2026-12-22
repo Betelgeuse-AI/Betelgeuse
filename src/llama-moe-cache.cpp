@@ -18,6 +18,9 @@
 #ifdef GGML_USE_CUDA
 #include "moe-pull.h"
 #include <cuda_runtime_api.h>
+#ifdef __linux__
+#include "llama-nemo-pager.h"
+#endif
 #endif
 
 #include <algorithm>
@@ -697,6 +700,13 @@ struct llama_moe_cache::impl {
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
 
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    std::unique_ptr<llama_nemo_pager> pager;
+#endif
+    size_t nemo_host_hits = 0;
+    size_t nemo_saves = 0;
+    size_t nemo_read_bytes = 0;
+
     struct oracle_stats {
         size_t calls      = 0;
         size_t prefetched = 0;
@@ -1346,6 +1356,30 @@ struct llama_moe_cache::impl {
                 init_layout();
             }
             init_oracle(model);
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+            const char * budget = std::getenv("BEL_NEMO_VICTIM_MIB");
+            if (model.arch == LLM_ARCH_NEMOCHONK && budget && std::atoi(budget) > 0) {
+                const auto & g = groups.front();
+                if (groups.size() != 1 || devices.size() != 1 || fixed_layout || cpu_share || oracle_enabled ||
+                    g.ref.size() != 2 || g.lru.n_expert != 512 || !devices.front().copy_set) {
+                    throw std::runtime_error("Nemo victim cache requires a single CUDA expert pool");
+                }
+                pager = std::make_unique<llama_nemo_pager>();
+                pager->offsets.resize(layers.size());
+                for (int il : g.layers) {
+                    for (size_t i = 0; i < 2; ++i) {
+                        const auto * w = layers[il].experts[i];
+                        pager->fd = model.nemo_expert_file(w, pager->offsets[il][i]);
+                        if (pager->fd < 0 || w->type != GGML_TYPE_MXFP4 || w->nb[2] != pager->projection ||
+                            !ggml_is_contiguous(w) || g.scale_banks[i][0] || g.scale_banks[i][1]) {
+                            throw std::runtime_error("Nemo pager requires a single mmap GGUF with native MXFP4 pairs");
+                        }
+                    }
+                }
+                pager->init(std::atoi(budget), g.lru, g.banks);
+                buf_host_size += pager->bytes;
+            }
+#endif
         }
 
         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
@@ -2314,6 +2348,13 @@ struct llama_moe_cache::impl {
             layer & l = layers[it_fill->second];
             const device & d = devices[groups[l.ig].id];
             GGML_ASSERT(backend == d.backend);
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+            if (pager && l.has_fills) {
+                const auto start = now_ns();
+                pager->finish();
+                nemo_sum_wait_ns += now_ns() - start;
+            } else
+#endif
             if (l.has_fills && d.wait_copy != nullptr) {
                 if (telemetry_enabled || nemo_prof_fp != nullptr || bel_nemo_events_enabled()) {
                     const uint64_t wait_t0 = now_ns();
@@ -2439,7 +2480,11 @@ struct llama_moe_cache::impl {
             return (size_t) (acc >> 16);
         };
         std::vector<int32_t> nemo_old_keys;
-        if (bel_nemo_events_enabled()) {
+        if (bel_nemo_events_enabled()
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+                || pager
+#endif
+        ) {
             nemo_old_keys = g.lru.key_of;
         }
         size_t n_hit = 0;
@@ -2485,9 +2530,21 @@ struct llama_moe_cache::impl {
             nemo_io0 = read_proc_io_bytes();
         }
         // upload missing demand experts; if in-flight prefetches still run on copy_stream, record copy_event for fill wait
-        const size_t bytes = upload_fills(il, l, g, d, overlap && !fills.empty());
-        if (overlap && l.has_fills && d.copy_record != nullptr) {
-            d.copy_record(backend);
+        size_t bytes;
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+        if (pager) {
+            pager->start(il, g.lru, fills, nemo_old_keys, overlap);
+            bytes = fills.size() * BEL_NEMO_EXPERT_BYTES;
+            nemo_host_hits = pager->host_hits;
+            nemo_saves = pager->saves;
+            nemo_read_bytes = pager->read_bytes;
+        } else
+#endif
+        {
+            bytes = upload_fills(il, l, g, d, overlap && !fills.empty());
+            if (overlap && l.has_fills && d.copy_record != nullptr) {
+                d.copy_record(backend);
+            }
         }
         if (nemo_obs) {
             const uint64_t nemo_t_up = now_ns();
@@ -2510,9 +2567,9 @@ struct llama_moe_cache::impl {
             if (nemo_prof_fp != nullptr) {
                 std::fprintf(nemo_prof_fp,
                     "%s{\"il\":%d,\"nt\":%lld,\"hits\":%zu,\"misses\":%zu,\"h2d_b\":%zu,\"phys_b\":%llu,"
-                    "\"minflt\":%llu,\"majflt\":%llu,\"between_us\":%.1f,\"d2h_sync_us\":%.1f,\"plan_us\":%.1f,\"upload_us\":%.1f}\n",
+                    "\"host_hits\":%zu,\"saves\":%zu,\"read_b\":%zu,\"minflt\":%llu,\"majflt\":%llu,\"between_us\":%.1f,\"d2h_sync_us\":%.1f,\"plan_us\":%.1f,\"upload_us\":%.1f}\n",
                     nemo_prof_first ? "" : ",", il, (long long) n_tokens, n_hit, fills.size() + cpu.size(), bytes,
-                    (unsigned long long) nemo_phys, (unsigned long long) d_min, (unsigned long long) d_maj,
+                    (unsigned long long) nemo_phys, nemo_host_hits, nemo_saves, nemo_read_bytes, (unsigned long long) d_min, (unsigned long long) d_maj,
                     nemo_between / 1000.0, (nemo_t_sync - nemo_t0) / 1000.0, (nemo_t_plan - nemo_t_sync) / 1000.0, (nemo_t_up - nemo_t_plan) / 1000.0);
                 nemo_prof_first = false;
             }
