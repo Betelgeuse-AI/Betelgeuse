@@ -1020,6 +1020,7 @@ struct llama_model {
     llama_ftype ftype() const;
 
     size_t size() const; // file size
+    int nemo_expert_file(const ggml_tensor * t, size_t & offset) const;
     size_t drop_mmap_cache() const;
     size_t drop_mmap_cache_tensor(const struct ggml_tensor * t) const; // drop only the mapping holding tensor `t`
     void advise_mmap_random() const;

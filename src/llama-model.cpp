@@ -1460,6 +1460,7 @@ struct llama_model::impl {
 
     // model memory mapped files
     llama_mmaps mappings;
+    std::unique_ptr<llama_file> nemo_file;
 
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
@@ -2007,7 +2008,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_prec_policy(ml);
 
-    ml.init_mappings(!params.moe_direct_io, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    const char * victim = std::getenv("BEL_NEMO_VICTIM_MIB");
+    if (arch == LLM_ARCH_NEMOCHONK && victim && std::atoi(victim) > 0 && ml.use_mmap && ml.files.size() == 1) {
+        // Reopen the actual mapped inode, not a second user-supplied checkpoint.
+        const auto path = "/proc/self/fd/" + std::to_string(ml.files.front()->file_id());
+        pimpl->nemo_file = std::make_unique<llama_file>(path.c_str(), "rb", !std::getenv("BEL_NEMO_BUFFERED"));
+    }
+#endif
+    ml.init_mappings(!params.moe_direct_io && !pimpl->nemo_file, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
     // create the backend buffers
@@ -2593,6 +2602,18 @@ llama_ftype llama_model::ftype() const {
 
 size_t llama_model::size() const {
     return pimpl->n_bytes;
+}
+
+int llama_model::nemo_expert_file(const ggml_tensor * t, size_t & offset) const {
+    if (!pimpl->nemo_file || pimpl->mappings.size() != 1 || !pimpl->mappings.front()) {
+        return -1;
+    }
+    const auto & map = pimpl->mappings.front();
+    offset = uintptr_t(t->data) - uintptr_t(map->addr());
+    if (offset >= map->size() || ggml_nbytes(t) > map->size() - offset) {
+        return -1;
+    }
+    return pimpl->nemo_file->file_id();
 }
 
 size_t llama_model::drop_mmap_cache() const {
