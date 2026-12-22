@@ -296,6 +296,7 @@ static void zip_verify(const u32 * packed, const activation * q, float * parts, 
         else launch_zv<16, 4, 1, true>(packed, q, nullptr, y, rows, k, batch, stride, stream);
     } else if (rows <= 19968 && parts) {
         if (use8) launch_zv<8, 4, 4>(packed, q, parts, y, rows, k, batch, stride, stream);
+        else if (rows >= 19968) launch_zv<16, 4, 1>(packed, q, nullptr, y, rows, k, batch, stride, stream);
         else launch_zv<16, 4, 4>(packed, q, parts, y, rows, k, batch, stride, stream);
     } else {
         if (use8) launch_zv<8, 4, 1>(packed, q, nullptr, y, rows, k, batch, stride, stream);

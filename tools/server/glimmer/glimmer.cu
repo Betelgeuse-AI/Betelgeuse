@@ -414,19 +414,42 @@ struct glimmer_engine::impl {
         size_t free_b, total_b;
         CU(cudaMemGetInfo(&free_b, &total_b));
         int count = 0;
-        if (decode && free_b > 192 * mib) {
-            // All 52 attention gates are pinned. Distribute the remaining DMA across layers.
-            count = std::min(52, int((free_b - 192 * mib) / gws.largest));
-            if (count && cudaMalloc(&extra, count * gws.largest) != cudaSuccess) {
+        constexpr size_t guard_mib = 96;
+        if (decode && free_b > guard_mib * mib) {
+            // Promote spilled tensors across layers in round-robin order using exact tensor sizes.
+            const size_t budget = free_b - guard_mib * mib;
+            std::vector<int> pick_ids;
+            size_t total_bytes = 0;
+            // Prioritize gates first (spread evenly), then q/o if VRAM remains.
+            for (int kind : {1, 0, 2}) {
+                std::vector<int> cands;
+                for (const auto & kv : gws.host) {
+                    if ((kv.first & 3) == kind) cands.push_back(kv.first);
+                }
+                if (cands.empty()) continue;
+                const size_t n = cands.size();
+                for (size_t i = 0; i < n; ++i) {
+                    const int id = cands[(i * 25) % n];
+                    const size_t b = (gws.host.at(id).bytes + 255) & ~size_t(255);
+                    if (total_bytes + b > budget) break;
+                    pick_ids.push_back(id);
+                    total_bytes += b;
+                }
+            }
+            count = int(pick_ids.size());
+            if (count && cudaMalloc(&extra, total_bytes) != cudaSuccess) {
                 cudaGetLastError();
                 count = 0;
             }
+            size_t off = 0;
             for (int i = 0; i < count; ++i) {
-                const int id = 4 * (i * 52 / count) + 1;
+                const int id = pick_ids[i];
                 const auto & h = gws.host.at(id);
-                auto * dst = extra + i * (gws.largest / sizeof(u32));
+                const size_t b = (h.bytes + 255) & ~size_t(255);
+                auto * dst = extra + off / sizeof(u32);
                 CU(cudaMemcpyAsync(dst, h.pinned, h.bytes, cudaMemcpyHostToDevice, gws.dma));
                 gws.promoted[id] = dst;
+                off += b;
             }
         }
         gws.ring_head = 0;
