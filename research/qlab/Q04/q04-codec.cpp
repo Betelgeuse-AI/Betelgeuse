@@ -258,7 +258,7 @@ bytes pack(const bytes & raw, int w, const bytes & cls, const std::vector<model>
     return dst;
 }
 
-bytes unpack(const bytes & src, bool frozen) {
+bytes unpack(const bytes & src, bool frozen, const bytes * labels = nullptr) {
     uint32_t flags = get(src, 0), w = get(src, 4);
     size_t end = get(src, 8); uint32_t x = get(src, 12);
     size_t emb_mag_len = get(src, 16), emb_scale_len = get(src, 20), signs_off = get(src, 24);
@@ -296,7 +296,9 @@ bytes unpack(const bytes & src, bool frozen) {
         }
     }
     bytes cls;
-    if (w == 768) {
+    if (labels) {
+        cls = *labels;
+    } else if (w == 768) {
         cls = classes(raw, 768);  // uses scales only
     } else {
         cls.resize(4096);
@@ -320,6 +322,7 @@ bytes unpack(const bytes & src, bool frozen) {
     return raw;
 }
 
+#ifndef Q04_NO_MAIN
 int main(int argc, char ** argv) {
     if (argc != 2) return 1;
     std::ifstream f(argv[1], std::ios::binary);
@@ -397,3 +400,4 @@ int main(int argc, char ** argv) {
     }
     return 0;
 }
+#endif
