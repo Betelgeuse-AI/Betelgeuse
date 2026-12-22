@@ -1817,6 +1817,37 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
         mparams.kv_overrides = params.kv_overrides.data();
     }
 
+    {
+        // keep packed-window originals host-resident so device holds only the packed copy
+        const char * win_env = std::getenv("BEL_NEMO_BF16_WINDOW");
+        const char * dense_env = std::getenv("BEL_NEMO_BF16_DENSE");
+        const bool pack_head = win_env && std::atoi(win_env) != 0;
+        const bool pack_dense = dense_env && std::atoi(dense_env) != 0;
+        if (pack_head || pack_dense) {
+            // overrides are pre-sized with a terminator after the user entries; insert at the first free slot
+            size_t slot = 0;
+            while (slot < params.tensor_buft_overrides.size() && params.tensor_buft_overrides[slot].pattern != nullptr) {
+                slot++;
+            }
+            auto put = [&](const char * pattern) {
+                while (slot >= params.tensor_buft_overrides.size()) {
+                    params.tensor_buft_overrides.push_back({ nullptr, nullptr });
+                }
+                params.tensor_buft_overrides[slot++] = { pattern, ggml_backend_cpu_buffer_type() };
+            };
+            if (pack_head) {
+                put("output\\.weight");
+            }
+            if (pack_dense) {
+                put("\\.ffn_(up_shexp|down_shexp|latent_down|latent_up|up|down)\\.weight");
+            }
+            while (slot >= params.tensor_buft_overrides.size()) {
+                params.tensor_buft_overrides.push_back({ nullptr, nullptr });
+            }
+            params.tensor_buft_overrides[slot] = { nullptr, nullptr };
+        }
+    }
+
     if (params.tensor_buft_overrides.empty()) {
         mparams.tensor_buft_overrides = NULL;
     } else {

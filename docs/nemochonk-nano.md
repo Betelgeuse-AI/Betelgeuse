@@ -43,3 +43,22 @@ The full expert bank (45.7 GiB) is never materialised in RAM or VRAM.
 
 Measured on RTX 3060: peak VRAM 10121 MiB, decode about 0.7 tok/s
 (about 1.0 tok/s with a 2560 MiB cache at 11791 MiB peak VRAM).
+
+## BF16 exponent-window dense weights (opt-in)
+
+`BEL_NEMO_BF16_WINDOW=1` keeps the output head packed on device (sign/mantissa
+bytes, 3-bit exponent codes in a 7-wide window, full-exponent escapes;
+11.33 BPW vs 16) with the BF16 original mmap-resident on the host, and runs
+the head through a fused kernel that reconstructs BF16 words in registers.
+`BEL_NEMO_BF16_DENSE=1` does the same for shared-expert and latent FFN
+projections. Packing verifies byte-exact reconstruction of every matrix
+before upload and fails closed on mismatch. Router (`ffn_gate_inp`) stays
+native BF16/F32 so routing inputs are unchanged.
+
+Measured on RTX 3060 with the run above (cli, 2048 ctx): peak VRAM
+10125 -> 9197 MiB with the window head (fixed-ubatch runs: 10569 -> 9675 MiB).
+Greedy output tokens are unchanged; teacher-forced server logprobs match the
+BF16 baseline to ~1e-5. Router traces are bitwise identical within one
+configuration; across configurations, 251/5628 records differ by
+adjacent-rank swaps at near-ties from the first decode-fed position
+(allocation-dependent kernel partitioning), with no token changes.
