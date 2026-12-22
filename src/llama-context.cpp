@@ -1658,10 +1658,7 @@ llama_context::llama_context(
         if (model.arch == LLM_ARCH_QWEN4EXP && layout && *layout && !cparams.moe_cache_size) {
             throw std::runtime_error("BEL_EXPERT_LAYOUT requires --moe-cache-mib");
         }
-        if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
-        }
-
+        // Pack compressed BF16 weights before moe_cache pins the host victim pool.
         if (model.arch == LLM_ARCH_NEMOCHONK) {
             const char * win_env = std::getenv("BEL_NEMO_BF16_WINDOW");
             const char * dense_env = std::getenv("BEL_NEMO_BF16_DENSE");
@@ -1670,6 +1667,10 @@ llama_context::llama_context(
             if (pack_head || pack_dense) {
                 nemo_bf16win = std::make_unique<llama_nemo_bf16win>(model, backend_ptrs, backend_buft, pack_head, pack_dense, model.no_alloc());
             }
+        }
+
+        if (cparams.moe_cache_size > 0) {
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
         orig_n_batch  = cparams.n_batch;

@@ -32,11 +32,22 @@ struct nemo_bf16win_packed {
     }
 };
 
+struct nemo_bf16win_info {
+    int64_t  rows    = 0;
+    int64_t  cols    = 0;
+    int64_t  padded  = 0;
+    uint32_t base    = 0;
+    uint64_t escapes = 0;
+};
+
+// compute window base and exact escape count without allocating packed storage
+bool nemo_bf16win_probe(const uint16_t * data, int64_t rows, int64_t cols, nemo_bf16win_info & out);
+
 // data: rows*cols BF16 words, row-major (ggml [cols, rows] contiguous storage)
 bool nemo_bf16win_encode(const uint16_t * data, int64_t rows, int64_t cols, nemo_bf16win_packed & out);
 
 // out: rows*cols BF16 words, row-major. Exact inverse of encode.
 void nemo_bf16win_decode(const nemo_bf16win_packed & p, uint16_t * out);
 
-// true iff decode(encode(data)) == data, word for word
+// true iff decode(encode(data)) == data, word for word (row-streaming, minimal RAM)
 bool nemo_bf16win_verify(const nemo_bf16win_packed & p, const uint16_t * data);
