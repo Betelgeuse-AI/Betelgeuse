@@ -22,6 +22,8 @@ struct llama_moe_cache_snapshot {
         std::vector<int8_t>  list_of;
         std::vector<float>   crf;
         std::vector<int64_t> last_use;
+        std::vector<int64_t> seed_until;
+        std::vector<int32_t> pf_count;
         std::vector<int64_t> clock;
         std::vector<std::vector<int32_t>> canonical_slots;
     };

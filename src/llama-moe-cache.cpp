@@ -1088,6 +1088,13 @@ struct llama_moe_cache::impl {
                 continue;
             }
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
+            if (model.arch == LLM_ARCH_NEMOCHONK) {
+                const char * seed_env = std::getenv("BEL_NEMO_PREFILL_SEED");
+                if (seed_env && std::atoi(seed_env) != 0) {
+                    g.lru.seed_protect = true;
+                    LLAMA_LOG_INFO("%s: prefill-seeded expert residency enabled\n", __func__);
+                }
+            }
             size_t n_scales = 0;
             for (const auto & rows : g.scale_rows) {
                 n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });
@@ -2683,6 +2690,8 @@ struct llama_moe_cache::impl {
             sg.list_of         = g.lru.list_of;
             sg.crf             = g.lru.crf;
             sg.last_use        = g.lru.last_use;
+            sg.seed_until      = g.lru.seed_until;
+            sg.pf_count        = g.lru.pf_count;
             sg.clock           = g.lru.clock;
             sg.canonical_slots = g.canonical_slots;
         }
@@ -2775,6 +2784,8 @@ struct llama_moe_cache::impl {
             g.lru.list_of  = sg.list_of;
             g.lru.crf      = sg.crf;
             g.lru.last_use = sg.last_use;
+            g.lru.seed_until = sg.seed_until;
+            g.lru.pf_count   = sg.pf_count;
             g.lru.clock    = sg.clock;
             g.canonical_slots = sg.canonical_slots;
             for (int32_t il : g.layers) {

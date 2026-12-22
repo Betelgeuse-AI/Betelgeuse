@@ -56,9 +56,22 @@ before upload and fails closed on mismatch. Router (`ffn_gate_inp`) stays
 native BF16/F32 so routing inputs are unchanged.
 
 Measured on RTX 3060 with the run above (cli, 2048 ctx): peak VRAM
-10125 -> 9197 MiB with the window head (fixed-ubatch runs: 10569 -> 9675 MiB).
-Greedy output tokens are unchanged; teacher-forced server logprobs match the
-BF16 baseline to ~1e-5. Router traces are bitwise identical within one
-configuration; across configurations, 251/5628 records differ by
-adjacent-rank swaps at near-ties from the first decode-fed position
-(allocation-dependent kernel partitioning), with no token changes.
+10125 -> 9197 MiB with the window head (fixed-ubatch runs: 10569 -> 9675 MiB),
+and 8623 MiB with head + dense packed. Greedy output tokens are unchanged
+(head and dense); teacher-forced server logprobs match the BF16 baseline to
+~1e-5. Router traces are bitwise identical within one configuration; across
+configurations, records differ by adjacent-rank swaps at near-ties
+(allocation-dependent kernel partitioning): head-only 251/5628, head+dense
+1901/5628 with mean top-10 overlap 9.69 on differing records, no token
+changes in either case.
+
+## Prefill-seeded expert residency (opt-in, measured negative)
+
+`BEL_NEMO_PREFILL_SEED=1` marks experts selected by repeated prefill plans
+and discounts their effective age while planning decode ubatches, so the
+bank at decode start preferentially keeps prefill-recurrent experts.
+Measured on this workload at `--moe-cache-mib 1024` it *reduces* hits
+(2910 -> ~2718 of ~10766 small-ubatch selections, server telemetry), so it
+stays off by default; bank size remains the dominant lever. The offline
+replay (`scripts/nemochonk/n03_feed.py` + `n03-replay.cpp`, production LRU
+header) is the tool used to screen variants before server runs.
