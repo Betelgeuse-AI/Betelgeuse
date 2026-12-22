@@ -13,6 +13,9 @@
 #include <mutex>
 #include <stdexcept>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 using namespace g02e;
 using namespace g03;
@@ -85,8 +88,9 @@ namespace {
 std::mutex workspace_mutex;
 
 void check_file(const std::string & path, int64_t bytes, const char * description) {
-    struct stat st{};
-    if (stat(path.c_str(), &st) || st.st_size != bytes) {
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec || size != static_cast<uintmax_t>(bytes)) {
         throw std::runtime_error(std::string("expected ") + description + ": " + path);
     }
 }
@@ -258,9 +262,19 @@ struct glimmer_engine::impl {
         CU(cudaGetDevice(&device));
         cudaDeviceProp prop{};
         CU(cudaGetDeviceProperties(&prop, device));
-        if (prop.major != 8 || prop.minor != 6 || free_b < 11600 * mib) {
-            throw std::runtime_error("Glimmer requires an idle 12 GiB SM86 device");
+        if (prop.major != 8 || (prop.minor != 6 && prop.minor != 9) || free_b < 11600 * mib) {
+            throw std::runtime_error("Glimmer requires an idle 12+ GiB SM86/SM89 device");
         }
+#ifdef _WIN32
+        {
+            MEMORYSTATUSEX ms{};
+            ms.dwLength = sizeof(ms);
+            if (GlobalMemoryStatusEx(&ms)) {
+                const double kv = cold ? double(std::max(capacity, 8448)) * (bits == 8 ? 6864 : 3536) / mib : 0;
+                if (ms.ullAvailPhys / double(mib) < kv + 1828 + 1024 + 2560) throw std::runtime_error("insufficient host memory for Glimmer and KV reserve");
+            }
+        }
+#else
         std::ifstream info("/proc/meminfo");
         std::string line;
         while (std::getline(info, line)) {
@@ -271,7 +285,12 @@ struct glimmer_engine::impl {
                 break;
             }
         }
+#endif
+#ifdef _WIN32
+        _putenv_s("BEL_GRAPH_CACHE_SLOTS", "4");
+#else
         setenv("BEL_GRAPH_CACHE_SLOTS", "4", 0);
+#endif
         gws.gate_spill = true;
         gws.offload = cold ? 156 : df ? 121 : solo ? 52 : 24;
         gws.ubatch = cold ? (mix ? 512 : 256) : df || solo ? 128 : 512;
@@ -435,6 +454,11 @@ struct glimmer_engine::impl {
                     pick_ids.push_back(id);
                     total_bytes += b;
                 }
+            }
+            // The transfer ring needs at least one unpromoted tensor.
+            if (!pick_ids.empty() && pick_ids.size() == gws.host.size()) {
+                total_bytes -= (gws.host.at(pick_ids.back()).bytes + 255) & ~size_t(255);
+                pick_ids.pop_back();
             }
             count = int(pick_ids.size());
             if (count && cudaMalloc(&extra, total_bytes) != cudaSuccess) {
