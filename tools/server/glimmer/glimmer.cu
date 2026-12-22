@@ -440,6 +440,11 @@ struct glimmer_engine::impl {
                     total_bytes += b;
                 }
             }
+            // The transfer ring needs at least one tensor that is not promoted.
+            if (!pick_ids.empty() && pick_ids.size() == gws.host.size()) {
+                total_bytes -= (gws.host.at(pick_ids.back()).bytes + 255) & ~size_t(255);
+                pick_ids.pop_back();
+            }
             count = int(pick_ids.size());
             if (count && cudaMalloc(&extra, total_bytes) != cudaSuccess) {
                 cudaGetLastError();
