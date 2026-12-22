@@ -126,6 +126,7 @@ struct glimmer_engine::impl {
     u32 * extra = nullptr;
     static constexpr int small_batch = 64;
     tokens prefix, continuation;
+    std::vector<glimmer_media> prefix_media;
     llama_token first = LLAMA_TOKEN_NULL;
     std::vector<uint8_t> target_state, draft_state;
 
@@ -261,13 +262,16 @@ struct glimmer_engine::impl {
         if (prop.major != 8 || prop.minor != 6 || free_b < 11600 * mib) {
             throw std::runtime_error("Glimmer requires an idle 12 GiB SM86 device");
         }
+        if (free_b < (11600 + cfg.vram_reserve_mib) * mib) {
+            throw std::runtime_error("not enough GPU memory for the image projector: use --no-mmproj-offload");
+        }
         std::ifstream info("/proc/meminfo");
         std::string line;
         while (std::getline(info, line)) {
             long available;
             if (sscanf(line.c_str(), "MemAvailable: %ld", &available) == 1) {
                 const double kv = cold ? double(std::max(capacity, 8448)) * (bits == 8 ? 6864 : 3536) / mib : 0;
-                if (available / 1024. < kv + 1828 + 1024 + 2560) throw std::runtime_error("insufficient host memory for Glimmer and KV reserve");
+                if (available / 1024. < kv + 1828 + 1024 + 2560 + cfg.projector_mib) throw std::runtime_error("insufficient host memory for Glimmer and KV reserve");
                 break;
             }
         }
@@ -487,18 +491,48 @@ struct glimmer_engine::impl {
         return end;
     }
 
-    bool prefill(const tokens & input, int start, const std::function<bool()> & cancelled) {
+    // The rows of an image are not tokens: compare its content, or a new picture of the same size would hit the old KV.
+    bool same_prefix(const tokens & input, const std::vector<glimmer_media> & media) const {
+        if (prefix.empty() || input.size() < prefix.size() || media.size() < prefix_media.size()) return false;
+        if (!std::equal(prefix.begin(), prefix.end(), input.begin())) return false;
+        for (size_t i = 0; i < prefix_media.size(); ++i) {
+            if (!media[i].same(prefix_media[i])) return false;
+        }
+        return media.size() == prefix_media.size() || media[prefix_media.size()].pos >= int(prefix.size());
+    }
+
+    bool prefill(const tokens & input, const std::vector<glimmer_media> & media, int start, const std::function<bool()> & cancelled) {
         const int end = int(input.size());
         const llama_token * data = input.data();
         if (df && end - start >= 2048) llama_memory_clear(llama_get_memory(dft.ctx), true);
-        for (int i = start; i < end; i += gws.ubatch) {
+        const int hidden = llama_model_n_embd(model);
+        size_t next_media = 0;
+        while (next_media < media.size() && media[next_media].end() <= start) ++next_media;
+        const float * rows = nullptr;
+        for (int i = start, n = 0; i < end; i += n) {
             if (cancelled()) return false;
+            // Text and image rows never share a batch.
+            const glimmer_media * image = nullptr;
+            n = std::min(gws.ubatch, end - i);
+            if (next_media < media.size()) {
+                const auto & m = media[next_media];
+                if (i < m.pos) {
+                    n = std::min(n, m.pos - i);
+                } else {
+                    image = &m;
+                    n = std::min(n, m.end() - i);
+                    if (!rows && !(rows = m.encode())) throw std::runtime_error("failed to encode image");
+                }
+            }
             const double chunk_t0 = now_ms();
-            int n = std::min(gws.ubatch, end - i);
             llama_batch_ext_clear(b);
             for (int j = 0; j < n; ++j) {
                 int p = i + j;
-                GGML_ASSERT(llama_batch_ext_add_token(b, 0, data[p]) == j);
+                if (image) {
+                    GGML_ASSERT(llama_batch_ext_add_embd(b, 0, {rows + size_t(p - image->pos) * hidden, 1, size_t(hidden)}) == j);
+                } else {
+                    GGML_ASSERT(llama_batch_ext_add_token(b, 0, data[p]) == j);
+                }
                 GGML_ASSERT(llama_batch_ext_set_pos(b, j, &p));
                 GGML_ASSERT(llama_batch_ext_set_output_logits(b, j, i + n == end && j == n - 1));
             }
@@ -511,6 +545,11 @@ struct glimmer_engine::impl {
             if (df) {
                 int skip = std::max(0, end - 2048 - i);
                 if (skip < n) dft.inject(i, n, skip);
+            }
+            if (image && i + n == image->end()) {
+                llama_synchronize(ctx); // the rows must outlive the decode
+                rows = nullptr;
+                ++next_media;
             }
             const double chunk_ms = now_ms() - chunk_t0;
             if (chunk_ms > 0.0) {
@@ -608,7 +647,7 @@ glimmer_telemetry glimmer_engine::telemetry() const {
     return out;
 }
 
-glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool cache,
+glimmer_stats glimmer_engine::generate(const tokens & prompt, const std::vector<glimmer_media> & media, int limit, bool cache,
                                         const std::function<bool(llama_token)> & emit, const std::function<bool()> & cancelled,
                                         const std::function<llama_token(int)> & sample) {
     auto & s = *state;
@@ -632,7 +671,8 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
     s.t_current_generated.store(0, std::memory_order_relaxed);
     s.t_phase.store(1, std::memory_order_relaxed);
     const bool reusable = prompt.size() > s.prefix.size() || (prompt.size() == s.prefix.size() && s.cached_greedy && !sample);
-    if (cache && reusable && !s.prefix.empty() && std::equal(s.prefix.begin(), s.prefix.end(), prompt.begin())) {
+    if (s.adapter && !media.empty()) throw std::runtime_error("--glimmer-mode solo does not support images");
+    if (cache && reusable && s.same_prefix(prompt, media)) {
         if (s.split) {
             stats.cached = s.reuse_continuation(prompt);
             if (stats.cached) s.t_continuation_reuses.fetch_add(1, std::memory_order_relaxed);
@@ -655,7 +695,17 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
     s.continuation.clear();
     if (stats.cached < pp) {
         if (pp - stats.cached > s.small_batch) s.set_phase(false);
-        if (!s.prefill(prompt, stats.cached, cancelled)) {
+        bool done = false;
+        try {
+            done = s.prefill(prompt, media, stats.cached, cancelled);
+        } catch (...) {
+            // The KV holds part of this prompt: drop the cache so the next request starts clean.
+            s.prefix.clear();
+            llama_synchronize(s.ctx);
+            s.t_phase.store(0, std::memory_order_relaxed);
+            throw;
+        }
+        if (!done) {
             s.prefix.clear();
             llama_synchronize(s.ctx);
             s.t_phase.store(0, std::memory_order_relaxed);
@@ -667,6 +717,8 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
             save_state(s.ctx, s.target_state);
             if (s.df) save_state(s.dft.ctx, s.draft_state);
             s.prefix = prompt;
+            s.prefix_media = media;
+            for (auto & m : s.prefix_media) m.encode = nullptr; // it refers to the finished request
         }
     }
     s.set_phase(true);
@@ -682,9 +734,14 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, int limit, bool ca
     const bool trace = s.trace;
     const bool lookup = s.split && s.ngram;
     glimmer_phases phases;
-    for (int i = std::max(0, pp - 64); i < pp; ++i) phases.observe(s.vocab, prompt[i]);
+    for (int i = std::max(0, pp - 64); i < pp; ++i) {
+        if (prompt[i] != LLAMA_TOKEN_NULL) phases.observe(s.vocab, prompt[i]);
+    }
     tokens history;
-    if (lookup) history.assign(prompt.end() - std::min(pp, 16384), prompt.end());
+    if (lookup) {
+        history.assign(prompt.end() - std::min(pp, 16384), prompt.end());
+        history.erase(std::remove(history.begin(), history.end(), LLAMA_TOKEN_NULL), history.end());
+    }
     int retry = 0;
     controller policy;
     int emitted = 0;

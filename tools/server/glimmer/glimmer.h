@@ -13,6 +13,21 @@ struct glimmer_config {
     int basin_bits = 0; // 0 = auto (native <=4096, INT8 >4096), 4 = WHT4, 8 = INT8
     bool ngram = false;
     bool trace = false;
+    double projector_mib = 0; // host memory to keep for a CPU image projector
+    double vram_reserve_mib = 0; // device memory to keep for a GPU image projector
+};
+
+// An image in the prompt. Its rows are LLAMA_TOKEN_NULL in the token list, one position each.
+struct glimmer_media {
+    int pos = 0;
+    int count = 0;
+    std::string id; // content id: rows have no token ids, so the prompt cache compares this
+    std::function<const float *()> encode; // count rows of n_embd floats, valid until the next encode; called only when needed
+
+    int end() const { return pos + count; }
+    bool same(const glimmer_media & other) const {
+        return !id.empty() && pos == other.pos && count == other.count && id == other.id;
+    }
 };
 
 struct glimmer_stats {
@@ -107,7 +122,8 @@ struct glimmer_engine {
     llama_model * model() const;
     llama_context * context() const;
     glimmer_telemetry telemetry() const;
-    glimmer_stats generate(const std::vector<llama_token> & prompt, int limit, bool cache,
+    // media is ordered by position and does not overlap
+    glimmer_stats generate(const std::vector<llama_token> & prompt, const std::vector<glimmer_media> & media, int limit, bool cache,
                            const std::function<bool(llama_token)> & emit, const std::function<bool()> & cancelled,
                            const std::function<llama_token(int)> & sample);
 };

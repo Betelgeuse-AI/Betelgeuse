@@ -2123,6 +2123,12 @@ private:
     void destroy() {
 #ifdef BEL_GLIMMER
         glimmer_ready.store(false, std::memory_order_release);
+        if (glimmer) {
+            // the projector context refers to the engine's model
+            for (auto & slot : slots) slot.mbatch.reset();
+            mtmd_free(mctx);
+            mctx = nullptr;
+        }
         glimmer.reset();
 #endif
 #ifdef LLAMA_BUILD_INKLING2_ENGINE
@@ -2205,6 +2211,7 @@ private:
         slot.id = 0;
         slot.n_ctx = n_ctx;
         slot.vocab = vocab;
+        slot.mctx = mctx;
         slot.callback_on_release = [this](int id_slot) { queue_tasks.pop_deferred_task(id_slot); };
         slot.callback_on_reset = [this](const server_slot & released) {
             if (released.stats.n_gen > 0) {
@@ -2228,10 +2235,15 @@ private:
 
 #ifdef BEL_GLIMMER
     bool init_glimmer(common_params & params) {
-        if (!params.mmproj.path.empty() || params.embedding || params.sleep_idle_seconds > 0 ||
+        if (params.embedding || params.sleep_idle_seconds > 0 ||
             !params.lora_adapters.empty() || params.speculative.has_dft() ||
             std::any_of(params.speculative.types.begin(), params.speculative.types.end(), [](auto t) { return t != COMMON_SPECULATIVE_TYPE_NONE; })) {
-            SRV_ERR("%s", "Glimmer uses its own draft and supports single-sequence text generation only\n");
+            SRV_ERR("%s", "Glimmer uses its own draft and supports single-sequence generation only\n");
+            return false;
+        }
+        const bool has_mmproj = !params.mmproj.path.empty();
+        if (has_mmproj && params.glimmer_mode == "solo") {
+            SRV_ERR("%s", "Glimmer: --mmproj does not work with --glimmer-mode solo\n");
             return false;
         }
         try {
@@ -2247,12 +2259,34 @@ private:
             cfg.basin_bits = params.glimmer_basin;
             cfg.ngram = params.glimmer_ngram > 0;
             cfg.trace = params.glimmer_trace > 0;
+            if (has_mmproj && !params.mmproj_use_gpu) {
+                cfg.projector_mib = std::filesystem::file_size(params.mmproj.path) / 1048576.0 + 1024;
+            } else if (has_mmproj) {
+                cfg.vram_reserve_mib = std::filesystem::file_size(params.mmproj.path) / 1048576.0 + 1024;
+            }
             glimmer = std::make_unique<glimmer_engine>(params.model.path, n_ctx, cfg);
             glimmer_boot_time = std::chrono::steady_clock::now();
             glimmer_ready.store(true, std::memory_order_release);
             model_tgt = glimmer->model();
             ctx_tgt = glimmer->context();
             vocab = llama_model_get_vocab(model_tgt);
+            if (has_mmproj) {
+                mtmd_context_params mparams = mtmd_context_params_default();
+                mparams.use_gpu          = params.mmproj_use_gpu;
+                mparams.device           = params.mmproj_device;
+                mparams.print_timings    = false;
+                mparams.n_threads        = params.cpuparams.n_threads;
+                mparams.flash_attn_type  = params.flash_attn_type;
+                mparams.warmup           = params.warmup;
+                mparams.image_min_tokens = params.image_min_tokens;
+                mparams.image_max_tokens = params.image_max_tokens;
+                mparams.batch_max_tokens = params.mtmd_batch_max_tokens;
+                mparams.media_marker     = get_media_marker();
+                mtmd_helper_log_set(common_log_default_callback, nullptr);
+                mctx = mtmd_init_from_file(params.mmproj.path.c_str(), model_tgt, mparams);
+                if (!mctx || !mtmd_support_vision(mctx)) throw std::runtime_error("cannot load the image projector " + params.mmproj.path);
+                SRV_INF("Glimmer: images enabled, projector on the %s\n", params.mmproj_use_gpu ? "GPU" : "CPU");
+            }
             direct_ctx_train = llama_model_n_ctx_train(model_tgt);
             direct_n_embd = llama_model_n_embd(model_tgt);
             add_bos_token = llama_vocab_get_add_bos(vocab);
@@ -2260,7 +2294,7 @@ private:
             const bool thinking = params_base.use_jinja && params_base.enable_reasoning != 0 && common_chat_templates_support_enable_thinking(templates.get());
             chat_params = {
                 params_base.use_jinja, params_base.prefill_assistant, params_base.reasoning_format,
-                params_base.default_template_kwargs, std::move(templates), false, false, false, thinking,
+                params_base.default_template_kwargs, std::move(templates), /* image */ mctx != nullptr, false, false, thinking,
                 params_base.sampling.reasoning_budget_tokens, params_base.sampling.reasoning_budget_message,
                 params_base.media_path, params_base.media_allow_private_urls, params_base.force_pure_content_parser, {}
             };
@@ -2270,6 +2304,7 @@ private:
             slot_sched.slot_prompt_similarity = 0.0f;
             direct_backend = true;
             mtmd_cap.chat = true;
+            mtmd_cap.vision = mctx != nullptr;
             start_direct(params);
             return true;
         } catch (const std::exception & e) {
@@ -3331,7 +3366,7 @@ private:
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
         if (direct_backend) {
             if ((task.type != SERVER_TASK_TYPE_COMPLETION && task.type != SERVER_TASK_TYPE_INFILL) ||
-                task.is_parent() || task.is_child() || task.tokens.has_mtmd) {
+                task.is_parent() || task.is_child() || (task.tokens.has_mtmd && !has_glimmer())) {
                 send_error(task, "direct checkpoint mode supports one text completion per request", ERROR_TYPE_NOT_SUPPORTED);
                 return false;
             }
@@ -3368,7 +3403,8 @@ private:
                     ERROR_TYPE_NOT_SUPPORTED);
                 return false;
             }
-            for (const auto token : task.tokens.get_tokens()) {
+            for (const auto token : task.tokens.get_tokens_with_media()) {
+                if (token == LLAMA_TOKEN_NULL && task.tokens.has_mtmd) continue;
                 if (token < 0 || token >= llama_vocab_n_tokens(vocab)) {
                     send_error(task, "Prompt contains invalid tokens", ERROR_TYPE_INVALID_REQUEST);
                     return false;
@@ -3388,7 +3424,7 @@ private:
                     try {
                         slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
                         if (!slot.smpl) throw std::runtime_error("failed to initialize sampler");
-                        for (const auto token : task.tokens.get_tokens()) common_sampler_accept(slot.smpl.get(), token, false);
+                        for (const auto token : task.tokens.get_text_tokens()) common_sampler_accept(slot.smpl.get(), token, false);
                     } catch (const std::exception & e) {
                         send_error(task, e.what(), ERROR_TYPE_INVALID_REQUEST);
                         return false;
@@ -3397,7 +3433,7 @@ private:
             }
 #endif
             slot.prompt_clear();
-            slot.prompt.tokens.insert(task.tokens.get_text_tokens());
+            slot.prompt.tokens.insert(task.tokens.get_tokens_with_media()); // media rows count towards the context limit
             slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
             slot.task = std::make_unique<const server_task>(std::move(task));
             slot.state = SLOT_STATE_STARTED;
@@ -5177,7 +5213,7 @@ private:
                 return;
             }
 
-            const llama_tokens prompt = slot.task->tokens.get_text_tokens();
+            const llama_tokens prompt = slot.task->tokens.get_tokens_with_media();
             int max_new = slot.n_predict_max >= 0 ? slot.n_predict_max : slot.n_ctx - (int) prompt.size();
             max_new = std::max(0, std::min(max_new, slot.n_ctx - (int) prompt.size()));
             if (slot.task->params.stream) {
@@ -5218,7 +5254,39 @@ private:
                         return token;
                     };
                 }
-                const auto stats = glimmer->generate(prompt, max_new, slot.task->params.cache_prompt, on_token, cancelled, sample);
+                std::vector<glimmer_media> media;
+                for (size_t i = 0; i < prompt.size();) {
+                    if (prompt[i] != LLAMA_TOKEN_NULL) {
+                        ++i;
+                        continue;
+                    }
+                    const auto * chunk = slot.task->tokens.find_chunk(i).get();
+                    const char * id = mtmd_input_chunk_get_id(chunk);
+                    glimmer_media m;
+                    m.pos = int(i);
+                    m.count = int(mtmd_input_chunk_get_n_tokens(chunk));
+                    m.id = id ? id : "";
+                    m.encode = [&slot, chunk, i]() -> const float * {
+                        // one encoder batch can hold several images
+                        const float * rows = slot.mbatch ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk) : nullptr;
+                        if (!rows && encode_mtmd_chunk(slot, slot.mbatch, i) == 0) {
+                            rows = mtmd_batch_get_output_embd(slot.mbatch.get(), chunk);
+                        }
+                        return rows;
+                    };
+                    i += m.count;
+                    media.push_back(std::move(m));
+                }
+                glimmer_stats stats;
+                try {
+                    stats = glimmer->generate(prompt, media, max_new, slot.task->params.cache_prompt, on_token, cancelled, sample);
+                } catch (const std::exception & e) {
+                    slot.mbatch.reset();
+                    send_error(slot, std::string("Glimmer: ") + e.what());
+                    slot.release();
+                    return;
+                }
+                slot.mbatch.reset();
                 if (cancelled()) {
                     slot.release();
                     return;
@@ -7364,7 +7432,7 @@ server_context_meta server_context::get_meta() const {
             /* model_tags              */ impl->model_tags,
             /* model_path              */ impl->params_base.model.path,
             /* model_output_modalities */ {"text"},
-            /* has_mtmd                */ false,
+            /* has_mtmd                */ impl->mctx != nullptr,
             /* has_inp_image           */ impl->chat_params.allow_image,   // the engine's own vision tower
             /* has_inp_audio           */ false,
             /* has_inp_video           */ false,
@@ -7538,7 +7606,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
         std::vector<server_tokens> inputs;
 
         std::shared_ptr<const direct_image_files> direct_images;
-        if (ctx_server.direct_backend && !files.empty() && prompt.is_string()) {
+        if (ctx_server.direct_backend && !ctx_server.has_glimmer() && !files.empty() && prompt.is_string()) {
             // Each media marker becomes an Inkling image part (<|message_X|><|content_image|><|unused_200054|><|end_message|>) as the template renders it.
             // The engine expands each placeholder into the picture's image tokens.
             const std::string marker = get_media_marker(), END = "<|end_message|>", TEXT = "<|content_text|>";
