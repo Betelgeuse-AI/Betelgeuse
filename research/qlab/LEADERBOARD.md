@@ -1,4 +1,20 @@
-# Q-Lab leaderboard - Round 01
+# Q-Lab leaderboard - Round 02
+
+[Research report](ROUND02.md) | [Reproduction](round02/README.md) | [Results](round02/summary.json). Actual BPW includes complete sample tables, directory and padding. Main rows are weighted 51:205:256 on the same 672 projections, draws 6-9 across 28 layers. Bank estimates use bank amortization. No production changes.
+
+| Experiment | Actual BPW | Matched N04 | Sign BPW | Raw encode/decode MB/s per worker | Projected bank | Status |
+|---|---:|---:|---:|---:|---:|---|
+| Paired Gram + rate search, shared tables | **3.80392** | 3.81833 | 0.98984 | 5.54 / 6.84 | 39.941 GiB | 0 mismatches, best sample |
+| Paired Gram + rate search, layer tables | 3.80415 | 3.81833 | 0.98984 | 5.51 / 6.83 | **39.938 GiB** | 0 mismatches |
+| Paired Gram, layer Q04 | 3.80585 | 3.81833 | 0.98984 | 5.81 / 6.37 | 39.956 GiB | 0 mismatches |
+| Layer Q04 | 3.81601 | 3.81833 | 1 | - | 40.062 GiB | 0 mismatches |
+| Shared Q04, 25 held layers only, 600 projections | 3.82730 | 3.82873 | 1 | - | - | positive transfer |
+| Combined shared, same 25 held layers | 3.81498 | 3.82873 | 0.99032 | - | - | 0 mismatches |
+| Combined local, separate uniform blind 224 pairs | 3.80597 | 3.81924 | 0.99035 | 696 / 560 ms per pair | - | 0 mismatches |
+
+Q02 corrected and run: held-layer MLP CE 3.83721 (sign 0.99947), 3.86235 with estimated charges vs matched N04 actual 3.83092. No neural encoder. Pair11 and MT12 screens lost. No demonstrated bank-wide sub-3.8 rate.
+
+## Round 01 archive
 
 Coordinator-owned. Agents submit rows via `research/qlab/Q0x/LEADERBOARD_ROW.md`;
 coordinator merges after verification. BPW is always all-inclusive unless the

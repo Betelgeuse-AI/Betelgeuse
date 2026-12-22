@@ -1,3 +1,5 @@
+Round 02 update: [corrected and executed](../ROUND02.md#q02-and-the-alternatives-that-lost). The status below refers to Round 01 only.
+
 # Q02 — NOT RUN (session died before execution)
 
 The Q02 agent (neural entropy modelling: small MLPs / convolutional /

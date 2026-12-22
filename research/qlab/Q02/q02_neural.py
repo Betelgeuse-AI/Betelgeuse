@@ -1,7 +1,6 @@
 """Q02 neural entropy modelling for MXFP4 symbols. Pure numpy, CPU, screening only.
 
-Decode order assumed: all E8M0 scales first, then magnitudes/signs in raster
-order. Features use only decoded scales, decoded magnitudes/signs at causal
+Decode order assumed: all E8M0 scales first, then magnitudes/signs in row-major tiles, raster order within each tile. Features use only decoded scales, decoded magnitudes/signs at causal
 positions, within-block causal summaries, and causal row/column summaries.
 The N04 channel baseline is the sole exception: its down column class is
 charged as side information (1536 B/down projection), exactly as in N04.
@@ -112,9 +111,9 @@ def build_prep(q, e, width):
         pr.row_class = np.sum(ssum[:, None] >= cuts[None, :], axis=1).astype(np.uint8)
         pr.col_class = np.zeros(C, dtype=np.uint8); pr.channel_vec = pr.row_class; pr.channel_axis = "row"
     else:  # down: column class from true magnitudes = transmitted side info in N04
-        cmean = pr.m.astype(np.float32).mean(axis=0)
-        cuts = np.array([25, 160, 245, 275, 300, 325, 355], dtype=np.float32)
-        pr.col_class = np.sum(cmean[:, None] * 100.0 >= cuts[None, :], axis=1).astype(np.uint8)
+        sums = pr.m.sum(axis=0, dtype=np.int32)
+        cuts = np.array([25, 160, 245, 275, 300, 325, 355], dtype=np.int32)
+        pr.col_class = np.sum(100 * sums[:, None] >= R * cuts[None, :], axis=1).astype(np.uint8)
         pr.row_class = np.zeros(R, dtype=np.uint8); pr.channel_vec = pr.col_class; pr.channel_axis = "col"
     return pr
 
@@ -123,6 +122,9 @@ def gather(mat, rr, cc, dr=0, dc=0):
     R, C = mat.shape
     r2 = rr + dr; c2 = cc + dc
     valid = (r2 >= 0) & (r2 < R) & (c2 >= 0) & (c2 < C)
+    # In up projections the next 128-column tile is not yet available.
+    if C == 768 and dc == 1:
+        valid &= cc % 128 != 127
     vals = mat[np.clip(r2, 0, R - 1), np.clip(c2, 0, C - 1)].astype(np.float32)
     return vals * valid, valid.astype(np.float32)
 
@@ -376,15 +378,22 @@ def main():
     ap.add_argument("--root", default=str(Path.home() / "fluxaeros-data"))
     ap.add_argument("--out", default="research/qlab/Q02/results.json")
     ap.add_argument("--artifacts", default=str(Path.home() / "fluxaeros-data/qlab/Q02"))
+    ap.add_argument("--ids", type=Path, help="Saved N04 split instead of private traces")
+    ap.add_argument("--confirm", action="store_true", help="Full training; fixed A=32, draw 6 only on all seven layers")
     ap.add_argument("--quick", action="store_true")
     args = ap.parse_args()
     t_start = time.time()
     def log(*a):
         print(f"[{time.time()-t_start:7.1f}s]", *a, file=sys.stderr, flush=True)
 
-    _, stats = routes(Path(args.root))
+    if args.quick and args.confirm:
+        ap.error("choose either --quick or --confirm")
+    if args.ids:
+        splits = {int(k): np.array(v) for k, v in json.loads(args.ids.read_text()).items()}
+    else:
+        _, stats = routes(Path(args.root))
+        splits = {L: split(L, stats) for L in TRAIN_LAYERS + HELD_LAYERS}
     tensors = inventory(args.gguf)
-    splits = {L: split(L, stats) for L in set(TRAIN_LAYERS + HELD_LAYERS)}  # ids[draw, tier]
 
     # self-test repack on one projection
     q0, e0, raw0 = unpack_full(tensors[(3, 768)], int(splits[3][0, 0]))
@@ -456,8 +465,6 @@ def main():
                     sign_hist_counts[w] += np.bincount(sflat, minlength=96).reshape(48, 2).astype(float)
                     kind = "fit" if draw in (0, 1) else "val"
                     add_samples(w, kind, pr, samples_per_proj if kind == "fit" else val_per_proj)
-                    if draw == 2:
-                        pass  # val sampled above; pool gets refit samples below in second cheap pass? use val+fit as pool
                     del pr, q, chan_mat, ctxs_all
             log(f"train pass layer {layer} draw {draw}")
     # pool samples = fit + val samples (draws0-2 positions, different draws per proj sets)
@@ -515,7 +522,7 @@ def main():
         paq_w = train_paq(d["pool"]["ctx"][subp], d["pool"]["ym"][subp], tables_pool6)
         models_final[w]["paq_w"] = paq_w; models_fit[w]["paq_w"] = paq_w_fit
         train_info[f"{w}/paq_final"] = dict(weights_pool=[float(x) for x in paq_w])
-    del data
+    del data, store, specs, specs_p, d, X, Xv
 
     # hist prob tables (final, pooled draws0-2)
     hist_probs = {w: probs_from_counts(hist_pool[w]) for w in (768, 4096)}
@@ -552,7 +559,7 @@ def main():
             key = cc if w == 4096 else rr
             p_axis = (axis_counts[key] + A_axis * q0) / (axis_seen[key][:, None] + A_axis)
             p_proj = (proj_counts[ctxp] + A_proj * q0) / (proj_seen[ctxp][:, None] + A_proj)
-            p = p_axis * np.power(np.maximum(p_proj, 1e-300), w_proj)
+            p = np.power(p_axis, 1 - w_proj) * np.power(p_proj, w_proj)
             p /= p.sum(axis=1, keepdims=True)
             bits += -np.log2(np.maximum(p[np.arange(len(y)), y], 1e-300)).sum(); n += len(y)
             # update after chunk
@@ -576,7 +583,7 @@ def main():
             X = mag_features(pr, rr, cc)
             return predict_probs(params, X, hidden), pr.ctx_peak[rr, cc].astype(int)
         return f
-    if not args.quick:
+    if not (args.quick or args.confirm):
         # tuning subset: layers 3,14 draw2 all tiers (6 pairs, 12 proj)
         tune_bits = {}
         for base_name, q0f in (("hist", q0_hist_fit), ("mlp", q0_mlp_fit)):
@@ -607,7 +614,9 @@ def main():
         "confirm_held_layers": [(L, d) for L in HELD_LAYERS for d in (6, 7)],
         "confirm_train_layers": [(L, d) for L in TRAIN_LAYERS for d in (6, 7)],
     }
-    if args.quick:
+    if args.confirm:
+        eval_sets = {"held_layers": [(L, 6) for L in HELD_LAYERS], "unseen_experts": [(L, 6) for L in TRAIN_LAYERS]}
+    elif args.quick:
         eval_sets = {k: v[:1] for k, v in eval_sets.items()}
     MAG_MODELS = ["hist_scale", "hist_peak", "hist_chanpeak_pool", "hist_chanpeak_lw", "paq", "logreg", "mlp", "adapt_hist", "mlp_adapt"]
     SIGN_MODELS = ["fair", "hist_magscale", "logreg", "mlp", "adapt_sign"]
@@ -631,8 +640,9 @@ def main():
             for tier in range(3):
                 eid = int(splits[layer][draw, tier])
                 for w in (768, 4096):
-                    q, e, _ = unpack_full(tensors[(layer, w)], eid)
+                    q, e, raw = unpack_full(tensors[(layer, w)], eid)
                     pr = build_prep(q, e, w)
+                    assert np.array_equal(repack(q, e), raw), "repack mismatch"
                     proj_set += 1; weights_set += pr.R * pr.C
                     # empirical counts
                     for ii, ci in enumerate((0, 1, 6)):
@@ -707,7 +717,7 @@ def main():
                         def adapt_p(q0, A_axis):
                             p_axis = (axis_counts[key] + A_axis * q0) / (axis_seen[key][:, None] + A_axis)
                             p_proj = (proj_counts[pk] + A_proj * q0) / (proj_seen[pk][:, None] + A_proj)
-                            pp = p_axis * np.power(np.maximum(p_proj, 1e-300), 0.5)
+                            pp = np.sqrt(p_axis * p_proj)
                             return pp / pp.sum(axis=1, keepdims=True)
                         p_ah = adapt_p(p_peak, A_hist)
                         add(acc_m, tier, w, "adapt_hist", bits_of(p_ah), len(y))
@@ -743,7 +753,7 @@ def main():
                         else:
                             s_axis_seen[r0:r1] += (c1 - c0)
                     del pr, q
-                log(f"eval {set_name} layer {layer} draw {draw} done")
+                log(f"eval {set_name} layer {layer} draw {draw} tier {tier} done")
         total_proj_eval += proj_set
         def agg(acc, models, per_weight_scale=False):
             out = {}
@@ -792,48 +802,47 @@ def main():
         calib_store[set_name] = {k: v.report() for k, v in cal.items()}
         log(f"set {set_name}: mlp_adapt combo {combos['mlp_adapt+sign_mlp+adaptscale']:.5f} chanpeak_lw {combos['hist_chanpeak_lw+fair+leftabove']:.5f}")
 
-    # storage accounting
+    # Charge the evaluated float64 arrays, not a hypothetical quantized decoder.
     storage = {}
     for w in (768, 4096):
-        storage[str(w)] = dict(
-            hist_pool_uint16_bytes=int(sum(n * 8 * 2 for n in CTX_N)),
-            hist_chanpeak_uint16_bytes=int(288 * 8 * 2),
-            paq_experts_uint16_bytes=int(sum(n * 8 * 2 for n in EXPERT_SIZES)),
-            paq_weights_bytes=int(6 * 8),
-            logreg_mag_bytes=int(n_params(models_final[w]["mag_lr"][0]) * 4),
-            mlp_mag_bytes=int(n_params(models_final[w]["mag_mlp"][0]) * 4),
-            logreg_sign_bytes=int(n_params(models_final[w]["sign_lr"][0]) * 4),
-            mlp_sign_bytes=int(n_params(models_final[w]["sign_mlp"][0]) * 4),
-            scale_hist_uint16_bytes=int(25 * 256 * 2 + 256 * 2))
-    shared_bytes = {"hist_chanpeak_lw_total": int(sum(storage[str(w)]["hist_chanpeak_uint16_bytes"] for w in (768, 4096))),
-                    "mlp_total": int(sum(storage[str(w)]["mlp_mag_bytes"] + storage[str(w)]["mlp_sign_bytes"] for w in (768, 4096))),
-                    "paq_total": int(sum(storage[str(w)]["paq_experts_uint16_bytes"] + storage[str(w)]["paq_weights_bytes"] for w in (768, 4096))),
-                    "all_learned_total": int(sum(storage[str(w)]["mlp_mag_bytes"] + storage[str(w)]["mlp_sign_bytes"] +
-                                                  storage[str(w)]["logreg_mag_bytes"] + storage[str(w)]["logreg_sign_bytes"] for w in (768, 4096)))}
-    # estimated encoded BPW for primary combos (idealised, screening)
+        storage[w] = {name: sum(p.nbytes for p in models_final[w][name][0])
+                      for name in ("mag_lr", "sign_lr", "mag_mlp", "sign_mlp")}
+        storage[w].update(paq=sum(t.nbytes for t in hist_probs[w][:6]) + models_final[w]["paq_w"].nbytes,
+                          peak=hist_probs[w][1].nbytes, chanpeak=hist_probs[w][6].nbytes,
+                          leftabove=scale_probs_pool[w].nbytes, adaptscale=scale_probs_global[w].nbytes)
+    shared_bytes = {k: sum(storage[w][k] for w in storage) for k in storage[768]}
     est = {}
     for set_name, sd in results_sets.items():
         est[set_name] = {}
-        nproj = sd["projections"]; nwt = sd["weights"]
-        for cname, tot in sd["combos"].items():
-            model_b = shared_bytes["mlp_total"] if cname.startswith("mlp") else (shared_bytes["paq_total"] if cname.startswith("paq") else shared_bytes["hist_chanpeak_lw_total"])
-            perproj_b = 32 + 128  # header + alignment estimate, itemised
-            if "chanpeak" in cname:
-                perproj_b += 768  # 1536 B per down proj averaged over 2 proj/pair -> 768/proj avg
-            sample_allin = tot + 8 * (model_b + perproj_b * nproj) / nwt
-            bank_allin = tot + 8 * model_b / BANK_WEIGHTS + 8 * perproj_b * nproj / nwt
-            est[set_name][cname] = dict(ce=tot, est_sample_allin=float(sample_allin), est_bank_amortised=float(bank_allin),
-                                        model_bytes_once=int(model_b), perproj_overhead_bytes=int(perproj_b))
+        nproj = sd["projections"]
+        nwt = sd["weights"]
+        layers = {layer for layer, draw in eval_sets[set_name]}
+        chan_groups = len(layers.intersection(TRAIN_LAYERS)) + int(bool(layers.difference(TRAIN_LAYERS)))
+        for cname, mm, sm, scm in combo_defs:
+            mag_key = {"hist_chanpeak_lw": "chanpeak", "hist_peak": "peak", "adapt_hist": "peak",
+                       "mlp_adapt": "mag_mlp", "mlp": "mag_mlp", "logreg": "mag_lr", "paq": "paq"}[mm]
+            model_b = shared_bytes[mag_key] * (chan_groups if mag_key == "chanpeak" else 1)
+            model_b += shared_bytes["leftabove" if scm == "leftabove" else "adaptscale"]
+            if sm != "fair":
+                model_b += shared_bytes["sign_mlp" if sm == "mlp" else "sign_lr"]
+            if mm in ("adapt_hist", "mlp_adapt"):
+                model_b += 8
+            tot = sd["combos"][cname]
+            perproj_b = 32 + 16 + 127 + (768 if mag_key == "chanpeak" else 0)
+            bank_b = model_b + ((len(TRAIN_LAYERS) + 1 - chan_groups) * shared_bytes["chanpeak"] if mag_key == "chanpeak" else 0)
+            est[set_name][cname] = dict(ce=tot, est_sample_allin=tot + 8 * (model_b + perproj_b * nproj) / nwt,
+                                        est_bank_amortised=tot + 8 * bank_b / BANK_WEIGHTS + 8 * perproj_b * nproj / nwt,
+                                        model_bytes_once=model_b, bank_model_bytes=bank_b, perproj_overhead_bytes=perproj_b)
 
     out = dict(meta=dict(assignment="Q02 neural entropy modelling", status="screening (no encoder built; BPW is idealised CE + itemised overhead)",
-                         gguf=args.gguf, quick=args.quick, wall_secs=round(time.time() - t_start, 1),
+                         gguf=Path(args.gguf).name, confirm=args.confirm, quick=args.quick, wall_secs=round(time.time() - t_start, 1),
                          total_eval_projections=total_proj_eval,
                          features_mag=MAG_NAMES, features_sign=SIGN_NAMES,
                          train_layers=list(TRAIN_LAYERS), held_layers=list(HELD_LAYERS),
                          split_rule="n04_probe.split (seed 400+layer); ids[draw,tier]; fit draws0-1, val draw2 (train layers), refit draws0-2 at val-selected epochs; tests draw3 / draws6-7 untouched by fitting",
                          adapt_choices=adapt_choice, adapt_tune=tune_bits,
                          sign_hist_magscale_note="hist_magscale = frozen P(sign|scale_bin,mag) pooled per width (train draws0-2)",
-                         decode_order="scales (all) -> magnitudes+signs raster; features causal in mag/sign, scale-plane global stats allowed"),
+                         decode_order="scales (all) -> magnitudes+signs in row-major tiles (128x128 up, 16x4096 down), raster within tile; features causal in mag/sign, scale-plane global stats allowed"),
              train=train_info, best_epochs=best_epochs, storage_per_width=storage, shared_storage=shared_bytes,
              sets=results_sets, calibration=calib_store, estimated_encoded=est)
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
@@ -844,8 +853,8 @@ def main():
     for w in (768, 4096):
         for name in ("mag_lr", "mag_mlp", "sign_lr", "sign_mlp"):
             for i, p in enumerate(models_final[w][name][0]):
-                save[f"{w}_{name}_{i}"] = p.astype(np.float32)
-        save[f"{w}_paq_w"] = models_final[w]["paq_w"].astype(np.float32)
+                save[f"{w}_{name}_{i}"] = p
+        save[f"{w}_paq_w"] = models_final[w]["paq_w"]
     np.savez_compressed(art / "models_final.npz", **save)
     log(f"done {time.time()-t_start:.1f}s -> {args.out}")
 

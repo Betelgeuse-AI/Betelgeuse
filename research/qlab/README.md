@@ -1,3 +1,5 @@
+See [Round 02](ROUND02.md) for current results and [the leaderboard](LEADERBOARD.md) for matched comparisons. The instructions below are historical.
+
 # Betelgeuse Q-Lab - Round 01
 
 **Round 01 concluded 2026-12-22.** Q01 negative (salvaged), Q02 not run
