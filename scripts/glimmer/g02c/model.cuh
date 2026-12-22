@@ -103,7 +103,7 @@ struct residency {
             if (audit) {
                 printf("tensor=%s raw=%zu resident=%zu\n", t->name, ggml_nbytes(t), stored - begin);
             } else {
-                w->dispatch = {fn, w.get(), true};
+                w->dispatch = {fn, w.get(), true, true};
                 t->extra = &w->dispatch;
                 t->op_params[0] = 0x47303243;
             }
