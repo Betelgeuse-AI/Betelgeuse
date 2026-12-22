@@ -216,19 +216,18 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
             cb(shortcut_logits, "ffn_moe_logits", il);
             ggml_build_forward_expand(gf, shortcut_logits);
         }
-        cb(cur, "attn_norm", il);
-        ggml_build_forward_expand(gf, cur);
-        if (hparams.is_recr(il)) {
-            cur = build_gdp(inp->get_recr(), cur, il);
-        } else {
-            cur = build_mqa(inp, cur, il);
-        }
-        write(l.hc_attn_mix, l.hc_attn_write, cur);
+        auto mixer = [&]() {
+            cb(cur, "attn_norm", il);
+            ggml_build_forward_expand(gf, cur);
+            auto * mix = hparams.is_recr(il) ? build_gdp(inp->get_recr(), cur, il) : build_mqa(inp, cur, il);
+            write(l.hc_attn_mix, l.hc_attn_write, mix);
+            return l.ffn_norm ? read(l.hc_ffn_read, l.ffn_norm, il) : nullptr;
+        };
         if (l.ffn_norm) {
-            cur = read(l.hc_ffn_read, l.ffn_norm, il);
             if (shortcut) {
-                cur = build_moe(cur, shortcut, il, shortcut_logits);
+                cur = build_moe(mixer, shortcut, il, shortcut_logits);
             } else {
+                cur = mixer();
                 auto * ffn_win = build_ffn_bf16win(cur, l.ffn_up, l.ffn_down, il);
                 cur = ffn_win ? ffn_win : build_ffn(cur,
                         l.ffn_up,   nullptr,
@@ -238,6 +237,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
                         LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
             }
             write(l.hc_ffn_mix, l.hc_ffn_write, cur);
+        } else {
+            mixer();
         }
         cb(streams, "l_out", il);
     }
@@ -253,8 +254,27 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, mask);
 }
 
-ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tensor * routed, int il, ggml_tensor * probs_in) {
+ggml_tensor * llama_model_nemochonk::graph::build_moe(const std::function<ggml_tensor *()> & mixer, ggml_tensor * routed, int il, ggml_tensor * probs_in) {
     const auto & l = model.layers[il];
+    const bool overlap = probs_in && moe_cache && n_tokens == 1;
+    auto * x = overlap ? nullptr : mixer();
+    ggml_tensor * shared = nullptr;
+    auto build_shared = [&](ggml_tensor * x) {
+        auto * shared_win = build_ffn_bf16win(x, l.ffn_up_shexp, l.ffn_down_shexp, il);
+        return shared_win ? shared_win : build_ffn(x,
+                l.ffn_up_shexp,   nullptr,
+                nullptr,          nullptr,
+                l.ffn_down_shexp, nullptr,
+                nullptr,
+                LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+    };
+    std::function<ggml_tensor *()> deferred;
+    if (overlap) {
+        deferred = [&]() {
+            shared = build_shared(mixer());
+            return shared;
+        };
+    }
     auto * logits = probs_in ? probs_in : build_lora_mm(l.ffn_gate_inp, routed);
     auto * latent = mm_bf16win(l.ffn_latent_down, routed);
     latent = build_moe_ffn(latent,
@@ -267,15 +287,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
             LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
             hparams.expert_weights_scale,
             (llama_expert_gating_func_type) hparams.expert_gating_func,
-            il, logits);
+            il, logits, nullptr, nullptr, nullptr, 1e-5f, nullptr, nullptr, nullptr, nullptr, deferred);
     latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
-    auto * shared_win = build_ffn_bf16win(x, l.ffn_up_shexp, l.ffn_down_shexp, il);
-    auto * shared = shared_win ? shared_win : build_ffn(x,
-            l.ffn_up_shexp,   nullptr,
-            nullptr,          nullptr,
-            l.ffn_down_shexp, nullptr,
-            nullptr,
-            LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+    if (!shared) {
+        shared = build_shared(x);
+    }
     return ggml_add(ctx0, shared, mm_bf16win(l.ffn_latent_up, latent));
 }
 

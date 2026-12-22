@@ -1752,7 +1752,7 @@ struct llama_model_nemochonk : public llama_model_base {
         graph(const llm_graph_params & params);
         ggml_tensor * build_trunk(llm_graph_input_mem_hybrid * inp);
         ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
-        ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * routed, int il, ggml_tensor * probs_in = nullptr);
+        ggml_tensor * build_moe(const std::function<ggml_tensor *()> & mixer, ggml_tensor * routed, int il, ggml_tensor * probs_in);
         ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
         ggml_tensor * mm_bf16win(ggml_tensor * w, ggml_tensor * x);

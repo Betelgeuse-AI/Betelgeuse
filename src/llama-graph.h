@@ -1343,7 +1343,8 @@ struct llm_graph_context {
              ggml_tensor * lookahead_in = nullptr,
              ggml_tensor * slot_ids_in = nullptr,
              ggml_tensor * weights_in = nullptr,
-             ggml_tensor * shared_overlap_in = nullptr) const;
+             ggml_tensor * shared_overlap_in = nullptr,
+            const std::function<ggml_tensor *()> & build_overlap = {}) const;
 
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
@@ -1372,7 +1373,8 @@ struct llm_graph_context {
              ggml_tensor * lookahead_in = nullptr,
              ggml_tensor * slot_ids_in = nullptr,
              ggml_tensor * weights_in = nullptr,
-             ggml_tensor * shared_overlap_in = nullptr) const;
+             ggml_tensor * shared_overlap_in = nullptr,
+            const std::function<ggml_tensor *()> & build_overlap = {}) const;
 
     //
     // inputs
