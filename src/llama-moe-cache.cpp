@@ -461,6 +461,7 @@ struct llama_moe_cache::impl {
     int32_t n_expert_used;
     bool no_alloc = false;
     bool overlap_enabled = true;
+    bool nemo_single_pass = false;
     bool fixed_layout = false;
     bool split_banks = false;
     size_t vmm_page = 0;
@@ -1377,6 +1378,8 @@ struct llama_moe_cache::impl {
                     }
                 }
                 pager->init(std::atoi(budget), g.lru, g.banks);
+                const char * single = std::getenv("BEL_NEMO_SINGLE_PASS");
+                nemo_single_pass = single && std::atoi(single) != 0;
                 buf_host_size += pager->bytes;
             }
 #endif
@@ -2621,7 +2624,11 @@ struct llama_moe_cache::impl {
         }
 
         const size_t n_exp = (size_t) l.slot_map->ne[1];
-        if (overlap) {
+        if (overlap && nemo_single_pass && n_tokens == 1) {
+            std::memcpy(l.slot_map_fill->data, g.lru.slot_map[il], ggml_nbytes(l.slot_map_fill));
+            l.fill_dirty = true;
+            ggml_backend_tensor_set_async(backend, dst, l.slot_map_fill->data, 0, ggml_nbytes(l.slot_map_fill));
+        } else if (overlap) {
             int32_t * hit_ptr  = (int32_t *) l.slot_map->data;
             int32_t * fill_ptr = (int32_t *) l.slot_map_fill->data;
             std::fill(hit_ptr, hit_ptr + n_exp, -1);
@@ -3255,6 +3262,13 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
     }
 
     const llama_moe_cache_bank slot_bank = split ? LLAMA_MOE_CACHE_BANK_DYN : LLAMA_MOE_CACHE_BANK_DEFAULT;
+    if (pimpl->nemo_single_pass && selected_experts->ne[1] == 1 && lookup.fill_slots) {
+        // Launch the mixer and shared FFN before the fence, then evaluate all routed experts together.
+        if (extra_overlap) {
+            ggml_build_forward_expand(g.gf, extra_overlap);
+        }
+        return build(cur, selected_experts, lookup.fill_slots, slot_bank, user_data);
+    }
     ggml_tensor * experts = build(cur, selected_experts, lookup.slots, slot_bank, user_data);
     if (split) {
         ggml_tensor * perm_out = build(cur, selected_experts, lookup.perm_slots, LLAMA_MOE_CACHE_BANK_PERM, user_data);
