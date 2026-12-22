@@ -21,3 +21,5 @@ done
 ccache g++ "${flags[@]}" -DGGML_USE_CUDA -Isrc -march=native -c "$s/test_bf16win.cpp" -o "$t/test_bf16win.o"
 ccache g++ "${flags[@]}" -Isrc -march=native -c src/nemochonk-bf16win.cpp -o "$t/nemochonk-bf16win.o"
 ccache g++ "$t/test_bf16win.o" "$t/nemochonk-bf16win.o" "${libs[@]}" -lggml -lggml-cuda -o "$t/test_bf16win"
+ccache g++ "${flags[@]}" -Isrc -march=native -c "$s/n03-replay.cpp" -o "$t/n03-replay.o"
+ccache g++ "$t/n03-replay.o" "${libs[@]}" -o "$t/n03-replay"
