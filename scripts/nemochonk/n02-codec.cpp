@@ -240,6 +240,7 @@ static bytes decode(const bytes & src) {
     return dst;
 }
 
+#ifndef N02_CODEC_NO_MAIN
 int main(int argc, char ** argv) {
     if (argc != 2) {
         return 1;
@@ -274,3 +275,4 @@ int main(int argc, char ** argv) {
         }
     }
 }
+#endif
