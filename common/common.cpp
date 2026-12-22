@@ -1836,10 +1836,10 @@ struct llama_model_params common_model_params_to_llama(common_params & params) {
                 params.tensor_buft_overrides[slot++] = { pattern, ggml_backend_cpu_buffer_type() };
             };
             if (pack_head) {
-                put("output\\.weight");
+                put("^output\\.weight$");
             }
             if (pack_dense) {
-                put("\\.ffn_(up_shexp|down_shexp|latent_down|latent_up|up|down)\\.weight");
+                put("\\.ffn_(up_shexp|down_shexp|latent_down|latent_up|up|down)\\.weight$");
             }
             while (slot >= params.tensor_buft_overrides.size()) {
                 params.tensor_buft_overrides.push_back({ nullptr, nullptr });
