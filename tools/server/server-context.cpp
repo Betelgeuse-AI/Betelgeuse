@@ -5443,6 +5443,23 @@ public:
                                     return true;
                                 };
                                 bool encoded = true;
+                                if (glimmer->vram_free_mib() < 1100.0) {
+                                    release_dynamic_gpu_projector();
+                                    for (size_t j = 0; j < batch_chunks.size(); ++j) {
+                                        const auto * bc = batch_chunks[j];
+                                        const auto & m = media[image_ordinal + j];
+                                        if (encode_mtmd_chunk(slot, slot.mbatch, m.pos) != 0) continue;
+                                        const float * rows = mtmd_batch_get_output_embd(slot.mbatch.get(), bc);
+                                        if (!rows) continue;
+                                        const char * bid = mtmd_input_chunk_get_id(bc);
+                                        const size_t bn = mtmd_input_chunk_get_n_tokens(bc);
+                                        const std::string bk = mmproj_cache_prefix + "|" + (bid ? bid : "") + "|" + std::to_string(bn);
+                                        auto & dst = mmproj_embd_cache[bk];
+                                        dst.assign(rows, rows + bn * size_t(n_embd_inp));
+                                        if (j == 0) grows = dst.data();
+                                    }
+                                    return grows;
+                                }
                                 if (batch_tokens > 768) {
                                     release_dynamic_gpu_projector();
                                     encoded = ensure_dynamic_gpu_projector(mmproj_gpu_needed_mib + 200);
@@ -5472,7 +5489,7 @@ public:
                                     };
                                     for (const auto * bc : batch_chunks) {
                                         const size_t tn = mtmd_input_chunk_get_n_tokens(bc);
-                                        if (!grp.empty() && grp_tokens + tn > 512) flush();
+                                        if (!grp.empty() && grp_tokens + tn > 256) flush();
                                         grp.push_back(bc);
                                         grp_tokens += tn;
                                     }
