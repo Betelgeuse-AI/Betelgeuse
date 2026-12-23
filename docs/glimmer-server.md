@@ -1,6 +1,6 @@
 # Glimmer packed server and CLI
 
-This is an opt-in, single-slot Linux x86-64 CUDA SM86 backend for `Muse-Glimmer-1.5-30B` (`FQ4_G256`).
+This is an opt-in, single-slot Linux and Windows x86-64 CUDA SM86 backend for `Muse-Glimmer-1.5-30B` (`FQ4_G256`).
 The original [RC1](glimmer-rc1.md) describes the earlier generic executor. Pass `--glimmer-mode` to
 `bel-server` or `bel-cli` to enable the packed MT12 / ZipVerify / BasinKV engine. Omitting
 `--glimmer-mode` keeps the generic executor.
@@ -10,10 +10,11 @@ The original [RC1](glimmer-rc1.md) describes the earlier generic executor. Pass 
 Validated reference machine: NVIDIA RTX 3060 12 GiB (SM86), Intel i5-12400, 16 GiB RAM, CUDA 13
 runtime, driver 580+.
 
-- Minimum GPU: idle 12 GiB CUDA SM86 card (startup guard requires >= 11,600 MiB free VRAM).
+- Minimum GPU: idle 12 GiB CUDA SM86 card (startup guard requires >= 11,600 MiB free VRAM on Linux
+  and >= 11,000 MiB on Windows, where the desktop compositor also uses VRAM).
 - Host RAM: ~4 GiB free for 4K native KV; ~6 GiB free for 256K INT8 BasinKV; ~12.3 GiB free for
   1,056,768-position INT8 BasinKV (6.92 GiB pinned KV + 1.83 GiB pinned weights + workspace headroom).
-- Windows is not validated for v0.10.1.
+- Windows: validated on RTX 3060 12 GiB with MSVC 19.44 and CUDA 13.5 using the default shared-library build.
 
 Download the verified target and drafters from Hugging Face:
 

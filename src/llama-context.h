@@ -74,8 +74,18 @@ struct llama_context {
     //   - changing attention type
     //   - etc.
     void sched_reserve();
+#ifdef _WIN32
+    // exported for bel-glimmer; MSVC requires dllexport on the first declaration
+    friend void __declspec(dllexport) llama_internal_glimmer_reserve(llama_context * ctx, uint32_t rows);
+#else
     friend void llama_internal_glimmer_reserve(llama_context * ctx, uint32_t rows);
+#endif
+#ifdef _WIN32
+    // exported for bel-glimmer; MSVC requires dllexport on the first declaration
+    friend void __declspec(dllexport) llama_internal_ctx_invalidate_scheduler(llama_context * ctx);
+#else
     friend void llama_internal_ctx_invalidate_scheduler(llama_context * ctx);
+#endif
 
     void synchronize();
 
