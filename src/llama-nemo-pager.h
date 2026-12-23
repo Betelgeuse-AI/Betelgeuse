@@ -25,6 +25,9 @@ struct llama_nemo_pager {
     size_t shadow_hand = 0;
     size_t shadow_count = 0;
     size_t shadow_limit = 0;
+    bool pressure = false;
+    bool probation = false;
+    uint32_t disk_history = 0;
     size_t hand = 0;
     size_t bytes = 0;
     char * memory = nullptr;
@@ -72,6 +75,9 @@ struct llama_nemo_pager {
         if (flag && std::atoi(flag) != 0) {
             shadow_limit = std::min(lru.n_slots / 3, slots / 8);
             shadow.resize(slots);
+            const char * mode = std::getenv("BEL_NEMO_PRESSURE");
+            pressure = mode && std::atoi(mode) != 0;
+            probation = mode && std::atoi(mode) == 2;
         }
         for (int i = slots - 1; i >= 0; --i) free_slots.push_back(i);
         if (io_uring_queue_init(depth, &ring, 0) < 0) {
@@ -95,12 +101,19 @@ struct llama_nemo_pager {
         return memory + depth * stride + (size_t(slot) * 2 + part) * projection;
     }
 
+    double eviction_score(const moe_cache_lru & lru, int key) const {
+        const double age = lru.eff_age(key);
+        return pressure ? age / std::sqrt(2.0 * lru.crf[key] - 1.0) : age;
+    }
+
     int reserve(const moe_cache_lru & lru, int layer, int key, bool promotion) {
+        // Keep shadows for cheap promotions until disk misses compete for capacity.
+        const size_t limit = pressure && disk_history ? std::min<size_t>(shadow_limit, 16) : shadow_limit;
         int slot;
         if (!free_slots.empty()) {
             slot = free_slots.back();
             free_slots.pop_back();
-        } else if (shadow_count > (promotion ? shadow_limit : shadow_limit / 2)) {
+        } else if (shadow_count > (promotion ? limit : limit / 2)) {
             // Reclaim duplicates first under SSD pressure. Their H2Ds precede this save on the same stream.
             while (!shadow[shadow_hand]) {
                 shadow_hand = (shadow_hand + 1) % keys.size();
@@ -110,7 +123,7 @@ struct llama_nemo_pager {
             directory[keys[slot]] = -1;
         } else if (shadow_limit) {
             // Sample last demand times, not the order in which pairs left the GPU.
-            int64_t oldest = -1;
+            double oldest = -1;
             slot = -1;
             for (int i = 0; i < 64 || slot < 0; ++i) {
                 const int candidate = hand;
@@ -119,11 +132,14 @@ struct llama_nemo_pager {
                 if (lru.is_selected(layer, cached) || shadow[candidate]) {
                     continue;
                 }
-                const int64_t age = lru.eff_age(cached);
+                const double age = eviction_score(lru, cached);
                 if (age > oldest) {
                     oldest = age;
                     slot = candidate;
                 }
+            }
+            if (pressure && eviction_score(lru, key) >= oldest) {
+                return -1;
             }
             directory[keys[slot]] = -1;
         } else {
@@ -176,7 +192,7 @@ struct llama_nemo_pager {
         check(cudaStreamSynchronize(stream));
     }
 
-    void start(int layer, const moe_cache_lru & lru, const std::vector<moe_cache_lru::fill> & fills,
+    void start(int layer, moe_cache_lru & lru, const std::vector<moe_cache_lru::fill> & fills,
                const std::vector<int32_t> & previous, bool overlap) {
         host_hits = saves = read_bytes = 0;
         GGML_ASSERT(pending == 0);
@@ -231,6 +247,17 @@ struct llama_nemo_pager {
                 directory[key] = -1;
                 keys[src] = -1;
                 free_slots.push_back(src);
+            }
+        }
+        disk_history = (disk_history << 1) | (read_bytes != 0);
+        lru.recyclable.clear();
+        if (probation && disk_history && lru.n_filled == lru.n_slots && fills.size() <= BEL_NEMO_TOPK) {
+            // Recycle low-frequency promotions before paying for another GPU eviction.
+            for (const auto & f : fills) {
+                const int key = lru.make_key(layer, f.expert);
+                if (directory[key] >= 0 && lru.crf[key] < 8.0f) {
+                    lru.recyclable.push_back(f.slot);
+                }
             }
         }
         submit();

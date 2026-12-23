@@ -197,6 +197,9 @@ struct moe_cache_lru {
         return age;
     }
 
+    // Optional short-lived replicas. The pager still owns the backing copy.
+    std::vector<int32_t> recyclable;
+
     int32_t victim(int32_t il) const {
         int32_t res = -1;
         double res_score = -1.0;
@@ -331,7 +334,18 @@ struct moe_cache_lru {
         std::sort(misses.begin(), misses.end());
         GGML_ASSERT(n_dyn_hits + misses.size() <= (size_t) dyn_cap);
         for (int32_t e : misses) {
-            const int32_t s = victim(il);
+            int32_t s = -1;
+            while (n_tokens == 1 && !recyclable.empty()) {
+                const int32_t slot = recyclable.back();
+                recyclable.pop_back();
+                if (slot >= fixed && slot < n_slots && !is_selected(il, key_of[slot])) {
+                    s = slot;
+                    break;
+                }
+            }
+            if (s < 0) {
+                s = victim(il);
+            }
             if (key_of[s] >= 0) {
                 slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
             } else {
