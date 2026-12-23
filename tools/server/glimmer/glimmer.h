@@ -13,6 +13,7 @@ struct glimmer_config {
     int basin_bits = 0; // 0 = auto (native <=4096, INT8 >4096), 4 = WHT4, 8 = INT8
     bool ngram = false;
     bool trace = false;
+    int mmproj_mode = 0; // 0 = cpu projector, 1 = permanently resident GPU, 2 = dynamic GPU (evict/restore)
     double projector_mib = 0; // host memory to keep for a CPU image projector
     double vram_reserve_mib = 0; // device memory to keep for a GPU image projector
 };
@@ -44,6 +45,16 @@ struct glimmer_stats {
     double verify_ms = 0;
     double reasoning_ms = 0;
     double output_ms = 0;
+};
+
+enum glimmer_mmproj_phase {
+    GLIMMER_MMPROJ_IDLE = 0,
+    GLIMMER_MMPROJ_PREPROCESSING = 1,
+    GLIMMER_MMPROJ_EVICTING = 2,
+    GLIMMER_MMPROJ_LOADING = 3,
+    GLIMMER_MMPROJ_ENCODING = 4,
+    GLIMMER_MMPROJ_UNLOADING = 5,
+    GLIMMER_MMPROJ_RESTORING = 6,
 };
 
 struct glimmer_telemetry {
@@ -111,6 +122,33 @@ struct glimmer_telemetry {
     double last_verify_ms = 0;
     double last_round_ms = 0;
     double last_free_mib = 0;
+    int mmproj_mode = 0; // 0 cpu, 1 gpu, 2 dynamic
+    bool iq3_target = false;
+    int mmproj_phase = 0;
+    std::string mmproj_phase_name = "idle";
+    int mmproj_backend = 0; // 0 none, 1 cpu, 2 gpu
+    int mmproj_image_index = 0;
+    int mmproj_image_total = 0;
+    int mmproj_tokens = 0;
+    double mmproj_elapsed_ms = 0;
+    double mmproj_preprocess_ms_total = 0;
+    double mmproj_evict_ms_total = 0;
+    double mmproj_load_ms_total = 0;
+    double mmproj_encode_ms_total = 0;
+    double mmproj_unload_ms_total = 0;
+    double mmproj_restore_ms_total = 0;
+    double mmproj_last_preprocess_ms = 0;
+    double mmproj_last_evict_ms = 0;
+    double mmproj_last_load_ms = 0;
+    double mmproj_last_encode_ms = 0;
+    double mmproj_last_unload_ms = 0;
+    double mmproj_last_restore_ms = 0;
+    uint64_t mmproj_images_total = 0;
+    uint64_t mmproj_gpu_encodes = 0;
+    uint64_t mmproj_cpu_encodes = 0;
+    uint64_t mmproj_cache_hits = 0;
+    uint64_t mmproj_evicted_bytes = 0;
+    double mmproj_vram_free_mib = 0;
 };
 
 struct glimmer_engine {
@@ -126,4 +164,13 @@ struct glimmer_engine {
     glimmer_stats generate(const std::vector<llama_token> & prompt, const std::vector<glimmer_media> & media, int limit, bool cache,
                            const std::function<bool(llama_token)> & emit, const std::function<bool()> & cancelled,
                            const std::function<llama_token(int)> & sample);
+    // Dynamic projector support: free enough VRAM for a temporary GPU projector by
+    // evicting draft (and, for IQ3, resident target) weight tensors to mmap-backed
+    // host memory. Returns true when at least needed_mib is free afterwards.
+    bool prepare_projector_gpu(size_t needed_mib);
+    void restore_projector_gpu();
+    bool projector_eviction_active() const;
+    void mmproj_phase_begin(int phase, int backend, int image_index, int image_total, int tokens);
+    void mmproj_phase_end();
+    void mmproj_cache_hit();
 };

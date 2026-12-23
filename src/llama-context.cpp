@@ -1952,6 +1952,13 @@ void llama_internal_glimmer_reserve(llama_context * ctx, uint32_t rows) {
     ctx->sched_reserve();
 }
 
+void llama_internal_ctx_invalidate_scheduler(llama_context * ctx) {
+    ctx->synchronize();
+    ctx->invalidate_graph_cache(true);
+    ctx->sched.reset();
+    ctx->sched_need_reserve = true;
+}
+
 void llama_context::sched_reserve() {
     if (!sched_need_reserve) {
         return;
