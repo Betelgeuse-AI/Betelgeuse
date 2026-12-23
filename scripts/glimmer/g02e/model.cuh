@@ -26,6 +26,7 @@ __global__ void rebase(const u32 * src, u32 * dst, int tiles, u32 delta) {
 struct projection {
     int k, rows;
     size_t offset;
+    const u32 * base = nullptr;
     ggml_cuda_custom_dispatch dispatch;
 };
 
@@ -41,12 +42,70 @@ struct residency {
     size_t logical = 0;
     size_t capacity = default_capacity;
     u32 * device = nullptr;
-    ~residency() { if (device) CU(cudaFree(device)); }
+    int evict_layers = 0;
+    struct ev_buffer {
+        void * dev = nullptr;
+        size_t alloc_bytes = 0;
+        size_t packed_bytes = 0;
+        projection * w = nullptr;
+        void * pinned = nullptr;
+    };
+    std::vector<ev_buffer> ev_buffers;
+
+    size_t ev_packed_bytes() const { size_t s = 0; for (const auto & b : ev_buffers) s += b.packed_bytes; return s; }
+    size_t ev_alloc_bytes() const { size_t s = 0; for (const auto & b : ev_buffers) s += b.alloc_bytes; return s; }
+
+    size_t evict_buffers() {
+        size_t freed = 0;
+        for (auto & b : ev_buffers) {
+            if (b.pinned || !b.dev) continue;
+            CU(cudaMallocHost(&b.pinned, b.packed_bytes));
+            CU(cudaMemcpy(b.pinned, b.dev, b.packed_bytes, cudaMemcpyDeviceToHost));
+            CU(cudaFree(b.dev));
+            b.dev = nullptr;
+            if (b.w) b.w->base = nullptr;
+            freed += b.alloc_bytes;
+        }
+        return freed;
+    }
+
+    void restore_buffers() {
+        for (auto & b : ev_buffers) {
+            if (!b.pinned) continue;
+            CU(cudaMalloc(&b.dev, b.alloc_bytes));
+            CU(cudaMemcpy(b.dev, b.pinned, b.packed_bytes, cudaMemcpyHostToDevice));
+            if (b.w) b.w->base = (const u32 *) b.dev;
+            cudaFreeHost(b.pinned);
+            b.pinned = nullptr;
+        }
+    }
+
+    ~residency() {
+        for (auto & b : ev_buffers) { if (b.dev) cudaFree(b.dev); if (b.pinned) cudaFreeHost(b.pinned); }
+        if (device) CU(cudaFree(device));
+    }
 
     using place_fn = bool (*)(projection &, ggml_tensor &, const u32 *, size_t);
 
-    void load(llama_model * model, bool audit, ggml_cuda_custom_dispatch::callback fn, size_t cap_override = 0, place_fn place = nullptr) {
-        if (cap_override) capacity = cap_override;
+    void load(llama_model * model, bool audit, ggml_cuda_custom_dispatch::callback fn, size_t cap_override = 0, place_fn place = nullptr, int evict_layers_ = 0) {
+        evict_layers = evict_layers_;
+        if (evict_layers < 0) evict_layers = 0;
+        if (evict_layers > llama_model_n_layer(model)) evict_layers = llama_model_n_layer(model);
+        size_t e_linear = 0;
+        if (evict_layers > 0) { // leave headroom for the evicted layers' temporary spilled tensors
+            const int n_layer = llama_model_n_layer(model);
+            for (const auto & item : llama_internal_get_tensor_map(model)) {
+                const ggml_tensor * t = item.second;
+                if (t->type != GGML_TYPE_FQ4_G256) continue;
+                int layer = 0; char kind[64] = {};
+                if (sscanf(t->name, "blk.%d.%63s", &layer, kind) != 2) continue;
+                if (layer < n_layer - evict_layers) continue;
+                if (!strcmp(kind, "attn_k.weight") || !strcmp(kind, "attn_v.weight") ||
+                    !strcmp(kind, "ffn_gate.weight") || !strcmp(kind, "ffn_down.weight") || !strcmp(kind, "ffn_up.weight"))
+                    e_linear += (size_t)(ggml_nbytes(t) * 0.87);
+            }
+        }
+        capacity = (cap_override ? cap_override : default_capacity) - e_linear;
         init_mt_codec();
         block * raw, * check;
         u32 * scratch, * cursor;
@@ -59,6 +118,14 @@ struct residency {
         std::vector<block> copy(audit ? max_groups : 0);
         size_t tested = 0, norms = 0;
         int num = 0;
+        auto is_evict = [this, model](const ggml_tensor * t) {
+            if (evict_layers <= 0 || t->type != GGML_TYPE_FQ4_G256) return false;
+            int layer = 0; char kind[64] = {};
+            if (sscanf(t->name, "blk.%d.%63s", &layer, kind) != 2) return false;
+            if (layer < llama_model_n_layer(model) - evict_layers) return false;
+            return !strcmp(kind, "attn_k.weight") || !strcmp(kind, "attn_v.weight") ||
+                   !strcmp(kind, "ffn_gate.weight") || !strcmp(kind, "ffn_down.weight") || !strcmp(kind, "ffn_up.weight");
+        };
         for (const auto & item : llama_internal_get_tensor_map(model)) {
             ggml_tensor * t = item.second;
             if (t->type != GGML_TYPE_FQ4_G256) { norms += ggml_nbytes(t); continue; }
@@ -71,9 +138,22 @@ struct residency {
             auto w = std::make_unique<projection>();
             w->rows = int(t->ne[1]);
             w->k = int(t->ne[0]);
-            w->offset = stored / 4;
+            const bool ev = evict_layers > 0 && is_evict(t);
+            size_t alloc = 0;
+            u32 * out = device;
+            size_t dst = stored;
+            if (ev) {
+                alloc = (size_t)(ggml_nbytes(t) * 0.95); // packed size is ~0.88x raw
+                CU(cudaMalloc(&out, alloc));
+                dst = 0;
+                w->base = (const u32 *) out;
+                w->offset = 0;
+            } else {
+                w->base = device;
+                w->offset = stored / 4;
+            }
             size_t begin = stored;
-            if (keep) stored += (w->rows / 32) * (w->k / 256) * sizeof(u32);
+            if (keep) dst += (w->rows / 32) * (w->k / 256) * sizeof(u32);
             for (int i = 0; i < w->rows; i += chunk_rows) {
                 int n = std::min(chunk_rows, w->rows - i);
                 int count = n * (w->k / 256);
@@ -94,24 +174,30 @@ struct residency {
                     const int tiles = count / 32;
                     size -= tiles * sizeof(u32);
                     if (!audit) {
-                        if (stored + size > capacity) {
-                            fprintf(stderr, "OOM arena at %s: need %zu > cap %zu\n", t->name, stored + size, capacity);
+                        const size_t cap = ev ? alloc : capacity;
+                        if (dst + size > cap) {
+                            fprintf(stderr, "OOM %s at %s: need %zu > cap %zu\n", ev ? "buffer" : "arena", t->name, dst + size, cap);
                             exit(3);
                         }
-                        u32 * index = device + w->offset + i / 32 * (w->k / 256);
-                        rebase<<<(tiles + 127) / 128, 128>>>(scratch, index, tiles, stored / 4 - w->offset - tiles);
-                        CU(cudaMemcpy(device + stored / 4, scratch + tiles, size, cudaMemcpyDeviceToDevice));
+                        u32 * index = out + w->offset + i / 32 * (w->k / 256);
+                        rebase<<<(tiles + 127) / 128, 128>>>(scratch, index, tiles, dst / 4 - w->offset - tiles);
+                        CU(cudaMemcpy(out + dst / 4, scratch + tiles, size, cudaMemcpyDeviceToDevice));
                     }
-                    stored += size;
+                    dst += size;
                     logical += bytes;
                 }
             }
-            stored = (stored + 127) & ~size_t(127);
+            if (ev) {
+                dst = (dst + 127) & ~size_t(127);
+                ev_buffers.push_back({out, alloc, dst, w.get(), nullptr});
+            } else {
+                stored = (dst + 127) & ~size_t(127);
+            }
             if (audit) {
-                printf("tensor=%s raw=%zu resident=%zu\n", t->name, ggml_nbytes(t), stored - begin);
+                printf("tensor=%s raw=%zu resident=%zu\n", t->name, ggml_nbytes(t), dst - begin);
             } else {
                 w->dispatch = {fn, w.get(), true};
-                if (place && place(*w, *t, device + w->offset, stored - begin)) {
+                if (!ev && place && place(*w, *t, device + w->offset, stored - begin)) {
                     stored = begin;
                     w->dispatch.graph_safe = false;
                 }
@@ -125,8 +211,10 @@ struct residency {
         CU(cudaFree(check));
         CU(cudaFree(scratch));
         CU(cudaFree(cursor));
-        printf("codec=MT%d tensors=%d tested=%zu raw=%zu stored=%zu bpw=%.6f norms=%zu resident_mib=%.3f\n",
-               TBITS, num, tested, logical, stored, 4.125 * stored / logical, norms, (stored + norms + sizeof(mt_enc) + sizeof(mt_dec)) / mib);
+        const size_t total_stored = stored + ev_packed_bytes();
+        printf("codec=MT%d tensors=%d tested=%zu raw=%zu stored=%zu (linear %zu + ev %zu) bpw=%.6f norms=%zu resident_mib=%.3f\n",
+               TBITS, num, tested, logical, total_stored, stored, ev_packed_bytes(),
+               4.125 * total_stored / logical, norms, (total_stored + norms + sizeof(mt_enc) + sizeof(mt_dec)) / mib);
         GGML_ASSERT(num == (audit ? 418 : 417));
     }
 };

@@ -586,7 +586,8 @@ struct glimmer_engine::impl {
                 if (item.second->type == GGML_TYPE_FQ4_G256) ++projections;
             }
             if (projections != 418) throw std::runtime_error("expected the native FQ4_G256 target");
-            data.load(model, false, g04_matmul, size_t(arena * mib), g04_place);
+            const int fq4_evict_layers = getenv("G11_FQ4_EVICT_LAYERS") ? atoi(getenv("G11_FQ4_EVICT_LAYERS")) : 4;
+            data.load(model, false, g04_matmul, size_t(arena * mib), g04_place, fq4_evict_layers);
             gws.init(data);
             workspace = true;
         }
@@ -639,10 +640,10 @@ struct glimmer_engine::impl {
             s_zip_verify = false;
         } else {
             s_mt12_raw_bytes = data.logical;
-            s_mt12_stored_bytes = data.stored;
+            s_mt12_stored_bytes = data.stored + data.ev_packed_bytes();
             s_mt12_pinned_bytes = gws.pinned;
-            s_mt12_arena_bytes = data.capacity;
-            s_mt12_arena_slack_bytes = data.capacity > data.stored ? data.capacity - data.stored : 0;
+            s_mt12_arena_bytes = data.capacity + data.ev_alloc_bytes();
+            s_mt12_arena_slack_bytes = s_mt12_arena_bytes > s_mt12_stored_bytes ? s_mt12_arena_bytes - s_mt12_stored_bytes : 0;
             s_mt12_packed_tensors = data.weights.size();
             s_spilled_tensors = int(gws.host.size());
             s_dma_slots = gws.n_slots;
@@ -887,6 +888,8 @@ struct glimmer_engine::impl {
             dft.model = nullptr;
             draft_released = true;
             fprintf(stderr, "glimmer mmproj: prepare step draft_released pos_max=%d state_bytes=%zu\n", draft_pos_max, draft_saved_state.size());
+            evicted += data.evict_buffers();
+            fprintf(stderr, "glimmer mmproj: prepare step fq4_buffers_evicted bytes=%zu\n", evicted);
         }
         auto free_mib_now = [] {
             size_t fb = 0, tb = 0;
@@ -920,6 +923,7 @@ struct glimmer_engine::impl {
         CU(cudaDeviceSynchronize());
         mmproj_phase_begin(GLIMMER_MMPROJ_RESTORING, 2, t_mm_idx.load(std::memory_order_relaxed),
                            t_mm_total.load(std::memory_order_relaxed), t_mm_tokens.load(std::memory_order_relaxed));
+        data.restore_buffers();
         for (auto & g : mig_target_groups) if (g.evicted) migrate_group(mig_target, g);
         for (auto & g : mig_draft_groups) if (g.evicted) migrate_group(mig_draft, g);
         if (draft_released) {
@@ -931,7 +935,6 @@ struct glimmer_engine::impl {
         invalidate_target_graphs();
         CU(cudaDeviceSynchronize());
         dyn_active = false;
-        t_mm_evicted_bytes.store(0, std::memory_order_relaxed);
         mmproj_phase_end();
         size_t fb = 0, tb = 0;
         CU(cudaMemGetInfo(&fb, &tb));
