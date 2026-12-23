@@ -462,6 +462,7 @@ struct llama_moe_cache::impl {
     bool no_alloc = false;
     bool overlap_enabled = true;
     bool nemo_single_pass = false;
+    bool nemo_batch = false;
     bool fixed_layout = false;
     bool split_banks = false;
     size_t vmm_page = 0;
@@ -1380,6 +1381,8 @@ struct llama_moe_cache::impl {
                 pager->init(std::atoi(budget), g.lru, g.banks);
                 const char * single = std::getenv("BEL_NEMO_SINGLE_PASS");
                 nemo_single_pass = single && std::atoi(single) != 0;
+                const char * batch = std::getenv("BEL_NEMO_BATCH");
+                nemo_batch = batch && std::atoi(batch) != 0;
                 buf_host_size += pager->bytes;
             }
 #endif
@@ -2057,7 +2060,9 @@ struct llama_moe_cache::impl {
         const int64_t cold_cap  = fixed_layout ? l.cold_count : l.slot_map->ne[1];
 
         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
-        if (n_tokens == 0 || (!fixed_layout && n_tokens > max_batch) || std::min(n_tokens*n_expert_used, cold_cap) > dyn_slots) {
+        // The Nano pager can stage the union of a whole layer once for grouped MMQ.
+        const int64_t limit = nemo_batch ? 2048 : max_batch;
+        if (n_tokens == 0 || (!fixed_layout && n_tokens > limit) || std::min(n_tokens*n_expert_used, cold_cap) > dyn_slots) {
             return nullptr;
         }
         GGML_ASSERT(!cpu_part || l.slot_map_cpu != nullptr);
