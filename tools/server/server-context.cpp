@@ -1745,6 +1745,16 @@ public:
     int32_t direct_n_embd = 0;
 
     mtmd_context * mctx = nullptr;
+    bool mmproj_dynamic = false;
+    bool mmproj_dyn_unavailable = false;
+    int mmproj_resolved_mode = 0;
+    mtmd_context * mmproj_gpu_ctx = nullptr;
+    mtmd::batch_ptr mmproj_gpu_batch;
+    std::string mmproj_gpu_path;
+    mtmd_context_params mmproj_gpu_params = {};
+    size_t mmproj_gpu_needed_mib = 0;
+    std::string mmproj_cache_prefix;
+    std::unordered_map<std::string, std::vector<float>> mmproj_embd_cache;
     mtmd_helper_cap mtmd_cap = {};
     // note: video_params.ffmpeg_bin_dir points into params_base, which outlives this struct
     mtmd_helper_init_opt init_opt = mtmd_helper_init_opt_default();
@@ -2015,7 +2025,7 @@ public:
             const double cache_hit = pp_all > 0 ? double(t.prompt_tokens_cached_total) / pp_all : 0.0;
             const uint64_t mt12_total = t.mt12_stored_bytes + t.mt12_pinned_bytes;
             const json mt12_ratio = mt12_total > 0 ? json(double(t.mt12_raw_bytes) / mt12_total) : json(nullptr);
-            const json mt12_bpw = t.mt12_raw_bytes > 0 ? json(4.125 * double(mt12_total) / t.mt12_raw_bytes) : json(nullptr);
+            const json mt12_bpw = t.mt12_raw_bytes > 0 ? json((t.iq3_target ? 3.0625 : 4.125) * double(mt12_total) / t.mt12_raw_bytes) : json(nullptr);
             const int64_t remaining = std::max<int64_t>(0, int64_t(t.capacity) - int64_t(t.pos));
             const bool is_prefill = t.phase == "prefill";
             const bool is_decode = t.phase == "decode";
@@ -2094,6 +2104,33 @@ public:
                 {"last_verify_ms", t.last_verify_ms},
                 {"last_round_ms", t.last_round_ms},
                 {"last_free_mib", t.last_free_mib},
+                {"iq3_target", t.iq3_target},
+                {"mmproj_mode", t.mmproj_mode},
+                {"mmproj_phase", t.mmproj_phase_name},
+                {"mmproj_phase_id", t.mmproj_phase},
+                {"mmproj_backend", t.mmproj_backend == 2 ? "gpu" : (t.mmproj_backend == 1 ? "cpu" : "none")},
+                {"mmproj_image_index", t.mmproj_image_index},
+                {"mmproj_image_total", t.mmproj_image_total},
+                {"mmproj_tokens", t.mmproj_tokens},
+                {"mmproj_elapsed_ms", t.mmproj_elapsed_ms},
+                {"mmproj_preprocess_ms_total", t.mmproj_preprocess_ms_total},
+                {"mmproj_evict_ms_total", t.mmproj_evict_ms_total},
+                {"mmproj_load_ms_total", t.mmproj_load_ms_total},
+                {"mmproj_encode_ms_total", t.mmproj_encode_ms_total},
+                {"mmproj_unload_ms_total", t.mmproj_unload_ms_total},
+                {"mmproj_restore_ms_total", t.mmproj_restore_ms_total},
+                {"mmproj_last_preprocess_ms", t.mmproj_last_preprocess_ms},
+                {"mmproj_last_evict_ms", t.mmproj_last_evict_ms},
+                {"mmproj_last_load_ms", t.mmproj_last_load_ms},
+                {"mmproj_last_encode_ms", t.mmproj_last_encode_ms},
+                {"mmproj_last_unload_ms", t.mmproj_last_unload_ms},
+                {"mmproj_last_restore_ms", t.mmproj_last_restore_ms},
+                {"mmproj_images_total", t.mmproj_images_total},
+                {"mmproj_gpu_encodes", t.mmproj_gpu_encodes},
+                {"mmproj_cpu_encodes", t.mmproj_cpu_encodes},
+                {"mmproj_cache_hits", t.mmproj_cache_hits},
+                {"mmproj_evicted_bytes", t.mmproj_evicted_bytes},
+                {"mmproj_vram_free_mib", t.mmproj_vram_free_mib},
             };
         }
 #endif
@@ -2126,6 +2163,7 @@ private:
         if (glimmer) {
             // the projector context refers to the engine's model
             for (auto & slot : slots) slot.mbatch.reset();
+            release_dynamic_gpu_projector();
             mtmd_free(mctx);
             mctx = nullptr;
         }
@@ -2234,6 +2272,50 @@ private:
     }
 
 #ifdef BEL_GLIMMER
+public:
+    bool ensure_dynamic_gpu_projector() {
+        if (!mmproj_dynamic || mmproj_gpu_ctx || mmproj_dyn_unavailable) return mmproj_gpu_ctx != nullptr;
+        bool ok = false;
+        try {
+            ok = glimmer->prepare_projector_gpu(mmproj_gpu_needed_mib);
+        } catch (const std::exception & e) {
+            fprintf(stderr, "glimmer mmproj: dynamic eviction failed (%s), CPU projector will be used\n", e.what());
+            ok = false;
+        }
+        if (ok) {
+            glimmer->mmproj_phase_begin(GLIMMER_MMPROJ_LOADING, 2, 0, 0, 0);
+            fprintf(stderr, "glimmer mmproj: loading GPU projector...\n");
+            mmproj_gpu_ctx = mtmd_init_from_file(mmproj_gpu_path.c_str(), model_tgt, mmproj_gpu_params);
+            glimmer->mmproj_phase_end();
+            fprintf(stderr, "glimmer mmproj: GPU projector load %s\n", mmproj_gpu_ctx ? "ok" : "failed");
+            if (mmproj_gpu_ctx && !mtmd_support_vision(mmproj_gpu_ctx)) {
+                mtmd_free(mmproj_gpu_ctx);
+                mmproj_gpu_ctx = nullptr;
+                ok = false;
+            }
+        }
+        if (!ok) {
+            if (mmproj_gpu_ctx) { mtmd_free(mmproj_gpu_ctx); mmproj_gpu_ctx = nullptr; }
+            mmproj_dyn_unavailable = true;
+            glimmer->restore_projector_gpu();
+            fprintf(stderr, "glimmer mmproj: dynamic GPU projector unavailable, CPU projector will be used\n");
+        }
+        return mmproj_gpu_ctx != nullptr;
+    }
+
+    void release_dynamic_gpu_projector() {
+        mmproj_dyn_unavailable = false;
+        if (!mmproj_gpu_ctx) return;
+        if (glimmer) glimmer->mmproj_phase_begin(GLIMMER_MMPROJ_UNLOADING, 2, 0, 0, 0);
+        mtmd_free(mmproj_gpu_ctx);
+        mmproj_gpu_ctx = nullptr;
+        mmproj_gpu_batch.reset();
+        if (glimmer) {
+            glimmer->mmproj_phase_end();
+            glimmer->restore_projector_gpu();
+        }
+    }
+
     bool init_glimmer(common_params & params) {
         if (params.embedding || params.sleep_idle_seconds > 0 ||
             !params.lora_adapters.empty() || params.speculative.has_dft() ||
@@ -2259,10 +2341,30 @@ private:
             cfg.basin_bits = params.glimmer_basin;
             cfg.ngram = params.glimmer_ngram > 0;
             cfg.trace = params.glimmer_trace > 0;
-            if (has_mmproj && !params.mmproj_use_gpu) {
-                cfg.projector_mib = std::filesystem::file_size(params.mmproj.path) / 1048576.0 + 1024;
-            } else if (has_mmproj) {
-                cfg.vram_reserve_mib = std::filesystem::file_size(params.mmproj.path) / 1048576.0 + 1024;
+            {
+                const std::string & mmode = params.glimmer_mmproj_mode;
+                int resolved_mmproj = params.mmproj_use_gpu ? 1 : 0;
+                if (mmode == "gpu") resolved_mmproj = 1;
+                else if (mmode == "cpu") resolved_mmproj = 0;
+                else if (mmode == "dynamic" || mmode == "auto") resolved_mmproj = 2;
+                cfg.mmproj_mode = resolved_mmproj;
+                mmproj_resolved_mode = resolved_mmproj;
+                mmproj_dynamic = (resolved_mmproj == 2);
+                if (has_mmproj) {
+                    const double f_mib = std::filesystem::file_size(params.mmproj.path) / 1048576.0;
+                    if (resolved_mmproj == 1) {
+                        cfg.vram_reserve_mib = f_mib + 1024;
+                    } else if (resolved_mmproj == 0) {
+                        cfg.projector_mib = f_mib + 1024;
+                    } else {
+                        cfg.projector_mib = f_mib;
+                        mmproj_gpu_needed_mib = size_t(f_mib + 640);
+                        mmproj_gpu_path = params.mmproj.path;
+                        mmproj_cache_prefix = params.mmproj.path + "|" + std::to_string(std::filesystem::file_size(params.mmproj.path)) +
+                                              "|" + std::to_string(params.image_min_tokens) + "|" + std::to_string(params.image_max_tokens) +
+                                              "|" + std::to_string(params.mtmd_batch_max_tokens);
+                    }
+                }
             }
             glimmer = std::make_unique<glimmer_engine>(params.model.path, n_ctx, cfg);
             glimmer_boot_time = std::chrono::steady_clock::now();
@@ -2272,20 +2374,26 @@ private:
             vocab = llama_model_get_vocab(model_tgt);
             if (has_mmproj) {
                 mtmd_context_params mparams = mtmd_context_params_default();
-                mparams.use_gpu          = params.mmproj_use_gpu;
+                mparams.use_gpu          = (cfg.mmproj_mode == 1);
                 mparams.device           = params.mmproj_device;
                 mparams.print_timings    = false;
                 mparams.n_threads        = params.cpuparams.n_threads;
                 mparams.flash_attn_type  = params.flash_attn_type;
-                mparams.warmup           = params.warmup;
+                mparams.warmup           = params.warmup && cfg.mmproj_mode != 2;
                 mparams.image_min_tokens = params.image_min_tokens;
                 mparams.image_max_tokens = params.image_max_tokens;
                 mparams.batch_max_tokens = params.mtmd_batch_max_tokens;
                 mparams.media_marker     = get_media_marker();
+                if (cfg.mmproj_mode == 2) {
+                    mmproj_gpu_params         = mparams;
+                    mmproj_gpu_params.use_gpu = true;
+                    mmproj_gpu_params.warmup  = false;
+                }
                 mtmd_helper_log_set(common_log_default_callback, nullptr);
                 mctx = mtmd_init_from_file(params.mmproj.path.c_str(), model_tgt, mparams);
                 if (!mctx || !mtmd_support_vision(mctx)) throw std::runtime_error("cannot load the image projector " + params.mmproj.path);
-                SRV_INF("Glimmer: images enabled, projector on the %s\n", params.mmproj_use_gpu ? "GPU" : "CPU");
+                SRV_INF("Glimmer: images enabled, projector on the %s\n",
+                        cfg.mmproj_mode == 2 ? "CPU (dynamic GPU on demand)" : (cfg.mmproj_mode == 1 ? "GPU" : "CPU"));
             }
             direct_ctx_train = llama_model_n_ctx_train(model_tgt);
             direct_n_embd = llama_model_n_embd(model_tgt);
@@ -4258,7 +4366,9 @@ private:
         try {
             auto & prompt = task.cli_prompt;
             if (mctx != nullptr) {
+                if (mmproj_dynamic && glimmer) glimmer->mmproj_phase_begin(GLIMMER_MMPROJ_PREPROCESSING, 0, 0, 0, 0);
                 task.tokens = process_mtmd_prompt(mctx, prompt, task.cli_files, init_opt);
+                if (mmproj_dynamic && glimmer) glimmer->mmproj_phase_end();
             } else {
                 task.tokens = std::move(tokenize_input_prompts(vocab, mctx, prompt, true, true, init_opt)[0]);
             }
@@ -5266,11 +5376,79 @@ private:
                     m.pos = int(i);
                     m.count = int(mtmd_input_chunk_get_n_tokens(chunk));
                     m.id = id ? id : "";
-                    m.encode = [&slot, chunk, i]() -> const float * {
-                        // one encoder batch can hold several images
+                    const int image_ordinal = int(media.size());
+                    m.encode = [&, chunk, i, image_ordinal]() -> const float * {
+                        const int image_total = int(media.size());
+                        const int n_embd_inp = int(llama_model_n_embd_inp(model_tgt));
+                        const size_t cn = mtmd_input_chunk_get_n_tokens(chunk);
+                        const char * cid = mtmd_input_chunk_get_id(chunk);
+                        const std::string key = mmproj_cache_prefix + "|" + (cid ? cid : "") + "|" + std::to_string(cn);
+                        auto cache_put = [&](const float * rows) {
+                            if (!rows || !mmproj_dynamic) return;
+                            auto & dst = mmproj_embd_cache[key];
+                            dst.assign(rows, rows + cn * size_t(n_embd_inp));
+                        };
+                        auto cit = mmproj_embd_cache.find(key);
+                        if (cit != mmproj_embd_cache.end()) {
+                            glimmer->mmproj_cache_hit();
+                            return cit->second.data();
+                        }
+                        if (mmproj_dynamic && !mmproj_gpu_ctx) ensure_dynamic_gpu_projector();
+                        if (mmproj_dynamic && mmproj_gpu_ctx) {
+                            // Evict/encode/restore all happen inside this call: draft and
+                            // target residency are restored before text prefill resumes.
+                            // Encode the whole remaining batch, copy every embedding to the
+                            // host cache, then release the projector and restore residency
+                            // before text prefill resumes.
+                            glimmer->mmproj_phase_begin(GLIMMER_MMPROJ_ENCODING, 2, image_ordinal + 1, image_total, int(cn));
+                            mmproj_gpu_batch.reset(mtmd_batch_init(mmproj_gpu_ctx));
+                            std::vector<const mtmd_input_chunk *> batch_chunks{chunk};
+                            int res = mtmd_batch_add_chunk(mmproj_gpu_batch.get(), chunk);
+                            size_t idx_cur = i;
+                            while (res == 0) {
+                                auto [next_chunk, next_idx] = slot.task->tokens.find_next_media_chunk(idx_cur);
+                                if (next_chunk == nullptr) break;
+                                res = mtmd_batch_add_chunk(mmproj_gpu_batch.get(), next_chunk->get());
+                                if (res == 0) { batch_chunks.push_back(next_chunk->get()); idx_cur = next_idx; }
+                            }
+                            const float * grows = nullptr;
+                            if (res == 0 && mtmd_batch_encode(mmproj_gpu_batch.get()) == 0) {
+                                for (const mtmd_input_chunk * bc : batch_chunks) {
+                                    const float * br = mtmd_batch_get_output_embd(mmproj_gpu_batch.get(), bc);
+                                    if (!br) continue;
+                                    const char * bid = mtmd_input_chunk_get_id(bc);
+                                    const size_t bn = mtmd_input_chunk_get_n_tokens(bc);
+                                    const std::string bk = mmproj_cache_prefix + "|" + (bid ? bid : "") + "|" + std::to_string(bn);
+                                    auto & dst = mmproj_embd_cache[bk];
+                                    dst.assign(br, br + bn * size_t(n_embd_inp));
+                                    if (bc == chunk) grows = dst.data();
+                                }
+                            }
+                            glimmer->mmproj_phase_end();
+                            if (grows) {
+                                if (const char * dump = getenv("BEL_DEBUG_EMBD_DUMP")) {
+                                    FILE * df = fopen(dump, "wb");
+                                    if (df) { fwrite(grows, sizeof(float), cn * size_t(n_embd_inp), df); fclose(df); }
+                                }
+                                release_dynamic_gpu_projector();
+                                return grows;
+                            }
+                            fprintf(stderr, "glimmer mmproj: dynamic GPU encode failed, restoring and using CPU projector\n");
+                            release_dynamic_gpu_projector();
+                        }
+                        // CPU projector fallback (also the plain path for non-dynamic modes)
+                        glimmer->mmproj_phase_begin(GLIMMER_MMPROJ_ENCODING, mmproj_resolved_mode == 1 ? 2 : 1, image_ordinal + 1, image_total, int(cn));
                         const float * rows = slot.mbatch ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk) : nullptr;
                         if (!rows && encode_mtmd_chunk(slot, slot.mbatch, i) == 0) {
                             rows = mtmd_batch_get_output_embd(slot.mbatch.get(), chunk);
+                        }
+                        glimmer->mmproj_phase_end();
+                        if (rows) {
+                            cache_put(rows);
+                            if (const char * dump = getenv("BEL_DEBUG_EMBD_DUMP")) {
+                                FILE * df = fopen(dump, "wb");
+                                if (df) { fwrite(rows, sizeof(float), cn * size_t(n_embd_inp), df); fclose(df); }
+                            }
                         }
                         return rows;
                     };
@@ -5281,11 +5459,13 @@ private:
                 try {
                     stats = glimmer->generate(prompt, media, max_new, slot.task->params.cache_prompt, on_token, cancelled, sample);
                 } catch (const std::exception & e) {
+                    release_dynamic_gpu_projector();
                     slot.mbatch.reset();
                     send_error(slot, std::string("Glimmer: ") + e.what());
                     slot.release();
                     return;
                 }
+                release_dynamic_gpu_projector();
                 slot.mbatch.reset();
                 if (cancelled()) {
                     slot.release();
@@ -7686,10 +7866,14 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             direct_images = std::move(owned);
         } else if (res_type != TASK_RESPONSE_TYPE_NONE && ctx_server.mctx != nullptr) {
             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
+            if (ctx_server.mmproj_dynamic && ctx_server.glimmer) ctx_server.glimmer->mmproj_phase_begin(GLIMMER_MMPROJ_PREPROCESSING, 0, 0, 0, 0);
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
+            if (ctx_server.mmproj_dynamic && ctx_server.glimmer) ctx_server.glimmer->mmproj_phase_end();
         } else {
             // Everything else, including multimodal completions.
+            if (ctx_server.mmproj_dynamic && ctx_server.glimmer) ctx_server.glimmer->mmproj_phase_begin(GLIMMER_MMPROJ_PREPROCESSING, 0, 0, 0, 0);
             inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
+            if (ctx_server.mmproj_dynamic && ctx_server.glimmer) ctx_server.glimmer->mmproj_phase_end();
         }
 
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks

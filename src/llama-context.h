@@ -67,6 +67,7 @@ struct llama_context {
     //   - etc.
     void sched_reserve();
     friend void llama_internal_glimmer_reserve(llama_context * ctx, uint32_t rows);
+    friend void llama_internal_ctx_invalidate_scheduler(llama_context * ctx);
 
     void synchronize();
 

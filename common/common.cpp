@@ -2052,9 +2052,20 @@ void common_params_resolve_bel_env(common_params & params) {
     } else if (const char * e = env_str("BEL_GLIMMER_TRACE")) {
         from_env("BEL_GLIMMER_TRACE", "--glimmer-trace/--no-glimmer-trace", e, true);
     }
+    if (params.glimmer_mmproj_mode.empty()) {
+        if (const char * e = env_str("BEL_GLIMMER_MMPROJ_MODE")) {
+            if (std::string(e) != "cpu" && std::string(e) != "gpu" && std::string(e) != "dynamic" && std::string(e) != "auto")
+                throw std::invalid_argument("BEL_GLIMMER_MMPROJ_MODE must be cpu, gpu, dynamic, or auto");
+            params.glimmer_mmproj_mode = e;
+            params.mmproj_use_gpu = (std::string(e) == "gpu");
+            from_env("BEL_GLIMMER_MMPROJ_MODE", "--glimmer-mmproj-mode", e, false);
+        }
+    } else if (const char * e = env_str("BEL_GLIMMER_MMPROJ_MODE")) {
+        from_env("BEL_GLIMMER_MMPROJ_MODE", "--glimmer-mmproj-mode", e, true);
+    }
     if (params.glimmer_mode.empty()) {
         if (!params.glimmer_draft.empty() || !params.glimmer_solo.empty() ||
-                params.glimmer_basin != 0 || params.glimmer_ngram > 0 || params.glimmer_trace > 0) {
+                params.glimmer_basin != 0 || params.glimmer_ngram > 0 || params.glimmer_trace > 0 || !params.glimmer_mmproj_mode.empty()) {
             throw std::invalid_argument("Glimmer options (--glimmer-draft, --glimmer-solo, --glimmer-basin, --glimmer-ngram, --glimmer-trace) require --glimmer-mode");
         }
     } else {
