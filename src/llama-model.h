@@ -1181,4 +1181,8 @@ const char * llm_type_name(llm_type type);
 
 // For internal test use
 // TODO: remove
+#ifdef _WIN32
+// exported for bel-glimmer; MSVC requires dllexport on the first declaration
+__declspec(dllexport)
+#endif
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model);

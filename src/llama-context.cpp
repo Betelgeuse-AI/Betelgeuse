@@ -1940,6 +1940,9 @@ void llama_context::sched_new(const sched_params & params) {
 }
 
 // Release the large prefill graph, but retain KV, layer taps and sampler state.
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
 void llama_internal_glimmer_reserve(llama_context * ctx, uint32_t rows) {
     GGML_ASSERT(ctx->model.arch == LLM_ARCH_MUSE_GLIMMER && rows >= 16 && rows <= ctx->cparams.n_batch);
     if (ctx->cparams.n_ubatch == rows) return;
