@@ -5394,7 +5394,16 @@ public:
                             return cit->second.data();
                         }
                         if (mmproj_dynamic && !mmproj_gpu_ctx) ensure_dynamic_gpu_projector();
+                        bool gpu_ok = false;
                         if (mmproj_dynamic && mmproj_gpu_ctx) {
+                            double free_mib = glimmer->vram_free_mib();
+                            gpu_ok = free_mib >= 1024.0;
+                            if (!gpu_ok) {
+                                release_dynamic_gpu_projector();
+                                fprintf(stderr, "glimmer mmproj: low free %.0f MiB after GPU load, using CPU\n", free_mib);
+                            }
+                        }
+                        if (mmproj_dynamic && mmproj_gpu_ctx && gpu_ok) {
                             // Evict/encode/restore all happen inside this call: draft and
                             // target residency are restored before text prefill resumes.
                             // Encode the whole remaining batch, copy every embedding to the
