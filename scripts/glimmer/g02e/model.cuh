@@ -69,6 +69,26 @@ struct residency {
         return freed;
     }
 
+    size_t evict_buffers_to(double needed_mib) {
+        size_t freed = 0;
+        auto free_mib_now = [] {
+            size_t fb = 0, tb = 0;
+            CU(cudaMemGetInfo(&fb, &tb));
+            return double(fb) / mib;
+        };
+        for (auto & b : ev_buffers) {
+            if (free_mib_now() >= needed_mib) break;
+            if (b.pinned || !b.dev) continue;
+            CU(cudaMallocHost(&b.pinned, b.packed_bytes));
+            CU(cudaMemcpy(b.pinned, b.dev, b.packed_bytes, cudaMemcpyDeviceToHost));
+            CU(cudaFree(b.dev));
+            b.dev = nullptr;
+            if (b.w) b.w->base = nullptr;
+            freed += b.alloc_bytes;
+        }
+        return freed;
+    }
+
     void restore_buffers() {
         for (auto & b : ev_buffers) {
             if (!b.pinned) continue;

@@ -2273,11 +2273,11 @@ private:
 
 #ifdef BEL_GLIMMER
 public:
-    bool ensure_dynamic_gpu_projector() {
+    bool ensure_dynamic_gpu_projector(size_t needed_mib = 0) {
         if (!mmproj_dynamic || mmproj_gpu_ctx || mmproj_dyn_unavailable) return mmproj_gpu_ctx != nullptr;
         bool ok = false;
         try {
-            ok = glimmer->prepare_projector_gpu(mmproj_gpu_needed_mib);
+            ok = glimmer->prepare_projector_gpu(needed_mib ? needed_mib : mmproj_gpu_needed_mib);
         } catch (const std::exception & e) {
             fprintf(stderr, "glimmer mmproj: dynamic eviction failed (%s), CPU projector will be used\n", e.what());
             ok = false;
@@ -5413,17 +5413,25 @@ public:
                             mmproj_gpu_batch.reset(mtmd_batch_init(mmproj_gpu_ctx));
                             std::vector<const mtmd_input_chunk *> batch_chunks{chunk};
                             const float * grows = nullptr;
-                            if (mtmd_batch_add_chunk(mmproj_gpu_batch.get(), chunk) == 0) {
-                                size_t idx_cur = i;
-                                while (true) {
-                                    auto [next_chunk, next_idx] = slot.task->tokens.find_next_media_chunk(idx_cur);
-                                    if (next_chunk == nullptr) break;
-                                    if (mtmd_batch_add_chunk(mmproj_gpu_batch.get(), next_chunk->get()) != 0) break; // batch full: keep what fits
-                                    batch_chunks.push_back(next_chunk->get());
-                                    idx_cur = next_idx;
-                                }
-                                if (mtmd_batch_encode(mmproj_gpu_batch.get()) == 0) {
-                                    for (const mtmd_input_chunk * bc : batch_chunks) {
+                            bool batch_ok = mtmd_batch_add_chunk(mmproj_gpu_batch.get(), chunk) == 0;
+                            size_t idx_cur = i;
+                            while (batch_ok) {
+                                auto [next_chunk, next_idx] = slot.task->tokens.find_next_media_chunk(idx_cur);
+                                if (next_chunk == nullptr) break;
+                                if (mtmd_batch_add_chunk(mmproj_gpu_batch.get(), next_chunk->get()) != 0) break; // batch full: keep what fits
+                                batch_chunks.push_back(next_chunk->get());
+                                idx_cur = next_idx;
+                            }
+                            if (batch_ok) {
+                                size_t batch_tokens = 0;
+                                for (const auto * bc : batch_chunks) batch_tokens += mtmd_input_chunk_get_n_tokens(bc);
+                                auto encode_group = [&](const std::vector<const mtmd_input_chunk *> & grp) -> bool {
+                                    mmproj_gpu_batch.reset(mtmd_batch_init(mmproj_gpu_ctx));
+                                    for (const auto * bc : grp) {
+                                        if (mtmd_batch_add_chunk(mmproj_gpu_batch.get(), bc) != 0) return false;
+                                    }
+                                    if (mtmd_batch_encode(mmproj_gpu_batch.get()) != 0) return false;
+                                    for (const auto * bc : grp) {
                                         const float * br = mtmd_batch_get_output_embd(mmproj_gpu_batch.get(), bc);
                                         if (!br) continue;
                                         const char * bid = mtmd_input_chunk_get_id(bc);
@@ -5431,7 +5439,50 @@ public:
                                         const std::string bk = mmproj_cache_prefix + "|" + (bid ? bid : "") + "|" + std::to_string(bn);
                                         auto & dst = mmproj_embd_cache[bk];
                                         dst.assign(br, br + bn * size_t(n_embd_inp));
-                                        if (bc == chunk) grows = dst.data();
+                                    }
+                                    return true;
+                                };
+                                bool encoded = true;
+                                if (batch_tokens > 768) {
+                                    release_dynamic_gpu_projector();
+                                    encoded = ensure_dynamic_gpu_projector(mmproj_gpu_needed_mib + 200);
+                                    if (encoded) {
+                                        mmproj_gpu_batch.reset(mtmd_batch_init(mmproj_gpu_ctx));
+                                        batch_chunks.clear();
+                                        batch_chunks.push_back(chunk);
+                                        batch_ok = mtmd_batch_add_chunk(mmproj_gpu_batch.get(), chunk) == 0;
+                                        idx_cur = i;
+                                        while (batch_ok) {
+                                            auto [next_chunk, next_idx] = slot.task->tokens.find_next_media_chunk(idx_cur);
+                                            if (next_chunk == nullptr) break;
+                                            if (mtmd_batch_add_chunk(mmproj_gpu_batch.get(), next_chunk->get()) != 0) break;
+                                            batch_chunks.push_back(next_chunk->get());
+                                            idx_cur = next_idx;
+                                        }
+                                    }
+                                }
+                                if (encoded) {
+                                    std::vector<const mtmd_input_chunk *> grp;
+                                    size_t grp_tokens = 0;
+                                    auto flush = [&]() {
+                                        if (grp.empty()) return;
+                                        if (!encode_group(grp)) encoded = false;
+                                        grp.clear();
+                                        grp_tokens = 0;
+                                    };
+                                    for (const auto * bc : batch_chunks) {
+                                        const size_t tn = mtmd_input_chunk_get_n_tokens(bc);
+                                        if (!grp.empty() && grp_tokens + tn > 512) flush();
+                                        grp.push_back(bc);
+                                        grp_tokens += tn;
+                                    }
+                                    flush();
+                                    if (encoded) {
+                                        const char * bid = mtmd_input_chunk_get_id(chunk);
+                                        const size_t bn = mtmd_input_chunk_get_n_tokens(chunk);
+                                        const std::string bk = mmproj_cache_prefix + "|" + (bid ? bid : "") + "|" + std::to_string(bn);
+                                        auto it = mmproj_embd_cache.find(bk);
+                                        if (it != mmproj_embd_cache.end()) grows = it->second.data();
                                     }
                                 }
                             }

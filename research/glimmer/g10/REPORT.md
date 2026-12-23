@@ -188,6 +188,20 @@ this, lower `--mtmd-batch-max-tokens` or set `G11_FQ4_EVICT_LAYERS` to
 10-12. The pre-encode check should convert an encode OOM into a CPU
 fallback rather than a crash.
 
+### FQ4 big-batch OOM / elastic split (fixed)
+
+The 189k/25-image run OOM'd inside the mtmd encode of a ~1024-token batch:
+after the N=8 evict/projector load the free was ~1488 MiB, below that
+batch's graph. N>8 layer spill was tested but breaks the normal 1M text
+(N=12/16 OOM normal decode/init), so N=8 is kept as the normal-safe spill.
+Big batches (>768 tokens) now re-prepare with the N=8 all-evict headroom
+(needed f_mib+1400, logged 2983) and encode in <=512-token sub-batches;
+small batches stay single. Normal N=8 text is unchanged (hash
+0a9bd544..., 48.8 tok/s); 4 images 12.9s / 0 CPU / 2 GPU; the fixed
+binary completed a 176,591-token / 25-image request with 25 GPU / 0 CPU
+encodes, no OOM, and the big re-prepare/split logs. The pre-elastic binary
+OOMs at 19/25 as in your log.
+
 ## Results tables
 
 G07 suite (`bench_chat.py` default caps, greedy, decode tok/s):
