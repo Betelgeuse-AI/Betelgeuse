@@ -167,6 +167,27 @@ CPU forcing caused by the batch-full bug. If a real encode OOM remains,
 lower `--mtmd-batch-max-tokens` (default 1024) or raise
 `G11_FQ4_EVICT_LAYERS` (6-8) for more headroom.
 
+### FQ4 dynamic OOM / SIGSEGV on later images (fixed)
+
+A later image could need an ~862 MiB GPU encode graph after the projector
+load. With 4 evicted layers and the old f_mib+640 prepare headroom, only
+~160 MiB remained, the allocation failed, and the process segfaulted
+instead of falling back. The default FQ4 eviction is now 8 layers, the
+FQ4 prepare headroom is f_mib+1200 (old +560), and a pre-encode check
+requires >=1024 MiB free after the GPU projector load; if not, it restores
+and falls back to CPU cleanly instead of crashing. A `vram_free_mib()`
+helper exposes the free memory.
+
+Tested with the default: normal text is identical (hash 0a9bd544...) at
+49.1 tok/s (no decode slowdown). Dynamic 4 images: 13.15s wall / 12.82s
+prompt, 0 CPU, 2 GPU encodes, correct answer, evicted 1502.8 MiB,
+free 3078.9 vs needed 2783. A second request with 3 new images: 12.5s /
+12.34s, 0 CPU, 5 cumulative GPU encodes, correct answer, no OOM/crash.
+Post-restore free is tight (~87 MiB); if a new shape still OOMs after
+this, lower `--mtmd-batch-max-tokens` or set `G11_FQ4_EVICT_LAYERS` to
+10-12. The pre-encode check should convert an encode OOM into a CPU
+fallback rather than a crash.
+
 ## Results tables
 
 G07 suite (`bench_chat.py` default caps, greedy, decode tok/s):
