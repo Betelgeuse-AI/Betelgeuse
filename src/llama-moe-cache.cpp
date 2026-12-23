@@ -12,8 +12,14 @@
 #include "ggml-backend-prefix.h"
 #include "gguf.h"
 #include <cerrno>
-#ifndef _WIN32
 #include <fcntl.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
 #endif
 #ifdef GGML_USE_CUDA
 #include "moe-pull.h"
@@ -31,6 +37,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <stdexcept>
@@ -538,23 +545,45 @@ struct llama_moe_cache::impl {
             }
             return true;
 #else
-            GGML_UNUSED(fd); GGML_UNUSED(dst); GGML_UNUSED(bytes); GGML_UNUSED(off);
-            return false;
+            const HANDLE file = (HANDLE) _get_osfhandle(fd);
+            size_t done = 0;
+            while (done < bytes) {
+                // the offset comes from the OVERLAPPED even on a synchronous handle
+                OVERLAPPED ov = {};
+                ov.Offset     = (DWORD) (off + done);
+                ov.OffsetHigh = (DWORD) ((off + done) >> 32);
+                DWORD r = 0;
+                if (!ReadFile(file, dst + done, (DWORD) std::min<size_t>(bytes - done, 1u << 30), &r, &ov) || r == 0) {
+                    return false;
+                }
+                done += r;
+            }
+            return true;
 #endif
+        }
+        void read_expert(int32_t il, int32_t e, size_t ip, const ggml_tensor * w, uint8_t * dst) const {
+            const size_t bytes = proj_bytes[ip];
+            const auto & src = pread_tab[il][ip];
+            if (!file_pread || src.fd < 0 || !pread_full(src.fd, dst, bytes, src.base + (uint64_t) e*bytes)) {
+                std::memcpy(dst, (const uint8_t *) w->data + (size_t) e*bytes, bytes);
+            }
         }
         void pread_close() {
             for (int fd : pread_fds) {
 #ifndef _WIN32
                 ::close(fd);
+#else
+                _close(fd);
 #endif
             }
             pread_fds.clear();
             file_pread = false;
         }
 
-        ggml_backend_buffer_ptr tier1_buf;
+        // chunked, large pinned allocations fail on Windows
+        static constexpr size_t tier1_chunk_slots = 128;
+        std::vector<ggml_backend_buffer_ptr> tier1_bufs;
         size_t tier1_slots = 0;
-        uint8_t * tier1_base = nullptr;
         mutable std::vector<int32_t> tier1_slot_of; // [40*256], -1 if uncached
         mutable std::vector<int32_t> tier1_key_of;  // [tier1_slots], -1 if empty
         mutable std::vector<int32_t> tier1_prev;
@@ -603,7 +632,8 @@ struct llama_moe_cache::impl {
             return stage_base + s*expert_bytes + proj_off[ip];
         }
         uint8_t * tier1_ptr(int32_t s, size_t ip) const {
-            return tier1_base + (size_t) s*expert_bytes + proj_off[ip];
+            auto * base = (uint8_t *) ggml_backend_buffer_get_base(tier1_bufs[(size_t) s/tier1_chunk_slots].get());
+            return base + ((size_t) s%tier1_chunk_slots)*expert_bytes + proj_off[ip];
         }
         void touch(int32_t s) const {
             if ((size_t) s < tier1_protected) return;
@@ -1436,6 +1466,14 @@ struct llama_moe_cache::impl {
             }
         }
         return dropped;
+#elif defined(_WIN32)
+        size_t dropped = 0;
+        for (const ggml_tensor * w : l.experts) {
+            // unlocking pages that are not locked removes them from the working set, they stay in the standby list
+            VirtualUnlock((uint8_t *) w->data + (size_t) e*w->nb[2], w->nb[2]);
+            dropped += w->nb[2];
+        }
+        return dropped;
 #else
         GGML_UNUSED(l);
         GGML_UNUSED(e);
@@ -1495,6 +1533,11 @@ struct llama_moe_cache::impl {
                             }
                         }
                     } else {
+                        llama_memory_ranges ranges;
+                        for (int32_t i = 0; i < hot; ++i) {
+                            ranges.push_back({ (const uint8_t *) w->data + layout_order[il*256 + i]*bytes, bytes });
+                        }
+                        llama_prefetch(std::move(ranges));
                         for (int32_t i = 0; i < hot; ++i) {
                             const int32_t e = layout_order[il*256 + i];
                             const auto * src = (const uint8_t *) w->data + e*bytes;
@@ -1621,8 +1664,8 @@ struct llama_moe_cache::impl {
 #ifndef _WIN32
                             const int fd = ::open(pth.c_str(), O_RDONLY);
 #else
-                            const int fd = -1;
-                            GGML_UNUSED(pth);
+                            const std::wstring wpath = std::filesystem::u8path(pth).wstring();
+                            const int fd = _wopen(wpath.c_str(), _O_RDONLY | _O_BINARY | _O_RANDOM);
 #endif
                             if (!ctx || fd < 0) {
                                 if (ctx && ctx != c0) gguf_free(ctx);
@@ -1667,13 +1710,23 @@ struct llama_moe_cache::impl {
             }
 
             if (backing_mode == cold_backing_mode::TIER1) {
-                const size_t cap_slots = std::min<size_t>(total_cold, (size_t) ((backing_pin_mib*1048576ULL)/sel_back.expert_bytes));
+                const size_t want_slots = std::min<size_t>(total_cold, (size_t) ((backing_pin_mib*1048576ULL)/sel_back.expert_bytes));
+                size_t cap_slots = 0;
+                while (cap_slots < want_slots) {
+                    const size_t n = std::min(want_slots - cap_slots, sel_back.tier1_chunk_slots);
+                    ggml_backend_buffer_ptr buf(ggml_backend_buft_alloc_buffer(buft, n*sel_back.expert_bytes));
+                    // the CUDA host buffer type falls back to a pageable CPU buffer
+                    if (!buf || ggml_backend_buffer_get_type(buf.get()) != buft) {
+                        LLAMA_LOG_WARN("%s: only %.0f of %.0f MiB of Tier-1 could be pinned, the other experts are read from the file\n",
+                                __func__, cap_slots*sel_back.expert_bytes/1048576.0, want_slots*sel_back.expert_bytes/1048576.0);
+                        break;
+                    }
+                    buf_host_size += ggml_backend_buffer_get_size(buf.get());
+                    sel_back.tier1_bufs.push_back(std::move(buf));
+                    cap_slots += n;
+                }
                 if (cap_slots > 0) {
                     sel_back.tier1_slots = cap_slots;
-                    sel_back.tier1_buf.reset(ggml_backend_buft_alloc_buffer(buft, cap_slots*sel_back.expert_bytes));
-                    if (!sel_back.tier1_buf) throw std::runtime_error("cannot allocate Tier-1 pinned expert cache");
-                    sel_back.tier1_base = (uint8_t *) ggml_backend_buffer_get_base(sel_back.tier1_buf.get());
-                    buf_host_size += ggml_backend_buffer_get_size(sel_back.tier1_buf.get());
                     sel_back.tier1_slot_of.assign(40*256, -1);
                     sel_back.tier1_key_of.assign(cap_slots, -1);
                     sel_back.tier1_prev.resize(cap_slots);
@@ -1730,9 +1783,7 @@ struct llama_moe_cache::impl {
                                 continue;
                             }
                             for (size_t ip = 0; ip < l.experts.size(); ++ip) {
-                                const size_t bytes = sel_back.proj_bytes[ip];
-                                std::memcpy(sel_back.tier1_ptr((int32_t) slot, ip),
-                                        (const uint8_t *) l.experts[ip]->data + (size_t) e*bytes, bytes);
+                                sel_back.read_expert(il, e, ip, l.experts[ip], sel_back.tier1_ptr((int32_t) slot, ip));
                             }
                             const int32_t key = il*256 + e;
                             sel_back.tier1_key_of[slot] = key;
@@ -1783,6 +1834,26 @@ struct llama_moe_cache::impl {
                     sel_back.tier1_slots*sel_back.expert_bytes/1048576.0, sel_back.tier1_slots,
                     sel_back.stage_slots*sel_back.expert_bytes/1048576.0, sel_back.stage_slots);
         }
+
+#ifdef _WIN32
+        if (backing_mode == cold_backing_mode::TIER1) {
+            // read the experts left out of Tier-1 into the page cache, which stays reclaimable
+            for (const group & g : groups) {
+                for (int32_t il : g.layers) {
+                    const layer & l = layers[il];
+                    llama_memory_ranges ranges;
+                    for (int32_t e = 0; e < 256; ++e) {
+                        if (l.host_index[e] >= 0 && (sel_back.tier1_slot_of.empty() || sel_back.tier1_slot_of[il*256 + e] < 0)) {
+                            for (const ggml_tensor * w : l.experts) {
+                                ranges.push_back({ (const uint8_t *) w->data + (size_t) e*w->nb[2], w->nb[2] });
+                            }
+                        }
+                    }
+                    llama_prefetch(std::move(ranges));
+                }
+            }
+        }
+#endif
     }
 
     // the device that caches layer il
@@ -2208,7 +2279,7 @@ struct llama_moe_cache::impl {
                 const uint64_t tm0 = tm ? sel_back.tm_now_ns() : 0;
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     const size_t esz = sel_back.proj_bytes[ip];
-                    std::memcpy(sel_back.tier1_ptr(ts, ip), (const uint8_t *) l.experts[ip]->data + (size_t) expert*esz, esz);
+                    sel_back.read_expert(il, expert, ip, l.experts[ip], sel_back.tier1_ptr(ts, ip));
                     if (tm) sel_back.tm_memcpy_bytes += esz;
                 }
                 tm_seg(sel_back.tm_memcpy_ns, tm0);
@@ -2237,14 +2308,7 @@ struct llama_moe_cache::impl {
                 const size_t esz = sel_back.proj_bytes[ip];
                 ggml_tensor * bank = split_banks ? g.dyn_banks[ip] : g.banks[ip];
                 const uint64_t tm0 = tm ? sel_back.tm_now_ns() : 0;
-                bool read_ok = false;
-                if (sel_back.file_pread && sel_back.pread_tab[il][ip].fd >= 0) {
-                    const auto & ps = sel_back.pread_tab[il][ip];
-                    read_ok = sel_back.pread_full(ps.fd, sel_back.stage_ptr(ss, ip), esz, ps.base + (uint64_t) expert*esz);
-                }
-                if (!read_ok) {
-                    std::memcpy(sel_back.stage_ptr(ss, ip), (const uint8_t *) l.experts[ip]->data + (size_t) expert*esz, esz);
-                }
+                sel_back.read_expert(il, expert, ip, l.experts[ip], sel_back.stage_ptr(ss, ip));
                 tm_seg(sel_back.tm_memcpy_ns, tm0);
                 if (tm) sel_back.tm_memcpy_bytes += esz;
                 const uint64_t te0 = tm ? sel_back.tm_now_ns() : 0;
