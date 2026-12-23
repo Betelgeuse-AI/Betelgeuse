@@ -169,6 +169,7 @@ struct glimmer_engine {
     // host memory. Returns true when at least needed_mib is free afterwards.
     bool prepare_projector_gpu(size_t needed_mib);
     void restore_projector_gpu();
+    double vram_free_mib();
     bool projector_eviction_active() const;
     void mmproj_phase_begin(int phase, int backend, int image_index, int image_total, int tokens);
     void mmproj_phase_end();

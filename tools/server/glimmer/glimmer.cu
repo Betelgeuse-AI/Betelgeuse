@@ -586,7 +586,7 @@ struct glimmer_engine::impl {
                 if (item.second->type == GGML_TYPE_FQ4_G256) ++projections;
             }
             if (projections != 418) throw std::runtime_error("expected the native FQ4_G256 target");
-            const int fq4_evict_layers = getenv("G11_FQ4_EVICT_LAYERS") ? atoi(getenv("G11_FQ4_EVICT_LAYERS")) : 4;
+            const int fq4_evict_layers = getenv("G11_FQ4_EVICT_LAYERS") ? atoi(getenv("G11_FQ4_EVICT_LAYERS")) : 8;
             data.load(model, false, g04_matmul, size_t(arena * mib), g04_place, fq4_evict_layers);
             gws.init(data);
             workspace = true;
@@ -852,6 +852,7 @@ struct glimmer_engine::impl {
 
     bool prepare_projector_gpu_impl(size_t needed_mib) {
         if (mmproj_phase_active()) return true;
+        if (!iq3) needed_mib += 560; // FQ4 encode graph headroom (observed 862 MiB peak)
         if (mig_target_groups.empty() && mig_draft_groups.empty() && draft_path_store.empty()) return false;
         llama_synchronize(ctx);
         if (dft.ctx) llama_synchronize(dft.ctx);
@@ -1314,6 +1315,12 @@ glimmer_telemetry glimmer_engine::telemetry() const {
 
 bool glimmer_engine::prepare_projector_gpu(size_t needed_mib) { return state->prepare_projector_gpu_impl(needed_mib); }
 void glimmer_engine::restore_projector_gpu() { state->restore_projector_gpu_impl(); }
+
+double glimmer_engine::vram_free_mib() {
+    size_t fb = 0, tb = 0;
+    if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) return 0.0;
+    return (double)fb / (1024.0 * 1024.0);
+}
 bool glimmer_engine::projector_eviction_active() const { return state->dyn_active; }
 void glimmer_engine::mmproj_phase_begin(int phase, int backend, int image_index, int image_total, int tokens) {
     state->mmproj_phase_begin(phase, backend, image_index, image_total, tokens);
