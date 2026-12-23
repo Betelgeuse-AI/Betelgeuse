@@ -5403,25 +5403,27 @@ public:
                             glimmer->mmproj_phase_begin(GLIMMER_MMPROJ_ENCODING, 2, image_ordinal + 1, image_total, int(cn));
                             mmproj_gpu_batch.reset(mtmd_batch_init(mmproj_gpu_ctx));
                             std::vector<const mtmd_input_chunk *> batch_chunks{chunk};
-                            int res = mtmd_batch_add_chunk(mmproj_gpu_batch.get(), chunk);
-                            size_t idx_cur = i;
-                            while (res == 0) {
-                                auto [next_chunk, next_idx] = slot.task->tokens.find_next_media_chunk(idx_cur);
-                                if (next_chunk == nullptr) break;
-                                res = mtmd_batch_add_chunk(mmproj_gpu_batch.get(), next_chunk->get());
-                                if (res == 0) { batch_chunks.push_back(next_chunk->get()); idx_cur = next_idx; }
-                            }
                             const float * grows = nullptr;
-                            if (res == 0 && mtmd_batch_encode(mmproj_gpu_batch.get()) == 0) {
-                                for (const mtmd_input_chunk * bc : batch_chunks) {
-                                    const float * br = mtmd_batch_get_output_embd(mmproj_gpu_batch.get(), bc);
-                                    if (!br) continue;
-                                    const char * bid = mtmd_input_chunk_get_id(bc);
-                                    const size_t bn = mtmd_input_chunk_get_n_tokens(bc);
-                                    const std::string bk = mmproj_cache_prefix + "|" + (bid ? bid : "") + "|" + std::to_string(bn);
-                                    auto & dst = mmproj_embd_cache[bk];
-                                    dst.assign(br, br + bn * size_t(n_embd_inp));
-                                    if (bc == chunk) grows = dst.data();
+                            if (mtmd_batch_add_chunk(mmproj_gpu_batch.get(), chunk) == 0) {
+                                size_t idx_cur = i;
+                                while (true) {
+                                    auto [next_chunk, next_idx] = slot.task->tokens.find_next_media_chunk(idx_cur);
+                                    if (next_chunk == nullptr) break;
+                                    if (mtmd_batch_add_chunk(mmproj_gpu_batch.get(), next_chunk->get()) != 0) break; // batch full: keep what fits
+                                    batch_chunks.push_back(next_chunk->get());
+                                    idx_cur = next_idx;
+                                }
+                                if (mtmd_batch_encode(mmproj_gpu_batch.get()) == 0) {
+                                    for (const mtmd_input_chunk * bc : batch_chunks) {
+                                        const float * br = mtmd_batch_get_output_embd(mmproj_gpu_batch.get(), bc);
+                                        if (!br) continue;
+                                        const char * bid = mtmd_input_chunk_get_id(bc);
+                                        const size_t bn = mtmd_input_chunk_get_n_tokens(bc);
+                                        const std::string bk = mmproj_cache_prefix + "|" + (bid ? bid : "") + "|" + std::to_string(bn);
+                                        auto & dst = mmproj_embd_cache[bk];
+                                        dst.assign(br, br + bn * size_t(n_embd_inp));
+                                        if (bc == chunk) grows = dst.data();
+                                    }
                                 }
                             }
                             glimmer->mmproj_phase_end();

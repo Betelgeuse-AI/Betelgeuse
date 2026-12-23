@@ -149,6 +149,24 @@ so their importance does not affect output; the cost is the swap per distinct
 image (repeat images hit the embedding cache). Host RAM peaks ~695 MiB higher
 during the swap for the pinned copies.
 
+### Multi-image GPU batch bug (fixed)
+
+The GPU encode path accumulated all remaining media chunks into one mtmd
+batch. If adding the next chunk failed because the batch was full, the code
+treated that as an encode failure and fell back to CPU even though the
+accumulated batch was valid. Fixed by stopping the batch add and encoding
+the chunks that fit; the remaining images are encoded in subsequent GPU
+batches and hit the embedding cache.
+
+Reproduced with 3-4 images before the fix: 63.2s wall / 61.6s prompt, one
+CPU encode and a "dynamic GPU encode failed" line. After the fix: 11.8s
+wall / 11.4s prompt, 0 CPU encodes, 2 GPU encodes, 2 cache hits, correct
+answer "Red, red, red, green", no failure line. The large 372k-token /
+25-image prompt still pays the prefill cost; this fix removes the separate
+CPU forcing caused by the batch-full bug. If a real encode OOM remains,
+lower `--mtmd-batch-max-tokens` (default 1024) or raise
+`G11_FQ4_EVICT_LAYERS` (6-8) for more headroom.
+
 ## Results tables
 
 G07 suite (`bench_chat.py` default caps, greedy, decode tok/s):
