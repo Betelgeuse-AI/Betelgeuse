@@ -12,7 +12,15 @@
 #include <fstream>
 #include <mutex>
 #include <stdexcept>
-#include <sys/stat.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 using namespace g02e;
 using namespace g03;
@@ -85,8 +93,10 @@ namespace {
 std::mutex workspace_mutex;
 
 void check_file(const std::string & path, int64_t bytes, const char * description) {
-    struct stat st{};
-    if (stat(path.c_str(), &st) || st.st_size != bytes) {
+    // MSVC struct stat::st_size is 32-bit; file_size is 64-bit on all platforms.
+    std::error_code ec;
+    const uintmax_t size = std::filesystem::file_size(path, ec);
+    if (ec || static_cast<int64_t>(size) != bytes) {
         throw std::runtime_error(std::string("expected ") + description + ": " + path);
     }
 }
@@ -238,10 +248,11 @@ struct glimmer_engine::impl {
         check_file(path, 14381453504LL, "Muse Glimmer 1.5 30B FQ4-G256");
         bool mix = false;
         if (df) {
-            struct stat st{};
-            const bool exists = stat(draft.c_str(), &st) == 0;
-            mix = exists && st.st_size == 1109625280;
-            const bool edge_q3 = mode == "agent" && exists && st.st_size == 1190615488;
+            std::error_code ec;
+            const uintmax_t draft_size = std::filesystem::file_size(draft, ec);
+            const bool exists = !ec;
+            mix = exists && draft_size == 1109625280;
+            const bool edge_q3 = mode == "agent" && exists && draft_size == 1190615488;
             if (!mix && !edge_q3) check_file(draft, 1337020864, "--glimmer-draft (43224/mix, or 32223 for agent)");
             draft_name = std::filesystem::path(draft).filename().string();
         }
@@ -258,9 +269,26 @@ struct glimmer_engine::impl {
         CU(cudaGetDevice(&device));
         cudaDeviceProp prop{};
         CU(cudaGetDeviceProperties(&prop, device));
-        if (prop.major != 8 || prop.minor != 6 || free_b < 11600 * mib) {
-            throw std::runtime_error("Glimmer requires an idle 12 GiB SM86 device");
+#ifdef _WIN32
+        // leave room for the Windows desktop compositor
+        constexpr size_t min_free_mib = 11000;
+#else
+        constexpr size_t min_free_mib = 11600;
+#endif
+        if (prop.major != 8 || prop.minor != 6 || free_b < min_free_mib * mib) {
+            throw std::runtime_error("Glimmer requires an idle 12 GiB SM86 device (free " +
+                std::to_string(size_t(free_b / mib)) + " MiB, need " + std::to_string(min_free_mib) + " MiB)");
         }
+#ifdef _WIN32
+        {
+            MEMORYSTATUSEX ms{};
+            ms.dwLength = sizeof(ms);
+            if (GlobalMemoryStatusEx(&ms)) {
+                const double kv = cold ? double(std::max(capacity, 8448)) * (bits == 8 ? 6864 : 3536) / mib : 0;
+                if (ms.ullAvailPhys / mib < kv + 1828 + 1024 + 2560) throw std::runtime_error("insufficient host memory for Glimmer and KV reserve");
+            }
+        }
+#else
         std::ifstream info("/proc/meminfo");
         std::string line;
         while (std::getline(info, line)) {
@@ -271,7 +299,12 @@ struct glimmer_engine::impl {
                 break;
             }
         }
+#endif
+#ifdef _WIN32
+        if (!getenv("BEL_GRAPH_CACHE_SLOTS")) _putenv_s("BEL_GRAPH_CACHE_SLOTS", "4");
+#else
         setenv("BEL_GRAPH_CACHE_SLOTS", "4", 0);
+#endif
         gws.gate_spill = true;
         gws.offload = cold ? 156 : df ? 121 : solo ? 52 : 24;
         gws.ubatch = cold ? (mix ? 512 : 256) : df || solo ? 128 : 512;
