@@ -1959,7 +1959,9 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     ggml_tensor * res;
     // A CPU draft shares the mapped output head, not the target CUDA callback.
-    if (w->type == GGML_TYPE_FQ4_G256 && w->extra && w->op_params[0] == 0x47303243 &&
+    if (((w->type == GGML_TYPE_FQ4_G256 && w->op_params[0] == 0x47303243) ||
+         (w->type == GGML_TYPE_IQ3_XXS && w->op_params[0] == 0x47313049)) &&
+            w->extra &&
             !(model.arch == LLM_ARCH_DFLASH && model.n_gpu_layers() == 0)) {
         GGML_ASSERT(ggml_is_matrix(cur_mm) && cur_mm->type == GGML_TYPE_F32 && cur_mm->ne[0] == w->ne[0]);
         ggml_tensor * input = ggml_is_contiguous(cur_mm) ? cur_mm : ggml_cont(ctx0, cur_mm);
