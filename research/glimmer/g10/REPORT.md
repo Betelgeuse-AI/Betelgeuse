@@ -202,6 +202,16 @@ binary completed a 176,591-token / 25-image request with 25 GPU / 0 CPU
 encodes, no OOM, and the big re-prepare/split logs. The pre-elastic binary
 OOMs at 19/25 as in your log.
 
+### Whole fix: 256-token sub-batches + CPU last resort
+
+The 512-token sub-batch still OOM'd, so the split threshold is 256. If the
+free VRAM is below ~1100 MiB before a sub-batch, the batch/request falls
+back to the CPU projector instead of letting ggml abort. Regression:
+176,591 tokens / 25 images completed with 25 GPU / 0 CPU encodes, no OOM
+(wall 324.86s, prompt 320.5s; big re-prepare needed 2983), and 4 images
+14.53s / 2 GPU / 0 CPU / correct. The CPU last resort was not needed in
+these runs; it is the fail-safe if the free is below the 256 reserve.
+
 ## Results tables
 
 G07 suite (`bench_chat.py` default caps, greedy, decode tok/s):
