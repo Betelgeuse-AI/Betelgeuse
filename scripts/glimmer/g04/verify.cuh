@@ -159,7 +159,7 @@ static void g04_matmul(ggml_tensor * dst, void * stream_ptr, void * user) {
     GGML_ASSERT(batch > 0 && batch <= gws.ubatch && dst->ne[0] == w.rows);
     const float * x = static_cast<const float *>(dst->src[0]->data);
     float * y = static_cast<float *>(dst->data);
-    const u32 * data = gws.arena + w.offset;
+    const u32 * data = w.base + w.offset;
     int hit_slot = -1;
     auto it = gws.index.find(&w);
     if (it != gws.index.end()) {

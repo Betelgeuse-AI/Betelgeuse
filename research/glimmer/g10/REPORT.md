@@ -120,12 +120,34 @@ Dynamic-GPU embeddings are **bit-identical to permanent-GPU** (max_abs 0.0);
 CPU-vs-GPU cosine 0.9886 (upstream kernel difference), same text answers.
 Text throughput in dynamic mode matches non-dynamic (reasoning subset).
 
-FQ4 dynamic limitation (da2@1M, 43224): draft release + ubatch-16 compute
-shrink frees only 1707MiB < needed 2223MiB (projector peak ~2158MiB), so it
-falls back to CPU encode after one wasted swap attempt per image-request
-(memoised; ~0.4-1.3s overhead). CPU-only on FQ4: encode 11777ms @256tok,
-wall 14.71s; dynamic-fallback: encode 11647ms, wall 15.03-15.97s.
-**Use dynamic on IQ3; keep --no-mmproj-offload on FQ4@1M.**
+FQ4 dynamic with last-layer spill (da2@1M, 43224, default 4 layers): the
+monolithic MT12 arena holds k/v/ffn_gate/ffn_down for the last four layers
+(48-51) in separate GPU buffers; their attn_q/attn_gate/attn_output are
+already host-pinned. At the first image those buffers are copied to host
+pinned and freed (~751 MiB allocated, ~695 MiB packed), the draft is
+released, and the projector loads/encodes on GPU; after the encode the
+buffers are re-uploaded and the draft restored. The linear arena is
+compacted at init by the same ~695 MiB. With 0 layers the old fallback
+remains (1711 MiB free < 2223 needed) and one swap attempt is wasted.
+
+FQ4 896px red image (1194 image tokens), greedy:
+
+| | CPU projector | dynamic GPU (4 layers) |
+|---|---:|---:|
+| image encode | 54196ms | 1211-1230ms |
+| prompt_ms | 56233ms | 6049ms |
+| wall | 57.15s | 7.24s (6.79-7.24s across runs) |
+| swap phases | - | evict 229-235ms, load 1045-1261ms, restore 1129-1312ms |
+
+448px green (424 tok): CPU 14.64s / 11503ms encode; dynamic 3.49s / 214ms.
+448px red: CPU 14.71s / 11777ms; dynamic 5.49s / 380ms. Dynamic evict0
+fallback (448 green): 14.64s / 11503ms, CPU.
+Text after an image is bit-identical to the no-image baseline and decode
+speed matches: math prompt hash 0a9bd544..., 48.8-49.1 tok/s vs 48.9
+baseline. The four layers are restored before the target prefill resumes,
+so their importance does not affect output; the cost is the swap per distinct
+image (repeat images hit the embedding cache). Host RAM peaks ~695 MiB higher
+during the swap for the pinned copies.
 
 ## Results tables
 
@@ -172,10 +194,12 @@ Fastest validated (agent, 262144 cap, IQ3 + dynamic):
 1M-preserving variant: `-c 1056768 --glimmer-mode da2
 --glimmer-draft ~/.cache/glimmer-g05/32223.gguf --glimmer-basin 4`
 (otherwise identical). Set `G11_DFLASH_MARGIN=0` in the environment for the
-always-width-15 behaviour measured above (agent numbers). FQ4 users keep
-their existing command with `--no-mmproj-offload` (dynamic does not fit
-alongside the MT12 arena at 1M; see above) and must use a build containing
-`--glimmer-mmproj-mode` (this branch) for dynamic on IQ3.
+always-width-15 behaviour measured above (agent numbers). FQ4 @1M
+(da2, 43224, basin4) now uses dynamic with the last-layer spill: add
+`--glimmer-mmproj-mode dynamic` and drop `--no-mmproj-offload`.
+`G11_FQ4_EVICT_LAYERS` defaults to 4 (layers 48-51); set 0 for the old CPU
+fallback or a lower value if the model/VRAM changes. This needs the G10
+build (rc1 rejects the dynamic flag); IQ3 dynamic works as above.
 
 Logs: `logs/` in this directory. Reproduce benches:
 `scripts/glimmer/bench_chat.py`, `scripts/glimmer/validate_server.py --long`,
