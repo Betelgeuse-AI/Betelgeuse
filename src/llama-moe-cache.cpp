@@ -1883,13 +1883,28 @@ struct llama_moe_cache::impl {
             fclose(trace);
         }
         if (nemo_prof_fp != nullptr) {
+            // The per-upload proc sample ends before asynchronous completions. Count successful reads separately.
+            uint64_t reads = 0, bytes = 0;
+            int direct = -1;
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+            if (pager) {
+                reads = pager->completed_reads;
+                bytes = pager->completed_bytes;
+                const int flags = fcntl(pager->fd, F_GETFL);
+                if (flags >= 0) {
+                    direct = (flags & O_DIRECT) != 0;
+                }
+            }
+#endif
             std::fprintf(nemo_prof_fp,
                 "\n],\"summary\":{\"lookups\":%llu,\"hits\":%llu,\"misses\":%llu,"
                 "\"h2d_bytes\":%llu,\"phys_read_bytes\":%llu,\"minor_faults\":%llu,\"major_faults\":%llu,"
+                "\"uring_reads\":%llu,\"uring_bytes\":%llu,\"direct_io\":%d,"
                 "\"d2h_sync_ms\":%.3f,\"plan_ms\":%.3f,\"fill_upload_ms\":%.3f,\"exposed_wait_ms\":%.3f,\"between_lookups_ms\":%.3f}}\n",
                 (unsigned long long) nemo_lookups, (unsigned long long) nemo_hits, (unsigned long long) nemo_misses,
                 (unsigned long long) nemo_h2d_bytes, (unsigned long long) nemo_sum_phys_read_bytes,
                 (unsigned long long) nemo_sum_minor_faults, (unsigned long long) nemo_sum_major_faults,
+                (unsigned long long) reads, (unsigned long long) bytes, direct,
                 nemo_sum_d2h_sync_ns / 1e6, nemo_sum_plan_ns / 1e6, nemo_sum_fill_upload_ns / 1e6,
                 nemo_sum_wait_ns / 1e6, nemo_sum_between_ns / 1e6);
             std::fclose(nemo_prof_fp);
