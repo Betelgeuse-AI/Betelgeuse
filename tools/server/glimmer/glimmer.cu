@@ -889,7 +889,7 @@ struct glimmer_engine::impl {
             dft.model = nullptr;
             draft_released = true;
             fprintf(stderr, "glimmer mmproj: prepare step draft_released pos_max=%d state_bytes=%zu\n", draft_pos_max, draft_saved_state.size());
-            evicted += data.evict_buffers();
+            evicted += data.evict_buffers_to(needed_mib);
             fprintf(stderr, "glimmer mmproj: prepare step fq4_buffers_evicted bytes=%zu\n", evicted);
         }
         auto free_mib_now = [] {
