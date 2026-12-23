@@ -43,6 +43,8 @@ struct llama_nemo_pager {
     size_t host_hits = 0;
     size_t saves = 0;
     size_t read_bytes = 0;
+    uint64_t completed_reads = 0;
+    uint64_t completed_bytes = 0;
 
     ~llama_nemo_pager() {
         if (initialized) io_uring_queue_exit(&ring);
@@ -165,6 +167,8 @@ struct llama_nemo_pager {
             if (rc < 0) GGML_ABORT("Nemo completion failed: %d", rc);
             const transfer & t = reads[io_uring_cqe_get_data64(cqe)];
             if (cqe->res != int(t.length)) GGML_ABORT("Nemo short read: %d / %u", cqe->res, t.length);
+            ++completed_reads;
+            completed_bytes += cqe->res;
             check(cudaMemcpyAsync(t.device, t.source, projection, cudaMemcpyHostToDevice, stream));
             io_uring_cqe_seen(&ring, cqe);
             --pending;
