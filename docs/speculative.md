@@ -104,6 +104,8 @@ llama-server -m target.gguf -md DFlash2.gguf \
 With `--spec-draft-sampling probabilistic`, the draft samples the path at the request's temperature
 and the target verifies it by rejection sampling.
 
+`--spec-draft-auto-cost F` switches between `--spec-draft-n-max` and about a quarter of it, from how many tokens were accepted in the last rounds. `F` is the time to verify one more token as a fraction of a round without a draft. To measure it, take the mean round time with a fixed draft of 4 (`t4`) and of 15 (`t15`): `F = (t15 - t4) / (15 * t4 - 4 * t15)`.
+
 See:
 
 - #27816, #30663
