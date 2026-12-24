@@ -955,6 +955,124 @@ struct glimmer_engine::impl {
         fprintf(stderr, "glimmer mmproj: restored target+draft residency free_mib=%.1f\n", fb / mib);
     }
 
+    static constexpr uint32_t SESSION_MAGIC = 0x31534742; // BGS1
+    static constexpr uint32_t SESSION_VERSION = 1;
+
+    bool session_save_impl(const std::string & path, int & n_tokens) {
+        n_tokens = 0;
+        if (prefix.empty() || target_state.empty()) return false;
+        llama_synchronize(ctx);
+        if (dft.ctx) llama_synchronize(dft.ctx);
+        std::vector<uint8_t> basin_bytes;
+        if (g6basin.pending) {
+            const int32_t seq_len = g6basin.pool.slot_pool(0)->layer_state(0).seq_len;
+            if (seq_len < int32_t(prefix.size())) return false;
+            if (seq_len > int32_t(prefix.size())) g6basin.truncate(int(prefix.size()));
+            g6basin.check(g6basin.pool.sync_background());
+            g6basin.check(g6basin.pool.export_slot_state(0, basin_bytes));
+            if (basin_bytes.empty()) return false;
+        }
+        const std::string tmp = path + ".tmp";
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        if (!ofs) return false;
+        auto wr = [&](const void * p, size_t n) { ofs.write(static_cast<const char *>(p), n); };
+        const uint32_t magic = SESSION_MAGIC, version = SESSION_VERSION;
+        const uint32_t n_ctx = uint32_t(llama_n_ctx(ctx));
+        const uint64_t n_tok = prefix.size(), n_med = prefix_media.size();
+        const uint64_t tgt_size = target_state.size(), dft_size = df ? draft_state.size() : 0, basin_size = basin_bytes.size();
+        wr(&magic, sizeof(magic)); wr(&version, sizeof(version)); wr(&n_ctx, sizeof(n_ctx));
+        wr(&n_tok, sizeof(n_tok));
+        wr(prefix.data(), prefix.size() * sizeof(llama_token));
+        wr(&n_med, sizeof(n_med));
+        for (const auto & m : prefix_media) {
+            const int32_t pos = m.pos, cnt = m.count;
+            const uint64_t id_len = m.id.size();
+            wr(&pos, sizeof(pos)); wr(&cnt, sizeof(cnt)); wr(&id_len, sizeof(id_len));
+            wr(m.id.data(), m.id.size());
+        }
+        wr(&tgt_size, sizeof(tgt_size)); wr(target_state.data(), target_state.size());
+        wr(&dft_size, sizeof(dft_size)); if (dft_size) wr(draft_state.data(), draft_state.size());
+        wr(&basin_size, sizeof(basin_size)); if (basin_size) wr(basin_bytes.data(), basin_bytes.size());
+        ofs.flush();
+        if (!ofs) { std::remove(tmp.c_str()); return false; }
+        ofs.close();
+        if (std::rename(tmp.c_str(), path.c_str()) != 0) { std::remove(tmp.c_str()); return false; }
+        n_tokens = int(prefix.size());
+        fprintf(stderr, "glimmer session: saved %zu tokens to %s (tgt %.1f MiB, draft %.1f MiB, basin %.1f MiB)\n",
+                prefix.size(), path.c_str(), tgt_size / mib, double(dft_size) / mib, basin_size / mib);
+        return true;
+    }
+
+    bool session_restore_impl(const std::string & path, std::vector<llama_token> & out_tokens) {
+        out_tokens.clear();
+        std::ifstream ifs(path, std::ios::binary);
+        if (!ifs) return false;
+        auto rd = [&](void * p, size_t n) -> bool {
+            return bool(ifs.read(static_cast<char *>(p), n)) && size_t(ifs.gcount()) == n;
+        };
+        uint32_t magic = 0, version = 0, n_ctx = 0;
+        if (!rd(&magic, sizeof(magic)) || magic != SESSION_MAGIC) return false;
+        if (!rd(&version, sizeof(version)) || version != SESSION_VERSION) return false;
+        if (!rd(&n_ctx, sizeof(n_ctx)) || n_ctx != uint32_t(llama_n_ctx(ctx))) return false;
+        uint64_t n_tok = 0;
+        if (!rd(&n_tok, sizeof(n_tok)) || n_tok > llama_n_ctx(ctx)) return false;
+        std::vector<llama_token> toks;
+        toks.resize(size_t(n_tok));
+        if (n_tok && !rd(toks.data(), size_t(n_tok) * sizeof(llama_token))) return false;
+        uint64_t n_med = 0;
+        if (!rd(&n_med, sizeof(n_med)) || n_med > 4096) return false;
+        std::vector<glimmer_media> media;
+        for (uint64_t i = 0; i < n_med; ++i) {
+            int32_t pos = 0, cnt = 0;
+            uint64_t id_len = 0;
+            if (!rd(&pos, sizeof(pos)) || !rd(&cnt, sizeof(cnt)) || !rd(&id_len, sizeof(id_len))) return false;
+            if (pos < 0 || cnt <= 0 || uint64_t(pos) + uint64_t(cnt) > n_tok || id_len > 4096) return false;
+            glimmer_media m;
+            m.pos = pos; m.count = cnt;
+            m.id.resize(size_t(id_len));
+            if (id_len && !rd(m.id.data(), size_t(id_len))) return false;
+            media.push_back(std::move(m));
+        }
+        auto rd_blob = [&](std::vector<uint8_t> & out) -> bool {
+            uint64_t sz = 0;
+            if (!rd(&sz, sizeof(sz)) || sz > (8ULL << 30)) return false;
+            out.resize(size_t(sz));
+            return sz == 0 || rd(out.data(), size_t(sz));
+        };
+        std::vector<uint8_t> tgt, dft_blob, basin_bytes;
+        if (!rd_blob(tgt) || tgt.empty()) return false;
+        if (!rd_blob(dft_blob)) return false;
+        if (!rd_blob(basin_bytes)) return false;
+        if (g6basin.pending && basin_bytes.empty()) return false;
+        llama_synchronize(ctx);
+        if (dft.ctx) llama_synchronize(dft.ctx);
+        restore_state(ctx, tgt);
+        target_state = std::move(tgt);
+        draft_state = std::move(dft_blob);
+        if (df && dft.ctx && !draft_state.empty()) restore_state(dft.ctx, draft_state);
+        if (g6basin.pending) {
+            g6basin.reset();
+            g6basin.check(g6basin.pool.import_slot_state(0, basin_bytes.data(), basin_bytes.size()));
+            if (g6basin.pool.slot_pool(0)->layer_state(0).seq_len != int32_t(toks.size())) {
+                prefix.clear(); prefix_media.clear(); target_state.clear(); draft_state.clear();
+                continuation.clear(); cached_greedy = false;
+                g6basin.reset();
+                llama_memory_clear(llama_get_memory(ctx), true);
+                if (dft.ctx) llama_memory_clear(llama_get_memory(dft.ctx), true);
+                return false;
+            }
+        }
+        prefix = toks;
+        prefix_media = std::move(media);
+        continuation.clear();
+        cached_greedy = false;
+        t_pos.store(int(prefix.size()), std::memory_order_relaxed);
+        t_last_prefill_done.store(int(prefix.size()), std::memory_order_relaxed);
+        out_tokens = std::move(toks);
+        fprintf(stderr, "glimmer session: restored %zu tokens from %s\n", out_tokens.size(), path.c_str());
+        return true;
+    }
+
     void submit(int pos, const tokens & ids, int depth) {
         llama_batch_ext_clear(b);
         for (int i = 0; i < int(ids.size()); ++i) {
@@ -1327,6 +1445,8 @@ glimmer_telemetry glimmer_engine::telemetry() const {
 
 bool glimmer_engine::prepare_projector_gpu(size_t needed_mib) { return state->prepare_projector_gpu_impl(needed_mib); }
 void glimmer_engine::restore_projector_gpu() { state->restore_projector_gpu_impl(); }
+bool glimmer_engine::session_save(const std::string & path, int & n_tokens) { return state->session_save_impl(path, n_tokens); }
+bool glimmer_engine::session_restore(const std::string & path, std::vector<llama_token> & out_tokens) { return state->session_restore_impl(path, out_tokens); }
 
 double glimmer_engine::vram_free_mib() {
     size_t fb = 0, tb = 0;

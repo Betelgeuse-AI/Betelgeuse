@@ -4735,7 +4735,8 @@ public:
         if (direct_backend && task.type != SERVER_TASK_TYPE_COMPLETION && task.type != SERVER_TASK_TYPE_INFILL &&
             task.type != SERVER_TASK_TYPE_CANCEL && task.type != SERVER_TASK_TYPE_CONTROL &&
             task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_BETELGEUSE_TELEMETRY &&
-            task.type != SERVER_TASK_TYPE_SLOT_GET) {
+            task.type != SERVER_TASK_TYPE_SLOT_GET &&
+            !(glimmer && (task.type == SERVER_TASK_TYPE_SLOT_SAVE || task.type == SERVER_TASK_TYPE_SLOT_RESTORE))) {
             send_error(task, "direct checkpoint mode supports text generation only", ERROR_TYPE_NOT_SUPPORTED);
             return true;
         }
@@ -4987,6 +4988,27 @@ public:
                         break;
                     }
 
+                    if (direct_backend && glimmer) {
+                        const int64_t t0 = ggml_time_us();
+                        int n_saved = 0;
+                        bool ok = false;
+                        try { ok = glimmer->session_save(task.slot_action.filepath, n_saved); }
+                        catch (const std::exception & e) { fprintf(stderr, "glimmer session save failed: %s\n", e.what()); }
+                        if (!ok) {
+                            send_error(task, "Unable to save Glimmer session", ERROR_TYPE_SERVER);
+                            break;
+                        }
+                        auto res = std::make_unique<server_task_result_slot_save_load>();
+                        res->id = task.id; res->id_slot = id_slot;
+                        res->filename = task.slot_action.filename;
+                        res->is_save = true;
+                        res->n_tokens = n_saved;
+                        res->n_bytes = std::filesystem::file_size(task.slot_action.filepath);
+                        res->t_ms = (ggml_time_us() - t0) / 1000.0;
+                        queue_results.send(std::move(res));
+                        break;
+                    }
+
                     if (!llama_state_seq_io_supported(ctx_tgt) ||
                             (ctx_dft && !llama_state_seq_io_supported(ctx_dft))) {
                         send_error(task, "Sequence state save is not supported by this context", ERROR_TYPE_NOT_SUPPORTED);
@@ -5052,6 +5074,29 @@ public:
                         // if requested slot is unavailable, we defer this task for processing later
                         SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
                         queue_tasks.defer(std::move(task));
+                        break;
+                    }
+
+                    if (direct_backend && glimmer) {
+                        const int64_t t0 = ggml_time_us();
+                        std::vector<llama_token> toks;
+                        bool ok = false;
+                        try { ok = glimmer->session_restore(task.slot_action.filepath, toks); }
+                        catch (const std::exception & e) { fprintf(stderr, "glimmer session restore failed: %s\n", e.what()); }
+                        if (!ok) {
+                            send_error(task, "Unable to restore Glimmer session", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                        slot->prompt.clear();
+                        slot->prompt.tokens.insert(toks);
+                        auto res = std::make_unique<server_task_result_slot_save_load>();
+                        res->id = task.id; res->id_slot = id_slot;
+                        res->filename = task.slot_action.filename;
+                        res->is_save = false;
+                        res->n_tokens = int(toks.size());
+                        res->n_bytes = std::filesystem::file_size(task.slot_action.filepath);
+                        res->t_ms = (ggml_time_us() - t0) / 1000.0;
+                        queue_results.send(std::move(res));
                         break;
                     }
 
