@@ -82,12 +82,37 @@ regenerable candidate is the f16 projector (3.85 GiB); sweep drafts
 (2222x/4222x, draft.gguf, mix) total ~9.9 GiB but some are benchmark
 references - confirm pins before deleting any. Disk: 50 GiB free of 471G.
 
+## SSD session persistence (implemented, tested 2026-12-24)
+
+Glimmer-native save/restore wired into the upstream slot API
+(POST /slots/0?action=save|restore, body {"filename": "..."}), because
+the upstream slot path rejects direct-mode tasks and would not capture
+BasinKV state. The file persists the post-prefill checkpoint exactly as
+the in-RAM reuse path holds it: prefix tokens, media descriptors,
+target KV state, draft state, and a Basin OKVS1 slot snapshot
+(export_slot_state/import_slot_state). Writes are temp-file + rename.
+Basin is truncated to the prefix length before export so the snapshot
+matches the checkpoint point; restore verifies the Basin seq_len.
+
+Measured cycle (4169-token prefix): save wrote 48 MiB
+(tgt 22.0 + draft 11.3 + basin 14.6 MiB) in 48 ms; after a full server
+restart, restore took 91 ms and the continuation processed 23 new
+tokens (4169 cached, prompt 437 ms vs 5893 ms cold) with the correct
+answer. See g11_ssd1/ssd2 logs in this dir.
+
+Not automatic yet: restore is an explicit API call (no auto-load on
+boot, no longest-prefix session selection), and there is no 7-day
+expiry, disk quota or GC. Session dir:
+${XDG_CACHE_HOME:-~/.cache}/betelgeuse/sessions (created by hand;
+--slot-save-path requires it to exist).
+
 ## Open items (not done, not claimed)
 
 - Elastic GPU encoding of pagoda-class images (linear eviction opt-in
   exists but is unproven under host pressure; ggml abort path unfixed).
 - Per-request cache-miss instrumentation and 32k/128k/190k/262k matrix.
-- Persistent SSD session cache under ~/.cache/betelgeuse (XDG layout,
-  7-day expiry, 10 GiB quota) - not implemented.
+- Automatic session restoration on boot, 7-day expiry and quota GC for
+  the SSD session cache - manual save/restore works (above), automation
+  does not.
 - Draft registry/GC and deletion (manifest only).
 - 2h mixed soak + extended production soak.

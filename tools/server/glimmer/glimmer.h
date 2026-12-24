@@ -169,6 +169,10 @@ struct glimmer_engine {
     // host memory. Returns true when at least needed_mib is free afterwards.
     bool prepare_projector_gpu(size_t needed_mib);
     void restore_projector_gpu();
+    // SSD session persistence: post-prefill checkpoint (tokens + target KV state +
+    // draft state + BasinKV snapshot). Returns false when no checkpoint exists yet.
+    bool session_save(const std::string & path, int & n_tokens);
+    bool session_restore(const std::string & path, std::vector<llama_token> & out_tokens);
     double vram_free_mib();
     bool projector_eviction_active() const;
     void mmproj_phase_begin(int phase, int backend, int image_index, int image_total, int tokens);
