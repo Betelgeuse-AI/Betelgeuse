@@ -27,6 +27,7 @@ struct projection {
     int k, rows;
     size_t offset;
     const u32 * base = nullptr;
+    bool ev = false;
     ggml_cuda_custom_dispatch dispatch;
 };
 
@@ -51,6 +52,9 @@ struct residency {
         void * pinned = nullptr;
     };
     std::vector<ev_buffer> ev_buffers;
+    void * linear_host = nullptr;
+    bool linear_host_pinned = false;
+    size_t linear_retained = 0;
 
     size_t ev_packed_bytes() const { size_t s = 0; for (const auto & b : ev_buffers) s += b.packed_bytes; return s; }
     size_t ev_alloc_bytes() const { size_t s = 0; for (const auto & b : ev_buffers) s += b.alloc_bytes; return s; }
@@ -100,8 +104,76 @@ struct residency {
         }
     }
 
+    size_t evict_device_to(double needed_mib) {
+        if (!device) return 0;
+        size_t fb = 0, tb = 0;
+        CU(cudaMemGetInfo(&fb, &tb));
+        const double free_mib = double(fb) / mib;
+        if (free_mib >= needed_mib) return 0;
+        if (!linear_host) {
+            // Host admission control: never risk a system-wide OOM for a GPU encode.
+            double avail_mib = 0;
+            {
+                FILE * f = fopen("/proc/meminfo", "r");
+                if (f) {
+                    char line[128];
+                    while (fgets(line, sizeof(line), f)) {
+                        long kb = 0;
+                        if (sscanf(line, "MemAvailable: %ld", &kb) == 1) { avail_mib = double(kb) / 1024.0; break; }
+                    }
+                    fclose(f);
+                }
+            }
+            const double need_host_mib = double(stored) / mib + 3072.0;
+            if (avail_mib > 0 && avail_mib < need_host_mib) {
+                fprintf(stderr, "glimmer mmproj: linear eviction skipped, MemAvailable %.0f MiB < %.0f MiB\n", avail_mib, need_host_mib);
+                return 0;
+            }
+            void * h = malloc(stored);
+            linear_host_pinned = false;
+            if (!h) throw std::runtime_error("cannot allocate host buffer for linear arena eviction");
+            CU(cudaMemcpy(h, device, stored, cudaMemcpyDeviceToHost));
+            linear_host = h;
+        }
+        const size_t want = size_t((needed_mib - free_mib) * mib);
+        const size_t limit = capacity > want ? capacity - want : 0;
+        std::vector<size_t> bounds;
+        for (const auto & w : weights) if (!w->ev) bounds.push_back(w->offset * 4);
+        bounds.push_back(stored);
+        std::sort(bounds.begin(), bounds.end());
+        size_t retain = 0;
+        for (size_t v : bounds) if (v <= limit && v > retain && v <= linear_retained) retain = v;
+        if (retain >= linear_retained) return 0;
+        const size_t freed = linear_retained - retain;
+        CU(cudaFree(device));
+        device = nullptr;
+        if (retain > 0) {
+            CU(cudaMalloc(&device, retain));
+            CU(cudaMemcpy(device, linear_host, retain, cudaMemcpyHostToDevice));
+        }
+        for (auto & w : weights) {
+            if (w->ev) continue;
+            w->base = (w->offset * 4 < retain) ? device : nullptr;
+        }
+        linear_retained = retain;
+        return freed;
+    }
+
+    void restore_device() {
+        if (!linear_host) return;
+        if (device) CU(cudaFree(device));
+        device = nullptr;
+        CU(cudaMalloc(&device, capacity));
+        CU(cudaMemcpy(device, linear_host, stored, cudaMemcpyHostToDevice));
+        if (linear_host_pinned) cudaFreeHost(linear_host); else free(linear_host);
+        linear_host = nullptr;
+        linear_retained = capacity;
+        for (auto & w : weights) if (!w->ev) w->base = device;
+    }
+
     ~residency() {
         for (auto & b : ev_buffers) { if (b.dev) cudaFree(b.dev); if (b.pinned) cudaFreeHost(b.pinned); }
+        if (linear_host) { if (linear_host_pinned) cudaFreeHost(linear_host); else free(linear_host); }
         if (device) CU(cudaFree(device));
     }
 
@@ -159,6 +231,7 @@ struct residency {
             w->rows = int(t->ne[1]);
             w->k = int(t->ne[0]);
             const bool ev = evict_layers > 0 && is_evict(t);
+            w->ev = ev;
             size_t alloc = 0;
             u32 * out = device;
             size_t dst = stored;
@@ -231,6 +304,7 @@ struct residency {
         CU(cudaFree(check));
         CU(cudaFree(scratch));
         CU(cudaFree(cursor));
+        linear_retained = capacity;
         const size_t total_stored = stored + ev_packed_bytes();
         printf("codec=MT%d tensors=%d tested=%zu raw=%zu stored=%zu (linear %zu + ev %zu) bpw=%.6f norms=%zu resident_mib=%.3f\n",
                TBITS, num, tested, logical, total_stored, stored, ev_packed_bytes(),

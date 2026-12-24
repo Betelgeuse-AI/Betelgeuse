@@ -5426,6 +5426,19 @@ public:
                                 size_t batch_tokens = 0;
                                 for (const auto * bc : batch_chunks) batch_tokens += mtmd_input_chunk_get_n_tokens(bc);
                                 auto encode_group = [&](const std::vector<const mtmd_input_chunk *> & grp) -> bool {
+                                    size_t grp_tokens = 0;
+                                    for (const auto * bc : grp) grp_tokens += mtmd_input_chunk_get_n_tokens(bc);
+                                    const double req_free = grp_tokens <= 256 ? 700.0 :
+                                                            grp_tokens <= 512 ? 900.0 :
+                                                            grp_tokens <= 1024 ? 1150.0 :
+                                                            grp_tokens <= 2048 ? 1700.0 :
+                                                            grp_tokens <= 4096 ? 2400.0 : 3200.0;
+                                    const double free_now = glimmer->vram_free_mib();
+                                    if (free_now < req_free) {
+                                        fprintf(stderr, "glimmer mmproj: encode admission denied tokens=%zu free=%.0f MiB required=%.0f MiB, using CPU\n",
+                                                grp_tokens, free_now, req_free);
+                                        return false;
+                                    }
                                     mmproj_gpu_batch.reset(mtmd_batch_init(mmproj_gpu_ctx));
                                     for (const auto * bc : grp) {
                                         if (mtmd_batch_add_chunk(mmproj_gpu_batch.get(), bc) != 0) return false;
@@ -5443,7 +5456,7 @@ public:
                                     return true;
                                 };
                                 bool encoded = true;
-                                if (glimmer->vram_free_mib() < 1100.0) {
+                                if (getenv("BEL_DIAG_NO_CPU_FALLBACK") == nullptr && glimmer->vram_free_mib() < 1100.0) {
                                     release_dynamic_gpu_projector();
                                     for (size_t j = 0; j < batch_chunks.size(); ++j) {
                                         const auto * bc = batch_chunks[j];
