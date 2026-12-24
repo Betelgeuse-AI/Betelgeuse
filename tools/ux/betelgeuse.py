@@ -970,7 +970,7 @@ def cmd_models(args: argparse.Namespace) -> None:
     say("  <org/repo>        any Hugging Face GGUF repository via betelgeuse pull/run/serve <org/repo>")
 
 
-def gguf_extra_args(model: Path, draft: Path | None, qwen4: bool) -> list[str]:
+def gguf_extra_args(model: Path, draft: Path | None, qwen4: bool, adaptive: bool = True) -> list[str]:
     argv: list[str] = []
     shard2_name = model.name.replace("00001-of-00002", "00002-of-00002")
     shard2 = model.with_name(shard2_name)
@@ -980,7 +980,9 @@ def gguf_extra_args(model: Path, draft: Path | None, qwen4: bool) -> list[str]:
         argv += ["--spec-type", "draft-dflash2", "-md", str(draft), "-ngld", "99",
                  "-ctkd", "bf16", "-ctvd", "bf16", "--spec-draft-n-ubatch", "64",
                  "--spec-draft-n-max", "7", "--spec-draft-n-min", "1", "--spec-draft-p-min", "0",
-                 "--spec-draft-adaptive", "--spec-verify", "batched"]
+                 "--spec-verify", "batched"]
+        if adaptive:
+            argv += ["--spec-draft-adaptive"]
     return argv
 
 
@@ -996,7 +998,7 @@ def cmd_run_gguf(args: argparse.Namespace, hw: dict, model: Path, draft: Path | 
                  "--moe-cache-cpu-share", "0", "--prefill-min-tokens", "4096", "--prefill-ubatch", "2048",
                  "--n-cpu-moe", "25", "-ot", r"blk\.25\.ffn_(up|down)_exps\.weight=CPU,per_layer_token_embd\.weight=CPU"]
         say(f"Auto allocator: VRAM {plan['vram_mib']} MiB, weights est. {plan['weights_est_mib']} MiB -> expert cache {plan['expert_cache_mib']} MiB, ctx {ctx}")
-    argv += gguf_extra_args(model, draft, qwen4)
+    argv += gguf_extra_args(model, draft, qwen4, adaptive=False)
     if getattr(args, "prompt", None):
         argv += ["-p", args.prompt]
     if getattr(args, "one_shot", False):
