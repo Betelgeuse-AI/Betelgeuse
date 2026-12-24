@@ -901,6 +901,16 @@ struct glimmer_engine::impl {
             if (free_mib_now() >= double(needed_mib)) break;
             if (!g.evicted && g.gpu_buf) { evict_group(mig_target, g); evicted += g.bytes; }
         }
+        if (!iq3 && free_mib_now() < double(needed_mib) && getenv("G11_ENABLE_LINEAR_EV") && atoi(getenv("G11_ENABLE_LINEAR_EV")) != 0) {
+            const double before = free_mib_now();
+            const size_t freed_linear = data.evict_device_to(double(needed_mib));
+            if (freed_linear) {
+                evicted += freed_linear;
+                gws.arena = data.device;
+                fprintf(stderr, "glimmer mmproj: linear arena evicted bytes=%zu free_mib=%.1f (was %.1f)\n",
+                        freed_linear, free_mib_now(), before);
+            }
+        }
         const double free_mib = free_mib_now();
         t_mm_evicted_bytes.store(evicted, std::memory_order_relaxed);
         t_mm_vram_free.store(free_mib_now(), std::memory_order_relaxed);
@@ -924,6 +934,8 @@ struct glimmer_engine::impl {
         CU(cudaDeviceSynchronize());
         mmproj_phase_begin(GLIMMER_MMPROJ_RESTORING, 2, t_mm_idx.load(std::memory_order_relaxed),
                            t_mm_total.load(std::memory_order_relaxed), t_mm_tokens.load(std::memory_order_relaxed));
+        data.restore_device();
+        gws.arena = data.device;
         data.restore_buffers();
         for (auto & g : mig_target_groups) if (g.evicted) migrate_group(mig_target, g);
         for (auto & g : mig_draft_groups) if (g.evicted) migrate_group(mig_draft, g);
