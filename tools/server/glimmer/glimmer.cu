@@ -423,8 +423,13 @@ struct glimmer_engine::impl {
         CU(cudaGetDevice(&device));
         cudaDeviceProp prop{};
         CU(cudaGetDeviceProperties(&prop, device));
-        if (prop.major != 8 || (prop.minor != 6 && prop.minor != 9) || (!iq3 && free_b < 11600 * mib) || (iq3 && free_b < 6000 * mib)) {
-            throw std::runtime_error("Glimmer requires an idle 12+ GiB SM86/SM89 device");
+        // Ampere GA10x (8.6), Ada Lovelace (8.9), and Blackwell (12.0 / GB10 12.1).
+        // The kernels use Ampere-era PTX (mma.sync m16n8k32 s8, cp.async, ldmatrix), which is
+        // forward-compatible on SM 12.x; no arch-specific code path exists in the Glimmer kernels.
+        const bool arch_ok = (prop.major == 8 && (prop.minor == 6 || prop.minor == 9)) ||
+                             (prop.major == 12 && (prop.minor == 0 || prop.minor == 1));
+        if (!arch_ok || (!iq3 && free_b < 11600 * mib) || (iq3 && free_b < 6000 * mib)) {
+            throw std::runtime_error("Glimmer requires an idle 12+ GiB SM86/SM89/SM120/SM121 device");
         }
         if (!iq3 && free_b < (11600 + cfg.vram_reserve_mib) * mib) {
             throw std::runtime_error("not enough GPU memory for the image projector: use --no-mmproj-offload");

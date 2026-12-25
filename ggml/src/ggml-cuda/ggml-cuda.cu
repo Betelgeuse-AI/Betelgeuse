@@ -5895,7 +5895,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 return true;
             }
             const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
-            return (cc == GGML_CUDA_CC_AMPERE_GA10X || cc == GGML_CUDA_CC_ADA_LOVELACE) &&
+            return (cc == GGML_CUDA_CC_AMPERE_GA10X || cc == GGML_CUDA_CC_ADA_LOVELACE ||
+                    cc == GGML_CUDA_CC_BLACKWELL || cc == GGML_CUDA_CC_GB10) &&
                 ggml_cuda_custom_dispatch::get(op).compute != nullptr;
         }
         case GGML_OP_MOE_EXPERT_PP:
