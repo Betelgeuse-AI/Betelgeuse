@@ -93,8 +93,16 @@ def compare(before, after, capacity):
     base, test = [json.loads((d / 'results.json').read_text()) for d in (before, after)]
     for name in ['routes.mct', 'logits.f32']:
         if name == 'routes.mct' or any((d / name).exists() for d in (before, after)):
-            if not filecmp.cmp(before / name, after / name, shallow=False):
-                raise ValueError(f'{name} mismatch')
+            if filecmp.cmp(before / name, after / name, shallow=False):
+                continue
+            if name == 'routes.mct':
+                # MCT1 stores two device memory split estimates before the first route.
+                reader = runpy.run_path(str(Path(__file__).parents[1] / 'moe-cache-tune.py'))['read_trace']
+                a, b = [reader(d / name) for d in (before, after)]
+                if a[:2] == b[:2] and a[3] == b[3]:
+                    print('MCT1 headers differ, all ordered plans identical')
+                    continue
+            raise ValueError(f'{name} mismatch')
     gpu_times(before, base['runs'])
     gpu_times(after, test['runs'])
     previous = set()

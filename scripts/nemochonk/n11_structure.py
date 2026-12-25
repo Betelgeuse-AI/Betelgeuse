@@ -96,7 +96,7 @@ def dense(path):
             offsets = np.linspace(0, words.size // 3072 - 1, size, dtype=int) * 3072
             sample = words[offsets[:, None] + np.arange(3072)]
             exp = ((sample >> 7) & 255).astype('i4')
-            base = np.convolve(np.bincount(exp.ravel(), minlength=256), np.ones(5), 'valid').argmax()
+            base = int(np.argmax(np.convolve(np.bincount(exp.ravel(), minlength=256), np.ones(5), 'valid')))
             literal = (exp < base) | (exp >= base + 5)
             digits = np.where(literal, 5, exp - base).reshape(-1, 12).astype('u4')
             codes = (digits * powers).sum(axis=1, dtype='u4')
