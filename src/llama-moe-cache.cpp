@@ -2600,7 +2600,7 @@ struct llama_moe_cache::impl {
         size_t bytes;
 #if defined(__linux__) && defined(GGML_USE_CUDA)
         if (pager) {
-            pager->start(il, g.lru, fills, nemo_old_keys, overlap);
+            pager->start(il, g.lru, fills, nemo_old_keys, overlap, n_tokens == 1);
             if (nemo_pred_copied) {
                 pager->prefetch_submit(il, l.nemo_pred_tgt, g.lru, nemo_pred_ids_buf.data(),
                         nemo_pred_sc_buf.data(), 10, nemo_oracle_tau, nemo_oracle_budget);
@@ -2641,7 +2641,7 @@ struct llama_moe_cache::impl {
 #if defined(__linux__) && defined(GGML_USE_CUDA)
                 if (pager) {
                     host_used = pager->keys.size() - pager->free_slots.size();
-                    duplicates = pager->shadow_count;
+                    duplicates = pager->reuse ? pager->reuse->loans.size() : pager->shadow_count;
                     pf_bytes = pager->pf_bytes;
                 }
 #endif

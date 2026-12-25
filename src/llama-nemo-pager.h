@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-model.h"
+#include "llama-nemo-reuse.h"
 #include "llama-moe-cache-lru.h"
 #include "llama-nemochonk-trace.h"
 
@@ -26,6 +27,10 @@ struct llama_nemo_pager {
     int fd = -1;
     int nss_fd = -1;
     bool use_nss = false;
+    std::unique_ptr<llama_nemo_reuse> reuse;
+    std::vector<char *> landing;
+    std::array<int, nss_depth> exchange;
+    int exchanges = 0;
     std::array<int32_t, 256> nss_moe_idx{};
     std::vector<std::array<size_t, 2>> offsets;
     std::array<char *, 2> banks;
@@ -184,6 +189,13 @@ struct llama_nemo_pager {
             pressure = mode && std::atoi(mode) != 0;
             probation = mode && std::atoi(mode) == 2;
         }
+        if (const char * path = std::getenv("BEL_NEMO_REUSE"); path && *path) {
+            if (!use_nss || shadow_limit) {
+                throw std::runtime_error("Nemo reuse needs NNS1 and shadows disabled");
+            }
+            reuse = std::make_unique<llama_nemo_reuse>();
+            reuse->load(path, lru);
+        }
         if (const char * hp = std::getenv("BEL_NEMO_HOST_POLICY"); hp && *hp) {
             if (std::strcmp(hp, "lru") == 0) host_policy = 1;
             else if (std::strcmp(hp, "score") == 0) host_policy = 2;
@@ -202,6 +214,15 @@ struct llama_nemo_pager {
         void * base = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
         if (base == MAP_FAILED) throw std::runtime_error("Nemo victim allocation failed");
         memory = static_cast<char *>(base);
+        if (reuse) {
+            exchange.fill(-1);
+            for (int i = 0; i < nss_depth; ++i) {
+                landing.push_back(memory + size_t(i) * BEL_NEMO_EXPERT_BYTES);
+            }
+            for (int i = 0; i < slots; ++i) {
+                landing.push_back(memory + stage_bytes + size_t(i) * BEL_NEMO_EXPERT_BYTES);
+            }
+        }
         if (cudaHostRegister(memory, bytes, cudaHostRegisterDefault) != cudaSuccess) {
             throw std::runtime_error("Nemo victim registration failed");
         }
@@ -214,6 +235,9 @@ struct llama_nemo_pager {
     }
 
     char * host(int slot, int part) const {
+        if (reuse) {
+            return landing[nss_depth + slot] + size_t(part) * projection;
+        }
         const size_t stage_bytes = use_nss
                 ? (nss_depth + pf_experts) * BEL_NEMO_EXPERT_BYTES
                 : (depth + pf_experts * 2) * stride;
@@ -221,7 +245,7 @@ struct llama_nemo_pager {
     }
 
     char * nss_stage(int idx) const {
-        return memory + size_t(idx) * BEL_NEMO_EXPERT_BYTES;
+        return reuse ? landing[idx] : memory + size_t(idx) * BEL_NEMO_EXPERT_BYTES;
     }
 
     char * pf_stage(int pf_slot, int part) const {
@@ -353,6 +377,9 @@ struct llama_nemo_pager {
     }
 
     double eviction_score(const moe_cache_lru & lru, int key) const {
+        if (reuse) {
+            return reuse->eviction_score(lru, key);
+        }
         const double age = lru.eff_age(key);
         return (pressure || host_policy == 2) ? age / std::sqrt(std::max(1.0, 2.0 * lru.crf[key] - 1.0)) : age;
     }
@@ -372,7 +399,7 @@ struct llama_nemo_pager {
             slot = shadow_hand;
             shadow_hand = (shadow_hand + 1) % keys.size();
             directory[keys[slot]] = -1;
-        } else if (shadow_limit || host_policy == 2) {
+        } else if (reuse || shadow_limit || host_policy == 2) {
             // Sample last demand times, not the order in which pairs left the GPU.
             double oldest = -1;
             slot = -1;
@@ -460,6 +487,14 @@ struct llama_nemo_pager {
             --pending;
         }
         check(cudaStreamSynchronize(stream));
+        // Both the landing buffer and the old host slot may still be H2D sources until this fence.
+        for (int i = 0; i < exchanges; ++i) {
+            if (exchange[i] >= 0) {
+                std::swap(landing[i], landing[nss_depth + exchange[i]]);
+                exchange[i] = -1;
+            }
+        }
+        exchanges = 0;
         for (int s = 0; s < pf_experts; ++s) {
             if (pf_state[s] == 3) {
                 if (pf_key[s] >= 0) pf_dir[pf_key[s]] = -1;
@@ -470,20 +505,27 @@ struct llama_nemo_pager {
     }
 
     void start(int layer, moe_cache_lru & lru, const std::vector<moe_cache_lru::fill> & fills,
-               const std::vector<int32_t> & previous, bool overlap) {
+               const std::vector<int32_t> & previous, bool overlap, bool decode) {
         host_hits = saves = read_bytes = 0;
         GGML_ASSERT(pending == 0);
+        if (reuse) {
+            reuse->observe(lru, layer);
+            reuse->recycle(lru, directory);
+        }
         for (const auto & f : fills) {
             const int key = lru.make_key(layer, f.expert);
             const int src = directory[key];
             const int victim = previous[f.slot];
+            const bool borrow = reuse && decode && lru.n_filled == lru.n_slots && reuse->borrow(key);
             int dst = -1;
             if (victim >= 0 && directory[victim] >= 0) {
                 // The immutable pair still has its original host copy.
                 const int slot = directory[victim];
-                GGML_ASSERT(shadow_limit && shadow[slot]);
-                shadow[slot] = 0;
-                --shadow_count;
+                if (!reuse) {
+                    GGML_ASSERT(shadow_limit && shadow[slot]);
+                    shadow[slot] = 0;
+                    --shadow_count;
+                }
                 second_chance[slot] = lru.crf[victim] >= 1.5f;
             } else if (victim >= 0) {
                 dst = reserve(lru, layer, victim, src >= 0);
@@ -519,6 +561,11 @@ struct llama_nemo_pager {
                 pf_state[ps] = (pf_parts_done[ps] == pf_parts_issued[ps]) ? 3 : 4;
                 pf_dir[key] = -1; // demand now owns this buffer until finish() syncs
             } else if (use_nss) {
+                if (borrow) {
+                    exchange[pending] = reserve(lru, layer, key, false);
+                    exchanges = pending + 1;
+                    reuse->loans.emplace_back(f.slot, key);
+                }
                 char * stage = nss_stage(pending);
                 const unsigned len = unsigned(BEL_NEMO_EXPERT_BYTES);
                 auto * sqe = io_uring_get_sqe(&ring);
@@ -551,7 +598,9 @@ struct llama_nemo_pager {
                 }
             }
             // A later D2H on the same stream can reuse this slot after both H2Ds.
-            if (src >= 0 && shadow_limit) {
+            if (src >= 0 && borrow) {
+                reuse->loans.emplace_back(f.slot, key);
+            } else if (src >= 0 && shadow_limit) {
                 GGML_ASSERT(!shadow[src]);
                 shadow[src] = 1;
                 second_chance[src] = 0;
@@ -563,7 +612,11 @@ struct llama_nemo_pager {
             }
         }
         disk_history = (disk_history << 1) | (read_bytes != 0);
-        lru.recyclable.clear();
+        if (reuse) {
+            reuse->recycle(lru, directory);
+        } else {
+            lru.recyclable.clear();
+        }
         if (probation && disk_history && lru.n_filled == lru.n_slots && fills.size() <= BEL_NEMO_TOPK) {
             // Recycle low-frequency promotions before paying for another GPU eviction.
             for (const auto & f : fills) {
