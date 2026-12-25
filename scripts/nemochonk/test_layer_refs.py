@@ -111,7 +111,7 @@ def gdp_ref_fp64(q: np.ndarray, k: np.ndarray, v: np.ndarray, g: np.ndarray, b: 
 def main() -> int:
     model_dir = Path.home() / "Models/NemoChonk-Nano-95B-A7B"
     idx_map = json.loads((model_dir / "consolidated.safetensors.index.json").read_text())["weight_map"]
-    fix_dir = Path.home() / "fluxaeros-data/nemochonk-n01/layer_fixtures"
+    fix_dir = Path.home() / "archive/fluxaeros-preserved-20261225/nemochonk-n01/layer_fixtures"
     fix_dir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(20261220)
 

@@ -22,10 +22,10 @@ torch.set_num_threads(4)
 EXPERT_BYTES = 3342336
 NL, NE, K = 28, 512, 10
 
-TRAIN = ["~/fluxaeros-data/nemochonk-n02/probe/probe_all.nct1",
-         "~/fluxaeros-data/n03/tr_agentic.nct1", "~/fluxaeros-data/n03/tr_coding.nct1",
-         "~/fluxaeros-data/n03/tr_prose.nct1"]
-TEST = ["~/fluxaeros-data/n03/tr_reasoning.nct1", "~/bench/n09b/corpus.nct1"]
+TRAIN = ["~/archive/fluxaeros-preserved-20261225/nemochonk-n02/probe/probe_all.nct1",
+         "~/archive/fluxaeros-preserved-20261225/n03/tr_agentic.nct1", "~/archive/fluxaeros-preserved-20261225/n03/tr_coding.nct1",
+         "~/archive/fluxaeros-preserved-20261225/n03/tr_prose.nct1"]
+TEST = ["~/archive/fluxaeros-preserved-20261225/n03/tr_reasoning.nct1", "~/bench/n09b/corpus.nct1"]
 
 
 def dense(path):

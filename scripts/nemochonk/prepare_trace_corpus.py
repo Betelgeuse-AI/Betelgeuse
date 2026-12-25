@@ -85,7 +85,7 @@ def build_tool_use_session(seed: int, n_turns: int) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo", type=Path, default=Path("."))
-    ap.add_argument("--out-dir", type=Path, default=Path.home() / "fluxaeros-data/nemochonk-n01/corpus")
+    ap.add_argument("--out-dir", type=Path, default=Path.home() / "archive/fluxaeros-preserved-20261225/nemochonk-n01/corpus")
     args = ap.parse_args()
 
     out = args.out_dir

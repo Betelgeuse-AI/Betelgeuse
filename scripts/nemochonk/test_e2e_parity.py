@@ -91,7 +91,7 @@ def cmp(name_a: str, ra: dict[str, Any], name_b: str, rb: dict[str, Any]) -> dic
 def main() -> int:
     bin_path = "build-nemo/bin/bel-server"
     model = str(Path.home() / "Models/NemoChonk-Nano-95B-A7B.gguf")
-    log_dir = Path.home() / "fluxaeros-data/nemochonk-n01/logs/parity2"
+    log_dir = Path.home() / "archive/fluxaeros-preserved-20261225/nemochonk-n01/logs/parity2"
     trace_dir = log_dir / "traces"
     trace_dir.mkdir(parents=True, exist_ok=True)
     out_path = Path("research/nemochonk/e2e_parity.json")

@@ -133,7 +133,7 @@ def main() -> int:
     ap.add_argument("--model", default=str(Path.home() / "Models/Muse-Glimmer-1.5-30B-FQ4-G256.gguf"))
     ap.add_argument("--ngl", type=int, default=44)
     ap.add_argument("--ctx", type=int, default=4096)
-    ap.add_argument("--log-dir", type=Path, default=Path.home() / "fluxaeros-data/glimmer-g01/logs")
+    ap.add_argument("--log-dir", type=Path, default=Path.home() / "archive/fluxaeros-preserved-20261225/glimmer-g01/logs")
     ap.add_argument("--out", type=Path, default=Path("research/glimmer/ordinary_baseline.json"))
     ap.add_argument("--n-predict", type=int, default=32)
     args = ap.parse_args()

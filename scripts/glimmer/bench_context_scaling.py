@@ -96,7 +96,7 @@ def main() -> int:
     ap.add_argument("--n-predict", type=int, default=24)
     ap.add_argument("--port", type=int, default=18310)
     ap.add_argument("--out", type=Path, default=Path("research/glimmer/context_scaling.json"))
-    ap.add_argument("--log-dir", type=Path, default=Path.home() / "fluxaeros-data/glimmer-g01/logs/scaling")
+    ap.add_argument("--log-dir", type=Path, default=Path.home() / "archive/fluxaeros-preserved-20261225/glimmer-g01/logs/scaling")
     args = ap.parse_args()
 
     args.log_dir.mkdir(parents=True, exist_ok=True)

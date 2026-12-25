@@ -234,7 +234,7 @@ def main() -> int:
     ap.add_argument("--bin", default="build-nemo/bin/bel-server")
     ap.add_argument("--model", default=str(Path.home() / "Models/NemoChonk-Nano-95B-A7B.gguf"))
     ap.add_argument("--out", type=Path, default=Path("research/nemochonk/phase_b_memory.json"))
-    ap.add_argument("--log-dir", type=Path, default=Path.home() / "fluxaeros-data/nemochonk-n01/logs/phase_b")
+    ap.add_argument("--log-dir", type=Path, default=Path.home() / "archive/fluxaeros-preserved-20261225/nemochonk-n01/logs/phase_b")
     ap.add_argument("--port", type=int, default=18150)
     args = ap.parse_args()
 
