@@ -20,6 +20,7 @@
 #include <cuda_runtime_api.h>
 #ifdef __linux__
 #include "llama-nemo-pager.h"
+#include "llama-nemo-oracle.h"
 #endif
 #endif
 
@@ -436,6 +437,9 @@ struct llama_moe_cache::impl {
         int32_t oracle_tgt  = -1;
         mutable std::unordered_map<const ggml_tensor *, ggml_tensor *> cur_of_lookup;
         std::vector<moe_cache_lru::fill> pf_inflight;
+        mutable int32_t       nemo_pred_tgt    = -1;
+        mutable ggml_tensor * nemo_pred_ids    = nullptr;
+        mutable ggml_tensor * nemo_pred_scores = nullptr;
     };
 
     struct binding {
@@ -704,6 +708,11 @@ struct llama_moe_cache::impl {
 
 #if defined(__linux__) && defined(GGML_USE_CUDA)
     std::unique_ptr<llama_nemo_pager> pager;
+    std::unique_ptr<llama_nemo_oracle_gpu> nemo_oracle;
+    float nemo_oracle_tau = 0.35f;
+    int32_t nemo_oracle_budget = 4;
+    std::array<int32_t, 10> nemo_pred_ids_buf{};
+    std::array<float, 10> nemo_pred_sc_buf{};
 #endif
     size_t nemo_host_hits = 0;
     size_t nemo_saves = 0;
@@ -1379,6 +1388,21 @@ struct llama_moe_cache::impl {
                     }
                 }
                 pager->init(std::atoi(budget), g.lru, g.banks);
+                const char * opath = std::getenv("BEL_NEMO_ORACLE");
+                if (opath && *opath) {
+                    auto no = std::make_unique<llama_nemo_oracle_gpu>();
+                    if (no->load(opath, devices.front().backend, (int32_t) layers.size())) {
+                        const char * otau = std::getenv("BEL_NEMO_ORACLE_TAU");
+                        const char * obud = std::getenv("BEL_NEMO_ORACLE_BUDGET");
+                        nemo_oracle_tau = otau ? std::strtof(otau, nullptr) : 0.35f;
+                        nemo_oracle_budget = obud ? std::max(1, std::min(10, std::atoi(obud))) : 4;
+                        LLAMA_LOG_INFO("Nemo oracle: loaded %s (kind=%d rank=%d n_moe=%d tau=%.3f budget=%d)\n",
+                                opath, no->kind, no->rank, no->n_moe, nemo_oracle_tau, nemo_oracle_budget);
+                        nemo_oracle = std::move(no);
+                    } else {
+                        LLAMA_LOG_WARN("Nemo oracle: failed to load %s\n", opath);
+                    }
+                }
                 const char * single = std::getenv("BEL_NEMO_SINGLE_PASS");
                 nemo_single_pass = single && std::atoi(single) != 0;
                 const char * batch = std::getenv("BEL_NEMO_BATCH");
@@ -1888,11 +1912,18 @@ struct llama_moe_cache::impl {
         if (nemo_prof_fp != nullptr) {
             // The per-upload proc sample ends before asynchronous completions. Count successful reads separately.
             uint64_t reads = 0, bytes = 0;
+            uint64_t pf_sub = 0, pf_b = 0, pf_h = 0, pf_on = 0, pf_lt = 0, pf_ws = 0;
             int direct = -1;
 #if defined(__linux__) && defined(GGML_USE_CUDA)
             if (pager) {
                 reads = pager->completed_reads;
                 bytes = pager->completed_bytes;
+                pf_sub = pager->pf_submitted;
+                pf_b = pager->pf_bytes;
+                pf_h = pager->pf_hits;
+                pf_on = pager->pf_ontime;
+                pf_lt = pager->pf_late;
+                pf_ws = pager->pf_wasted;
                 const int flags = fcntl(pager->fd, F_GETFL);
                 if (flags >= 0) {
                     direct = (flags & O_DIRECT) != 0;
@@ -1903,11 +1934,14 @@ struct llama_moe_cache::impl {
                 "\n],\"summary\":{\"lookups\":%llu,\"hits\":%llu,\"misses\":%llu,"
                 "\"h2d_bytes\":%llu,\"phys_read_bytes\":%llu,\"minor_faults\":%llu,\"major_faults\":%llu,"
                 "\"uring_reads\":%llu,\"uring_bytes\":%llu,\"direct_io\":%d,"
+                "\"pf_submitted\":%llu,\"pf_bytes\":%llu,\"pf_hits\":%llu,\"pf_ontime\":%llu,\"pf_late\":%llu,\"pf_wasted\":%llu,"
                 "\"d2h_sync_ms\":%.3f,\"plan_ms\":%.3f,\"fill_upload_ms\":%.3f,\"exposed_wait_ms\":%.3f,\"between_lookups_ms\":%.3f}}\n",
                 (unsigned long long) nemo_lookups, (unsigned long long) nemo_hits, (unsigned long long) nemo_misses,
                 (unsigned long long) nemo_h2d_bytes, (unsigned long long) nemo_sum_phys_read_bytes,
                 (unsigned long long) nemo_sum_minor_faults, (unsigned long long) nemo_sum_major_faults,
                 (unsigned long long) reads, (unsigned long long) bytes, direct,
+                (unsigned long long) pf_sub, (unsigned long long) pf_b, (unsigned long long) pf_h,
+                (unsigned long long) pf_on, (unsigned long long) pf_lt, (unsigned long long) pf_ws,
                 nemo_sum_d2h_sync_ns / 1e6, nemo_sum_plan_ns / 1e6, nemo_sum_fill_upload_ns / 1e6,
                 nemo_sum_wait_ns / 1e6, nemo_sum_between_ns / 1e6);
             std::fclose(nemo_prof_fp);
@@ -2462,6 +2496,16 @@ struct llama_moe_cache::impl {
             ids_ptr = ids.data();
         }
         ggml_backend_tensor_get_async(backend, sel, ids_ptr, 0, ggml_nbytes(sel));
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+        bool nemo_pred_copied = false;
+        if (nemo_oracle && pager && n_tokens == 1 && l.nemo_pred_tgt >= 0 &&
+            l.nemo_pred_ids && l.nemo_pred_scores &&
+            l.nemo_pred_ids->buffer && l.nemo_pred_scores->buffer) {
+            ggml_backend_tensor_get_async(backend, l.nemo_pred_ids, nemo_pred_ids_buf.data(), 0, 10 * sizeof(int32_t));
+            ggml_backend_tensor_get_async(backend, l.nemo_pred_scores, nemo_pred_sc_buf.data(), 0, 10 * sizeof(float));
+            nemo_pred_copied = true;
+        }
+#endif
 
         const bool overlap = n_tokens <= l.overlap_max_tokens && overlap_enabled && d.copy_set != nullptr;
         bool cur_copied = false;
@@ -2557,6 +2601,10 @@ struct llama_moe_cache::impl {
 #if defined(__linux__) && defined(GGML_USE_CUDA)
         if (pager) {
             pager->start(il, g.lru, fills, nemo_old_keys, overlap);
+            if (nemo_pred_copied) {
+                pager->prefetch_submit(l.nemo_pred_tgt, g.lru, nemo_pred_ids_buf.data(),
+                        nemo_pred_sc_buf.data(), 10, nemo_oracle_tau, nemo_oracle_budget);
+            }
             bytes = fills.size() * BEL_NEMO_EXPERT_BYTES;
             nemo_host_hits = pager->host_hits;
             nemo_saves = pager->saves;
@@ -3432,4 +3480,35 @@ llama_moe_cache_snapshot llama_moe_cache::export_snapshot() const {
 
 void llama_moe_cache::restore_snapshot(const llama_moe_cache_snapshot & snap) {
     pimpl->restore_snapshot(snap);
+}
+
+bool llama_moe_cache::nemo_oracle_get(int32_t src_blk, int32_t & tgt_blk,
+        ggml_tensor *& scale, ggml_tensor *& bias,
+        ggml_tensor *& down, ggml_tensor *& up) const {
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    if (!pimpl->nemo_oracle) return false;
+    const auto * e = pimpl->nemo_oracle->for_src_blk(src_blk);
+    if (!e) return false;
+    tgt_blk = e->tgt_blk;
+    scale = e->scale;
+    bias  = e->bias;
+    down  = e->down;
+    up    = e->up;
+    return true;
+#else
+    (void) src_blk; (void) tgt_blk; (void) scale; (void) bias; (void) down; (void) up;
+    return false;
+#endif
+}
+
+void llama_moe_cache::nemo_oracle_set_pred(int32_t src_blk, int32_t tgt_blk,
+        ggml_tensor * pred_ids, ggml_tensor * pred_scores) const {
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    if (src_blk < 0 || src_blk >= (int32_t) pimpl->layers.size()) return;
+    pimpl->layers[src_blk].nemo_pred_tgt = tgt_blk;
+    pimpl->layers[src_blk].nemo_pred_ids = pred_ids;
+    pimpl->layers[src_blk].nemo_pred_scores = pred_scores;
+#else
+    (void) src_blk; (void) tgt_blk; (void) pred_ids; (void) pred_scores;
+#endif
 }

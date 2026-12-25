@@ -215,11 +215,33 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
             shortcut_logits = build_lora_mm(l.ffn_gate_inp, shortcut);
             cb(shortcut_logits, "ffn_moe_logits", il);
             ggml_build_forward_expand(gf, shortcut_logits);
+            if (moe_cache && n_tokens == 1) {
+                int32_t tgt_blk = -1;
+                ggml_tensor * o_scale = nullptr, * o_bias = nullptr, * o_down = nullptr, * o_up = nullptr;
+                if (moe_cache->nemo_oracle_get(il, tgt_blk, o_scale, o_bias, o_down, o_up) &&
+                    tgt_blk > il && tgt_blk < n_layer && model.layers[tgt_blk].ffn_gate_inp) {
+                    const auto & lt = model.layers[tgt_blk];
+                    auto * h_hat = ggml_add(ctx0, ggml_mul(ctx0, cur, o_scale), o_bias);
+                    if (o_down && o_up) {
+                        h_hat = ggml_add(ctx0, h_hat, ggml_mul_mat(ctx0, o_up, ggml_mul_mat(ctx0, o_down, cur)));
+                    }
+                    auto * o_logits = ggml_mul_mat(ctx0, lt.ffn_gate_inp, h_hat);
+                    auto * o_scores = ggml_add(ctx0, ggml_sigmoid(ctx0, o_logits), lt.ffn_exp_probs_b);
+                    auto * o_topk   = ggml_top_k(ctx0, o_scores, hparams.n_expert_used(tgt_blk));
+                    auto * o_topk_s = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, o_scores, 1, hparams.n_expert), o_topk);
+                    ggml_build_forward_expand(gf, o_topk);
+                    ggml_build_forward_expand(gf, o_topk_s);
+                    moe_cache->nemo_oracle_set_pred(il, tgt_blk, o_topk, o_topk_s);
+                } else {
+                    moe_cache->nemo_oracle_set_pred(il, -1, nullptr, nullptr);
+                }
+            }
         }
         auto mixer = [&]() {
             cb(cur, "attn_norm", il);
             ggml_build_forward_expand(gf, cur);
             auto * mix = hparams.is_recr(il) ? build_gdp(inp->get_recr(), cur, il) : build_mqa(inp, cur, il);
+            cb(mix, "mix_out", il);
             write(l.hc_attn_mix, l.hc_attn_write, mix);
             return l.ffn_norm ? read(l.hc_ffn_read, l.ffn_norm, il) : nullptr;
         };

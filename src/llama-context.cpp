@@ -727,6 +727,20 @@ struct bel_nemo_trace_writer {
     std::vector<std::vector<float>>    cur_scores; // [layer][n_tokens * 10]
     std::vector<uint8_t>               cur_has_ids;
     std::vector<uint8_t>               cur_has_scores;
+
+    // Optional hidden-state capture (BEL_NEMO_HIDDEN=<path>, requires BEL_NEMO_TRACE).
+    // Decode-only NCH2: per token, attn_norm[n_blocks] + mix_out[n_blocks] +
+    // shortcut[n_moe] (router input via ffn_moe_logits src[1], diagnostic only) as fp16.
+    FILE * hid_fp = nullptr;
+    int32_t hid_dim = 0;
+    uint32_t hid_flags = 0;
+    uint64_t hid_tokens = 0;
+    std::vector<std::vector<uint16_t>> cur_attn;   // [block][dim] fp16
+    std::vector<std::vector<uint16_t>> cur_mix;    // [block][dim] fp16
+    std::vector<std::vector<uint16_t>> cur_short;  // [block][dim] fp16
+    std::vector<uint8_t>               cur_has_attn;
+    std::vector<uint8_t>               cur_has_mix;
+    std::vector<uint8_t>               cur_has_short;
     uint64_t n_records = 0;
     uint64_t n_events = 0;
 
@@ -737,6 +751,29 @@ struct bel_nemo_trace_writer {
 };
 
 static bel_nemo_trace_writer g_nemo_trace;
+
+static constexpr uint32_t BEL_NCH2_FLAG_ATTN  = 1u << 0;
+static constexpr uint32_t BEL_NCH2_FLAG_MIX   = 1u << 1;
+static constexpr uint32_t BEL_NCH2_FLAG_SHORT = 1u << 2;
+
+struct bel_nch1_header {
+    char     magic[4]; // "NCH2"
+    uint32_t version;  // 2
+    uint32_t hdr_bytes;
+    uint32_t dim;
+    uint32_t n_blocks;
+    uint32_t n_moe;
+    uint32_t flags;
+    uint64_t n_tokens;
+    uint64_t reserved[2];
+};
+
+struct bel_nch1_tok {
+    uint32_t session_id;
+    uint32_t request_id;
+    int32_t  pos;
+    int32_t  token_id;
+};
 
 static const char * bel_nemo_trace_path() {
     static const std::string p = []() {
@@ -812,6 +849,27 @@ static void bel_nemo_ensure_open_locked(const llama_model & model) {
             }
         }
     }
+    {
+        const char * hid_path = std::getenv("BEL_NEMO_HIDDEN");
+        if (hid_path && *hid_path && g_nemo_trace.hid_fp == nullptr && g_nemo_trace.fp != nullptr) {
+            g_nemo_trace.hid_fp = std::fopen(hid_path, "wb+");
+            if (g_nemo_trace.hid_fp) {
+                g_nemo_trace.hid_flags = BEL_NCH2_FLAG_ATTN | BEL_NCH2_FLAG_MIX | BEL_NCH2_FLAG_SHORT;
+                bel_nch1_header hh{};
+                std::memcpy(hh.magic, "NCH2", 4);
+                hh.version = 2;
+                hh.hdr_bytes = sizeof(hh);
+                hh.n_blocks = g_nemo_trace.n_blocks;
+                hh.n_moe = (uint32_t) g_nemo_trace.moe_blocks.size();
+                hh.flags = g_nemo_trace.hid_flags;
+                std::fwrite(&hh, sizeof(hh), 1, g_nemo_trace.hid_fp);
+                std::fwrite(g_nemo_trace.moe_blocks.data(), sizeof(uint16_t), g_nemo_trace.moe_blocks.size(), g_nemo_trace.hid_fp);
+                std::fflush(g_nemo_trace.hid_fp);
+                LLAMA_LOG_INFO("%s: NCH2 hidden trace enabled -> %s (blocks=%u, moe=%u, flags=0x%x)\n",
+                        __func__, hid_path, hh.n_blocks, hh.n_moe, hh.flags);
+            }
+        }
+    }
     if (g_nemo_trace.node_fp == nullptr && bel_nemo_profile_nodes_path() != nullptr) {
         g_nemo_trace.node_fp = std::fopen(bel_nemo_profile_nodes_path(), "w");
         if (g_nemo_trace.node_fp) {
@@ -852,9 +910,18 @@ static void bel_nemo_trace_begin(const llama_model & model, const llama_ubatch &
         g_nemo_trace.cur_scores.resize(nb);
         g_nemo_trace.cur_has_ids.assign(nb, 0);
         g_nemo_trace.cur_has_scores.assign(nb, 0);
+        g_nemo_trace.cur_attn.resize(nb);
+        g_nemo_trace.cur_mix.resize(nb);
+        g_nemo_trace.cur_short.resize(nb);
+        g_nemo_trace.cur_has_attn.assign(nb, 0);
+        g_nemo_trace.cur_has_mix.assign(nb, 0);
+        g_nemo_trace.cur_has_short.assign(nb, 0);
     } else {
         std::fill(g_nemo_trace.cur_has_ids.begin(), g_nemo_trace.cur_has_ids.end(), 0);
         std::fill(g_nemo_trace.cur_has_scores.begin(), g_nemo_trace.cur_has_scores.end(), 0);
+        std::fill(g_nemo_trace.cur_has_attn.begin(), g_nemo_trace.cur_has_attn.end(), 0);
+        std::fill(g_nemo_trace.cur_has_mix.begin(), g_nemo_trace.cur_has_mix.end(), 0);
+        std::fill(g_nemo_trace.cur_has_short.begin(), g_nemo_trace.cur_has_short.end(), 0);
     }
 }
 
@@ -872,6 +939,41 @@ static bool bel_nemo_parse_il(const char * name, const char * prefix, int & il_o
     return true;
 }
 
+static void bel_nemo_copy_first_row_fp16(ggml_tensor * t, std::vector<uint16_t> & dst, int32_t & dim) {
+    const int64_t cols = t->ne[0];
+    if (cols <= 0 || cols > (1 << 20)) {
+        return;
+    }
+    if (dim != 0 && cols != dim) {
+        return;
+    }
+    std::vector<float> f((size_t) cols);
+    if (t->type == GGML_TYPE_F32) {
+        ggml_backend_tensor_get(t, f.data(), 0, (size_t) cols * sizeof(float));
+    } else if (t->type == GGML_TYPE_BF16) {
+        std::vector<ggml_bf16_t> b((size_t) cols);
+        ggml_backend_tensor_get(t, b.data(), 0, (size_t) cols * sizeof(ggml_bf16_t));
+        for (size_t i = 0; i < (size_t) cols; ++i) {
+            f[i] = ggml_bf16_to_fp32(b[i]);
+        }
+    } else if (t->type == GGML_TYPE_F16) {
+        std::vector<ggml_fp16_t> h((size_t) cols);
+        ggml_backend_tensor_get(t, h.data(), 0, (size_t) cols * sizeof(ggml_fp16_t));
+        for (size_t i = 0; i < (size_t) cols; ++i) {
+            f[i] = ggml_fp16_to_fp32(h[i]);
+        }
+    } else {
+        return;
+    }
+    dst.resize((size_t) cols);
+    for (size_t i = 0; i < (size_t) cols; ++i) {
+        dst[i] = ggml_fp32_to_fp16(f[i]);
+    }
+    if (dim == 0) {
+        dim = (int32_t) cols;
+    }
+}
+
 static bool bel_nemo_trace_cb(struct ggml_tensor * t, bool ask, void *) {
     if (ask) {
         if (!g_nemo_trace.active) {
@@ -881,6 +983,11 @@ static bool bel_nemo_trace_cb(struct ggml_tensor * t, bool ask, void *) {
         if (g_nemo_trace.fp) {
             if (bel_nemo_parse_il(t->name, "ffn_moe_topk-", il)) return true;
             if (g_nemo_trace.with_scores && bel_nemo_parse_il(t->name, "ffn_moe_weights-", il)) return true;
+        }
+        if (g_nemo_trace.hid_fp && g_nemo_trace.cur_n_tokens == 1) {
+            if (bel_nemo_parse_il(t->name, "attn_norm-", il)) return true;
+            if (bel_nemo_parse_il(t->name, "mix_out-", il)) return true;
+            if (bel_nemo_parse_il(t->name, "ffn_moe_logits-", il)) return true;
         }
         if (g_nemo_trace.node_fp) {
             if (bel_nemo_parse_il(t->name, "attn_norm-", il) ||
@@ -944,6 +1051,18 @@ static bool bel_nemo_trace_cb(struct ggml_tensor * t, bool ask, void *) {
             g_nemo_trace.cur_has_scores[il] = 1;
         }
     }
+    if (g_nemo_trace.hid_fp && g_nemo_trace.cur_n_tokens == 1) {
+        if (bel_nemo_parse_il(t->name, "attn_norm-", il) && il < (int) g_nemo_trace.n_blocks) {
+            bel_nemo_copy_first_row_fp16(t, g_nemo_trace.cur_attn[il], g_nemo_trace.hid_dim);
+            g_nemo_trace.cur_has_attn[il] = (int32_t) g_nemo_trace.cur_attn[il].size() == g_nemo_trace.hid_dim;
+        } else if (bel_nemo_parse_il(t->name, "mix_out-", il) && il < (int) g_nemo_trace.n_blocks) {
+            bel_nemo_copy_first_row_fp16(t, g_nemo_trace.cur_mix[il], g_nemo_trace.hid_dim);
+            g_nemo_trace.cur_has_mix[il] = (int32_t) g_nemo_trace.cur_mix[il].size() == g_nemo_trace.hid_dim;
+        } else if (bel_nemo_parse_il(t->name, "ffn_moe_logits-", il) && il < (int) g_nemo_trace.n_blocks && t->src[1]) {
+            bel_nemo_copy_first_row_fp16(t->src[1], g_nemo_trace.cur_short[il], g_nemo_trace.hid_dim);
+            g_nemo_trace.cur_has_short[il] = (int32_t) g_nemo_trace.cur_short[il].size() == g_nemo_trace.hid_dim;
+        }
+    }
     return true;
 }
 
@@ -996,6 +1115,33 @@ static void bel_nemo_trace_end(ggml_status status) {
                 g_nemo_trace.n_records++;
             }
         }
+        if (g_nemo_trace.hid_fp && nt == 1) {
+            bool all = g_nemo_trace.hid_dim > 0;
+            for (uint16_t il2 = 0; il2 < g_nemo_trace.n_blocks && all; ++il2) {
+                all = all && g_nemo_trace.cur_has_attn[il2] && g_nemo_trace.cur_has_mix[il2];
+            }
+            for (uint16_t il2 : g_nemo_trace.moe_blocks) {
+                all = all && g_nemo_trace.cur_has_short[il2];
+            }
+            if (all) {
+                bel_nch1_tok th{ g_nemo_trace.session_id, (uint32_t) g_nemo_trace.cur_req[0],
+                                  g_nemo_trace.cur_pos[0], g_nemo_trace.cur_toks[0] };
+                std::fwrite(&th, sizeof(th), 1, g_nemo_trace.hid_fp);
+                for (uint16_t il2 = 0; il2 < g_nemo_trace.n_blocks; ++il2) {
+                    std::fwrite(g_nemo_trace.cur_attn[il2].data(), sizeof(uint16_t), g_nemo_trace.cur_attn[il2].size(), g_nemo_trace.hid_fp);
+                }
+                for (uint16_t il2 = 0; il2 < g_nemo_trace.n_blocks; ++il2) {
+                    std::fwrite(g_nemo_trace.cur_mix[il2].data(), sizeof(uint16_t), g_nemo_trace.cur_mix[il2].size(), g_nemo_trace.hid_fp);
+                }
+                for (uint16_t il2 : g_nemo_trace.moe_blocks) {
+                    std::fwrite(g_nemo_trace.cur_short[il2].data(), sizeof(uint16_t), g_nemo_trace.cur_short[il2].size(), g_nemo_trace.hid_fp);
+                }
+                ++g_nemo_trace.hid_tokens;
+                if ((g_nemo_trace.hid_tokens % 64) == 0) {
+                    std::fflush(g_nemo_trace.hid_fp);
+                }
+            }
+        }
         std::fflush(g_nemo_trace.fp);
         if ((g_nemo_trace.n_records % 2800) == 0) {
             bel_nemo_trace_flush_headers_locked();
@@ -1012,6 +1158,20 @@ static void bel_nemo_trace_close() {
         g_nemo_trace.fp = nullptr;
         LLAMA_LOG_INFO("%s: closed NCT1 trace (%llu records, %llu events)\n",
                 __func__, (unsigned long long) g_nemo_trace.n_records, (unsigned long long) g_nemo_trace.n_events);
+    }
+    if (g_nemo_trace.hid_fp) {
+        std::fflush(g_nemo_trace.hid_fp);
+        const long cur = std::ftell(g_nemo_trace.hid_fp);
+        std::fseek(g_nemo_trace.hid_fp, (long) offsetof(bel_nch1_header, dim), SEEK_SET);
+        const uint32_t d = (uint32_t) g_nemo_trace.hid_dim;
+        std::fwrite(&d, sizeof(d), 1, g_nemo_trace.hid_fp);
+        std::fseek(g_nemo_trace.hid_fp, (long) offsetof(bel_nch1_header, n_tokens), SEEK_SET);
+        std::fwrite(&g_nemo_trace.hid_tokens, sizeof(uint64_t), 1, g_nemo_trace.hid_fp);
+        std::fseek(g_nemo_trace.hid_fp, cur, SEEK_SET);
+        std::fclose(g_nemo_trace.hid_fp);
+        g_nemo_trace.hid_fp = nullptr;
+        LLAMA_LOG_INFO("%s: closed NCH1 hidden trace (%llu tokens, dim %d)\n",
+                __func__, (unsigned long long) g_nemo_trace.hid_tokens, g_nemo_trace.hid_dim);
     }
     if (g_nemo_trace.ev_fp) {
         std::fclose(g_nemo_trace.ev_fp);

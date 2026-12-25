@@ -120,6 +120,12 @@ public:
     llama_moe_cache_snapshot export_snapshot() const;
     void restore_snapshot(const llama_moe_cache_snapshot & snap);
 
+    bool nemo_oracle_get(int32_t src_blk, int32_t & tgt_blk,
+            ggml_tensor *& scale, ggml_tensor *& bias,
+            ggml_tensor *& down, ggml_tensor *& up) const;
+    void nemo_oracle_set_pred(int32_t src_blk, int32_t tgt_blk,
+            ggml_tensor * pred_ids, ggml_tensor * pred_scores) const;
+
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;
