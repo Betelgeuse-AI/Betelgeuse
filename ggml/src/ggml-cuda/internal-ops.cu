@@ -211,6 +211,117 @@ static __global__ void nemo_window_native_mv(const uint8_t * __restrict__ raw, c
     }
 }
 
+static __device__ __forceinline__ void nemo_decode_c42_block(unsigned sm0, unsigned sm1, unsigned cursor,
+        unsigned bits, const uint8_t * __restrict__ escapes, unsigned base, unsigned lmask, unsigned (&words)[8]) {
+    const unsigned sm[8] = {
+        sm0 & 255u, (sm0 >> 8) & 255u, (sm0 >> 16) & 255u, sm0 >> 24,
+        sm1 & 255u, (sm1 >> 8) & 255u, (sm1 >> 16) & 255u, sm1 >> 24
+    };
+    const unsigned is7 = bits & (bits >> 1) & (bits >> 2) & 0x00249249u;
+    if (!__any_sync(~0u, is7 != 0u)) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const unsigned e = base + ((bits >> (3 * i)) & 7u);
+            words[i] = ((sm[i] & 128u) << 8) | (e << 7) | (sm[i] & 127u);
+        }
+        return;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const unsigned code = (bits >> (3 * i)) & 7u;
+        const unsigned mask = __ballot_sync(~0u, code == 7u);
+        const unsigned pos = cursor + __popc(mask & lmask);
+        const unsigned e = code == 7u ? __ldg(escapes + pos) : base + code;
+        words[i] = ((sm[i] & 128u) << 8) | (e << 7) | (sm[i] & 127u);
+        cursor += __popc(mask);
+    }
+}
+
+// Vectorized BF16-window MV: raw_v2 holds 2 blocks as uint4/lane, codes holds c4 (u32) + c2 (u16).
+static __global__ __launch_bounds__(64) void nemo_window_native_mv_c42(
+        const uint4 * __restrict__ raw_v2, const uint32_t * __restrict__ c4, const uint16_t * __restrict__ c2,
+        const uint2 * __restrict__ off_v2, const uint8_t * __restrict__ escapes,
+        const float2 * __restrict__ x, float * __restrict__ dst, int rows, int cols, unsigned base, int row_base_off) {
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (row >= rows) {
+        return;
+    }
+    if (row_base_off >= 0) {
+        base = __ldg(escapes + row_base_off + row);
+    }
+    const int lane = threadIdx.x & 31;
+    const unsigned lmask = (1u << lane) - 1u;
+    float sums[8] = {};
+    const int np = cols / 512;
+    const size_t rbase = (size_t) row * np;
+    for (int p = 0; p < np; ++p) {
+        const size_t idx = (rbase + p) * 32 + lane;
+        const uint4 rv = __ldcs(raw_v2 + idx);
+        const uint32_t lo = __ldcs(c4 + idx);
+        const uint32_t hi = __ldcs(c2 + idx);
+        const uint2 ov = (lane == 0) ? __ldcs(off_v2 + rbase + p) : make_uint2(0, 0);
+        const unsigned cur0 = __shfl_sync(~0u, ov.x, 0);
+        const unsigned cur1 = __shfl_sync(~0u, ov.y, 0);
+        unsigned w0[8], w1[8];
+        nemo_decode_c42_block(rv.x, rv.y, cur0, lo & 0x00ffffffu, escapes, base, lmask, w0);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 v = __ldg(x + (2 * p) * 128 + i * 32 + lane);
+            sums[i] = fmaf(__uint_as_float(w0[2 * i] << 16), v.x, sums[i]);
+            sums[i] = fmaf(__uint_as_float(w0[2 * i + 1] << 16), v.y, sums[i]);
+        }
+        nemo_decode_c42_block(rv.z, rv.w, cur1, (lo >> 24) | (hi << 8), escapes, base, lmask, w1);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 v = __ldg(x + (2 * p + 1) * 128 + i * 32 + lane);
+            sums[4 + i] = fmaf(__uint_as_float(w1[2 * i] << 16), v.x, sums[4 + i]);
+            sums[4 + i] = fmaf(__uint_as_float(w1[2 * i + 1] << 16), v.y, sums[4 + i]);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        sums[i] = warp_reduce_sum(sums[i]);
+    }
+    if (lane == 0) {
+        dst[row] = ((sums[0] + sums[4]) + (sums[2] + sums[6])) + ((sums[1] + sums[5]) + (sums[3] + sums[7]));
+    }
+}
+
+static __global__ void nemo_window_unpack_c42(const uint4 * __restrict__ raw_v2,
+        const uint32_t * __restrict__ c4, const uint16_t * __restrict__ c2,
+        const uint2 * __restrict__ off_v2, const uint8_t * __restrict__ escapes,
+        unsigned base, int row_base_off, uint16_t * __restrict__ dst, int first_pair, int pair_count, int cols) {
+    const int pair_rel = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (pair_rel >= pair_count) {
+        return;
+    }
+    const int lane = threadIdx.x & 31;
+    const unsigned lmask = (1u << lane) - 1u;
+    const size_t pair = (size_t) (first_pair + pair_rel);
+    const uint4 rv = __ldcs(raw_v2 + pair * 32 + lane);
+    const uint32_t lo = __ldcs(c4 + pair * 32 + lane);
+    const uint32_t hi = __ldcs(c2 + pair * 32 + lane);
+    const uint2 ov = (lane == 0) ? __ldcs(off_v2 + pair) : make_uint2(0, 0);
+    const unsigned cur0 = __shfl_sync(~0u, ov.x, 0);
+    const unsigned cur1 = __shfl_sync(~0u, ov.y, 0);
+    const int row = (int) ((pair * 512) / cols);
+    if (row_base_off >= 0) {
+        base = __ldg(escapes + row_base_off + row);
+    }
+    const int col0 = (int) ((pair * 512) % cols);
+    unsigned words[8];
+    nemo_decode_c42_block(rv.x, rv.y, cur0, lo & 0x00ffffffu, escapes, base, lmask, words);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        dst[(size_t) row * cols + col0 + (i / 2) * 64 + 2 * lane + (i & 1)] = words[i];
+    }
+    nemo_decode_c42_block(rv.z, rv.w, cur1, (lo >> 24) | (hi << 8), escapes, base, lmask, words);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        dst[(size_t) row * cols + col0 + 256 + (i / 2) * 64 + 2 * lane + (i & 1)] = words[i];
+    }
+}
+
 static __global__ void nemo_window_unpack(const uint8_t * raw, const uint8_t * codes, const uint32_t * offsets,
         const uint8_t * escapes, unsigned base, uint16_t * dst, int first, int count, int padded, int cols) {
     const int block = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
@@ -261,9 +372,20 @@ static void nemo_bf16win_mm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         if (ggml_is_empty(dst)) {
             return;
         }
+        const bool is_c42 = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2] != 0;
+        const int row_base_off = is_c42 ? dst->op_params[GGML_INTERNAL_OP_PARAMS + 3] : -1;
+        const size_t total_pairs = (size_t) rows * (size_t) (cols / 512);
         if (tokens == 1 && padded == cols && cols % 512 == 0) {
-            nemo_window_native_mv<8><<<blocks, threads, 0, ctx.stream()>>>(
-                raw_p, codes_p, offs_p, escs_p, (const float2 *) x_p, dst_p, rows, cols, base);
+            if (is_c42) {
+                const uint32_t * c4 = (const uint32_t *) codes_p;
+                const uint16_t * c2 = (const uint16_t *) (codes_p + total_pairs * 32 * sizeof(uint32_t));
+                const int b64 = (int) ((rows * 32 + 63) / 64);
+                nemo_window_native_mv_c42<<<b64, 64, 0, ctx.stream()>>>(
+                    (const uint4 *) raw_p, c4, c2, (const uint2 *) offs_p, escs_p, (const float2 *) x_p, dst_p, rows, cols, base, row_base_off);
+            } else {
+                nemo_window_native_mv<8><<<blocks, threads, 0, ctx.stream()>>>(
+                    raw_p, codes_p, offs_p, escs_p, (const float2 *) x_p, dst_p, rows, cols, base);
+            }
             return;
         }
         if (tokens == 1 && cols == 768 && padded == cols) {
@@ -276,9 +398,18 @@ static void nemo_bf16win_mm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         ggml_cuda_pool_alloc<uint16_t> tmp(ctx.pool(), tile * cols);
         for (int64_t row = 0; row < rows; row += tile) {
             const int64_t n = std::min(tile, rows - row);
-            const int count = n * (padded / 256);
-            nemo_window_unpack<<<(count + 3) / 4, threads, 0, ctx.stream()>>>(
-                raw_p, codes_p, offs_p, escs_p, base, tmp.get(), row * (padded / 256), count, padded, cols);
+            if (is_c42 && padded == cols && cols % 512 == 0) {
+                const uint32_t * c4 = (const uint32_t *) codes_p;
+                const uint16_t * c2 = (const uint16_t *) (codes_p + total_pairs * 32 * sizeof(uint32_t));
+                const int pair_count = (int) (n * (cols / 512));
+                nemo_window_unpack_c42<<<(pair_count + 3) / 4, threads, 0, ctx.stream()>>>(
+                    (const uint4 *) raw_p, c4, c2, (const uint2 *) offs_p, escs_p, base, row_base_off, tmp.get(),
+                    (int) (row * (cols / 512)), pair_count, (int) cols);
+            } else {
+                const int count = n * (padded / 256);
+                nemo_window_unpack<<<(count + 3) / 4, threads, 0, ctx.stream()>>>(
+                    raw_p, codes_p, offs_p, escs_p, base, tmp.get(), row * (padded / 256), count, padded, cols);
+            }
             ggml_tensor w = *dst->src[1];
             w.data = tmp.get();
             w.type = GGML_TYPE_BF16;

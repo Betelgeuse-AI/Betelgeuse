@@ -422,6 +422,8 @@ ggml_tensor * llama_model_nemochonk::graph::mm_bf16win(ggml_tensor * w, ggml_ten
     auto * dst = ggml_custom_4d(ctx0, GGML_TYPE_F32, w->ne[1], x->ne[1], 1, 1, args, 5, nullptr, 1, op_id);
     dst->op_params[GGML_INTERNAL_OP_PARAMS] = (int32_t) e->base;
     dst->op_params[GGML_INTERNAL_OP_PARAMS + 1] = (int32_t) e->padded;
+    dst->op_params[GGML_INTERNAL_OP_PARAMS + 2] = e->c42 ? 1 : 0;
+    dst->op_params[GGML_INTERNAL_OP_PARAMS + 3] = e->row_base_off;
     return dst;
 }
 

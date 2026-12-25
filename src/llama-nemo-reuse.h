@@ -3,6 +3,7 @@
 #include "llama-moe-cache-lru.h"
 
 #include <array>
+#include <cstdlib>
 #include <fstream>
 #include <stdexcept>
 
@@ -11,6 +12,11 @@ struct llama_nemo_reuse {
     static constexpr int groups = 24;
     static constexpr int bursts = 8;
     static constexpr int ages = 10;
+
+    int max_loans = 10;
+    int thresh = 100;
+    bool ssd_only = false;
+    bool gpu_evict = false;
 
     struct history {
         int64_t last = -10000;
@@ -35,6 +41,18 @@ struct llama_nemo_reuse {
             throw std::runtime_error("Invalid Nemo N11R reuse profile");
         }
         state.resize(prior.size());
+        if (const char * e = std::getenv("BEL_NEMO_REUSE_MAX_LOANS"); e && *e) {
+            max_loans = std::max(0, std::atoi(e));
+        }
+        if (const char * e = std::getenv("BEL_NEMO_REUSE_THRESH"); e && *e) {
+            thresh = std::max(0, std::min(256, std::atoi(e)));
+        }
+        if (const char * e = std::getenv("BEL_NEMO_REUSE_SSD_ONLY"); e && *e) {
+            ssd_only = std::atoi(e) != 0;
+        }
+        if (const char * e = std::getenv("BEL_NEMO_REUSE_GPU"); e && *e) {
+            gpu_evict = std::atoi(e) != 0;
+        }
     }
 
     void observe(const moe_cache_lru & lru, int layer) {
@@ -50,7 +68,7 @@ struct llama_nemo_reuse {
     }
 
     bool borrow(int key) const {
-        return loans.size() < 10 && rates[state[key].feature] < 100;
+        return (int) loans.size() < max_loans && rates[state[key].feature] < thresh;
     }
 
     double eviction_score(const moe_cache_lru & lru, int key) const {

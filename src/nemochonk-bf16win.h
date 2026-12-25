@@ -20,7 +20,10 @@ struct nemo_bf16win_packed {
     int64_t  cols   = 0; // ne[0]
     int64_t  padded = 0; // round_up(cols, 256)
     uint32_t base   = 0;
-    bool     paired = false; // Two successive lane words hold adjacent columns.
+    bool     paired   = false; // Two successive lane words hold adjacent columns.
+    bool     c42      = false; // raw packed as uint4/lane per block pair; codes as c4 (u32) + c2 (u16).
+    bool     row_base = false; // per-row 7-wide exponent base appended after escapes.
+    uint32_t esc_data_bytes = 0; // bytes of actual escapes before row_bases (when row_base=true).
 
     std::vector<uint8_t>  raw;
     std::vector<uint8_t>  codes;
@@ -37,15 +40,17 @@ struct nemo_bf16win_info {
     int64_t  rows    = 0;
     int64_t  cols    = 0;
     int64_t  padded  = 0;
-    uint32_t base    = 0;
-    uint64_t escapes = 0;
+    uint32_t base     = 0;
+    uint64_t escapes  = 0;
+    bool     row_base = false;
+    uint64_t esc_data_bytes = 0;
 };
 
 // compute window base and exact escape count without allocating packed storage
-bool nemo_bf16win_probe(const uint16_t * data, int64_t rows, int64_t cols, nemo_bf16win_info & out);
+bool nemo_bf16win_probe(const uint16_t * data, int64_t rows, int64_t cols, nemo_bf16win_info & out, bool allow_row_base = false);
 
 // data: rows*cols BF16 words, row-major (ggml [cols, rows] contiguous storage)
-bool nemo_bf16win_encode(const uint16_t * data, int64_t rows, int64_t cols, nemo_bf16win_packed & out, bool paired = false);
+bool nemo_bf16win_encode(const uint16_t * data, int64_t rows, int64_t cols, nemo_bf16win_packed & out, bool paired = false, bool c42 = false, bool row_base = false);
 
 // out: rows*cols BF16 words, row-major. Exact inverse of encode.
 void nemo_bf16win_decode(const nemo_bf16win_packed & p, uint16_t * out);

@@ -1883,6 +1883,48 @@ static __global__ void mul_mat_vec_q_short_expert(
         dst[threadIdx.y] = up;
     }
 }
+
+// One thread per MXFP4 block (one warp per row), avoiding shared-mem sync on short-K experts.
+template<int NWARPS>
+static __global__ void mul_mat_vec_q_mxfp4_1t1b(
+        const void * __restrict__ vx, const block_q8_1 * __restrict__ vy, const int32_t * __restrict__ ids,
+        float * __restrict__ dst, int ncols_x, int nrows_x, int stride_row_x,
+        int stride_channel_x, int stride_channel_dst) {
+    const int ch = blockIdx.y;
+    const int id_x = ids[ch];
+    const int row = blockIdx.x * NWARPS + threadIdx.y;
+    if (row >= nrows_x) {
+        return;
+    }
+    if (id_x < 0) {
+        if (threadIdx.x == 0) {
+            dst[ch * stride_channel_dst + row] = 0.0f;
+        }
+        return;
+    }
+    const int nb = ncols_x / QK_MXFP4;
+    const int lane = threadIdx.x;
+    const int kbx_base = id_x * stride_channel_x + row * stride_row_x;
+    float sum = 0.0f;
+    for (int kbx = lane; kbx < nb; kbx += 32) {
+        const block_mxfp4 * bq4 = (const block_mxfp4 *) vx + kbx_base + kbx;
+        const block_q8_1 * bq8 = vy + kbx;
+        const int * q8 = (const int *) bq8->qs;
+        int sumi = 0;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int aux_q4 = get_int_b1(bq4->qs, l);
+            const int2 v = get_int_from_table_16(aux_q4, kvalues_mxfp4);
+            sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
+            sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
+        }
+        sum += ggml_cuda_e8m0_to_fp32(bq4->e) * 0.5f * __low2float(bq8->ds) * sumi;
+    }
+    sum = warp_reduce_sum<32>(sum);
+    if (lane == 0) {
+        dst[ch * stride_channel_dst + row] = sum;
+    }
+}
 #endif
 
 void ggml_cuda_mul_mat_vec_q(
@@ -2041,6 +2083,22 @@ void ggml_cuda_mul_mat_vec_q(
                 src0->data, nullptr, y, ids_d, dst_d, s02, stride_channel_y, stride_channel_dst, 0.0f, false);
             return;
         }
+    }
+
+    static const bool nemo_mxfp4_fast = []() {
+        const char * e = getenv("BEL_NEMO_MXFP4_FAST");
+        return !e || atoi(e) != 0;
+    }();
+    if (nemo_mxfp4_fast && ids && ncols_dst == 1 && ne03 == 1 && ne13 == 1 && ne3 == 1 &&
+            src0->type == GGML_TYPE_MXFP4 && ne00 % QK_MXFP4 == 0 && ne00 <= 1024 && !fusion &&
+            ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_AMPERE_GA10X &&
+            nchannels_y == 1) {
+        const dim3 grid((ne01 + 3) / 4, nchannels_dst);
+        const dim3 block(32, 4);
+        mul_mat_vec_q_mxfp4_1t1b<4><<<grid, block, 0, stream>>>(
+            src0->data, reinterpret_cast<const block_q8_1 *>(src1_q8_1.get()), ids_d, dst_d,
+            (int) ne00, (int) ne01, (int) s01, (int) s02, (int) stride_channel_dst);
+        return;
     }
 #endif
 

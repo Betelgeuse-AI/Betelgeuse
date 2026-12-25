@@ -29,8 +29,16 @@ struct llama_nemo_pager {
     bool use_nss = false;
     std::unique_ptr<llama_nemo_reuse> reuse;
     std::vector<char *> landing;
+    std::array<char *, pf_experts> pf_ptrs{};
+    std::array<int, pf_experts> pf_exchange_slot;
     std::array<int, nss_depth> exchange;
     int exchanges = 0;
+    bool async_event = false;
+    bool h2d_first = false;
+    bool pf_exchange = false;
+    bool submit_first = true;
+    bool ev_pending = false;
+    cudaEvent_t done_ev = nullptr;
     std::array<int32_t, 256> nss_moe_idx{};
     std::vector<std::array<size_t, 2>> offsets;
     std::array<char *, 2> banks;
@@ -94,6 +102,7 @@ struct llama_nemo_pager {
         if (initialized) io_uring_queue_exit(&ring);
         if (stream) {
             cudaStreamSynchronize(stream);
+            if (done_ev) cudaEventDestroy(done_ev);
             cudaStreamDestroy(stream);
         }
         if (registered) cudaHostUnregister(memory);
@@ -206,6 +215,15 @@ struct llama_nemo_pager {
         }
         const char * ke = std::getenv("BEL_NEMO_KEEP_EVICTED");
         keep_evicted = ke && std::atoi(ke) != 0;
+        const char * ae = std::getenv("BEL_NEMO_ASYNC_EVENT");
+        async_event = ae && std::atoi(ae) != 0;
+        const char * hf = std::getenv("BEL_NEMO_H2D_FIRST");
+        h2d_first = hf && std::atoi(hf) != 0;
+        const char * pe = std::getenv("BEL_NEMO_PF_EXCHANGE");
+        pf_exchange = pe && std::atoi(pe) != 0;
+        const char * sf = std::getenv("BEL_NEMO_SUBMIT_FIRST");
+        submit_first = !sf || std::atoi(sf) != 0;
+        pf_exchange_slot.fill(-1);
         for (int i = slots - 1; i >= 0; --i) free_slots.push_back(i);
         if (io_uring_queue_init(depth + pf_experts * 2, &ring, 0) < 0) {
             throw std::runtime_error("Nemo io_uring setup failed");
@@ -219,6 +237,9 @@ struct llama_nemo_pager {
             for (int i = 0; i < nss_depth; ++i) {
                 landing.push_back(memory + size_t(i) * BEL_NEMO_EXPERT_BYTES);
             }
+            for (int i = 0; i < pf_experts; ++i) {
+                pf_ptrs[i] = memory + (nss_depth + size_t(i)) * BEL_NEMO_EXPERT_BYTES;
+            }
             for (int i = 0; i < slots; ++i) {
                 landing.push_back(memory + stage_bytes + size_t(i) * BEL_NEMO_EXPERT_BYTES);
             }
@@ -229,6 +250,9 @@ struct llama_nemo_pager {
         registered = true;
         if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
             throw std::runtime_error("Nemo DMA stream creation failed");
+        }
+        if (cudaEventCreateWithFlags(&done_ev, cudaEventDisableTiming) != cudaSuccess) {
+            throw std::runtime_error("Nemo DMA event creation failed");
         }
         LLAMA_LOG_INFO("Nemo pager: GPU %d, host %d slots, %d projection stages (nss=%d host_pol=%d pf_gate=%d)\n",
                 lru.n_slots, slots, depth, (int) use_nss, host_policy, pf_demand_gate);
@@ -250,7 +274,8 @@ struct llama_nemo_pager {
 
     char * pf_stage(int pf_slot, int part) const {
         if (use_nss) {
-            return memory + (nss_depth + size_t(pf_slot)) * BEL_NEMO_EXPERT_BYTES + size_t(part) * projection;
+            char * base = reuse ? pf_ptrs[pf_slot] : memory + (nss_depth + size_t(pf_slot)) * BEL_NEMO_EXPERT_BYTES;
+            return base + size_t(part) * projection;
         }
         return memory + (depth + size_t(pf_slot) * 2 + part) * stride;
     }
@@ -461,7 +486,33 @@ struct llama_nemo_pager {
         }
     }
 
-    void finish() {
+    void retire_pending() {
+        if (ev_pending) {
+            check(cudaEventSynchronize(done_ev));
+            ev_pending = false;
+        }
+        // Both the landing buffer and the old host slot may still be H2D sources until done_ev signals.
+        for (int i = 0; i < exchanges; ++i) {
+            if (exchange[i] >= 0) {
+                std::swap(landing[i], landing[nss_depth + exchange[i]]);
+                exchange[i] = -1;
+            }
+        }
+        exchanges = 0;
+        for (int s = 0; s < pf_experts; ++s) {
+            if (pf_state[s] == 3) {
+                if (pf_exchange_slot[s] >= 0) {
+                    std::swap(pf_ptrs[s], landing[nss_depth + pf_exchange_slot[s]]);
+                    pf_exchange_slot[s] = -1;
+                }
+                if (pf_key[s] >= 0) pf_dir[pf_key[s]] = -1;
+                pf_key[s] = -1;
+                pf_state[s] = 0;
+            }
+        }
+    }
+
+    void finish(void (*wait_event)(void *, void *) = nullptr, void * backend = nullptr) {
         while (pending || pf_demand_wait) {
             io_uring_cqe * cqe = nullptr;
             const int rc = io_uring_wait_cqe(&ring, &cqe);
@@ -486,37 +537,57 @@ struct llama_nemo_pager {
             io_uring_cqe_seen(&ring, cqe);
             --pending;
         }
+        if (async_event && wait_event != nullptr) {
+            check(cudaEventRecord(done_ev, stream));
+            wait_event(backend, done_ev);
+            ev_pending = true;
+            return;
+        }
         check(cudaStreamSynchronize(stream));
-        // Both the landing buffer and the old host slot may still be H2D sources until this fence.
-        for (int i = 0; i < exchanges; ++i) {
-            if (exchange[i] >= 0) {
-                std::swap(landing[i], landing[nss_depth + exchange[i]]);
-                exchange[i] = -1;
-            }
-        }
-        exchanges = 0;
-        for (int s = 0; s < pf_experts; ++s) {
-            if (pf_state[s] == 3) {
-                if (pf_key[s] >= 0) pf_dir[pf_key[s]] = -1;
-                pf_key[s] = -1;
-                pf_state[s] = 0;
-            }
-        }
+        ev_pending = false;
+        retire_pending();
     }
 
     void start(int layer, moe_cache_lru & lru, const std::vector<moe_cache_lru::fill> & fills,
                const std::vector<int32_t> & previous, bool overlap, bool decode) {
         host_hits = saves = read_bytes = 0;
         GGML_ASSERT(pending == 0);
+        retire_pending();
         if (reuse) {
             reuse->observe(lru, layer);
             reuse->recycle(lru, directory);
         }
-        for (const auto & f : fills) {
+        // Pass 0: submit NNS1 O_DIRECT SSD reads immediately so NVMe seeks overlap CUDA DMA API calls.
+        int pre_submitted = 0;
+        std::vector<uint8_t> is_pre_ssd(fills.size(), 0);
+        if (submit_first && use_nss && fills.size() <= (size_t) nss_depth) {
+            for (size_t fi = 0; fi < fills.size(); ++fi) {
+                const auto & f = fills[fi];
+                const int key = lru.make_key(layer, f.expert);
+                if (directory[key] >= 0) continue;
+                if (const int ps = pf_dir[key]; ps >= 0 && (pf_state[ps] == 1 || pf_state[ps] == 2 || pf_state[ps] == 4)) continue;
+                char * stage = nss_stage(pending);
+                const unsigned len = unsigned(BEL_NEMO_EXPERT_BYTES);
+                auto * sqe = io_uring_get_sqe(&ring);
+                if (!sqe) break;
+                io_uring_prep_read(sqe, nss_fd, stage, len, nss_offset(layer, f.expert));
+                io_uring_sqe_set_data64(sqe, pending);
+                reads[pending++] = { nullptr, stage, len, true, f.slot };
+                read_bytes += len;
+                is_pre_ssd[fi] = 1;
+                ++pre_submitted;
+            }
+            if (pre_submitted > 0) submit();
+        }
+        int pre_idx = 0;
+        std::vector<std::pair<char *, char *>> deferred_d2h;
+        for (size_t fi = 0; fi < fills.size(); ++fi) {
+            const auto & f = fills[fi];
             const int key = lru.make_key(layer, f.expert);
             const int src = directory[key];
             const int victim = previous[f.slot];
-            const bool borrow = reuse && decode && lru.n_filled == lru.n_slots && reuse->borrow(key);
+            const bool can_borrow = reuse && decode && lru.n_filled == lru.n_slots && reuse->borrow(key);
+            const bool borrow = can_borrow && (!reuse->ssd_only || src < 0);
             int dst = -1;
             if (victim >= 0 && directory[victim] >= 0) {
                 // The immutable pair still has its original host copy.
@@ -535,7 +606,11 @@ struct llama_nemo_pager {
             if (dst >= 0) {
                 for (int part = 0; part < 2; ++part) {
                     char * gpu = banks[part] + f.slot * projection;
-                    check(cudaMemcpyAsync(host(dst, part), gpu, projection, cudaMemcpyDeviceToHost, stream));
+                    if (h2d_first) {
+                        deferred_d2h.emplace_back(host(dst, part), gpu);
+                    } else {
+                        check(cudaMemcpyAsync(host(dst, part), gpu, projection, cudaMemcpyDeviceToHost, stream));
+                    }
                 }
             }
             if (src >= 0) {
@@ -549,6 +624,10 @@ struct llama_nemo_pager {
                 const bool ok1 = pf_part_ok[ps][1];
                 if (ok0 && ok1) ++pf_ontime;
                 else ++pf_late;
+                if (pf_exchange && use_nss && borrow) {
+                    pf_exchange_slot[ps] = reserve(lru, layer, key, false);
+                    reuse->loans.emplace_back(f.slot, key);
+                }
                 for (int part = 0; part < 2; ++part) {
                     char * gpu = banks[part] + f.slot * projection;
                     if (pf_part_ok[ps][part]) {
@@ -559,7 +638,14 @@ struct llama_nemo_pager {
                     }
                 }
                 pf_state[ps] = (pf_parts_done[ps] == pf_parts_issued[ps]) ? 3 : 4;
-                pf_dir[key] = -1; // demand now owns this buffer until finish() syncs
+                pf_dir[key] = -1; // demand now owns this buffer until retire_pending()
+            } else if (is_pre_ssd[fi]) {
+                if (borrow) {
+                    exchange[pre_idx] = reserve(lru, layer, key, false);
+                    exchanges = pre_idx + 1;
+                    reuse->loans.emplace_back(f.slot, key);
+                }
+                ++pre_idx;
             } else if (use_nss) {
                 if (borrow) {
                     exchange[pending] = reserve(lru, layer, key, false);
@@ -610,6 +696,11 @@ struct llama_nemo_pager {
                 keys[src] = -1;
                 free_slots.push_back(src);
             }
+        }
+        // NOTE: if h2d_first is enabled, deferred D2H must only run for victims whose slot was NOT overwritten by H2D above.
+        // We keep inline ordering per slot when dst>=0, so deferred_d2h is only safe for dst-before-reuse!
+        for (const auto & p : deferred_d2h) {
+            check(cudaMemcpyAsync(p.first, p.second, projection, cudaMemcpyDeviceToHost, stream));
         }
         disk_history = (disk_history << 1) | (read_bytes != 0);
         if (reuse) {

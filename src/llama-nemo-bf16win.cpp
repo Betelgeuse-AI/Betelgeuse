@@ -92,8 +92,12 @@ struct llama_nemo_bf16win::impl {
         std::vector<uint16_t> scratch;
         const uint16_t * src = tensor_host_view(w, scratch);
 
+        const char * c42_env = std::getenv("BEL_NEMO_BF16_C42");
+        const char * r7_env  = std::getenv("BEL_NEMO_BF16_ROW7");
+        const bool want_c42  = !c42_env || std::atoi(c42_env) != 0;
+        const bool want_r7   = (!r7_env || std::atoi(r7_env) != 0) && want_c42 && enabled("BEL_NEMO_BF16_EXACT") && cols % 512 == 0;
         nemo_bf16win_info info;
-        if (!nemo_bf16win_probe(src, rows, cols, info)) {
+        if (!nemo_bf16win_probe(src, rows, cols, info, want_r7)) {
             throw std::runtime_error("nemo_bf16win: probe failed for " + std::string(w->name));
         }
 
@@ -107,6 +111,8 @@ struct llama_nemo_bf16win::impl {
         e.base    = info.base;
         e.padded  = info.padded;
         e.paired  = enabled("BEL_NEMO_BF16_EXACT");
+        e.c42     = want_c42 && e.paired && info.padded == cols && cols % 512 == 0;
+        e.row_base_off = (e.c42 && info.row_base) ? (int32_t) info.esc_data_bytes : -1;
         e.raw     = ggml_new_tensor_1d(ds.ctx.get(), GGML_TYPE_I8, (int64_t) raw_bytes);
         e.codes   = ggml_new_tensor_1d(ds.ctx.get(), GGML_TYPE_I8, (int64_t) codes_bytes);
         e.offsets = ggml_new_tensor_1d(ds.ctx.get(), GGML_TYPE_I32, (int64_t) offsets_elems);
@@ -133,7 +139,7 @@ struct llama_nemo_bf16win::impl {
             const uint16_t * src = tensor_host_view(pm.w, scratch);
 
             nemo_bf16win_packed p;
-            if (!nemo_bf16win_encode(src, pm.info.rows, pm.info.cols, p, pm.e.paired) || !nemo_bf16win_verify(p, src)) {
+            if (!nemo_bf16win_encode(src, pm.info.rows, pm.info.cols, p, pm.e.paired, pm.e.c42, pm.e.row_base_off >= 0) || !nemo_bf16win_verify(p, src)) {
                 throw std::runtime_error("nemo_bf16win: exact reconstruction failed for " + std::string(pm.w->name));
             }
             if (p.base != pm.info.base || p.escapes.size() != pm.info.escapes) {
