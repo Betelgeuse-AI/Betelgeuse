@@ -1924,7 +1924,7 @@ struct llama_moe_cache::impl {
                 pf_on = pager->pf_ontime;
                 pf_lt = pager->pf_late;
                 pf_ws = pager->pf_wasted;
-                const int flags = fcntl(pager->fd, F_GETFL);
+                const int flags = fcntl(pager->use_nss ? pager->nss_fd : pager->fd, F_GETFL);
                 if (flags >= 0) {
                     direct = (flags & O_DIRECT) != 0;
                 }
@@ -2636,11 +2636,23 @@ struct llama_moe_cache::impl {
             nemo_h2d_bytes += bytes;
             nemo_last_copy_end_ns = nemo_t_up;
             if (nemo_prof_fp != nullptr) {
+                size_t host_used = 0, duplicates = 0;
+                uint64_t pf_bytes = 0;
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+                if (pager) {
+                    host_used = pager->keys.size() - pager->free_slots.size();
+                    duplicates = pager->shadow_count;
+                    pf_bytes = pager->pf_bytes;
+                }
+#endif
+                // The fill fence runs after this lookup. Difference the next sample or the final summary.
                 std::fprintf(nemo_prof_fp,
                     "%s{\"il\":%d,\"nt\":%lld,\"hits\":%zu,\"misses\":%zu,\"h2d_b\":%zu,\"phys_b\":%llu,"
+                    "\"gpu_used\":%d,\"host_used\":%zu,\"duplicates\":%zu,\"pf_total_b\":%llu,\"wait_before_us\":%.3f,"
                     "\"host_hits\":%zu,\"saves\":%zu,\"read_b\":%zu,\"minflt\":%llu,\"majflt\":%llu,\"between_us\":%.1f,\"d2h_sync_us\":%.1f,\"plan_us\":%.1f,\"upload_us\":%.1f}\n",
                     nemo_prof_first ? "" : ",", il, (long long) n_tokens, n_hit, fills.size() + cpu.size(), bytes,
-                    (unsigned long long) nemo_phys, nemo_host_hits, nemo_saves, nemo_read_bytes, (unsigned long long) d_min, (unsigned long long) d_maj,
+                    (unsigned long long) nemo_phys, g.lru.n_filled, host_used, duplicates, (unsigned long long) pf_bytes, nemo_sum_wait_ns / 1000.0,
+                    nemo_host_hits, nemo_saves, nemo_read_bytes, (unsigned long long) d_min, (unsigned long long) d_maj,
                     nemo_between / 1000.0, (nemo_t_sync - nemo_t0) / 1000.0, (nemo_t_plan - nemo_t_sync) / 1000.0, (nemo_t_up - nemo_t_plan) / 1000.0);
                 nemo_prof_first = false;
             }
