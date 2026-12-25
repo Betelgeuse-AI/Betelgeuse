@@ -2602,7 +2602,7 @@ struct llama_moe_cache::impl {
         if (pager) {
             pager->start(il, g.lru, fills, nemo_old_keys, overlap);
             if (nemo_pred_copied) {
-                pager->prefetch_submit(l.nemo_pred_tgt, g.lru, nemo_pred_ids_buf.data(),
+                pager->prefetch_submit(il, l.nemo_pred_tgt, g.lru, nemo_pred_ids_buf.data(),
                         nemo_pred_sc_buf.data(), 10, nemo_oracle_tau, nemo_oracle_budget);
             }
             bytes = fills.size() * BEL_NEMO_EXPERT_BYTES;
