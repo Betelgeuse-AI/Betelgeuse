@@ -4,6 +4,13 @@
 #include "ggml-backend.h"
 #include "ggml-cuda/custom-dispatch.h"
 #include <cstring>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#undef small // rpcndr.h defines small as char and collides with locals in the kernels
+#endif
 #include <memory>
 #include <string>
 #include <utility>
@@ -113,6 +120,13 @@ struct residency {
         if (!linear_host) {
             // Host admission control: never risk a system-wide OOM for a GPU encode.
             double avail_mib = 0;
+#ifdef _WIN32
+            {
+                MEMORYSTATUSEX ms{};
+                ms.dwLength = sizeof(ms);
+                if (GlobalMemoryStatusEx(&ms)) avail_mib = double(ms.ullAvailPhys) / mib;
+            }
+#else
             {
                 FILE * f = fopen("/proc/meminfo", "r");
                 if (f) {
@@ -124,6 +138,7 @@ struct residency {
                     fclose(f);
                 }
             }
+#endif
             const double need_host_mib = double(stored) / mib + 3072.0;
             if (avail_mib > 0 && avail_mib < need_host_mib) {
                 fprintf(stderr, "glimmer mmproj: linear eviction skipped, MemAvailable %.0f MiB < %.0f MiB\n", avail_mib, need_host_mib);
