@@ -7,7 +7,9 @@
 #include "g06/basin.cuh"
 #include "g10/iq3_spill.cuh"
 #include "ggml-backend.h"
+#ifndef _WIN32
 #include <sys/mman.h>
+#endif
 #include <unordered_set>
 #include <algorithm>
 #include <atomic>
@@ -17,6 +19,12 @@
 #include <mutex>
 #include <stdexcept>
 #include <sys/stat.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 using namespace g02e;
 using namespace g03;
@@ -91,8 +99,9 @@ namespace {
 std::mutex workspace_mutex;
 
 void check_file(const std::string & path, int64_t bytes, const char * description) {
-    struct stat st{};
-    if (stat(path.c_str(), &st) || st.st_size != bytes) {
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec || size != static_cast<uintmax_t>(bytes)) {
         throw std::runtime_error(std::string("expected ") + description + ": " + path);
     }
 }
@@ -389,22 +398,33 @@ struct glimmer_engine::impl {
         CU(cudaGetDevice(&device));
         cudaDeviceProp prop{};
         CU(cudaGetDeviceProperties(&prop, device));
-        if (prop.major != 8 || prop.minor != 6 || (!iq3 && free_b < 11600 * mib) || (iq3 && free_b < 6000 * mib)) {
-            throw std::runtime_error("Glimmer requires an idle 12 GiB SM86 device");
+        if (prop.major != 8 || (prop.minor != 6 && prop.minor != 9) || (!iq3 && free_b < 11600 * mib) || (iq3 && free_b < 6000 * mib)) {
+            throw std::runtime_error("Glimmer requires an idle 12+ GiB SM86/SM89 device");
         }
         if (!iq3 && free_b < (11600 + cfg.vram_reserve_mib) * mib) {
             throw std::runtime_error("not enough GPU memory for the image projector: use --no-mmproj-offload");
         }
-        if (!iq3) { std::ifstream info("/proc/meminfo");
-        std::string line;
-        while (std::getline(info, line)) {
-            long available;
-            if (sscanf(line.c_str(), "MemAvailable: %ld", &available) == 1) {
+        if (!iq3) {
+#ifdef _WIN32
+            MEMORYSTATUSEX ms{};
+            ms.dwLength = sizeof(ms);
+            if (GlobalMemoryStatusEx(&ms)) {
                 const double kv = cold ? double(std::max(capacity, 8448)) * (bits == 8 ? 6864 : 3536) / mib : 0;
-                if (available / 1024. < kv + 1828 + 1024 + 2560 + cfg.projector_mib) throw std::runtime_error("insufficient host memory for Glimmer and KV reserve");
-                break;
+                if (ms.ullAvailPhys / double(mib) < kv + 1828 + 1024 + 2560 + cfg.projector_mib) throw std::runtime_error("insufficient host memory for Glimmer and KV reserve");
             }
-        } }
+#else
+            std::ifstream info("/proc/meminfo");
+            std::string line;
+            while (std::getline(info, line)) {
+                long available;
+                if (sscanf(line.c_str(), "MemAvailable: %ld", &available) == 1) {
+                    const double kv = cold ? double(std::max(capacity, 8448)) * (bits == 8 ? 6864 : 3536) / mib : 0;
+                    if (available / 1024. < kv + 1828 + 1024 + 2560 + cfg.projector_mib) throw std::runtime_error("insufficient host memory for Glimmer and KV reserve");
+                    break;
+                }
+            }
+#endif
+        }
         if (iq3) {
             auto env_i64 = [](const char * k, long long dflt) { const char * v = getenv(k); return v ? atoll(v) : dflt; };
             const double headroom_mib = double(env_i64("G10_HEADROOM_MIB", 256));
@@ -498,19 +518,53 @@ struct glimmer_engine::impl {
             fprintf(stderr, "glimmer iq3 plan: resident_mib=%.1f budget_mib=%.1f spill=%zu tensors %.1f MiB ubatch=%d free_mib=%.1f headroom_mib=%.0f\n",
                     resident / mib, budget_mib, iq3_spill_names.size(), spill_bytes / mib, iq3_ubatch, free_b / mib, headroom_mib);
         }
+#ifdef _WIN32
+        _putenv_s("BEL_GRAPH_CACHE_SLOTS", "4");
+#else
         setenv("BEL_GRAPH_CACHE_SLOTS", "4", 0);
+#endif
         gws.gate_spill = true;
         gws.offload = cold ? 156 : df ? 121 : solo ? 52 : 24;
         gws.ubatch = cold ? (mix ? 512 : 256) : df || solo ? 128 : 512;
         double arena = cold ? 9625 : df ? 10040 : solo ? 10870 : 11174;
+        // Auto-fit: the 12 GiB profiles spill projections to pinned host memory and stream them back
+        // over PCIe during decode. On a card with spare VRAM the whole packed target can stay
+        // resident instead, which removes the transfer ring from the steady-state path.
+        // The 417 FQ4_G256 projections pack to ~0.878x their raw GGUF size; keep 256 MiB of slack.
+        if (!iq3 && !solo) {
+            double packed_mib = 0;
+            for (const auto & mt : meta_tensors) {
+                if (mt.name == "token_embd.weight") continue;
+                if (mt.type == GGML_TYPE_FQ4_G256) packed_mib += double(mt.size) / mib * 0.878;
+            }
+            const double kv_gpu_mib = 104 + 125 * std::min(capacity, 1048576) / 1048576.0 + 16;
+            double draft_mib = 0;
+            if (df) { struct stat st{}; if (stat(draft.c_str(), &st) == 0) draft_mib = double(st.st_size) / mib + 160; }
+            const double reserve_mib = (mmproj_mode == 1) ? cfg.vram_reserve_mib : 0;
+            const double budget_mib = double(free_b) / mib - kv_gpu_mib - draft_mib - 800 /*workspace*/ - reserve_mib;
+            if (budget_mib >= packed_mib + 256) {
+                gws.offload = 0;
+                arena = packed_mib + 256;
+                fprintf(stderr, "glimmer auto-fit: packed=%.1f MiB budget=%.1f MiB -> resident (no spill, arena=%.1f MiB)\n",
+                        packed_mib, budget_mib, arena);
+            } else {
+                fprintf(stderr, "glimmer auto-fit: packed=%.1f MiB budget=%.1f MiB -> spill offload=%d arena=%.1f MiB\n",
+                        packed_mib, budget_mib, gws.offload, arena);
+            }
+        }
+        if (const char * e = getenv("G11_OFFLOAD")) gws.offload = std::max(0, atoi(e));
+        if (const char * e = getenv("G11_ARENA_MIB")) arena = atof(e);
         if (iq3) {
             arena = 0;
             gws.ubatch = iq3_ubatch;
             split = (mode == "agent");
         }
         if (mode == "agent") {
-            if (capacity <= 4096 || capacity > 262144 || bits != 8) {
-                throw std::runtime_error("--glimmer-mode agent needs -c 4097..262144 and INT8 BasinKV; use --glimmer-mode da2 for other profiles");
+            if (capacity <= 4096 || bits != 8) {
+                throw std::runtime_error("--glimmer-mode agent needs -c 4097..1056768 and INT8 BasinKV; use --glimmer-mode da2 for other profiles");
+            }
+            if (capacity > 262144) {
+                fprintf(stderr, "glimmer warning: --glimmer-mode agent above 262144 positions is outside the upstream validated range\n");
             }
             split = true;
             gws.wide_zip = true;
@@ -550,10 +604,16 @@ struct glimmer_engine::impl {
                 void * pinned = nullptr;
                 CU(cudaMallocHost(&pinned, bytes));
                 memcpy(pinned, t->data, bytes);
+#ifdef _WIN32
+                const size_t page = 4096;
+#else
                 const size_t page = sysconf(_SC_PAGESIZE);
+#endif
                 uintptr_t start_a = (uintptr_t(t->data) + page - 1) & ~(uintptr_t(page) - 1);
                 uintptr_t end_a = (uintptr_t(t->data) + ggml_nbytes(t)) & ~(uintptr_t(page) - 1);
+#ifndef _WIN32
                 if (end_a > start_a) madvise((void *) start_a, end_a - start_a, MADV_DONTNEED);
+#endif
                 const int id = id_of[item.first];
                 proj->dispatch = {iq3_matmul, proj.get(), false};
                 t->extra = &proj->dispatch;
