@@ -5,6 +5,10 @@
 
 namespace {
 
+int column(int i, bool paired) {
+    return paired ? (i / 64) * 64 + (i % 32) * 2 + (i / 32) % 2 : i;
+}
+
 uint16_t bf16_word(const uint8_t * raw, const uint8_t * escapes, uint32_t base,
                    unsigned code, unsigned esc_pos, int64_t idx) {
     const unsigned e = code == 7 ? escapes[esc_pos] : base + code;
@@ -15,7 +19,7 @@ uint16_t bf16_word(const uint8_t * raw, const uint8_t * escapes, uint32_t base,
 
 } // namespace
 
-bool nemo_bf16win_encode(const uint16_t * data, int64_t rows, int64_t cols, nemo_bf16win_packed & out) {
+bool nemo_bf16win_encode(const uint16_t * data, int64_t rows, int64_t cols, nemo_bf16win_packed & out, bool paired) {
     if (data == nullptr || rows <= 0 || cols <= 0) {
         return false;
     }
@@ -24,6 +28,7 @@ bool nemo_bf16win_encode(const uint16_t * data, int64_t rows, int64_t cols, nemo
     out.cols   = cols;
     out.padded = ((cols + 255) / 256) * 256;
 
+    out.paired = paired;
     const int64_t total = rows * out.padded;
     uint32_t hist[256] = {};
     for (int64_t r = 0; r < rows; ++r) {
@@ -55,7 +60,7 @@ bool nemo_bf16win_encode(const uint16_t * data, int64_t rows, int64_t cols, nemo
         out.offsets[(size_t) blk] = (uint32_t) out.escapes.size();
         uint32_t bits[32] = {};
         for (int i = 0; i < 256; ++i) {
-            const int64_t c = col0 + i;
+            const int64_t c = col0 + column(i, paired);
             const uint16_t v = c < cols ? data[row * cols + c] : (uint16_t) 0;
             const int64_t idx = blk * 256 + i;
             out.raw[(size_t) idx] = (uint8_t) ((v & 127) | ((v >> 8) & 128));
@@ -91,7 +96,7 @@ void nemo_bf16win_decode(const nemo_bf16win_packed & p, uint16_t * out) {
                 words[w] = cp[w] | (cp[w + 32] << 8) | (cp[w + 64] << 16);
             }
             for (int i = 0; i < 256; ++i) {
-                const int64_t c = blk_rel * 256 + i;
+                const int64_t c = blk_rel * 256 + column(i, p.paired);
                 const unsigned code = (words[i % 32] >> (3 * (i / 32))) & 7;
                 const int64_t idx = blk * 256 + i;
                 if (code == 7) {
@@ -155,7 +160,7 @@ bool nemo_bf16win_verify(const nemo_bf16win_packed & p, const uint16_t * data) {
                 words[w] = cp[w] | (cp[w + 32] << 8) | (cp[w + 64] << 16);
             }
             for (int i = 0; i < 256; ++i) {
-                const int64_t c = blk_rel * 256 + i;
+                const int64_t c = blk_rel * 256 + column(i, p.paired);
                 const unsigned code = (words[i % 32] >> (3 * (i / 32))) & 7;
                 const int64_t idx = blk * 256 + i;
                 if (code == 7) {

@@ -85,8 +85,10 @@ static bool check_mm(bool cuda, const std::vector<u16> & w, int64_t cols, int64_
             offs = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) p.offsets.size());
             escs = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, (int64_t) std::max<size_t>(p.escapes.size(), 1));
             ggml_tensor * args[5] = { xin, raw, codes, offs, escs };
-            static const char * op_id = "nemo_bf16win_mm";
-            logits = ggml_custom_4d(ctx, GGML_TYPE_F32, rows, T, 1, 1, args, 5, nullptr, 1, (void *) op_id);
+            static char regular[] = "nemo_bf16win_mm";
+            static char native[] = "nemo_bf16win_native";
+            char * op_id = p.paired ? native : regular;
+            logits = ggml_custom_4d(ctx, GGML_TYPE_F32, rows, T, 1, 1, args, 5, nullptr, 1, op_id);
             logits->op_params[GGML_INTERNAL_OP_PARAMS] = (int32_t) p.base;
             logits->op_params[GGML_INTERNAL_OP_PARAMS + 1] = (int32_t) p.padded;
         }
@@ -140,6 +142,10 @@ static bool check_mm(bool cuda, const std::vector<u16> & w, int64_t cols, int64_
     printf("  %s rows=%lld cols=%lld T=%lld nmse=%.3g maxabs=%.3g argmax=%d win_ms=%.3f ref_ms=%.3f\n",
            cuda ? "cuda" : "cpu ", (long long) rows, (long long) cols, (long long) T,
            nmse_out, maxabs_out, (int) argmax_ok, ms_win, ms_ref);
+    if (p.paired) {
+        ggml_backend_free(dev);
+        return memcmp(y_win.data(), y_ref.data(), out_n * sizeof(float)) == 0;
+    }
     // FP64 reference (small matrices): window kernel uses exact F32 activations,
     // ggml BF16 vec quantizes activations, so window should be closer to FP64.
     if ((double) rows * cols <= 2e7) {
@@ -166,7 +172,8 @@ static bool check_mm(bool cuda, const std::vector<u16> & w, int64_t cols, int64_
 }
 
 int main(int argc, char ** argv) {
-    if (argc != 2) { fprintf(stderr, "usage: %s model.gguf\n", argv[0]); return 1; }
+    const bool paired = argc == 3 && !strcmp(argv[2], "--paired");
+    if (argc != 2 && !paired) { fprintf(stderr, "usage: %s model.gguf [--paired]\n", argv[0]); return 1; }
     const char * path = argv[1];
     int failures = 0;
     std::mt19937 rng(1234);
@@ -184,7 +191,7 @@ int main(int argc, char ** argv) {
         if (!read_tensor(path, c.name, w, cols, rows)) { printf("%s: MISSING/not BF16\n", c.name); failures++; continue; }
         nemo_bf16win_packed p;
         auto t0 = std::chrono::steady_clock::now();
-        nemo_bf16win_encode(w.data(), rows, cols, p);
+        nemo_bf16win_encode(w.data(), rows, cols, p, paired);
         const double enc_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         const bool exact = nemo_bf16win_verify(p, w.data());
         printf("%s [cols=%lld rows=%lld] base=%u escapes=%zu packed=%zu B (%.3f BPW, raw %zu B) encode=%.2fs exact=%d\n",
@@ -196,8 +203,8 @@ int main(int argc, char ** argv) {
         for (auto & v : x) v = nd(rng);
         double nmse = 0, mx = 0;
         if (!check_mm(true, w, cols, rows, p, x, T, c.bench, nmse, mx)) { printf("  CUDA FAIL\n"); failures++; }
-        if (c.bench && !check_mm(true, w, cols, rows, p, x, 1, true, nmse, mx)) { printf("  CUDA T=1 FAIL\n"); failures++; }
-        if (!check_mm(false, w, cols, rows, p, x, 1, false, nmse, mx)) { printf("  CPU FAIL\n"); failures++; }
+        if ((paired || c.bench) && !check_mm(true, w, cols, rows, p, x, 1, true, nmse, mx)) { printf("  CUDA T=1 FAIL\n"); failures++; }
+        if (!paired && !check_mm(false, w, cols, rows, p, x, 1, false, nmse, mx)) { printf("  CPU FAIL\n"); failures++; }
     }
 
     // odd-width synthetic: rows=7 cols=1000 (padded 1024), escapes + zeros included
@@ -208,11 +215,13 @@ int main(int argc, char ** argv) {
         for (auto & v : w) v = (u16) bd(rng);
         for (int i = 0; i < 50; ++i) w[i * 37 % w.size()] = 0;
         nemo_bf16win_packed p;
-        nemo_bf16win_encode(w.data(), rows, cols, p);
+        nemo_bf16win_encode(w.data(), rows, cols, p, paired);
         const bool exact = nemo_bf16win_verify(p, w.data());
         printf("synthetic odd-width rows=%lld cols=%lld padded=%lld base=%u exact=%d\n",
                (long long) rows, (long long) cols, (long long) p.padded, p.base, (int) exact);
-        if (!exact || p.padded != 1024) failures++;
+        std::vector<u16> decoded(w.size());
+        nemo_bf16win_decode(p, decoded.data());
+        if (!exact || p.padded != 1024 || w != decoded) failures++;
     }
     printf(failures ? "FAILURES=%d\n" : "ALL PASS\n", failures);
     return failures != 0;

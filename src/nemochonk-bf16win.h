@@ -20,6 +20,7 @@ struct nemo_bf16win_packed {
     int64_t  cols   = 0; // ne[0]
     int64_t  padded = 0; // round_up(cols, 256)
     uint32_t base   = 0;
+    bool     paired = false; // Two successive lane words hold adjacent columns.
 
     std::vector<uint8_t>  raw;
     std::vector<uint8_t>  codes;
@@ -44,7 +45,7 @@ struct nemo_bf16win_info {
 bool nemo_bf16win_probe(const uint16_t * data, int64_t rows, int64_t cols, nemo_bf16win_info & out);
 
 // data: rows*cols BF16 words, row-major (ggml [cols, rows] contiguous storage)
-bool nemo_bf16win_encode(const uint16_t * data, int64_t rows, int64_t cols, nemo_bf16win_packed & out);
+bool nemo_bf16win_encode(const uint16_t * data, int64_t rows, int64_t cols, nemo_bf16win_packed & out, bool paired = false);
 
 // out: rows*cols BF16 words, row-major. Exact inverse of encode.
 void nemo_bf16win_decode(const nemo_bf16win_packed & p, uint16_t * out);

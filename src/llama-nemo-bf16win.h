@@ -21,6 +21,7 @@ struct llama_nemo_bf16win_entry {
     ggml_tensor * escapes = nullptr; // I8
     uint32_t      base    = 0;
     int64_t       padded  = 0;
+    bool          paired  = false;
 };
 
 class llama_nemo_bf16win {
