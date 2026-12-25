@@ -301,10 +301,37 @@ _UNSEEN_TOPICS = [
 ]
 
 
-def build_train_pool(max_sessions: int = 700, default_n_predict: int = 128) -> list[SessionSpec]:
+def _assign_mixed_length(idx: int, domain: str, base_len: int) -> int:
+    """Deterministic mix of short (128), medium (256-512), and long (512-1024) sessions.
+
+    Biases multi-turn, transition, coding, and prose sessions toward longer horizons so
+    residency datasets accumulate plenty of uncensored h=256 future-reuse labels.
+    """
+    if base_len <= 128:
+        slot = idx % 20
+        if domain in ("multiturn", "transition", "coding", "prose"):
+            if slot < 4:
+                return 1024
+            if slot < 11:
+                return 512
+            if slot < 16:
+                return 256
+            return 128
+        if slot < 1:
+            return 1024
+        if slot < 5:
+            return 512
+        if slot < 11:
+            return 256
+        return 128
+    return base_len
+
+
+def build_train_pool(max_sessions: int = 900, default_n_predict: int = 128,
+                     mixed_lengths: bool = False) -> list[SessionSpec]:
     """Build a large, strictly balanced, non-duplicate training pool across all 9 categories.
 
-    Order interleaves categories round-robin so every prefix (1K, 2K, 5K, 10K, 20K, 40K, 80K)
+    Order interleaves categories round-robin so every prefix (1K..200K)
     stays balanced across domains instead of collecting one domain at a time.
     """
     buckets: dict[str, list[SessionSpec]] = {
@@ -358,13 +385,16 @@ def build_train_pool(max_sessions: int = 700, default_n_predict: int = 128) -> l
         buckets["unseen"].append(make_session(
             f"tr2_{tag}_{i:03d}", "train", "unseen", p, default_n_predict))
 
-    # Deterministic expansion variants for 20K-80K overnight budgets (distinct tasks, not copies)
+    # Deterministic expansion variants for 20K-200K overnight budgets (distinct tasks, not copies)
     variant_styles = [
         ("v1", "Give a production-focused perspective with concrete failure modes: "),
         ("v2", "Contrast two competing approaches and justify the simpler choice: "),
         ("v3", "Explain using a worked numerical example and one counterexample: "),
         ("v4", "Summarize for an engineer debugging this under tight memory limits: "),
         ("v5", "Frame as a concise design review covering invariants and trade-offs: "),
+        ("v6", "Write a thorough walkthrough including edge cases and performance bounds: "),
+        ("v7", "Explain step by step as a mentor pairing with a systems engineer: "),
+        ("v8", "Analyze scalability bottlenecks, monitoring signals, and rollback steps: "),
     ]
     cat_order = list(buckets.keys())
     base_counts = {k: len(v) for k, v in buckets.items()}
@@ -402,10 +432,13 @@ def build_train_pool(max_sessions: int = 700, default_n_predict: int = 128) -> l
     reserved_hashes = {s.prompt_hash for s in VAL_SESSIONS + TEST_FIXED_SESSIONS}
     seen_hashes = set()
     out: list[SessionSpec] = []
-    for s in interleaved:
+    for idx, s in enumerate(interleaved):
         if s.prompt_hash in reserved_hashes or s.prompt_hash in seen_hashes:
             continue
         seen_hashes.add(s.prompt_hash)
+        if mixed_lengths:
+            n_pred = _assign_mixed_length(idx, s.domain, default_n_predict)
+            s = SessionSpec(s.name, s.split, s.domain, s.prompt, n_pred, s.prompt_hash, s.transition_hint)
         out.append(s)
         if len(out) >= max_sessions:
             break

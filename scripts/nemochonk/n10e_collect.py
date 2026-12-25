@@ -456,7 +456,12 @@ def main() -> int:
     ap.add_argument("--target-train-tokens", type=int, default=0, help="Stop once clean train tokens reach target")
     ap.add_argument("--max-new-tokens", type=int, default=0, help="Max new tokens to collect in this invocation")
     ap.add_argument("--max-per-session", type=int, default=128)
+    ap.add_argument("--mixed-lengths", action="store_true",
+                    help="Mix 128/256/512/1024-token sessions for uncensored h=256 residency labels")
+    ap.add_argument("--max-pool-sessions", type=int, default=900)
     ap.add_argument("--shard-sessions", type=int, default=8)
+    ap.add_argument("--shard-max-tokens", type=int, default=1024,
+                    help="Cap raw uncompacted tokens per shard to bound peak temp disk")
     ap.add_argument("--max-disk-gb", type=float, default=25.0)
     ap.add_argument("--min-free-gb", type=float, default=20.0)
     ap.add_argument("--max-minutes", type=float, default=0.0)
@@ -476,10 +481,15 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     shards_dir.mkdir(parents=True, exist_ok=True)
 
-    train_pool = build_train_pool(max_sessions=700, default_n_predict=args.max_per_session)
-    val_pool = [SessionSpec(s.name, s.split, s.domain, s.prompt, min(s.n_predict, args.max_per_session), s.prompt_hash, s.transition_hint)
+    train_pool = build_train_pool(
+        max_sessions=args.max_pool_sessions,
+        default_n_predict=args.max_per_session,
+        mixed_lengths=args.mixed_lengths,
+    )
+    eval_len = max(args.max_per_session, 256) if args.mixed_lengths else args.max_per_session
+    val_pool = [SessionSpec(s.name, s.split, s.domain, s.prompt, min(eval_len, max(s.n_predict, eval_len if args.mixed_lengths else s.n_predict)), s.prompt_hash, s.transition_hint)
                 for s in VAL_SESSIONS]
-    test_pool = [SessionSpec(s.name, s.split, s.domain, s.prompt, min(s.n_predict, args.max_per_session), s.prompt_hash, s.transition_hint)
+    test_pool = [SessionSpec(s.name, s.split, s.domain, s.prompt, min(eval_len, max(s.n_predict, eval_len if args.mixed_lengths else s.n_predict)), s.prompt_hash, s.transition_hint)
                  for s in TEST_FIXED_SESSIONS]
     if args.limit_val > 0:
         val_pool = val_pool[: args.limit_val]
@@ -536,12 +546,14 @@ def main() -> int:
             print(f"[n10e_collect] disk budget: used={used_gb:.2f} GiB >= max={args.max_disk_gb:.2f} GiB; stopping.", flush=True)
             break
 
-        # Build shard batch respecting split order and token budget
+        # Build shard batch respecting split order, token cap (bounds temp raw NCH2 disk), and target
         cur_split = pending[pos].split
         batch: list[SessionSpec] = []
         est_tok = 0
         while pos < len(pending) and len(batch) < args.shard_sessions and pending[pos].split == cur_split:
             sp = pending[pos]
+            if batch and args.shard_max_tokens > 0 and est_tok + sp.n_predict > args.shard_max_tokens:
+                break
             if args.max_new_tokens > 0 and new_tok_collected + est_tok >= args.max_new_tokens:
                 break
             batch.append(sp)

@@ -101,16 +101,24 @@ def main() -> int:
     ap.add_argument("--work-dir", type=Path, default=Path.home() / "bench/n10e/overnight")
     ap.add_argument("--full19-dir", type=Path, default=Path.home() / "bench/n10b/data")
     ap.add_argument("--python-train", default=str(Path.home() / "Universal-UV/.venv/bin/python"))
-    ap.add_argument("--budgets", nargs="+", type=int, default=[1000, 2000, 5000, 10000, 20000, 40000, 80000])
+    ap.add_argument("--budgets", nargs="+", type=int,
+                    default=[1000, 2000, 5000, 10000, 20000, 40000, 80000, 128000, 160000, 200000])
     ap.add_argument("--horizons", nargs="+", type=int, default=[1, 2, 3, 4])
     ap.add_argument("--variants", nargs="+", default=["scale_only", "scale_lr"])
     ap.add_argument("--rank", type=int, default=64)
     ap.add_argument("--epochs", type=int, default=80)
+    ap.add_argument("--epochs-mid", type=int, default=50)
+    ap.add_argument("--epochs-large", type=int, default=35)
+    ap.add_argument("--tournament-after-budget", type=int, default=20000)
+    ap.add_argument("--prune-gap", type=float, default=0.015)
+    ap.add_argument("--init-from-prev-budget", action="store_true")
     ap.add_argument("--max-per-session", type=int, default=128)
+    ap.add_argument("--mixed-lengths", action="store_true")
     ap.add_argument("--shard-sessions", type=int, default=8)
-    ap.add_argument("--max-disk-gb", type=float, default=25.0)
+    ap.add_argument("--shard-max-tokens", type=int, default=1024)
+    ap.add_argument("--max-disk-gb", type=float, default=60.0)
     ap.add_argument("--min-free-gb", type=float, default=20.0)
-    ap.add_argument("--max-hours", type=float, default=8.0)
+    ap.add_argument("--max-hours", type=float, default=10.0)
     ap.add_argument("--min-gain-per-doubling", type=float, default=0.004)
     ap.add_argument("--port", type=int, default=18320)
     ap.add_argument("--victim-mib", type=int, default=11776)
@@ -138,10 +146,18 @@ def main() -> int:
     free_gb = shutil.disk_usage(work).free / (1024 ** 3)
     mem_gb = mem_available_gb()
     g_free, g_used = gpu_free_mib()
+    # Peak disk estimate: compact NCH2 (0.4178 MB/tok) + NCT1 (~0.008 MB/tok) + temp raw shard (~0.664 MB/tok * shard_max_tokens) + ckpts/eval (~2.5 GB)
+    max_b = max(args.budgets)
+    est_raw_tmp_gb = args.shard_max_tokens * 0.664e-3 / 1.073741824
+    est_peak_gb = (max_b * 0.426e-3 / 1.073741824) + est_raw_tmp_gb + 2.5
+    safe_cap_gb = max(0.0, free_gb - args.min_free_gb - est_raw_tmp_gb - 2.5)
+    safe_max_tok = int(safe_cap_gb * 1.073741824 / 0.426e-3)
     status = {
         "stage": "init",
         "work_dir": str(work),
         "free_disk_gb": round(free_gb, 2),
+        "est_peak_disk_gb_for_max_budget": round(est_peak_gb, 2),
+        "safe_token_cap_given_free_disk": safe_max_tok,
         "mem_avail_gb": round(mem_gb, 2),
         "gpu_free_mib": g_free,
         "gpu_used_mib": g_used,
@@ -149,7 +165,7 @@ def main() -> int:
         "last_decision": None,
     }
     write_status(work, status)
-    print(f"[orchestrator] start work={work} disk_free={free_gb:.1f}GiB mem_avail={mem_gb:.1f}GiB gpu_free={g_free}MiB", flush=True)
+    print(f"[orchestrator] start work={work} disk_free={free_gb:.1f}GiB est_peak({max_b})={est_peak_gb:.1f}GiB safe_tok_cap~{safe_max_tok} mem_avail={mem_gb:.1f}GiB gpu_free={g_free}MiB", flush=True)
     if free_gb < args.min_free_gb:
         raise RuntimeError(f"Insufficient free disk: {free_gb:.1f} GiB < min {args.min_free_gb:.1f} GiB")
 
@@ -166,12 +182,15 @@ def main() -> int:
             "--splits", "val", "test_fixed",
             "--max-per-session", str(args.max_per_session),
             "--shard-sessions", str(args.shard_sessions),
+            "--shard-max-tokens", str(args.shard_max_tokens),
             "--max-disk-gb", str(args.max_disk_gb),
             "--min-free-gb", str(args.min_free_gb),
             "--victim-mib", str(args.victim_mib),
             "--port", str(args.port),
             "--stop-file", str(stop_file),
         ]
+        if args.mixed_lengths:
+            cmd.append("--mixed-lengths")
         if args.limit_val > 0:
             cmd += ["--limit-val", str(args.limit_val)]
         if args.limit_test > 0:
@@ -202,7 +221,7 @@ def main() -> int:
             rem_min = max(1.0, (max_s - (time.time() - t_start)) / 60.0)
             status["stage"] = f"collect_to_{b}"
             write_status(work, status)
-            rc = run_step([
+            col_cmd = [
                 py_sys, "-u", str(scripts / "n10e_collect.py"),
                 "--out-dir", str(data_dir),
                 "--full19-dir", str(args.full19_dir),
@@ -210,13 +229,17 @@ def main() -> int:
                 "--target-train-tokens", str(b),
                 "--max-per-session", str(args.max_per_session),
                 "--shard-sessions", str(args.shard_sessions),
+                "--shard-max-tokens", str(args.shard_max_tokens),
                 "--max-disk-gb", str(args.max_disk_gb),
                 "--min-free-gb", str(args.min_free_gb),
                 "--max-minutes", f"{rem_min:.1f}",
                 "--victim-mib", str(args.victim_mib),
                 "--port", str(args.port),
                 "--stop-file", str(stop_file),
-            ], log_path, f"collect_to_{b}")
+            ]
+            if args.mixed_lengths:
+                col_cmd.append("--mixed-lengths")
+            rc = run_step(col_cmd, log_path, f"collect_to_{b}")
             if rc != 0:
                 raise RuntimeError(f"collect_to_{b} failed rc={rc}")
             ensure_no_bel_server()
@@ -240,8 +263,14 @@ def main() -> int:
             "--variants", *args.variants,
             "--rank", str(args.rank),
             "--epochs", str(args.epochs),
+            "--epochs-mid", str(args.epochs_mid),
+            "--epochs-large", str(args.epochs_large),
+            "--tournament-after-budget", str(args.tournament_after_budget),
+            "--prune-gap", str(args.prune_gap),
             "--patience", "20",
         ]
+        if args.init_from_prev_budget:
+            tr_cmd.append("--init-from-prev-budget")
         if args.prevmoe:
             tr_cmd.append("--prevmoe")
         rc = run_step(tr_cmd, log_path, f"train_up_to_{b}")

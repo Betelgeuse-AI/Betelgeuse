@@ -211,6 +211,24 @@ class MultiShardDataset:
         return np.array(ordered, dtype=np.int64)
 
 
+def load_prev_layer_weights(net: ResidualRouterOracle, prev_npz: Path, kind: str, device: torch.device) -> bool:
+    if not prev_npz.exists():
+        return False
+    try:
+        lz = np.load(prev_npz)
+        with torch.no_grad():
+            t_val = float(lz["temp"][0])
+            net.temp.fill_(t_val)
+            net.scale.copy_(torch.from_numpy(lz["scale"] / max(t_val, 1e-6)).to(device))
+            net.bias.copy_(torch.from_numpy(lz["bias"] / max(t_val, 1e-6)).to(device))
+            if kind in ("scale_lr", "scale_lr_silu") and "down" in lz and "up" in lz:
+                net.down.weight.copy_(torch.from_numpy(lz["down"].astype(np.float32)).to(device))
+                net.up.weight.copy_(torch.from_numpy(lz["up"].astype(np.float32) / max(t_val, 1e-6)).to(device))
+        return True
+    except Exception:
+        return False
+
+
 def fit_layer_amp(
     x_tr: np.ndarray, h_tr: np.ndarray, y_tr: np.ndarray,
     x_va: np.ndarray, y_va: np.ndarray,
@@ -218,9 +236,12 @@ def fit_layer_amp(
     kind: str, rank: int, device: torch.device,
     epochs: int = 80, batch_size: int = 256, lr: float = 3e-3, wd: float = 2e-2,
     w_hid: float = 0.5, patience: int = 18, use_amp: bool = True,
+    init_layer_npz: Path | None = None,
 ) -> tuple[ResidualRouterOracle, float, int]:
     """Train one MoE layer adapter with early stopping, best-val selection, and bf16 AMP."""
     net = ResidualRouterOracle(x_tr.shape[1], W_f, B_f, kind=kind, rank=rank).to(device)
+    if init_layer_npz is not None:
+        load_prev_layer_weights(net, init_layer_npz, kind, device)
     opt = torch.optim.AdamW(net.parameters(), lr=lr, weight_decay=wd)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1))
 
@@ -318,6 +339,7 @@ def run_single_config(
     out_dir: Path,
     device: torch.device,
     force: bool = False,
+    init_run_dir: Path | None = None,
 ) -> dict:
     mode_tag = f"prev{h}moe" if prevmoe else f"h{h}"
     run_id = f"b{budget}_{mode_tag}_{kind}_r{rank}_s{seed}"
@@ -377,11 +399,13 @@ def run_single_config(
         else:
             x_tr = mds.read_attn_row(tr_idx, sb)
             h_tr = mds.read_short_row(tr_idx, m)
+            init_npz = (init_run_dir / "layers" / f"m{m:02d}.npz") if init_run_dir else None
             net, best_va, best_ep = fit_layer_amp(
                 x_tr, h_tr, mds.ids[tr_idx, m], x_va, mds.ids[va_idx, m],
                 W_all[m], B_all[m], kind=kind, rank=rank, device=device,
                 epochs=epochs, batch_size=batch_size, lr=lr, wd=wd,
                 w_hid=w_hid, patience=patience, use_amp=use_amp,
+                init_layer_npz=init_npz,
             )
             t_val = float(net.temp.item())
             sc_w = (net.scale.detach().cpu().numpy() * t_val).astype(np.float32)
@@ -489,13 +513,24 @@ def main() -> int:
     ap.add_argument("--no-reuse-full19", action="store_true")
     ap.add_argument("--router", type=Path, default=Path.home() / "bench/n10b/router_weights.npz")
     ap.add_argument("--out-dir", type=Path, required=True)
-    ap.add_argument("--budgets", nargs="+", type=int, default=[1000, 2000, 5000, 10000, 20000, 40000, 80000])
+    ap.add_argument("--budgets", nargs="+", type=int,
+                    default=[1000, 2000, 5000, 10000, 20000, 40000, 80000, 128000, 160000, 200000])
     ap.add_argument("--horizons", nargs="+", type=int, default=[1, 2, 3, 4])
     ap.add_argument("--variants", nargs="+", choices=("scale_only", "scale_lr", "scale_lr_silu"),
                     default=["scale_only", "scale_lr"])
     ap.add_argument("--rank", type=int, default=64)
     ap.add_argument("--prevmoe", action="store_true", help="Use zero-sync prev_k_moe_blk source instead of blk-h")
     ap.add_argument("--epochs", type=int, default=80)
+    ap.add_argument("--epochs-mid", type=int, default=0,
+                    help="Optional epoch cap for budgets 40K-80K (0 = use --epochs)")
+    ap.add_argument("--epochs-large", type=int, default=0,
+                    help="Optional epoch cap for budgets >=128K (0 = use --epochs-mid or --epochs)")
+    ap.add_argument("--tournament-after-budget", type=int, default=0,
+                    help="Above this budget, prune variants lagging best variant at same h by > --prune-gap on val")
+    ap.add_argument("--prune-gap", type=float, default=0.015,
+                    help="val recall@10 lag threshold for staged tournament pruning")
+    ap.add_argument("--init-from-prev-budget", action="store_true",
+                    help="Warm-start each budget from the previous completed budget checkpoint (production mode)")
     ap.add_argument("--batch-size", type=int, default=256)
     ap.add_argument("--lr", type=float, default=3e-3)
     ap.add_argument("--wd", type=float, default=2e-2)
@@ -553,20 +588,55 @@ def main() -> int:
     B_all = torch.from_numpy(rz["B"].astype(np.float32)).to(device)
 
     all_results = []
+    active_variants: dict[int, set[str]] = {h: set(args.variants) for h in args.horizons}
+    prev_run_dir: dict[tuple[int, str], Path] = {}
+    pruned_log: list[dict] = []
+
     for b in run_budgets:
         sub_tr = nested_tr[:b]
+        if args.epochs_large > 0 and b >= 128000:
+            ep_b = args.epochs_large
+        elif args.epochs_mid > 0 and b >= 40000:
+            ep_b = args.epochs_mid
+        else:
+            ep_b = args.epochs
+        lr_b = args.lr * (0.5 if args.init_from_prev_budget and prev_run_dir else 1.0)
+        b_scores: dict[int, dict[str, float]] = {}
+
         for h in args.horizons:
             for kind in args.variants:
+                if kind not in active_variants[h]:
+                    continue
                 rnk = args.rank if kind in ("scale_lr", "scale_lr_silu") else 0
+                init_dir = prev_run_dir.get((h, kind)) if args.init_from_prev_budget else None
                 res = run_single_config(
                     mds=mds, W_all=W_all, B_all=B_all,
                     tr_idx=sub_tr, va_idx=va_all, eval_splits=eval_splits,
                     budget=b, h=h, kind=kind, rank=rnk, prevmoe=args.prevmoe,
-                    epochs=args.epochs, batch_size=args.batch_size, lr=args.lr, wd=args.wd,
+                    epochs=ep_b, batch_size=args.batch_size, lr=lr_b, wd=args.wd,
                     w_hid=args.w_hid, patience=args.patience, seed=args.seed,
                     use_amp=not args.no_amp, out_dir=out_dir, device=device, force=args.force,
+                    init_run_dir=init_dir,
                 )
                 all_results.append(res)
+                b_scores.setdefault(h, {})[kind] = float(res["val_recall_at_10"])
+                prev_run_dir[(h, kind)] = out_dir / res["run_id"]
+
+        # Staged tournament pruning after --tournament-after-budget (keeps scientific curves for small/mid budgets)
+        if args.tournament_after_budget > 0 and b >= args.tournament_after_budget:
+            for h, vmap in b_scores.items():
+                if len(vmap) < 2:
+                    continue
+                best_k = max(vmap, key=lambda k: vmap[k])
+                best_v = vmap[best_k]
+                for k, v in list(vmap.items()):
+                    if k != best_k and (best_v - v) > args.prune_gap and k in active_variants[h]:
+                        active_variants[h].remove(k)
+                        msg = {"after_budget": b, "h": h, "pruned": k, "kept": best_k,
+                               "val_r10_pruned": round(v, 4), "val_r10_best": round(best_v, 4),
+                               "gap": round(best_v - v, 4)}
+                        pruned_log.append(msg)
+                        print(f"  [tournament prune] after b={b} h={h}: drop {k} ({v:.4f}) vs {best_k} ({best_v:.4f})", flush=True)
 
     idx_p = out_dir / "training_index.json"
     idx_p.write_text(json.dumps({
@@ -578,6 +648,9 @@ def main() -> int:
         "rank": args.rank,
         "prevmoe": args.prevmoe,
         "seed": args.seed,
+        "init_from_prev_budget": args.init_from_prev_budget,
+        "tournament_after_budget": args.tournament_after_budget,
+        "pruned": pruned_log,
         "runs": [{k: v for k, v in r.items() if k != "per_layer"} for r in all_results],
     }, indent=2))
     print(f"[n10e_train] wrote {idx_p} ({len(all_results)} runs)", flush=True)

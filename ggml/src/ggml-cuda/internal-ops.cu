@@ -137,42 +137,65 @@ static __global__ void nemo_bf16win_mv_kernel(const uint8_t * __restrict__ raw,
 }
 
 // One warp emulates the native SM86 MMVF block. Each logical lane consumes adjacent pairs.
-static __device__ __forceinline__ void nemo_window_block(const uint8_t * raw, const uint8_t * codes,
-        const uint32_t * offsets, const uint8_t * escapes, unsigned base, int block, unsigned (&words)[8]) {
-    const int lane = threadIdx.x % 32;
+static __device__ __forceinline__ void nemo_window_block(const uint8_t * __restrict__ raw, const uint8_t * __restrict__ codes,
+        const uint32_t * __restrict__ offsets, const uint8_t * __restrict__ escapes, unsigned base, size_t block, unsigned (&words)[8]) {
+    const int lane = threadIdx.x & 31;
     const uint8_t * c = codes + block * 96 + lane;
-    const unsigned bits = c[0] | (c[32] << 8) | (c[64] << 16);
-    unsigned cursor = offsets[block];
+    const uint8_t * r = raw + block * 256 + lane;
+    const unsigned c0 = __ldcs(c);
+    const unsigned c1 = __ldcs(c + 32);
+    const unsigned c2 = __ldcs(c + 64);
+    unsigned cursor = __ldcs(offsets + block);
+    unsigned sm[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        const unsigned code = (bits >> (3 * i)) & 7;
-        const unsigned mask = __ballot_sync(~0u, code == 7);
-        const unsigned pos = cursor + __popc(mask & ((1u << lane) - 1));
-        const unsigned e = code == 7 ? escapes[pos] : base + code;
-        const unsigned sm = raw[block * 256 + 32 * i + lane];
-        words[i] = ((sm & 128) << 8) | (e << 7) | (sm & 127);
+        sm[i] = __ldcs(r + 32 * i);
+    }
+    const unsigned bits = c0 | (c1 << 8) | (c2 << 16);
+    const bool any_esc = __any_sync(~0u,
+        ((bits & 7u) == 7u) | (((bits >> 3) & 7u) == 7u) | (((bits >> 6) & 7u) == 7u) | (((bits >> 9) & 7u) == 7u) |
+        (((bits >> 12) & 7u) == 7u) | (((bits >> 15) & 7u) == 7u) | (((bits >> 18) & 7u) == 7u) | (((bits >> 21) & 7u) == 7u));
+    if (!any_esc) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const unsigned e = base + ((bits >> (3 * i)) & 7u);
+            words[i] = ((sm[i] & 128u) << 8) | (e << 7) | (sm[i] & 127u);
+        }
+        return;
+    }
+    const unsigned lmask = (1u << lane) - 1u;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const unsigned code = (bits >> (3 * i)) & 7u;
+        const unsigned mask = __ballot_sync(~0u, code == 7u);
+        const unsigned pos = cursor + __popc(mask & lmask);
+        const unsigned e = code == 7u ? escapes[pos] : base + code;
+        words[i] = ((sm[i] & 128u) << 8) | (e << 7) | (sm[i] & 127u);
         cursor += __popc(mask);
     }
 }
 
 template<int warps>
-static __global__ void nemo_window_native_mv(const uint8_t * raw, const uint8_t * codes, const uint32_t * offsets,
-        const uint8_t * escapes, const float2 * x, float * dst, int rows, int cols, unsigned base) {
+static __global__ void nemo_window_native_mv(const uint8_t * __restrict__ raw, const uint8_t * __restrict__ codes,
+        const uint32_t * __restrict__ offsets, const uint8_t * __restrict__ escapes,
+        const float2 * __restrict__ x, float * __restrict__ dst, int rows, int cols, unsigned base) {
     const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     if (row >= rows) {
         return;
     }
-    const int lane = threadIdx.x % 32;
+    const int lane = threadIdx.x & 31;
     float sums[8] = {};
     constexpr int blocks = warps == 6 ? 3 : 2;
-    for (int j = 0; j < cols / 256; j += blocks) {
+    const int nb = cols / 256;
+    const size_t rbase = (size_t) row * nb;
+    for (int j = 0; j < nb; j += blocks) {
 #pragma unroll
         for (int b = 0; b < blocks; ++b) {
             unsigned words[8];
-            nemo_window_block(raw, codes, offsets, escapes, base, row * (cols / 256) + j + b, words);
+            nemo_window_block(raw, codes, offsets, escapes, base, rbase + j + b, words);
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const float2 v = x[(j + b) * 128 + i * 32 + lane];
+                const float2 v = __ldg(x + (j + b) * 128 + i * 32 + lane);
                 float & sum = sums[(4*b + i) % warps];
                 sum = fmaf(__uint_as_float(words[2*i] << 16), v.x, sum);
                 sum = fmaf(__uint_as_float(words[2*i + 1] << 16), v.y, sum);
