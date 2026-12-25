@@ -3010,6 +3010,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_section("muse glimmer").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--glimmer-kv"}, "TYPE",
+        "KV cache backend for the Glimmer engine: auto (default: BasinKV above 4096 positions, native below), "
+        "basin8 (BasinKV INT8 host tier), basin4 (BasinKV WHT4 host tier), or a native CUDA flash-attention KV type "
+        "kept in VRAM: f16, bf16, q8_0, q4_0, q5_0, q5_1, q4_1, f8_e4m3. Native KV is O(n_ctx) in VRAM and is capped "
+        "by free device memory. Legacy env: BEL_GLIMMER_KV",
+        [](common_params & params, const std::string & value) {
+            static const char * allowed[] = {"auto", "basin8", "basin4", "f16", "bf16", "q8_0", "q4_0",
+                                             "q5_0", "q5_1", "q4_1", "f8_e4m3", "f32"};
+            bool ok = false;
+            for (const char * a : allowed) if (value == a) { ok = true; break; }
+            if (!ok) {
+                throw std::invalid_argument("--glimmer-kv must be one of: auto, basin8, basin4, f16, bf16, q8_0, q4_0, q5_0, q5_1, q4_1, f8_e4m3, f32");
+            }
+            params.glimmer_kv = value;
+        }
+    ).set_section("muse glimmer").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
         {"--glimmer-ngram"},
         {"--no-glimmer-ngram"},
         "enable optional prompt n-gram lookup before DFlash in --glimmer-mode agent (default: disabled). Legacy env: BEL_GLIMMER_NGRAM",

@@ -179,6 +179,7 @@ struct glimmer_engine::impl {
     std::string mode;
     std::string draft_name = "none";
     int basin_bits = 0;
+    ggml_type native_kv = GGML_TYPE_COUNT;
     bool ngram = false;
     bool trace = false;
     bool df = false;
@@ -343,9 +344,33 @@ struct glimmer_engine::impl {
         if (cfg.basin_bits != 0 && cfg.basin_bits != 4 && cfg.basin_bits != 8) {
             throw std::runtime_error("--glimmer-basin must be 4 or 8");
         }
-        const bool cold = capacity > 4096 || cfg.basin_bits != 0;
-        const int bits = cfg.basin_bits == 4 ? 4 : 8;
+        // --glimmer-kv: auto (BasinKV above 4096 positions, native below), basin8/basin4 (BasinKV at any
+        // context length), or a native ggml flash-attention KV type kept in VRAM (f16, bf16, q8_0, q4_0, ...).
+        // Native KV is O(n_ctx) in VRAM: it is exact attention over the whole context, but it does not fit
+        // long contexts on the 12 GiB cards the BasinKV profile was tuned for.
+        const std::string kv_sel = cfg.kv.empty() ? "auto" : cfg.kv;
+        const bool kv_forced_basin = kv_sel == "basin8" || kv_sel == "basin4";
+        const bool kv_forced_native = kv_sel != "auto" && !kv_forced_basin;
+        if (cfg.basin_bits != 0 && kv_sel != "auto") {
+            throw std::runtime_error("use either --glimmer-kv or --glimmer-basin, not both");
+        }
+        bool cold = kv_forced_basin || (kv_sel == "auto" && capacity > 4096);
+        const int bits = kv_sel == "basin4" ? 4 : (cfg.basin_bits == 4 ? 4 : 8);
         basin_bits = cold ? bits : 0;
+        native_kv = GGML_TYPE_COUNT;
+        if (!cold) {
+            static const std::pair<const char *, ggml_type> kvs[] = {
+                {"f32", GGML_TYPE_F32}, {"f16", GGML_TYPE_F16}, {"bf16", GGML_TYPE_BF16},
+                {"q8_0", GGML_TYPE_Q8_0}, {"q4_0", GGML_TYPE_Q4_0}, {"q4_1", GGML_TYPE_Q4_1},
+                {"q5_0", GGML_TYPE_Q5_0}, {"q5_1", GGML_TYPE_Q5_1}, {"f8_e4m3", GGML_TYPE_F8_E4M3},
+            };
+            native_kv = GGML_TYPE_Q4_0; // upstream default for the native short-context path
+            if (kv_forced_native) {
+                bool found = false;
+                for (const auto & kv : kvs) if (kv_sel == kv.first) { native_kv = kv.second; found = true; break; }
+                if (!found) throw std::runtime_error("invalid --glimmer-kv: " + kv_sel);
+            }
+        }
         const auto & lora = cfg.solo_path;
         if (solo) {
             check_file(lora, 235297504, "--glimmer-solo (Muse-Glimmer-SoloSpec-F16.gguf)");
@@ -537,7 +562,17 @@ struct glimmer_engine::impl {
                 if (mt.name == "token_embd.weight") continue;
                 if (mt.type == GGML_TYPE_FQ4_G256) packed_mib += double(mt.size) / mib * 0.878;
             }
-            const double kv_gpu_mib = 104 + 125 * std::min(capacity, 1048576) / 1048576.0 + 16;
+            double kv_gpu_mib = 0;
+            if (cold) {
+                kv_gpu_mib = 104 + 125 * std::min(capacity, 1048576) / 1048576.0 + 16;
+            } else {
+                // Native KV: 13 full-attention layers over the whole context plus the 39 SWA layers
+                // at their 2048-token window. Same arithmetic as ggml's KV buffer sizing.
+                const double bpe = double(ggml_type_size(native_kv)) / double(ggml_blck_size(native_kv));
+                const double full = 13.0 * 2 * 2 * 128 * double(capacity) * bpe;
+                const double swa  = 39.0 * 2 * 2 * 128 * 2048.0 * bpe;
+                kv_gpu_mib = (full + swa) / mib;
+            }
             double draft_mib = 0;
             if (df) { struct stat st{}; if (stat(draft.c_str(), &st) == 0) draft_mib = double(st.st_size) / mib + 160; }
             const double reserve_mib = (mmproj_mode == 1) ? cfg.vram_reserve_mib : 0;
@@ -550,6 +585,11 @@ struct glimmer_engine::impl {
             } else {
                 fprintf(stderr, "glimmer auto-fit: packed=%.1f MiB budget=%.1f MiB -> spill offload=%d arena=%.1f MiB\n",
                         packed_mib, budget_mib, gws.offload, arena);
+                if (kv_forced_native) {
+                    throw std::runtime_error("--glimmer-kv " + kv_sel + " at -c " + std::to_string(capacity) +
+                        " does not fit in VRAM next to the packed target (need ~" + std::to_string(int(packed_mib + kv_gpu_mib)) +
+                        " MiB, budget " + std::to_string(int(budget_mib)) + " MiB): lower -c or use --glimmer-kv basin8");
+                }
             }
         }
         if (const char * e = getenv("G11_OFFLOAD")) gws.offload = std::max(0, atoi(e));
@@ -560,11 +600,11 @@ struct glimmer_engine::impl {
             split = (mode == "agent");
         }
         if (mode == "agent") {
-            if (capacity <= 4096 || bits != 8) {
-                throw std::runtime_error("--glimmer-mode agent needs -c 4097..1056768 and INT8 BasinKV; use --glimmer-mode da2 for other profiles");
+            if (cold && bits != 8) {
+                throw std::runtime_error("--glimmer-mode agent requires INT8 BasinKV; --glimmer-basin 4 (WHT4) is not supported, use --glimmer-mode da2");
             }
-            if (capacity > 262144) {
-                fprintf(stderr, "glimmer warning: --glimmer-mode agent above 262144 positions is outside the upstream validated range\n");
+            if (cold && (capacity <= 4096 || capacity > 262144)) {
+                fprintf(stderr, "glimmer warning: --glimmer-mode agent outside -c 4097..262144 is outside the upstream validated range\n");
             }
             split = true;
             gws.wide_zip = true;
@@ -662,7 +702,7 @@ struct glimmer_engine::impl {
         cp.n_threads = cp.n_threads_batch = 6;
         cp.n_outputs_max = cp.n_outputs_max_per_seq = df || solo ? 16 : 1;
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-        cp.type_k = cp.type_v = GGML_TYPE_Q4_0;
+        cp.type_k = cp.type_v = cold ? GGML_TYPE_Q4_0 : native_kv;
         if (cold) {
             g6basin.async_decode = true;
             g6basin.init(model, cp.n_ctx, bits, g6_stage_kv);

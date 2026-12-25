@@ -11,6 +11,7 @@ struct glimmer_config {
     std::string draft_path;
     std::string solo_path;
     int basin_bits = 0; // 0 = auto (native <=4096, INT8 >4096), 4 = WHT4, 8 = INT8
+    std::string kv;     // --glimmer-kv: "" = auto, "basin8", "basin4", or a native ggml KV type name kept in VRAM
     bool ngram = false;
     bool trace = false;
     int mmproj_mode = 0; // 0 = cpu projector, 1 = permanently resident GPU, 2 = dynamic GPU (evict/restore)
