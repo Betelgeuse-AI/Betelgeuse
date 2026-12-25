@@ -676,6 +676,7 @@ struct common_params {
     std::string glimmer_solo;             // --glimmer-solo PATH
     int32_t glimmer_basin          = 0;   // --glimmer-basin 4|8 (0 = auto)
     std::string glimmer_kv;               // --glimmer-kv: "" (auto: BasinKV >4096) | "basin8" | "basin4" | native ggml type name
+    int32_t glimmer_ubatch         = 0;   // --glimmer-ubatch N (0 = profile default: 512/256/128)
     int32_t glimmer_ngram          = -1;  // --glimmer-ngram / --no-glimmer-ngram (-1 = unset)
     int32_t glimmer_trace          = -1;  // --glimmer-trace / --no-glimmer-trace (-1 = unset)
     std::string glimmer_mmproj_mode;      // --glimmer-mmproj-mode: "" (legacy) | "cpu" | "gpu" | "dynamic" | "auto"

@@ -3027,6 +3027,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_section("muse glimmer").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"--glimmer-ubatch"}, "N",
+        "prefill micro-batch rows for the Glimmer engine (default: profile value, 512 for agent). "
+        "Decode keeps its own 64-row verify batch. 1024 measured +9.5% prefill at +254 MiB VRAM "
+        "on a 16 GiB card; 4096 exhausts VRAM. Legacy env: BEL_GLIMMER_UBATCH",
+        [](common_params & params, int value) {
+            if (value < 64 || value > 4096) {
+                throw std::invalid_argument("--glimmer-ubatch must be 64..4096");
+            }
+            params.glimmer_ubatch = value;
+        }
+    ).set_section("muse glimmer").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
         {"--glimmer-ngram"},
         {"--no-glimmer-ngram"},
         "enable optional prompt n-gram lookup before DFlash in --glimmer-mode agent (default: disabled). Legacy env: BEL_GLIMMER_NGRAM",

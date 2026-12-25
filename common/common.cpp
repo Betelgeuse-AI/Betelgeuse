@@ -2026,6 +2026,16 @@ void common_params_resolve_bel_env(common_params & params) {
     } else if (const char * e = env_str("BEL_GLIMMER_SOLO")) {
         from_env("BEL_GLIMMER_SOLO", "--glimmer-solo", e, true);
     }
+    if (params.glimmer_ubatch == 0) {
+        if (const char * e = env_str("BEL_GLIMMER_UBATCH")) {
+            const int v = std::stoi(e);
+            if (v < 64 || v > 4096) throw std::invalid_argument("BEL_GLIMMER_UBATCH must be 64..4096");
+            params.glimmer_ubatch = v;
+            from_env("BEL_GLIMMER_UBATCH", "--glimmer-ubatch", e, false);
+        }
+    } else if (const char * e = env_str("BEL_GLIMMER_UBATCH")) {
+        from_env("BEL_GLIMMER_UBATCH", "--glimmer-ubatch", e, true);
+    }
     if (params.glimmer_kv.empty()) {
         if (const char * e = env_str("BEL_GLIMMER_KV")) {
             params.glimmer_kv = e;
@@ -2074,7 +2084,7 @@ void common_params_resolve_bel_env(common_params & params) {
     if (params.glimmer_mode.empty()) {
         if (!params.glimmer_draft.empty() || !params.glimmer_solo.empty() ||
                 params.glimmer_basin != 0 || params.glimmer_ngram > 0 || params.glimmer_trace > 0 || !params.glimmer_mmproj_mode.empty() ||
-                !params.glimmer_kv.empty()) {
+                !params.glimmer_kv.empty() || params.glimmer_ubatch != 0) {
             throw std::invalid_argument("Glimmer options (--glimmer-draft, --glimmer-solo, --glimmer-basin, --glimmer-kv, --glimmer-ngram, --glimmer-trace) require --glimmer-mode");
         }
     } else {

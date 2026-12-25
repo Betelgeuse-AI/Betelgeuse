@@ -594,6 +594,7 @@ struct glimmer_engine::impl {
         }
         if (const char * e = getenv("G11_OFFLOAD")) gws.offload = std::max(0, atoi(e));
         if (const char * e = getenv("G11_ARENA_MIB")) arena = atof(e);
+
         if (iq3) {
             arena = 0;
             gws.ubatch = iq3_ubatch;
@@ -609,6 +610,11 @@ struct glimmer_engine::impl {
             split = true;
             gws.wide_zip = true;
             gws.ubatch = 512;
+        }
+        if (cfg.ubatch) {
+            gws.ubatch = cfg.ubatch;
+            fprintf(stderr, "glimmer: prefill ubatch override=%d (profile default was %d)\n",
+                    gws.ubatch, cold ? (mix ? 512 : 256) : df || solo ? 128 : 512);
         }
         if (ngram && !split) {
             throw std::runtime_error("--glimmer-ngram requires --glimmer-mode agent");
