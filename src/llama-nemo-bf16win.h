@@ -23,6 +23,7 @@ struct llama_nemo_bf16win_entry {
     int64_t       padded  = 0;
     bool          paired  = false;
     bool          c42     = false;
+    bool          row_off = false; // offsets holds 1 uint32 per row instead of 1 per 256-block.
     int32_t       row_base_off = -1; // >=0: per-row base table offset in escapes tensor.
 };
 

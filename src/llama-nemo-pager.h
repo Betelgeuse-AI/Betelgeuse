@@ -30,6 +30,14 @@ struct llama_nemo_pager {
     std::unique_ptr<llama_nemo_reuse> reuse;
     std::vector<char *> landing;
     std::array<char *, pf_experts> pf_ptrs{};
+    int nss_cap = nss_depth;
+    int pf_cap = pf_experts;
+    int nss_total = nss_depth; // nss_cap * (dbuf ? 2 : 1)
+    int cur_bank = 0;
+    int ex_base = 0;
+    int host_sample = 64;
+    bool use_dbuf = false;
+    bool use_split2 = false;
     std::array<int, pf_experts> pf_exchange_slot;
     std::array<int, nss_depth> exchange;
     int exchanges = 0;
@@ -176,9 +184,23 @@ struct llama_nemo_pager {
                 throw std::runtime_error("Nemo BEL_NEMO_NSS requested but failed to validate");
             }
         }
+        const char * orc_env = std::getenv("BEL_NEMO_ORACLE");
+        const bool has_oracle = orc_env && *orc_env;
+        const char * nd_env = std::getenv("BEL_NEMO_NSS_DEPTH");
+        nss_cap = (use_nss && nd_env && *nd_env) ? std::max(10, std::min(nss_depth, std::atoi(nd_env))) : nss_depth;
+        const char * npr_env = std::getenv("BEL_NEMO_NO_PF_RESERVE");
+        pf_cap = (!has_oracle && npr_env && std::atoi(npr_env) != 0) ? 0 : pf_experts;
+        const char * db_env = std::getenv("BEL_NEMO_DBUF");
+        use_dbuf = use_nss && db_env && std::atoi(db_env) != 0;
+        nss_total = use_dbuf ? (nss_cap * 2) : nss_cap;
+        const char * s2_env = std::getenv("BEL_NEMO_SPLIT2");
+        use_split2 = use_nss && s2_env && std::atoi(s2_env) != 0;
+        if (const char * hs_env = std::getenv("BEL_NEMO_HOST_SAMPLE"); hs_env && *hs_env) {
+            host_sample = std::max(0, std::atoi(hs_env));
+        }
         bytes = mib * 1024 * 1024;
         const size_t stage_bytes = use_nss
-                ? (nss_depth + pf_experts) * BEL_NEMO_EXPERT_BYTES
+                ? (size_t(nss_total) + size_t(pf_cap)) * BEL_NEMO_EXPERT_BYTES
                 : (depth + pf_experts * 2) * stride;
         const int slots = (bytes - stage_bytes) / BEL_NEMO_EXPERT_BYTES;
         directory.assign(lru.crf.size(), -1);
@@ -234,11 +256,11 @@ struct llama_nemo_pager {
         memory = static_cast<char *>(base);
         if (reuse) {
             exchange.fill(-1);
-            for (int i = 0; i < nss_depth; ++i) {
+            for (int i = 0; i < nss_total; ++i) {
                 landing.push_back(memory + size_t(i) * BEL_NEMO_EXPERT_BYTES);
             }
-            for (int i = 0; i < pf_experts; ++i) {
-                pf_ptrs[i] = memory + (nss_depth + size_t(i)) * BEL_NEMO_EXPERT_BYTES;
+            for (int i = 0; i < pf_cap; ++i) {
+                pf_ptrs[i] = memory + (size_t(nss_total) + size_t(i)) * BEL_NEMO_EXPERT_BYTES;
             }
             for (int i = 0; i < slots; ++i) {
                 landing.push_back(memory + stage_bytes + size_t(i) * BEL_NEMO_EXPERT_BYTES);
@@ -254,27 +276,28 @@ struct llama_nemo_pager {
         if (cudaEventCreateWithFlags(&done_ev, cudaEventDisableTiming) != cudaSuccess) {
             throw std::runtime_error("Nemo DMA event creation failed");
         }
-        LLAMA_LOG_INFO("Nemo pager: GPU %d, host %d slots, %d projection stages (nss=%d host_pol=%d pf_gate=%d)\n",
-                lru.n_slots, slots, depth, (int) use_nss, host_policy, pf_demand_gate);
+        LLAMA_LOG_INFO("Nemo pager: GPU %d, host %d slots, stage=%d+%d (nss=%d dbuf=%d split2=%d hsample=%d host_pol=%d pf_gate=%d)\n",
+                lru.n_slots, slots, nss_total, pf_cap, (int) use_nss, (int) use_dbuf, (int) use_split2, host_sample, host_policy, pf_demand_gate);
     }
 
     char * host(int slot, int part) const {
         if (reuse) {
-            return landing[nss_depth + slot] + size_t(part) * projection;
+            return landing[nss_total + slot] + size_t(part) * projection;
         }
         const size_t stage_bytes = use_nss
-                ? (nss_depth + pf_experts) * BEL_NEMO_EXPERT_BYTES
+                ? (size_t(nss_total) + size_t(pf_cap)) * BEL_NEMO_EXPERT_BYTES
                 : (depth + pf_experts * 2) * stride;
         return memory + stage_bytes + (size_t(slot) * 2 + part) * projection;
     }
 
     char * nss_stage(int idx) const {
-        return reuse ? landing[idx] : memory + size_t(idx) * BEL_NEMO_EXPERT_BYTES;
+        const int off = use_dbuf ? (cur_bank * nss_cap + idx) : idx;
+        return reuse ? landing[off] : memory + size_t(off) * BEL_NEMO_EXPERT_BYTES;
     }
 
     char * pf_stage(int pf_slot, int part) const {
         if (use_nss) {
-            char * base = reuse ? pf_ptrs[pf_slot] : memory + (nss_depth + size_t(pf_slot)) * BEL_NEMO_EXPERT_BYTES;
+            char * base = reuse ? pf_ptrs[pf_slot] : memory + (size_t(nss_total) + size_t(pf_slot)) * BEL_NEMO_EXPERT_BYTES;
             return base + size_t(part) * projection;
         }
         return memory + (depth + size_t(pf_slot) * 2 + part) * stride;
@@ -331,7 +354,7 @@ struct llama_nemo_pager {
                          const float * pred_scores, int n_pred, float tau, int budget) {
         poll_pf_cqes();
         // Reclaim ONLY unbound ready buffers whose target layer already passed (fixes h>=2!).
-        for (int s = 0; s < pf_experts; ++s) {
+        for (int s = 0; s < pf_cap; ++s) {
             if (pf_state[s] == 2 && pf_key[s] >= 0) {
                 const int pl = lru.key_layer(pf_key[s]);
                 if (pl <= active_il || pl > tgt_il) {
@@ -360,7 +383,7 @@ struct llama_nemo_pager {
             if (directory[key] >= 0) continue;                   // already in host RAM
             if (pf_dir[key] >= 0) continue;                      // already in prefetch ring
             int ps = -1;
-            for (int s = 0; s < pf_experts; ++s) {
+            for (int s = 0; s < pf_cap; ++s) {
                 if (pf_state[s] == 0) { ps = s; break; }
             }
             if (ps < 0) break;
@@ -428,7 +451,8 @@ struct llama_nemo_pager {
             // Sample last demand times, not the order in which pairs left the GPU.
             double oldest = -1;
             slot = -1;
-            for (int i = 0; i < 64 || slot < 0; ++i) {
+            const int probes = host_sample == 0 ? (int) keys.size() : std::min<int>(host_sample, (int) keys.size());
+            for (int i = 0; i < probes || slot < 0; ++i) {
                 const int candidate = hand;
                 hand = (hand + 1) % keys.size();
                 const int cached = keys[candidate];
@@ -494,15 +518,15 @@ struct llama_nemo_pager {
         // Both the landing buffer and the old host slot may still be H2D sources until done_ev signals.
         for (int i = 0; i < exchanges; ++i) {
             if (exchange[i] >= 0) {
-                std::swap(landing[i], landing[nss_depth + exchange[i]]);
+                std::swap(landing[ex_base + i], landing[nss_total + exchange[i]]);
                 exchange[i] = -1;
             }
         }
         exchanges = 0;
-        for (int s = 0; s < pf_experts; ++s) {
+        for (int s = 0; s < pf_cap; ++s) {
             if (pf_state[s] == 3) {
                 if (pf_exchange_slot[s] >= 0) {
-                    std::swap(pf_ptrs[s], landing[nss_depth + pf_exchange_slot[s]]);
+                    std::swap(pf_ptrs[s], landing[nss_total + pf_exchange_slot[s]]);
                     pf_exchange_slot[s] = -1;
                 }
                 if (pf_key[s] >= 0) pf_dir[pf_key[s]] = -1;
@@ -552,32 +576,63 @@ struct llama_nemo_pager {
                const std::vector<int32_t> & previous, bool overlap, bool decode) {
         host_hits = saves = read_bytes = 0;
         GGML_ASSERT(pending == 0);
-        retire_pending();
+        if (use_dbuf) {
+            cur_bank ^= 1;
+        } else {
+            retire_pending();
+        }
         if (reuse) {
             reuse->observe(lru, layer);
             reuse->recycle(lru, directory);
         }
-        // Pass 0: submit NNS1 O_DIRECT SSD reads immediately so NVMe seeks overlap CUDA DMA API calls.
+        // Pass 0: submit NNS1 O_DIRECT SSD reads immediately so NVMe seeks overlap CUDA DMA API calls (and done_ev when dbuf=1).
         int pre_submitted = 0;
         std::vector<uint8_t> is_pre_ssd(fills.size(), 0);
-        if (submit_first && use_nss && fills.size() <= (size_t) nss_depth) {
+        if (submit_first && use_nss && fills.size() <= (size_t) nss_cap) {
+            int first_fi = -1;
             for (size_t fi = 0; fi < fills.size(); ++fi) {
                 const auto & f = fills[fi];
                 const int key = lru.make_key(layer, f.expert);
                 if (directory[key] >= 0) continue;
                 if (const int ps = pf_dir[key]; ps >= 0 && (pf_state[ps] == 1 || pf_state[ps] == 2 || pf_state[ps] == 4)) continue;
-                char * stage = nss_stage(pending);
-                const unsigned len = unsigned(BEL_NEMO_EXPERT_BYTES);
-                auto * sqe = io_uring_get_sqe(&ring);
-                if (!sqe) break;
-                io_uring_prep_read(sqe, nss_fd, stage, len, nss_offset(layer, f.expert));
-                io_uring_sqe_set_data64(sqe, pending);
-                reads[pending++] = { nullptr, stage, len, true, f.slot };
-                read_bytes += len;
                 is_pre_ssd[fi] = 1;
+                if (first_fi < 0) first_fi = (int) fi;
                 ++pre_submitted;
             }
-            if (pre_submitted > 0) submit();
+            if (use_split2 && pre_submitted == 1) {
+                const auto & f = fills[(size_t) first_fi];
+                char * stage = nss_stage(0);
+                const size_t base_off = nss_offset(layer, f.expert);
+                for (int part = 0; part < 2; ++part) {
+                    auto * sqe = io_uring_get_sqe(&ring);
+                    GGML_ASSERT(sqe);
+                    io_uring_prep_read(sqe, nss_fd, stage + size_t(part) * projection, unsigned(projection), base_off + size_t(part) * projection);
+                    io_uring_sqe_set_data64(sqe, pending);
+                    reads[pending++] = { banks[part] + size_t(f.slot) * projection, stage + size_t(part) * projection, unsigned(projection), false, f.slot };
+                    read_bytes += projection;
+                }
+                submit();
+            } else if (pre_submitted > 0) {
+                for (size_t fi = 0; fi < fills.size(); ++fi) {
+                    if (!is_pre_ssd[fi]) continue;
+                    const auto & f = fills[fi];
+                    char * stage = nss_stage(pending);
+                    const unsigned len = unsigned(BEL_NEMO_EXPERT_BYTES);
+                    auto * sqe = io_uring_get_sqe(&ring);
+                    if (!sqe) { is_pre_ssd[fi] = 0; break; }
+                    io_uring_prep_read(sqe, nss_fd, stage, len, nss_offset(layer, f.expert));
+                    io_uring_sqe_set_data64(sqe, pending);
+                    reads[pending++] = { nullptr, stage, len, true, f.slot };
+                    read_bytes += len;
+                }
+                submit();
+            }
+        }
+        if (use_dbuf) {
+            retire_pending();
+            ex_base = cur_bank * nss_cap;
+        } else {
+            ex_base = 0;
         }
         int pre_idx = 0;
         std::vector<std::pair<char *, char *>> deferred_d2h;
@@ -660,7 +715,7 @@ struct llama_nemo_pager {
                 io_uring_sqe_set_data64(sqe, pending);
                 reads[pending++] = { nullptr, stage, len, true, f.slot };
                 read_bytes += len;
-                if (pending == nss_depth) {
+                if (pending == nss_cap) {
                     submit();
                     finish();
                 }
