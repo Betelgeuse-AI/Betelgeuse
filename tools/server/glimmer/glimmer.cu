@@ -1377,6 +1377,119 @@ struct glimmer_engine::impl {
         return media.size() == prefix_media.size() || media[prefix_media.size()].pos >= int(prefix.size());
     }
 
+    // Longest prefix the cached prompt and this request share, in tokens.
+    //
+    // This is llama.cpp's get_common_prefix for the single-slot Glimmer engine:
+    // editing a message in the middle of a chat only invalidates the tokens from
+    // that message on, so the turns before it keep their KV instead of the whole
+    // conversation being prefilled again. Image rows are LLAMA_TOKEN_NULL in the
+    // token list, so they are compared by content (glimmer_media::same) and the
+    // prefix stops before the first image that changed.
+    //
+    // media_keep receives the number of cached images that are still valid.
+    int common_prefix(const tokens & input, const std::vector<glimmer_media> & media, size_t & media_keep) const {
+        const int lim = std::min(int(prefix.size()), int(input.size()));
+        int cp = 0;
+        size_t m = 0;
+        while (cp < lim) {
+            if (m < prefix_media.size() && cp >= prefix_media[m].pos) {
+                const glimmer_media & old = prefix_media[m];
+                if (cp < old.pos) break;
+                // An image row spans [pos, end): it can only be kept whole, and
+                // only when the new request carries the very same content id.
+                if (cp > old.pos) break;
+                if (m >= media.size() || !media[m].same(old)) break;
+                cp = old.end();
+                ++m;
+                continue;
+            }
+            if (input[cp] != prefix[cp]) break;
+            ++cp;
+        }
+        media_keep = m;
+        return cp;
+    }
+
+    // Restore target + BasinKV to the first `cut` tokens of the cached
+    // prefix and drop everything after it. Returns the cut point, or -1 when
+    // the cached state cannot be cut (the caller then starts from an empty
+    // cache).
+    //
+    // `seq_rm` can only roll the KV back within the SWA window of the
+    // restored end, so the cut is the deepest point that stays in the
+    // window: cut = max(keep, prefix.size() - n_swa). Tokens in [keep, cut)
+    // are common prefix, so their KV is already correct and prefill starts
+    // at cut instead of keep. The draft is a 2048-token sliding window of
+    // target hidden states (`dft.inject` evicts positions below end-2048),
+    // so a cut deeper than that window has no complete draft state to
+    // restore. When prefill will run (cut < prompt size) that is fine:
+    // prefill() injects the new positions and decode injects every
+    // committed token, so the window rebuilds itself, and the draft only
+    // proposes -- the target verifies every token, so a partially refilled
+    // window can only lower acceptance, never correctness. When cut ==
+    // prompt size there is no prefill to rebuild the window, so the draft
+    // must be cut successfully or the request falls back to a full prefill
+    // (propose() asserts the draft KV ends at pos-1).
+    int restore_prefix(int keep, size_t media_keep, int prompt_size) {
+        if (keep <= 0 || prefix.empty() || target_state.empty()) return -1;
+        restore_state(ctx, target_state);
+        // `seq_rm` can only roll the KV back within the SWA window of the
+        // restored end, and the restored end may still carry decode
+        // positions past the prompt, so measure the window from the actual
+        // pos_max rather than prefix.size(). Tokens in [keep, cut) are
+        // common prefix, so their KV is already correct and prefill starts
+        // at cut instead of keep.
+        int cut = keep;
+        if (prefix_media.empty()) {
+            const int window = llama_model_n_swa(model);
+            if (window > 0) {
+                const int pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx), 0);
+                cut = std::max(keep, pos_max - window + 2);
+                cut = std::min(cut, int(prefix.size()));
+            }
+        }
+        if (cut > prompt_size) return -1;
+        auto trunc = [&](llama_context * c) {
+            auto mem = llama_get_memory(c);
+            if (llama_memory_seq_pos_max(mem, 0) >= cut) {
+                GGML_ASSERT(llama_memory_seq_rm(mem, 0, cut, -1));
+            }
+            return llama_memory_seq_pos_max(mem, 0);
+        };
+        if (trunc(ctx) != cut - 1) return -1;
+        bool draft_ok = false;
+        if (df && dft.ctx && !draft_state.empty()) {
+            restore_state(dft.ctx, draft_state);
+            if (trunc(dft.ctx) != cut - 1) {
+                // The cut is deeper than the draft window: no draft state
+                // survives. Only safe when prefill rebuilds the window.
+                if (cut >= prompt_size) return -1;
+                llama_memory_clear(llama_get_memory(dft.ctx), true);
+            } else {
+                draft_ok = true;
+            }
+        }
+        if (g6basin.pending) {
+            const int32_t seq_len = g6basin.pool.slot_pool(0)->layer_state(0).seq_len;
+            if (seq_len < cut) return -1;
+            if (seq_len > cut) g6basin.truncate(cut);
+        }
+        // The saved states still describe the old, longer prompt. Re-save
+        // them at the cut point so a later extension hit (the old branch)
+        // restores KV ending at cut-1, not at the old prompt end.
+        save_state(ctx, target_state);
+        if (draft_ok) {
+            save_state(dft.ctx, draft_state);
+        } else if (df) {
+            draft_state.clear(); // prefill re-saves it at the new prompt end
+        }
+        const bool full = cut == int(prefix.size());
+        prefix.resize(size_t(cut));
+        if (media_keep < prefix_media.size()) prefix_media.resize(media_keep);
+        if (!full) continuation.clear(); // generated tokens were recorded after the old end
+        return cut;
+    }
+
     bool prefill(const tokens & input, const std::vector<glimmer_media> & media, int start, const std::function<bool()> & cancelled) {
         const int end = int(input.size());
         const llama_token * data = input.data();
@@ -1596,18 +1709,37 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, const std::vector<
     s.t_phase.store(1, std::memory_order_relaxed);
     const bool reusable = prompt.size() > s.prefix.size() || (prompt.size() == s.prefix.size() && s.cached_greedy && !sample);
     if (s.adapter && !media.empty()) throw std::runtime_error("--glimmer-mode solo does not support images");
-    if (cache && reusable && s.same_prefix(prompt, media)) {
-        if (s.split) {
-            stats.cached = s.reuse_continuation(prompt);
-            if (stats.cached) s.t_continuation_reuses.fetch_add(1, std::memory_order_relaxed);
+    if (cache) {
+        size_t media_keep = 0;
+        const int keep = s.common_prefix(prompt, media, media_keep);
+        if (reusable && keep >= int(s.prefix.size()) && s.same_prefix(prompt, media)) {
+            // The whole cached prefix is a prefix of this request: llama.cpp's
+            // old branch, plus the split-engine continuation reuse.
+            if (s.split) {
+                stats.cached = s.reuse_continuation(prompt);
+                if (stats.cached) s.t_continuation_reuses.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (!stats.cached) {
+                stats.cached = int(s.prefix.size());
+                g6basin.truncate(stats.cached);
+                restore_state(s.ctx, s.target_state);
+                if (s.df) restore_state(s.dft.ctx, s.draft_state);
+            }
+        } else if (keep > 0) {
+            const int cut = s.restore_prefix(keep, media_keep, pp);
+            if (cut > 0) {
+                // The request shares only a prefix with the cached prompt (a message
+                // in the middle of the conversation changed, or the request is
+                // shorter than the cached prompt): reuse the common tokens and
+                // prefill from the cut, like llama.cpp's get_common_prefix. This is
+                // what makes editing turn 3 of a 5-turn chat prefill only from
+                // turn 3 on instead of the whole conversation.
+                stats.cached = cut;
+                s.t_continuation_reuses.fetch_add(1, std::memory_order_relaxed);
+            }
         }
-        if (!stats.cached) {
-            stats.cached = int(s.prefix.size());
-            g6basin.truncate(stats.cached);
-            restore_state(s.ctx, s.target_state);
-            if (s.df) restore_state(s.dft.ctx, s.draft_state);
-        }
-    } else {
+    }
+    if (!stats.cached) {
         s.prefix.clear();
         g6basin.reset();
         llama_memory_clear(llama_get_memory(s.ctx), true);
