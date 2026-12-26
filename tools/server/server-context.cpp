@@ -2392,7 +2392,12 @@ public:
                 mtmd_helper_log_set(common_log_default_callback, nullptr);
                 mctx = mtmd_init_from_file(params.mmproj.path.c_str(), model_tgt, mparams);
                 if (!mctx || !mtmd_support_vision(mctx)) throw std::runtime_error("cannot load the image projector " + params.mmproj.path);
-                SRV_INF("Glimmer: images enabled, projector on the %s\n",
+                init_opt.video_params.fps_target = params_base.video_fps;
+                init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;
+                init_opt.video_params.ffmpeg_bin_dir = params_base.video_ffmpeg_bin_dir.empty()
+                                    ? nullptr : params_base.video_ffmpeg_bin_dir.c_str();
+                mtmd_cap.video = mtmd_helper_get_capabilities(model_tgt, mctx).video || init_opt.video_params.decoder != nullptr;
+                SRV_INF("Glimmer: images%s enabled, projector on the %s\n", mtmd_cap.video ? " and video" : "",
                         cfg.mmproj_mode == 2 ? "CPU (dynamic GPU on demand)" : (cfg.mmproj_mode == 1 ? "GPU" : "CPU"));
             }
             direct_ctx_train = llama_model_n_ctx_train(model_tgt);
@@ -2402,7 +2407,7 @@ public:
             const bool thinking = params_base.use_jinja && params_base.enable_reasoning != 0 && common_chat_templates_support_enable_thinking(templates.get());
             chat_params = {
                 params_base.use_jinja, params_base.prefill_assistant, params_base.reasoning_format,
-                params_base.default_template_kwargs, std::move(templates), /* image */ mctx != nullptr, false, false, thinking,
+                params_base.default_template_kwargs, std::move(templates), /* image */ mctx != nullptr, /* audio */ false, /* video */ mtmd_cap.video, thinking,
                 params_base.sampling.reasoning_budget_tokens, params_base.sampling.reasoning_budget_message,
                 params_base.media_path, params_base.media_allow_private_urls, params_base.force_pure_content_parser, {}
             };
@@ -7752,7 +7757,7 @@ server_context_meta server_context::get_meta() const {
             /* has_mtmd                */ impl->mctx != nullptr,
             /* has_inp_image           */ impl->chat_params.allow_image,   // the engine's own vision tower
             /* has_inp_audio           */ false,
-            /* has_inp_video           */ false,
+            /* has_inp_video           */ impl->chat_params.allow_video,
             /* has_cap_chat            */ true,
             /* has_cap_tts             */ false,
             /* has_audio_stream        */ false,
