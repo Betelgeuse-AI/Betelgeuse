@@ -8,9 +8,19 @@
 #include <cuda_runtime_api.h>
 #include <fcntl.h>
 #include <liburing.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <ctime>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 // One pager per CUDA context. The scheduler fences the previous layer before plan().
 struct llama_nemo_pager {
@@ -21,15 +31,31 @@ struct llama_nemo_pager {
     static constexpr int depth = 32;
     static constexpr int nss_depth = 16;
     static constexpr int pf_experts = 16;
+    static constexpr int pf_queue_cap = 32;
     static constexpr uint64_t PF_TAG = 1ULL << 63;
+    static constexpr uint64_t EFD_TAG = 1ULL << 62;
     static_assert(projection % page == 0);
+
+    static uint64_t mono_ns() {
+        timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return uint64_t(ts.tv_sec) * 1000000000ULL + uint64_t(ts.tv_nsec);
+    }
 
     int fd = -1;
     int nss_fd = -1;
+    int efd = -1;
     bool use_nss = false;
     std::unique_ptr<llama_nemo_reuse> reuse;
     std::vector<char *> landing;
     std::array<char *, pf_experts> pf_ptrs{};
+    std::array<std::array<char *, 2>, pf_experts> pf_gpu_ptrs{};
+    std::array<std::array<cudaEvent_t, 2>, pf_experts> pf_gpu_ev{};
+    std::array<std::array<bool, 2>, pf_experts> pf_gpu_issued{};
+    std::array<std::array<bool, 2>, pf_experts> pf_gpu_need_h2d{};
+    std::array<bool, pf_experts> pf_gpu_busy{};
+    cudaStream_t pf_h2d_stream = nullptr;
+    int pf_gpu_pool = 0; // transient GPU staging slots (0=disabled)
     int nss_cap = nss_depth;
     int pf_cap = pf_experts;
     int nss_total = nss_depth; // nss_cap * (dbuf ? 2 : 1)
@@ -46,12 +72,18 @@ struct llama_nemo_pager {
     bool h2d_first = false;
     bool pf_exchange = false;
     bool pf_slice = false;
+    bool pf_chain = false;
+    int last_active_il = -1;
+    bool async_io = false;
+    bool split_ev = false;
+    int pf_slack_us = 0; // >0: skip starting unbound pair if remaining lead < pf_slack_us
     bool submit_first = true;
     bool ev_pending = false;
     cudaEvent_t done_ev = nullptr;
+    cudaEvent_t done_ev_up = nullptr;
     std::array<int32_t, 256> nss_moe_idx{};
     std::vector<std::array<size_t, 2>> offsets;
-    std::array<char *, 2> banks;
+    std::array<char *, 2> banks{};
     std::vector<int> directory, keys, free_slots;
     std::vector<uint8_t> second_chance;
     std::vector<uint8_t> shadow;
@@ -79,7 +111,7 @@ struct llama_nemo_pager {
         bool is_nss_pair = false;
         int slot = -1;
     };
-    std::array<transfer, depth> reads;
+    std::array<transfer, depth> reads{};
     int pending = 0;
 
     // Dedicated async prefetch staging ring (never evicts GPU slots on mispredict).
@@ -88,7 +120,14 @@ struct llama_nemo_pager {
     std::array<uint8_t, pf_experts> pf_state{};
     std::array<uint8_t, pf_experts> pf_parts_done{};
     std::array<uint8_t, pf_experts> pf_parts_issued{};
+    std::array<std::array<bool, 2>, pf_experts> pf_part_inflight{};
     std::array<int32_t, pf_experts> pf_key{};
+    std::array<int32_t, pf_experts> pf_target_il{};
+    std::array<uint64_t, pf_experts> pf_gen{};
+    std::array<uint64_t, pf_experts> pf_epoch{};
+    std::array<uint64_t, pf_experts> pf_rel_ns{};
+    std::array<uint64_t, pf_experts> pf_sub_ns{};
+    std::array<std::array<uint64_t, 2>, pf_experts> pf_cqe_ns{};
     std::array<std::array<char *, 2>, pf_experts> pf_dst{};
     std::array<std::array<unsigned, 2>, pf_experts> pf_len{};
     std::array<std::array<unsigned, 2>, pf_experts> pf_pad{};
@@ -96,31 +135,140 @@ struct llama_nemo_pager {
     std::vector<int32_t> pf_dir;
     int pf_inflight = 0;
     int pf_demand_wait = 0;
+    uint64_t next_gen = 1;
+    uint64_t cur_epoch = 0;
+
+    // Counters (read at teardown)
     uint64_t pf_submitted = 0;
     uint64_t pf_bytes = 0;
     uint64_t pf_hits = 0;
-    uint64_t pf_ontime = 0;
+    uint64_t pf_ontime = 0;       // both SSD parts ready at bind time
+    uint64_t pf_h2d_ontime = 0;   // both parts GPU-resident (H2D event done) at bind time
+    uint64_t pf_part0_ontime = 0; // UP half SSD-ready at bind time
     uint64_t pf_late = 0;
     uint64_t pf_wasted = 0;
     uint64_t pf_gated = 0;
     uint64_t pf_waste_bytes = 0;
     uint64_t pf_promoted = 0;
+    uint64_t pf_q_dropped = 0;
+    uint64_t pf_stale_queued = 0;
+    uint64_t pf_slack_skipped = 0;
+    uint64_t pf_age_ns_sum = 0;
+    uint64_t pf_sub_delay_ns_sum = 0;
+    uint64_t pf_ssd_ns_sum = 0;
+    uint64_t pf_stage_wait_ns_sum = 0;
+    uint64_t pf_life_cnt = 0;
+    uint64_t pf_sub_cnt = 0;
+    uint64_t pf_cqe_cnt = 0;
+
     size_t host_hits = 0;
     size_t saves = 0;
     size_t read_bytes = 0;
     uint64_t completed_reads = 0;
     uint64_t completed_bytes = 0;
 
+    // Single-owner async SQ/CQ worker state (active when async_io == true).
+    struct pf_q_item {
+        uint64_t epoch = 0;
+        int32_t key = -1;
+        int32_t target_il = -1;
+        int32_t expert = -1;
+        float score = 0.0f;
+        uint64_t rel_ns = 0;
+    };
+    struct dem_q_item {
+        size_t offset = 0;
+        unsigned len = 0;
+        char * stage = nullptr;
+        char * dev0 = nullptr;
+        char * dev1 = nullptr;
+        bool is_pair = false;
+        int slot = -1;
+        int pf_slot = -1;
+        int part = 0;
+    };
+    struct dem_done_item {
+        char * stage = nullptr;
+        char * dev0 = nullptr;
+        char * dev1 = nullptr;
+        bool is_pair = false;
+        int slot = -1;
+        int pf_slot = -1;
+        int part = 0;
+        int res = 0;
+        unsigned exp_len = 0;
+    };
+    std::thread io_worker;
+    std::mutex io_mu;
+    std::condition_variable dem_cv;
+    bool io_stop = false;
+    bool efd_armed = false;
+    uint64_t efd_buf = 0;
+    int32_t active_il_shared = -1;
+    uint64_t epoch_shared = 0;
+    int dem_inflight = 0;
+    std::vector<pf_q_item> pf_q;
+    std::vector<dem_q_item> dem_q;
+    std::vector<dem_done_item> dem_done;
+    std::array<dem_q_item, depth> dem_slots{};
+    uint64_t dem_slot_busy = 0;
+    // Per-pf-slot tag encodes (PF_TAG | (gen_low << 16) | (ps << 1) | part).
+    std::array<uint16_t, pf_experts> pf_tag_gen{};
+
     ~llama_nemo_pager() {
+        stop_io_worker();
         if (initialized) io_uring_queue_exit(&ring);
+        if (efd >= 0) close(efd);
+        if (pf_h2d_stream) {
+            cudaStreamSynchronize(pf_h2d_stream);
+            for (int s = 0; s < pf_experts; ++s) {
+                for (int p = 0; p < 2; ++p) {
+                    if (pf_gpu_ev[s][p]) cudaEventDestroy(pf_gpu_ev[s][p]);
+                    if (pf_gpu_ptrs[s][p]) cudaFree(pf_gpu_ptrs[s][p]);
+                }
+            }
+            cudaStreamDestroy(pf_h2d_stream);
+        }
         if (stream) {
             cudaStreamSynchronize(stream);
+            if (done_ev_up) cudaEventDestroy(done_ev_up);
             if (done_ev) cudaEventDestroy(done_ev);
             cudaStreamDestroy(stream);
         }
         if (registered) cudaHostUnregister(memory);
         if (memory) munmap(memory, bytes);
         if (nss_fd >= 0) close(nss_fd);
+    }
+
+    void wake_io() const {
+        if (efd < 0) return;
+        const uint64_t one = 1;
+        const ssize_t rc = write(efd, &one, sizeof(one));
+        (void) rc;
+    }
+
+    void stop_io_worker() {
+        if (!io_worker.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(io_mu);
+            io_stop = true;
+        }
+        wake_io();
+        io_worker.join();
+    }
+
+    void notify_epoch() {
+        ++cur_epoch;
+        last_active_il = -1;
+        if (!async_io) return;
+        {
+            std::lock_guard<std::mutex> lk(io_mu);
+            epoch_shared = cur_epoch;
+            active_il_shared = -1;
+            pf_stale_queued += pf_q.size();
+            pf_q.clear();
+        }
+        wake_io();
     }
 
     bool try_open_nss(const char * path, const moe_cache_lru & lru) {
@@ -177,6 +325,9 @@ struct llama_nemo_pager {
         return nss_data_off + (size_t(m) * 512 + size_t(expert)) * BEL_NEMO_EXPERT_BYTES;
     }
 
+    static int key_layer_static(int key) { return key / 512; }
+    static int key_expert_static(int key) { return key % 512; }
+
     void init(size_t mib, const moe_cache_lru & lru, const std::vector<ggml_tensor *> & pool) {
         if (fd < 0 || pool.size() != 2 || mib < 2048 || mib > 65536) {
             throw std::runtime_error("Nemo pager needs mapped experts and a victim budget of 2048..65536 MiB");
@@ -216,9 +367,18 @@ struct llama_nemo_pager {
         directory.assign(lru.crf.size(), -1);
         pf_dir.assign(lru.crf.size(), -1);
         pf_key.fill(-1);
+        pf_target_il.fill(-1);
         pf_state.fill(0);
         pf_parts_done.fill(0);
         pf_parts_issued.fill(0);
+        for (int s = 0; s < pf_experts; ++s) {
+            pf_part_inflight[s] = { false, false };
+            pf_gpu_issued[s] = { false, false };
+            pf_gpu_need_h2d[s] = { false, false };
+            pf_gpu_busy[s] = false;
+            pf_gpu_ptrs[s] = { nullptr, nullptr };
+            pf_gpu_ev[s] = { nullptr, nullptr };
+        }
         keys.assign(slots, -1);
         second_chance.resize(slots);
         const char * flag = std::getenv("BEL_NEMO_SHADOW");
@@ -255,6 +415,17 @@ struct llama_nemo_pager {
         pf_exchange = pe && std::atoi(pe) != 0;
         const char * slice = std::getenv("BEL_NEMO_PF_SLICE");
         pf_slice = use_nss && pf_cap > 0 && slice && std::atoi(slice) != 0;
+        const char * chn = std::getenv("BEL_NEMO_PF_CHAIN");
+        pf_chain = use_nss && pf_cap > 0 && chn && std::atoi(chn) != 0;
+        const char * aio = std::getenv("BEL_NEMO_ASYNC_IO");
+        async_io = use_nss && pf_cap > 0 && aio && std::atoi(aio) != 0;
+        if (async_io) pf_chain = false;
+        if (async_io || pf_chain) pf_slice = true;
+        const char * sev = std::getenv("BEL_NEMO_SPLIT_EV");
+        split_ev = sev && std::atoi(sev) != 0;
+        if (const char * slk = std::getenv("BEL_NEMO_PF_SLACK_US"); slk && *slk) {
+            pf_slack_us = std::max(0, std::atoi(slk));
+        }
         const char * sf = std::getenv("BEL_NEMO_SUBMIT_FIRST");
         submit_first = !sf || std::atoi(sf) != 0;
         pf_exchange_slot.fill(-1);
@@ -265,10 +436,10 @@ struct llama_nemo_pager {
             io_uring_params params{};
             params.flags = IORING_SETUP_SQPOLL;
             params.sq_thread_idle = 2000;
-            if (io_uring_queue_init_params(depth + pf_experts * 2, &ring, &params) < 0) {
+            if (io_uring_queue_init_params(depth + pf_experts * 2 + 4, &ring, &params) < 0) {
                 throw std::runtime_error("Nemo io_uring SQPOLL setup failed");
             }
-        } else if (io_uring_queue_init(depth + pf_experts * 2, &ring, 0) < 0) {
+        } else if (io_uring_queue_init(depth + pf_experts * 2 + 4, &ring, 0) < 0) {
             throw std::runtime_error("Nemo io_uring setup failed");
         }
         initialized = true;
@@ -297,8 +468,46 @@ struct llama_nemo_pager {
         if (cudaEventCreateWithFlags(&done_ev, cudaEventDisableTiming) != cudaSuccess) {
             throw std::runtime_error("Nemo DMA event creation failed");
         }
-        LLAMA_LOG_INFO("Nemo pager: GPU %d, host %d slots, stage=%d+%d (nss=%d dbuf=%d split2=%d sqpoll=%d hsample=%d host_pol=%d pf_gate=%d)\n",
-                lru.n_slots, slots, nss_total, pf_cap, (int) use_nss, (int) use_dbuf, (int) use_split2, (int) use_sqpoll, host_sample, host_policy, pf_demand_gate);
+        if (split_ev && cudaEventCreateWithFlags(&done_ev_up, cudaEventDisableTiming) != cudaSuccess) {
+            throw std::runtime_error("Nemo DMA up event creation failed");
+        }
+        if (const char * gp = std::getenv("BEL_NEMO_PF_GPU_POOL"); gp && *gp && pf_cap > 0 && use_nss) {
+            const int want = std::max(0, std::min(pf_cap, std::atoi(gp)));
+            if (want > 0) {
+                size_t free_b = 0, tot_b = 0;
+                cudaMemGetInfo(&free_b, &tot_b);
+                const size_t need_b = size_t(want) * BEL_NEMO_EXPERT_BYTES;
+                if (free_b >= need_b + (256ULL << 20)) {
+                    if (cudaStreamCreateWithFlags(&pf_h2d_stream, cudaStreamNonBlocking) != cudaSuccess) {
+                        throw std::runtime_error("Nemo PF H2D stream creation failed");
+                    }
+                    int ok_cnt = 0;
+                    for (int s = 0; s < want; ++s) {
+                        if (cudaMalloc(reinterpret_cast<void **>(&pf_gpu_ptrs[s][0]), projection) != cudaSuccess ||
+                            cudaMalloc(reinterpret_cast<void **>(&pf_gpu_ptrs[s][1]), projection) != cudaSuccess ||
+                            cudaEventCreateWithFlags(&pf_gpu_ev[s][0], cudaEventDisableTiming) != cudaSuccess ||
+                            cudaEventCreateWithFlags(&pf_gpu_ev[s][1], cudaEventDisableTiming) != cudaSuccess) {
+                            break;
+                        }
+                        ++ok_cnt;
+                    }
+                    pf_gpu_pool = ok_cnt;
+                } else {
+                    LLAMA_LOG_WARN("Nemo PF GPU pool: insufficient free VRAM (%.1f MiB), disabled\n", free_b / 1048576.0);
+                }
+            }
+        }
+        if (async_io) {
+            efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+            if (efd < 0) throw std::runtime_error("Nemo eventfd setup failed");
+            pf_q.reserve(pf_queue_cap);
+            dem_q.reserve(depth);
+            dem_done.reserve(depth);
+            io_worker = std::thread([this]() { io_worker_loop(); });
+        }
+        LLAMA_LOG_INFO("Nemo pager: GPU %d, host %d slots, stage=%d+%d (nss=%d dbuf=%d split2=%d sqpoll=%d aio=%d chain=%d gpool=%d slice=%d split_ev=%d slack=%d hsample=%d host_pol=%d pf_gate=%d)\n",
+                lru.n_slots, slots, nss_total, pf_cap, (int) use_nss, (int) use_dbuf, (int) use_split2, (int) use_sqpoll,
+                (int) async_io, (int) pf_chain, pf_gpu_pool, (int) pf_slice, (int) split_ev, pf_slack_us, host_sample, host_policy, pf_demand_gate);
     }
 
     char * host(int slot, int part) const {
@@ -324,6 +533,350 @@ struct llama_nemo_pager {
         return memory + (depth + size_t(pf_slot) * 2 + part) * stride;
     }
 
+    bool pf_gpu_events_done(int s) const {
+        if (pf_gpu_pool <= 0) return true;
+        return !pf_gpu_busy[s];
+    }
+
+    // Main-thread only: poll pending transient GPU events and launch newly ready speculative H2Ds.
+    // Keeps io_worker 100% free of libcuda.so mutex contention.
+    void service_pf_gpu_main() {
+        if (pf_gpu_pool <= 0) return;
+        for (int s = 0; s < pf_gpu_pool; ++s) {
+            bool need[2] = { false, false };
+            {
+                std::lock_guard<std::mutex> lk(io_mu);
+                if (pf_gpu_busy[s]) {
+                    bool all_done = true;
+                    for (int p = 0; p < 2; ++p) {
+                        if (pf_gpu_issued[s][p] && cudaEventQuery(pf_gpu_ev[s][p]) != cudaSuccess) {
+                            all_done = false;
+                        }
+                    }
+                    if (all_done) {
+                        pf_gpu_busy[s] = false;
+                        if (pf_state[s] == 6 && pf_parts_done[s] >= pf_parts_issued[s]) {
+                            pf_gpu_issued[s] = { false, false };
+                            pf_gpu_need_h2d[s] = { false, false };
+                            pf_state[s] = 0;
+                        }
+                    }
+                }
+                if (pf_state[s] == 1 || pf_state[s] == 2) {
+                    for (int p = 0; p < 2; ++p) {
+                        if (pf_gpu_need_h2d[s][p] && !pf_gpu_issued[s][p] && pf_part_ok[s][p]) {
+                            need[p] = true;
+                            pf_gpu_need_h2d[s][p] = false;
+                            pf_gpu_issued[s][p] = true;
+                            pf_gpu_busy[s] = true;
+                        }
+                    }
+                }
+            }
+            for (int p = 0; p < 2; ++p) {
+                if (need[p] && pf_gpu_ptrs[s][p]) {
+                    check(cudaMemcpyAsync(pf_gpu_ptrs[s][p], pf_stage(s, p), projection, cudaMemcpyHostToDevice, pf_h2d_stream));
+                    check(cudaEventRecord(pf_gpu_ev[s][p], pf_h2d_stream));
+                }
+            }
+        }
+    }
+
+    void maybe_launch_pf_gpu_h2d(int s, int part) {
+        if (pf_gpu_pool <= 0 || s >= pf_gpu_pool || !pf_gpu_ptrs[s][part]) return;
+        if (pf_gpu_issued[s][part]) return;
+        pf_gpu_need_h2d[s][part] = true;
+        pf_gpu_busy[s] = true;
+    }
+
+    // ---- Async single-owner SQ/CQ worker (active only when async_io == true) ----
+    void arm_efd_locked() {
+        if (efd_armed) return;
+        auto * sqe = io_uring_get_sqe(&ring);
+        if (!sqe) return;
+        io_uring_prep_read(sqe, efd, &efd_buf, sizeof(efd_buf), 0);
+        io_uring_sqe_set_data64(sqe, EFD_TAG);
+        efd_armed = true;
+    }
+
+    void io_reclaim_locked() {
+        const int32_t act = active_il_shared;
+        const uint64_t ep = epoch_shared;
+        // Drop stale queued hints with zero I/O.
+        size_t keep = 0;
+        for (size_t i = 0; i < pf_q.size(); ++i) {
+            const auto & q = pf_q[i];
+            if (q.epoch != ep || (act >= 0 && q.target_il <= act)) {
+                ++pf_stale_queued;
+                continue;
+            }
+            pf_q[keep++] = q;
+        }
+        pf_q.resize(keep);
+        // Reclaim stale unbound staging slots (never touch inflight buffers until CQE returns).
+        for (int s = 0; s < pf_cap; ++s) {
+            if (pf_state[s] == 2 || pf_state[s] == 1) {
+                const bool stale = (pf_epoch[s] != ep) || (act >= 0 && pf_target_il[s] <= act);
+                if (!stale) continue;
+                if (pf_key[s] >= 0) {
+                    pf_dir[pf_key[s]] = -1;
+                    pf_key[s] = -1;
+                }
+                ++pf_wasted;
+                pf_waste_bytes += size_t(pf_parts_issued[s]) * projection;
+                if (pf_parts_done[s] < pf_parts_issued[s]) {
+                    pf_state[s] = 6; // wait for kernel DMA CQE
+                } else if (pf_gpu_events_done(s)) {
+                    pf_gpu_issued[s] = { false, false };
+                    pf_gpu_need_h2d[s] = { false, false };
+                    pf_state[s] = 0;
+                } else {
+                    pf_state[s] = 6;
+                }
+            } else if (pf_state[s] == 6 && pf_parts_done[s] >= pf_parts_issued[s] && pf_gpu_events_done(s)) {
+                pf_gpu_issued[s] = { false, false };
+                pf_gpu_need_h2d[s] = { false, false };
+                pf_state[s] = 0;
+            }
+        }
+    }
+
+    int io_alloc_dem_slot_locked() {
+        for (int i = 0; i < depth; ++i) {
+            if (!(dem_slot_busy & (1ULL << i))) {
+                dem_slot_busy |= (1ULL << i);
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    void io_submit_locked() {
+        bool need_submit = false;
+        // Priority 1: authoritative demand SQEs.
+        size_t di = 0;
+        while (di < dem_q.size()) {
+            const int dslot = io_alloc_dem_slot_locked();
+            if (dslot < 0) break;
+            auto * sqe = io_uring_get_sqe(&ring);
+            if (!sqe) {
+                dem_slot_busy &= ~(1ULL << dslot);
+                break;
+            }
+            dem_slots[dslot] = dem_q[di++];
+            const auto & d = dem_slots[dslot];
+            io_uring_prep_read(sqe, nss_fd, d.stage, d.len, d.offset);
+            io_uring_sqe_set_data64(sqe, uint64_t(dslot));
+            ++dem_inflight;
+            need_submit = true;
+        }
+        if (di > 0) dem_q.erase(dem_q.begin(), dem_q.begin() + di);
+
+        // Priority 2: speculative projections ONLY when zero demand is queued or in flight.
+        if (dem_q.empty() && dem_inflight == 0 && pf_inflight == 0) {
+            const uint64_t now = mono_ns();
+            // First finish part 1 (DOWN) of any already-started valid pair (earliest target_il first).
+            int best_s = -1;
+            for (int s = 0; s < pf_cap; ++s) {
+                if (pf_state[s] != 1 || pf_parts_issued[s] != 1 || pf_parts_done[s] != 1) continue;
+                if (pf_epoch[s] != epoch_shared || (active_il_shared >= 0 && pf_target_il[s] <= active_il_shared)) continue;
+                if (best_s < 0 || pf_target_il[s] < pf_target_il[best_s]) best_s = s;
+            }
+            if (best_s >= 0) {
+                auto * sqe = io_uring_get_sqe(&ring);
+                if (sqe) {
+                    const int part = pf_parts_issued[best_s]++;
+                    const int key = pf_key[best_s];
+                    const size_t off = nss_offset(key_layer_static(key), key_expert_static(key)) + size_t(part) * projection;
+                    io_uring_prep_read(sqe, nss_fd, pf_stage(best_s, part), unsigned(projection), off);
+                    io_uring_sqe_set_data64(sqe, PF_TAG | (uint64_t(pf_tag_gen[best_s]) << 16) | (uint64_t(best_s) << 1) | uint64_t(part));
+                    pf_len[best_s][part] = unsigned(projection);
+                    pf_part_inflight[best_s][part] = true;
+                    ++pf_inflight;
+                    pf_bytes += projection;
+                    need_submit = true;
+                }
+            } else if (!pf_q.empty()) {
+                // Find free staging slot (never overwrite pending GPU event or active DMA).
+                int free_s = -1;
+                for (int s = 0; s < pf_cap; ++s) {
+                    if (pf_state[s] == 0 && pf_gpu_events_done(s)) {
+                        free_s = s;
+                        break;
+                    }
+                }
+                if (free_s >= 0) {
+                    // Pick earliest deadline (target_il ascending, tie-break score descending).
+                    size_t best_q = 0;
+                    for (size_t i = 1; i < pf_q.size(); ++i) {
+                        if (pf_q[i].target_il < pf_q[best_q].target_il ||
+                            (pf_q[i].target_il == pf_q[best_q].target_il && pf_q[i].score > pf_q[best_q].score)) {
+                            best_q = i;
+                        }
+                    }
+                    const pf_q_item qi = pf_q[best_q];
+                    pf_q.erase(pf_q.begin() + best_q);
+                    bool skip = (qi.epoch != epoch_shared || (active_il_shared >= 0 && qi.target_il <= active_il_shared) || pf_dir[qi.key] >= 0);
+                    if (!skip && pf_slack_us > 0 && active_il_shared >= 0) {
+                        // Rough remaining slack estimate: ~1100 us per MoE layer lead.
+                        const int lead_layers = std::max(0, qi.target_il - active_il_shared);
+                        if (lead_layers * 1100 < pf_slack_us) {
+                            ++pf_slack_skipped;
+                            skip = true;
+                        }
+                    }
+                    if (!skip) {
+                        auto * sqe = io_uring_get_sqe(&ring);
+                        if (sqe) {
+                            pf_state[free_s] = 1;
+                            pf_key[free_s] = qi.key;
+                            pf_target_il[free_s] = qi.target_il;
+                            pf_epoch[free_s] = qi.epoch;
+                            pf_gen[free_s] = next_gen++;
+                            pf_tag_gen[free_s] = uint16_t(pf_gen[free_s] & 0xFFFFu);
+                            pf_rel_ns[free_s] = qi.rel_ns;
+                            pf_sub_ns[free_s] = now;
+                            pf_cqe_ns[free_s] = { 0, 0 };
+                            pf_parts_done[free_s] = 0;
+                            pf_parts_issued[free_s] = 1;
+                            pf_part_ok[free_s] = { false, false };
+                            pf_part_inflight[free_s] = { true, false };
+                            pf_gpu_issued[free_s] = { false, false };
+                            pf_gpu_need_h2d[free_s] = { false, false };
+                            pf_gpu_busy[free_s] = false;
+                            pf_dst[free_s] = { nullptr, nullptr };
+                            pf_pad[free_s] = { 0, 0 };
+                            pf_len[free_s] = { unsigned(projection), unsigned(projection) };
+                            pf_dir[qi.key] = free_s;
+                            const size_t off = nss_offset(qi.target_il, qi.expert);
+                            io_uring_prep_read(sqe, nss_fd, pf_stage(free_s, 0), unsigned(projection), off);
+                            io_uring_sqe_set_data64(sqe, PF_TAG | (uint64_t(pf_tag_gen[free_s]) << 16) | (uint64_t(free_s) << 1) | 0ULL);
+                            ++pf_inflight;
+                            ++pf_submitted;
+                            pf_bytes += projection;
+                            pf_sub_delay_ns_sum += (now > qi.rel_ns ? (now - qi.rel_ns) : 0);
+                            ++pf_sub_cnt;
+                            need_submit = true;
+                        } else {
+                            pf_q.push_back(qi);
+                        }
+                    }
+                }
+            }
+        }
+        if (!efd_armed) {
+            arm_efd_locked();
+            need_submit = true;
+        }
+        if (need_submit || io_uring_sq_ready(&ring)) {
+            while (io_uring_sq_ready(&ring)) {
+                const int n = io_uring_submit(&ring);
+                if (n <= 0 && n != -EINTR) GGML_ABORT("Nemo async io_uring submit failed: %d", n);
+            }
+        }
+    }
+
+    void io_process_cqe_locked(uint64_t tag, int res) {
+        if (tag == EFD_TAG) {
+            efd_armed = false;
+            return;
+        }
+        const uint64_t now = mono_ns();
+        if (tag & PF_TAG) {
+            const uint16_t gen_lo = uint16_t((tag >> 16) & 0xFFFFu);
+            const int ps = int((tag >> 1) & 0x7FFFu);
+            const int part = int(tag & 1);
+            if (ps < 0 || ps >= pf_cap || pf_tag_gen[ps] != gen_lo) {
+                GGML_ABORT("Nemo async PF stale generation mismatch: slot=%d got=%u exp=%u", ps, gen_lo, pf_tag_gen[ps]);
+            }
+            if (res != int(projection)) GGML_ABORT("Nemo async PF short read: %d / %u", res, unsigned(projection));
+            ++completed_reads;
+            completed_bytes += res;
+            --pf_inflight;
+            pf_part_inflight[ps][part] = false;
+            pf_parts_done[ps]++;
+            pf_cqe_ns[ps][part] = now;
+            if (pf_sub_ns[ps] > 0) {
+                pf_ssd_ns_sum += (now > pf_sub_ns[ps] ? (now - pf_sub_ns[ps]) : 0);
+                ++pf_cqe_cnt;
+            }
+            if (pf_state[ps] == 6) {
+                if (pf_parts_done[ps] >= pf_parts_issued[ps] && pf_gpu_events_done(ps)) {
+                    pf_gpu_issued[ps] = { false, false };
+                    pf_gpu_need_h2d[ps] = { false, false };
+                    pf_state[ps] = 0;
+                }
+                return;
+            }
+            pf_part_ok[ps][part] = true;
+            if (pf_state[ps] == 4) {
+                // Bound to active demand: notify main thread immediately.
+                dem_done.push_back({ pf_stage(ps, part), pf_dst[ps][part], nullptr, false, -1, ps, part, res, unsigned(projection) });
+                pf_dst[ps][part] = nullptr;
+                dem_cv.notify_one();
+                return;
+            }
+            // Unbound speculative completion: launch H2D into transient GPU pool right away if enabled.
+            if (pf_gpu_pool > 0 && pf_epoch[ps] == epoch_shared && (active_il_shared < 0 || pf_target_il[ps] > active_il_shared)) {
+                maybe_launch_pf_gpu_h2d(ps, part);
+            }
+            if (pf_parts_done[ps] == 2 && pf_state[ps] == 1) {
+                pf_state[ps] = 2;
+            }
+            return;
+        }
+        // Authoritative demand CQE.
+        const int dslot = int(tag);
+        if (dslot < 0 || dslot >= depth) GGML_ABORT("Nemo async demand bad slot: %d", dslot);
+        const auto d = dem_slots[dslot];
+        dem_slot_busy &= ~(1ULL << dslot);
+        --dem_inflight;
+        ++completed_reads;
+        completed_bytes += res;
+        dem_done.push_back({ d.stage, d.dev0, d.dev1, d.is_pair, d.slot, d.pf_slot, d.part, res, d.len });
+        if (d.pf_slot >= 0) {
+            pf_part_ok[d.pf_slot][d.part] = true;
+            pf_parts_done[d.pf_slot]++;
+            pf_part_inflight[d.pf_slot][d.part] = false;
+        }
+        dem_cv.notify_one();
+    }
+
+    void io_worker_loop() {
+        for (;;) {
+            std::unique_lock<std::mutex> lk(io_mu);
+            if (io_stop && dem_inflight == 0 && pf_inflight == 0) {
+                return;
+            }
+            // Drain all already-ready CQEs first.
+            io_uring_cqe * cqe = nullptr;
+            while (io_uring_peek_cqe(&ring, &cqe) == 0 && cqe != nullptr) {
+                const uint64_t tag = io_uring_cqe_get_data64(cqe);
+                const int res = cqe->res;
+                io_uring_cqe_seen(&ring, cqe);
+                io_process_cqe_locked(tag, res);
+                cqe = nullptr;
+            }
+            io_reclaim_locked();
+            if (!io_stop) io_submit_locked();
+            if (io_stop && dem_inflight == 0 && pf_inflight == 0) return;
+            // Release lock while waiting in io_uring_wait_cqe (single owner of ring).
+            lk.unlock();
+            io_uring_cqe * wcqe = nullptr;
+            const int rc = io_uring_wait_cqe(&ring, &wcqe);
+            lk.lock();
+            if (rc == 0 && wcqe != nullptr) {
+                const uint64_t tag = io_uring_cqe_get_data64(wcqe);
+                const int res = wcqe->res;
+                io_uring_cqe_seen(&ring, wcqe);
+                io_process_cqe_locked(tag, res);
+            } else if (rc < 0 && rc != -EINTR) {
+                GGML_ABORT("Nemo async io_uring wait failed: %d", rc);
+            }
+        }
+    }
+
+    // ---- Legacy single-thread handlers (when async_io == false) ----
     void handle_pf_cqe(uint64_t tag, int res) {
         const int ps = int((tag & ~PF_TAG) >> 1);
         const int part = int(tag & 1);
@@ -367,7 +920,60 @@ struct llama_nemo_pager {
         }
     }
 
-    void poll_pf_cqes() {
+    void pump_pf_chain() {
+        if (!pf_chain || async_io || !pf_slice || pending || pf_demand_wait || pf_inflight || last_active_il < 0) return;
+        // Reclaim stale unbound hints/slots before choosing the next projection.
+        for (int s = 0; s < pf_cap; ++s) {
+            if (pf_state[s] == 2 || pf_state[s] == 1 || pf_state[s] == 5) {
+                const int pl = key_layer_static(pf_key[s]);
+                if (last_active_il >= 0 && pl <= last_active_il) {
+                    const bool was_q = (pf_state[s] == 5);
+                    pf_dir[pf_key[s]] = -1;
+                    pf_key[s] = -1;
+                    if (!was_q) {
+                        ++pf_wasted;
+                        pf_waste_bytes += size_t(pf_parts_issued[s]) * projection;
+                    }
+                    pf_state[s] = pf_parts_done[s] < pf_parts_issued[s] ? 6 : 0;
+                }
+            }
+        }
+        if (pf_inflight) return;
+        int best = -1;
+        for (int s = 0; s < pf_cap; ++s) {
+            if (pf_state[s] != 1 && pf_state[s] != 5) continue;
+            if (pf_parts_issued[s] >= 2) continue;
+            if (best < 0) {
+                best = s;
+                continue;
+            }
+            const int bl = key_layer_static(pf_key[best]);
+            const int sl = key_layer_static(pf_key[s]);
+            if (sl < bl || (sl == bl && pf_state[s] == 1 && pf_state[best] != 1)) {
+                best = s;
+            }
+        }
+        if (best < 0) return;
+        const int part = pf_parts_issued[best]++;
+        const int key = pf_key[best];
+        auto * sqe = io_uring_get_sqe(&ring);
+        if (!sqe) {
+            pf_parts_issued[best]--;
+            return;
+        }
+        const size_t offset = nss_offset(key_layer_static(key), key_expert_static(key)) + size_t(part) * projection;
+        io_uring_prep_read(sqe, nss_fd, pf_stage(best, part), unsigned(projection), offset);
+        io_uring_sqe_set_data64(sqe, PF_TAG | (uint64_t(best) << 1) | uint64_t(part));
+        pf_len[best][part] = unsigned(projection);
+        ++pf_inflight;
+        pf_state[best] = 1;
+        pf_bytes += projection;
+        if (part == 0) ++pf_submitted;
+        submit();
+    }
+
+    void poll_pf_cqes(bool allow_chain = true) {
+        if (async_io) return;
         io_uring_cqe * cqe = nullptr;
         while (io_uring_peek_cqe(&ring, &cqe) == 0 && cqe != nullptr) {
             const uint64_t tag = io_uring_cqe_get_data64(cqe);
@@ -376,6 +982,7 @@ struct llama_nemo_pager {
             io_uring_cqe_seen(&ring, cqe);
             cqe = nullptr;
         }
+        if (allow_chain) pump_pf_chain();
     }
 
     void issue_projection(int s, const moe_cache_lru & lru, bool demand) {
@@ -398,8 +1005,21 @@ struct llama_nemo_pager {
         }
     }
 
-    // Only submit one unbound projection. Demand can preempt all unissued work.
     void pump_pf(int layer, const moe_cache_lru & lru) {
+        if (async_io) {
+            service_pf_gpu_main();
+            {
+                std::lock_guard<std::mutex> lk(io_mu);
+                active_il_shared = layer;
+            }
+            wake_io();
+            return;
+        }
+        if (pf_chain) {
+            last_active_il = layer;
+            poll_pf_cqes(true);
+            return;
+        }
         if (!pf_slice || pending || pf_demand_wait) return;
         poll_pf_cqes();
         reclaim_stale_pf(layer, -1, lru);
@@ -419,6 +1039,7 @@ struct llama_nemo_pager {
     }
 
     void reclaim_stale_pf(int active_il, int tgt_il, const moe_cache_lru & lru) {
+        if (async_io) return; // io_worker owns reclamation
         for (int s = 0; s < pf_cap; ++s) {
             if (pf_state[s] == 2 || (pf_slice && (pf_state[s] == 1 || pf_state[s] == 5))) {
                 const int pl = lru.key_layer(pf_key[s]);
@@ -435,10 +1056,24 @@ struct llama_nemo_pager {
         }
     }
 
-    int enqueue_pf_one(int tgt_il, int e, const moe_cache_lru & lru) {
+    int enqueue_pf_one(int tgt_il, int e, const moe_cache_lru & lru, float score = 1.0f) {
         if (e < 0 || e >= lru.n_expert) return 0;
         if (lru.slot_map[tgt_il][e] < lru.n_slots) return 0;
         const int key = lru.make_key(tgt_il, e);
+        if (async_io) {
+            if (directory[key] >= 0) return 0;
+            std::lock_guard<std::mutex> lk(io_mu);
+            if (pf_dir[key] >= 0) return 0;
+            for (const auto & q : pf_q) {
+                if (q.key == key && q.epoch == epoch_shared) return 0;
+            }
+            if ((int) pf_q.size() >= pf_queue_cap) {
+                ++pf_q_dropped;
+                return -1;
+            }
+            pf_q.push_back({ epoch_shared, key, tgt_il, e, score, mono_ns() });
+            return 1;
+        }
         if (directory[key] >= 0 || pf_dir[key] >= 0) return 0;
         int ps = -1;
         for (int s = 0; s < pf_cap; ++s) {
@@ -447,6 +1082,7 @@ struct llama_nemo_pager {
         if (ps < 0) return -1;
         pf_state[ps] = 1;
         pf_key[ps] = key;
+        pf_target_il[ps] = tgt_il;
         pf_parts_done[ps] = 0;
         pf_dst[ps][0] = pf_dst[ps][1] = nullptr;
         pf_part_ok[ps][0] = pf_part_ok[ps][1] = false;
@@ -487,6 +1123,21 @@ struct llama_nemo_pager {
 
     void prefetch_submit_pairs(int active_il, const moe_cache_lru & lru, const std::vector<std::pair<int32_t, int32_t>> & pairs, int budget) {
         if (pf_cap <= 0 || pairs.empty() || budget <= 0) return;
+        if (async_io) {
+            int issued = 0;
+            {
+                std::lock_guard<std::mutex> lk(io_mu);
+                active_il_shared = active_il;
+            }
+            for (const auto & [tgt_il, e] : pairs) {
+                if (issued >= budget) break;
+                const int rc = enqueue_pf_one(tgt_il, e, lru, 1.0f);
+                if (rc < 0) break;
+                issued += rc;
+            }
+            if (issued > 0) wake_io();
+            return;
+        }
         poll_pf_cqes();
         reclaim_stale_pf(active_il, -1, lru);
         int issued = 0;
@@ -501,8 +1152,7 @@ struct llama_nemo_pager {
 
     void prefetch_submit(int active_il, int tgt_il, const moe_cache_lru & lru, const int32_t * pred_ids,
                          const float * pred_scores, int n_pred, float tau, int budget) {
-        poll_pf_cqes();
-        reclaim_stale_pf(active_il, -1, lru);
+        if (pf_cap <= 0 || n_pred <= 0 || budget <= 0) return;
         if (pf_demand_gate > 0) {
             const size_t dem_exps = read_bytes / BEL_NEMO_EXPERT_BYTES;
             if (dem_exps > (size_t) pf_demand_gate) {
@@ -510,6 +1160,24 @@ struct llama_nemo_pager {
                 return;
             }
         }
+        if (async_io) {
+            int issued = 0;
+            {
+                std::lock_guard<std::mutex> lk(io_mu);
+                active_il_shared = active_il;
+            }
+            for (int i = 0; i < n_pred && issued < budget; ++i) {
+                const float sc = pred_scores ? pred_scores[i] : 1.0f;
+                if (pred_scores && sc < tau) continue;
+                const int rc = enqueue_pf_one(tgt_il, pred_ids[i], lru, sc);
+                if (rc < 0) break;
+                issued += rc;
+            }
+            if (issued > 0) wake_io();
+            return;
+        }
+        poll_pf_cqes();
+        reclaim_stale_pf(active_il, -1, lru);
         int issued = 0;
         for (int i = 0; i < n_pred && issued < budget; ++i) {
             if (pred_scores && pred_scores[i] < tau) continue;
@@ -529,14 +1197,12 @@ struct llama_nemo_pager {
     }
 
     int reserve(const moe_cache_lru & lru, int layer, int key, bool promotion) {
-        // Keep shadows for cheap promotions until disk misses compete for capacity.
         const size_t limit = pressure && disk_history ? std::min<size_t>(shadow_limit, 16) : shadow_limit;
         int slot;
         if (!free_slots.empty()) {
             slot = free_slots.back();
             free_slots.pop_back();
         } else if (shadow_count > (promotion ? limit : limit / 2)) {
-            // Reclaim duplicates first under SSD pressure. Their H2Ds precede this save on the same stream.
             while (!shadow[shadow_hand]) {
                 shadow_hand = (shadow_hand + 1) % keys.size();
             }
@@ -544,7 +1210,6 @@ struct llama_nemo_pager {
             shadow_hand = (shadow_hand + 1) % keys.size();
             directory[keys[slot]] = -1;
         } else if (reuse || shadow_limit || host_policy == 2) {
-            // Sample last demand times, not the order in which pairs left the GPU.
             double oldest = -1;
             slot = -1;
             const int probes = host_sample == 0 ? (int) keys.size() : std::min<int>(host_sample, (int) keys.size());
@@ -566,7 +1231,6 @@ struct llama_nemo_pager {
             }
             directory[keys[slot]] = -1;
         } else if (host_policy == 1) {
-            // Pure FIFO/LRU ring (no second-chance bit)
             for (;;) {
                 slot = hand;
                 hand = (hand + 1) % keys.size();
@@ -574,7 +1238,6 @@ struct llama_nemo_pager {
             }
             directory[keys[slot]] = -1;
         } else {
-            // A second chance for recurring experts. Never evict a pending promotion.
             for (;;) {
                 slot = hand;
                 hand = (hand + 1) % keys.size();
@@ -600,6 +1263,7 @@ struct llama_nemo_pager {
     }
 
     void submit() {
+        if (async_io) return;
         if (use_sqpoll) {
             const int n = io_uring_submit(&ring);
             if (n < 0 && n != -EINTR) GGML_ABORT("Nemo submission failed: %d", n);
@@ -616,7 +1280,6 @@ struct llama_nemo_pager {
             check(cudaEventSynchronize(done_ev));
             ev_pending = false;
         }
-        // Both the landing buffer and the old host slot may still be H2D sources until done_ev signals.
         for (int i = 0; i < exchanges; ++i) {
             if (exchange[i] >= 0) {
                 std::swap(landing[ex_base + i], landing[nss_total + exchange[i]]);
@@ -624,6 +1287,30 @@ struct llama_nemo_pager {
             }
         }
         exchanges = 0;
+        if (async_io) {
+            service_pf_gpu_main();
+            std::lock_guard<std::mutex> lk(io_mu);
+            for (int s = 0; s < pf_cap; ++s) {
+                if (pf_state[s] == 3) {
+                    if (pf_exchange_slot[s] >= 0) {
+                        std::swap(pf_ptrs[s], landing[nss_total + pf_exchange_slot[s]]);
+                        pf_exchange_slot[s] = -1;
+                    }
+                    if (pf_key[s] >= 0) {
+                        pf_dir[pf_key[s]] = -1;
+                        pf_key[s] = -1;
+                    }
+                    if (pf_gpu_events_done(s)) {
+                        pf_gpu_issued[s] = { false, false };
+                        pf_gpu_need_h2d[s] = { false, false };
+                        pf_state[s] = 0;
+                    } else {
+                        pf_state[s] = 6;
+                    }
+                }
+            }
+            return;
+        }
         for (int s = 0; s < pf_cap; ++s) {
             if (pf_state[s] == 3) {
                 if (pf_exchange_slot[s] >= 0) {
@@ -638,6 +1325,51 @@ struct llama_nemo_pager {
     }
 
     void finish(void (*wait_event)(void *, void *) = nullptr, void * backend = nullptr) {
+        if (async_io) {
+            std::vector<dem_done_item> batch;
+            for (;;) {
+                {
+                    std::unique_lock<std::mutex> lk(io_mu);
+                    if (!dem_done.empty()) {
+                        batch.swap(dem_done);
+                    } else if (pending || pf_demand_wait) {
+                        dem_cv.wait(lk, [&]() { return !dem_done.empty() || io_stop; });
+                        batch.swap(dem_done);
+                    } else {
+                        break;
+                    }
+                }
+                for (const auto & d : batch) {
+                    if (d.res != int(d.exp_len)) GGML_ABORT("Nemo async short read: %d / %u", d.res, d.exp_len);
+                    if (d.pf_slot >= 0) {
+                        std::lock_guard<std::mutex> lk(io_mu);
+                        check(cudaMemcpyAsync(d.dev0, d.stage, projection, cudaMemcpyHostToDevice, stream));
+                        --pf_demand_wait;
+                        if (pf_parts_done[d.pf_slot] == 2 && pf_state[d.pf_slot] == 4) {
+                            pf_state[d.pf_slot] = 3;
+                        }
+                    } else if (d.is_pair) {
+                        check(cudaMemcpyAsync(banks[0] + size_t(d.slot) * projection, d.stage, projection, cudaMemcpyHostToDevice, stream));
+                        check(cudaMemcpyAsync(banks[1] + size_t(d.slot) * projection, d.stage + projection, projection, cudaMemcpyHostToDevice, stream));
+                        --pending;
+                    } else {
+                        check(cudaMemcpyAsync(d.dev0, d.stage, projection, cudaMemcpyHostToDevice, stream));
+                        --pending;
+                    }
+                }
+                batch.clear();
+            }
+            if (async_event && wait_event != nullptr) {
+                check(cudaEventRecord(done_ev, stream));
+                wait_event(backend, done_ev);
+                ev_pending = true;
+                return;
+            }
+            check(cudaStreamSynchronize(stream));
+            ev_pending = false;
+            retire_pending();
+            return;
+        }
         while (pending || pf_demand_wait) {
             io_uring_cqe * cqe = nullptr;
             const int rc = io_uring_wait_cqe(&ring, &cqe);
@@ -662,6 +1394,7 @@ struct llama_nemo_pager {
             io_uring_cqe_seen(&ring, cqe);
             --pending;
         }
+        if (pf_chain) pump_pf_chain();
         if (async_event && wait_event != nullptr) {
             check(cudaEventRecord(done_ev, stream));
             wait_event(backend, done_ev);
@@ -677,9 +1410,25 @@ struct llama_nemo_pager {
                const std::vector<int32_t> & previous, bool overlap, bool decode) {
         host_hits = saves = read_bytes = 0;
         GGML_ASSERT(pending == 0);
-        if (pf_slice) {
-            poll_pf_cqes();
-            // Unstarted hints are ordinary misses at the exact lookup.
+        const uint64_t bind_ns = mono_ns();
+        if (async_io) {
+            service_pf_gpu_main();
+            std::lock_guard<std::mutex> lk(io_mu);
+            // Keep target_il == layer alive until all fills for this layer are bound below.
+            active_il_shared = std::max(0, layer) - 1;
+            // Remove any queued hints for this layer or earlier (zero wasted bytes).
+            size_t keep = 0;
+            for (size_t i = 0; i < pf_q.size(); ++i) {
+                if (pf_q[i].target_il <= layer || pf_q[i].epoch != epoch_shared) {
+                    ++pf_stale_queued;
+                    continue;
+                }
+                pf_q[keep++] = pf_q[i];
+            }
+            pf_q.resize(keep);
+        } else if (pf_slice) {
+            last_active_il = layer;
+            poll_pf_cqes(false);
             for (int s = 0; s < pf_cap; ++s) {
                 if (pf_state[s] == 5 && lru.key_layer(pf_key[s]) <= layer) {
                     pf_dir[pf_key[s]] = -1;
@@ -697,47 +1446,86 @@ struct llama_nemo_pager {
             reuse->observe(lru, layer);
             reuse->recycle(lru, directory);
         }
-        // Pass 0: submit NNS1 O_DIRECT SSD reads immediately so NVMe seeks overlap CUDA DMA API calls (and done_ev when dbuf=1).
+        // Pass 0: submit NNS1 O_DIRECT SSD reads immediately.
         int pre_submitted = 0;
         std::vector<uint8_t> is_pre_ssd(fills.size(), 0);
         if (submit_first && use_nss && fills.size() <= (size_t) nss_cap) {
             int first_fi = -1;
-            for (size_t fi = 0; fi < fills.size(); ++fi) {
-                const auto & f = fills[fi];
-                const int key = lru.make_key(layer, f.expert);
-                if (directory[key] >= 0) continue;
-                if (const int ps = pf_dir[key]; ps >= 0 && (pf_state[ps] == 1 || pf_state[ps] == 2 || pf_state[ps] == 4)) continue;
-                is_pre_ssd[fi] = 1;
-                if (first_fi < 0) first_fi = (int) fi;
-                ++pre_submitted;
+            if (async_io) {
+                std::lock_guard<std::mutex> lk(io_mu);
+                for (size_t fi = 0; fi < fills.size(); ++fi) {
+                    const auto & f = fills[fi];
+                    const int key = lru.make_key(layer, f.expert);
+                    if (directory[key] >= 0) continue;
+                    if (const int ps = pf_dir[key]; ps >= 0 && (pf_state[ps] == 1 || pf_state[ps] == 2 || pf_state[ps] == 4)) continue;
+                    is_pre_ssd[fi] = 1;
+                    if (first_fi < 0) first_fi = (int) fi;
+                    ++pre_submitted;
+                }
+            } else {
+                for (size_t fi = 0; fi < fills.size(); ++fi) {
+                    const auto & f = fills[fi];
+                    const int key = lru.make_key(layer, f.expert);
+                    if (directory[key] >= 0) continue;
+                    if (const int ps = pf_dir[key]; ps >= 0 && (pf_state[ps] == 1 || pf_state[ps] == 2 || pf_state[ps] == 4)) continue;
+                    is_pre_ssd[fi] = 1;
+                    if (first_fi < 0) first_fi = (int) fi;
+                    ++pre_submitted;
+                }
             }
             if (use_split2 && pre_submitted == 1) {
                 const auto & f = fills[(size_t) first_fi];
                 char * stage = nss_stage(0);
                 const size_t base_off = nss_offset(layer, f.expert);
-                for (int part = 0; part < 2; ++part) {
-                    auto * sqe = io_uring_get_sqe(&ring);
-                    GGML_ASSERT(sqe);
-                    io_uring_prep_read(sqe, nss_fd, stage + size_t(part) * projection, unsigned(projection), base_off + size_t(part) * projection);
-                    io_uring_sqe_set_data64(sqe, pending);
-                    reads[pending++] = { banks[part] + size_t(f.slot) * projection, stage + size_t(part) * projection, unsigned(projection), false, f.slot };
-                    read_bytes += projection;
+                if (async_io) {
+                    std::lock_guard<std::mutex> lk(io_mu);
+                    for (int part = 0; part < 2; ++part) {
+                        dem_q.push_back({ base_off + size_t(part) * projection, unsigned(projection),
+                                stage + size_t(part) * projection, banks[part] + size_t(f.slot) * projection,
+                                nullptr, false, f.slot, -1, part });
+                        ++pending;
+                        read_bytes += projection;
+                    }
+                    wake_io();
+                } else {
+                    for (int part = 0; part < 2; ++part) {
+                        auto * sqe = io_uring_get_sqe(&ring);
+                        GGML_ASSERT(sqe);
+                        io_uring_prep_read(sqe, nss_fd, stage + size_t(part) * projection, unsigned(projection), base_off + size_t(part) * projection);
+                        io_uring_sqe_set_data64(sqe, pending);
+                        reads[pending++] = { banks[part] + size_t(f.slot) * projection, stage + size_t(part) * projection, unsigned(projection), false, f.slot };
+                        read_bytes += projection;
+                    }
+                    submit();
                 }
-                submit();
             } else if (pre_submitted > 0) {
-                for (size_t fi = 0; fi < fills.size(); ++fi) {
-                    if (!is_pre_ssd[fi]) continue;
-                    const auto & f = fills[fi];
-                    char * stage = nss_stage(pending);
-                    const unsigned len = unsigned(BEL_NEMO_EXPERT_BYTES);
-                    auto * sqe = io_uring_get_sqe(&ring);
-                    if (!sqe) { is_pre_ssd[fi] = 0; break; }
-                    io_uring_prep_read(sqe, nss_fd, stage, len, nss_offset(layer, f.expert));
-                    io_uring_sqe_set_data64(sqe, pending);
-                    reads[pending++] = { nullptr, stage, len, true, f.slot };
-                    read_bytes += len;
+                if (async_io) {
+                    std::lock_guard<std::mutex> lk(io_mu);
+                    for (size_t fi = 0; fi < fills.size(); ++fi) {
+                        if (!is_pre_ssd[fi]) continue;
+                        const auto & f = fills[fi];
+                        char * stage = nss_stage(pending);
+                        const unsigned len = unsigned(BEL_NEMO_EXPERT_BYTES);
+                        dem_q.push_back({ nss_offset(layer, f.expert), len, stage, nullptr, nullptr, true, f.slot, -1, 0 });
+                        ++pending;
+                        read_bytes += len;
+                    }
+                    wake_io();
+                } else {
+                    for (size_t fi = 0; fi < fills.size(); ++fi) {
+                        if (!is_pre_ssd[fi]) continue;
+                        const auto & f = fills[fi];
+                        char * stage = nss_stage(pending);
+                        const unsigned len = unsigned(BEL_NEMO_EXPERT_BYTES);
+                        auto * sqe = io_uring_get_sqe(&ring);
+                        if (!sqe) { is_pre_ssd[fi] = 0; break; }
+                        io_uring_prep_read(sqe, nss_fd, stage, len, nss_offset(layer, f.expert));
+                        io_uring_sqe_set_data64(sqe, pending);
+                        reads[pending++] = { nullptr, stage, len, true, f.slot };
+                        read_bytes += len;
+                    }
+                    submit();
                 }
-                submit();
             }
         }
         if (use_dbuf) {
@@ -748,6 +1536,7 @@ struct llama_nemo_pager {
         }
         int pre_idx = 0;
         std::vector<std::pair<char *, char *>> deferred_d2h;
+        bool wake_needed = false;
         for (size_t fi = 0; fi < fills.size(); ++fi) {
             const auto & f = fills[fi];
             const int key = lru.make_key(layer, f.expert);
@@ -757,7 +1546,6 @@ struct llama_nemo_pager {
             const bool borrow = can_borrow && (!reuse->ssd_only || src < 0);
             int dst = -1;
             if (victim >= 0 && directory[victim] >= 0) {
-                // The immutable pair still has its original host copy.
                 const int slot = directory[victim];
                 if (!reuse) {
                     GGML_ASSERT(shadow_limit && shadow[slot]);
@@ -785,52 +1573,153 @@ struct llama_nemo_pager {
                     char * gpu = banks[part] + f.slot * projection;
                     check(cudaMemcpyAsync(gpu, host(src, part), projection, cudaMemcpyHostToDevice, stream));
                 }
-            } else if (const int ps = pf_dir[key]; ps >= 0 && (pf_state[ps] == 1 || pf_state[ps] == 2 || pf_state[ps] == 4)) {
+            } else if (const int ps = [&]() {
+                    if (!async_io) return pf_dir[key];
+                    std::lock_guard<std::mutex> lk(io_mu);
+                    return pf_dir[key];
+                }(); ps >= 0 && (async_io || pf_state[ps] == 1 || pf_state[ps] == 2 || pf_state[ps] == 4)) {
                 ++pf_hits;
-                if (pf_slice && pf_parts_issued[ps] == 1) issue_projection(ps, lru, true);
-                const bool ok0 = pf_part_ok[ps][0];
-                const bool ok1 = pf_part_ok[ps][1];
-                if (ok0 && ok1) ++pf_ontime;
-                else ++pf_late;
-                if (pf_exchange && use_nss && borrow) {
-                    pf_exchange_slot[ps] = reserve(lru, layer, key, false);
-                    reuse->loans.emplace_back(f.slot, key);
-                }
-                for (int part = 0; part < 2; ++part) {
-                    char * gpu = banks[part] + f.slot * projection;
-                    if (pf_part_ok[ps][part]) {
-                        check(cudaMemcpyAsync(gpu, pf_stage(ps, part) + pf_pad[ps][part], projection, cudaMemcpyHostToDevice, stream));
-                    } else {
-                        pf_dst[ps][part] = gpu;
-                        ++pf_demand_wait;
+                if (async_io) {
+                    bool ok0 = false, ok1 = false;
+                    {
+                        std::lock_guard<std::mutex> lk(io_mu);
+                        if (pf_state[ps] != 1 && pf_state[ps] != 2 && pf_state[ps] != 4) {
+                            // Race with reclaim before bind: fall back to normal demand read.
+                            if (borrow) {
+                                exchange[pending] = reserve(lru, layer, key, false);
+                                exchanges = std::max(exchanges, pending + 1);
+                                reuse->loans.emplace_back(f.slot, key);
+                            }
+                            char * stage = nss_stage(pending);
+                            const unsigned len = unsigned(BEL_NEMO_EXPERT_BYTES);
+                            dem_q.push_back({ nss_offset(layer, f.expert), len, stage, nullptr, nullptr, true, f.slot, -1, 0 });
+                            ++pending;
+                            read_bytes += len;
+                            wake_needed = true;
+                            continue;
+                        }
+                        ok0 = pf_part_ok[ps][0];
+                        ok1 = pf_part_ok[ps][1];
+                        if (ok0) ++pf_part0_ontime;
+                        if (ok0 && ok1) {
+                            ++pf_ontime;
+                            if (pf_rel_ns[ps] > 0 && bind_ns > pf_rel_ns[ps]) {
+                                pf_age_ns_sum += bind_ns - pf_rel_ns[ps];
+                                if (pf_cqe_ns[ps][1] > 0 && bind_ns > pf_cqe_ns[ps][1]) {
+                                    pf_stage_wait_ns_sum += bind_ns - pf_cqe_ns[ps][1];
+                                }
+                                ++pf_life_cnt;
+                            }
+                        } else {
+                            ++pf_late;
+                        }
+                        if (pf_gpu_pool > 0 && ps < pf_gpu_pool) {
+                            const bool gpu0_ready = pf_gpu_issued[ps][0] && cudaEventQuery(pf_gpu_ev[ps][0]) == cudaSuccess;
+                            const bool gpu1_ready = pf_gpu_issued[ps][1] && cudaEventQuery(pf_gpu_ev[ps][1]) == cudaSuccess;
+                            if (gpu0_ready && gpu1_ready) ++pf_h2d_ontime;
+                        }
+                        if (pf_exchange && use_nss && borrow) {
+                            pf_exchange_slot[ps] = reserve(lru, layer, key, false);
+                            reuse->loans.emplace_back(f.slot, key);
+                        }
+                        bool all_ssd_ok = true;
+                        for (int part = 0; part < 2; ++part) {
+                            char * gpu = banks[part] + f.slot * projection;
+                            if (pf_part_ok[ps][part]) {
+                                if (pf_gpu_pool > 0 && ps < pf_gpu_pool && pf_gpu_issued[ps][part] && pf_gpu_ptrs[ps][part]) {
+                                    if (cudaEventQuery(pf_gpu_ev[ps][part]) != cudaSuccess) {
+                                        check(cudaStreamWaitEvent(stream, pf_gpu_ev[ps][part], 0));
+                                    }
+                                    check(cudaMemcpyAsync(gpu, pf_gpu_ptrs[ps][part], projection, cudaMemcpyDeviceToDevice, stream));
+                                } else {
+                                    check(cudaMemcpyAsync(gpu, pf_stage(ps, part), projection, cudaMemcpyHostToDevice, stream));
+                                }
+                            } else if (pf_part_inflight[ps][part]) {
+                                pf_dst[ps][part] = gpu;
+                                ++pf_demand_wait;
+                                all_ssd_ok = false;
+                            } else {
+                                pf_parts_issued[ps]++;
+                                pf_part_inflight[ps][part] = true;
+                                const size_t off = nss_offset(layer, f.expert) + size_t(part) * projection;
+                                dem_q.push_back({ off, unsigned(projection), pf_stage(ps, part), gpu, nullptr, false, f.slot, ps, part });
+                                ++pf_demand_wait;
+                                ++pf_promoted;
+                                read_bytes += projection;
+                                all_ssd_ok = false;
+                                wake_needed = true;
+                            }
+                        }
+                        pf_gpu_need_h2d[ps] = { false, false };
+                        if (!pf_gpu_issued[ps][0] && !pf_gpu_issued[ps][1]) {
+                            pf_gpu_busy[ps] = false;
+                        }
+                        pf_state[ps] = all_ssd_ok ? 3 : 4;
+                        pf_dir[key] = -1;
                     }
+                    (void) ok0; (void) ok1;
+                } else {
+                    if (pf_slice && pf_parts_issued[ps] == 1) issue_projection(ps, lru, true);
+                    const bool ok0 = pf_part_ok[ps][0];
+                    const bool ok1 = pf_part_ok[ps][1];
+                    if (ok0) ++pf_part0_ontime;
+                    if (ok0 && ok1) ++pf_ontime;
+                    else ++pf_late;
+                    if (pf_exchange && use_nss && borrow) {
+                        pf_exchange_slot[ps] = reserve(lru, layer, key, false);
+                        reuse->loans.emplace_back(f.slot, key);
+                    }
+                    for (int part = 0; part < 2; ++part) {
+                        char * gpu = banks[part] + f.slot * projection;
+                        if (pf_part_ok[ps][part]) {
+                            check(cudaMemcpyAsync(gpu, pf_stage(ps, part) + pf_pad[ps][part], projection, cudaMemcpyHostToDevice, stream));
+                        } else {
+                            pf_dst[ps][part] = gpu;
+                            ++pf_demand_wait;
+                        }
+                    }
+                    pf_state[ps] = (pf_parts_done[ps] == pf_parts_issued[ps]) ? 3 : 4;
+                    pf_dir[key] = -1;
                 }
-                pf_state[ps] = (pf_parts_done[ps] == pf_parts_issued[ps]) ? 3 : 4;
-                pf_dir[key] = -1; // demand now owns this buffer until retire_pending()
             } else if (is_pre_ssd[fi]) {
                 if (borrow) {
                     exchange[pre_idx] = reserve(lru, layer, key, false);
-                    exchanges = pre_idx + 1;
+                    exchanges = std::max(exchanges, pre_idx + 1);
                     reuse->loans.emplace_back(f.slot, key);
                 }
                 ++pre_idx;
             } else if (use_nss) {
                 if (borrow) {
                     exchange[pending] = reserve(lru, layer, key, false);
-                    exchanges = pending + 1;
+                    exchanges = std::max(exchanges, pending + 1);
                     reuse->loans.emplace_back(f.slot, key);
                 }
                 char * stage = nss_stage(pending);
                 const unsigned len = unsigned(BEL_NEMO_EXPERT_BYTES);
-                auto * sqe = io_uring_get_sqe(&ring);
-                GGML_ASSERT(sqe);
-                io_uring_prep_read(sqe, nss_fd, stage, len, nss_offset(layer, f.expert));
-                io_uring_sqe_set_data64(sqe, pending);
-                reads[pending++] = { nullptr, stage, len, true, f.slot };
-                read_bytes += len;
-                if (pending == nss_cap) {
-                    submit();
-                    finish();
+                if (async_io) {
+                    {
+                        std::lock_guard<std::mutex> lk(io_mu);
+                        dem_q.push_back({ nss_offset(layer, f.expert), len, stage, nullptr, nullptr, true, f.slot, -1, 0 });
+                        ++pending;
+                        read_bytes += len;
+                    }
+                    wake_needed = true;
+                    if (pending == nss_cap) {
+                        wake_io();
+                        wake_needed = false;
+                        finish();
+                    }
+                } else {
+                    auto * sqe = io_uring_get_sqe(&ring);
+                    GGML_ASSERT(sqe);
+                    io_uring_prep_read(sqe, nss_fd, stage, len, nss_offset(layer, f.expert));
+                    io_uring_sqe_set_data64(sqe, pending);
+                    reads[pending++] = { nullptr, stage, len, true, f.slot };
+                    read_bytes += len;
+                    if (pending == nss_cap) {
+                        submit();
+                        finish();
+                    }
                 }
             } else {
                 for (int part = 0; part < 2; ++part) {
@@ -851,7 +1740,6 @@ struct llama_nemo_pager {
                     }
                 }
             }
-            // A later D2H on the same stream can reuse this slot after both H2Ds.
             if (src >= 0 && borrow) {
                 reuse->loans.emplace_back(f.slot, key);
             } else if (src >= 0 && shadow_limit) {
@@ -865,8 +1753,6 @@ struct llama_nemo_pager {
                 free_slots.push_back(src);
             }
         }
-        // NOTE: if h2d_first is enabled, deferred D2H must only run for victims whose slot was NOT overwritten by H2D above.
-        // We keep inline ordering per slot when dst>=0, so deferred_d2h is only safe for dst-before-reuse!
         for (const auto & p : deferred_d2h) {
             check(cudaMemcpyAsync(p.first, p.second, projection, cudaMemcpyDeviceToHost, stream));
         }
@@ -877,7 +1763,6 @@ struct llama_nemo_pager {
             lru.recyclable.clear();
         }
         if (probation && disk_history && lru.n_filled == lru.n_slots && fills.size() <= BEL_NEMO_TOPK) {
-            // Recycle low-frequency promotions before paying for another GPU eviction.
             for (const auto & f : fills) {
                 const int key = lru.make_key(layer, f.expert);
                 if (directory[key] >= 0 && lru.crf[key] < 8.0f) {
@@ -885,7 +1770,16 @@ struct llama_nemo_pager {
                 }
             }
         }
-        submit();
+        if (async_io) {
+            (void) wake_needed;
+            {
+                std::lock_guard<std::mutex> lk(io_mu);
+                active_il_shared = layer;
+            }
+            wake_io();
+        } else {
+            submit();
+        }
         if (!overlap && !fills.empty()) finish();
     }
 };

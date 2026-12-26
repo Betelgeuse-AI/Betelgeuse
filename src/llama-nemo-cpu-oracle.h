@@ -15,11 +15,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <thread>
 #include <vector>
 
-#if defined(__AVX2__)
+#if defined(__AVX2__) || (defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)))
 #include <immintrin.h>
 #endif
 
@@ -33,8 +34,8 @@ struct llama_nemo_cpu_oracle {
         int32_t n_expert = 0;
         std::vector<float> scale;       // [dim]
         std::vector<float> bias;        // [dim]
-        std::vector<float> down;        // [rank * dim] row-major optional
-        std::vector<float> up_t;        // [rank * dim] transposed for AVX2 axpy optional
+        std::vector<uint16_t> down_f16; // [rank * dim] row-major FP16
+        std::vector<uint16_t> up_t_f16; // [rank * dim] transposed FP16 for AVX2+F16C axpy
         std::vector<int8_t> w_i8;       // [n_expert * dim]
         std::vector<float> w_scale;     // [n_expert]
         std::vector<int32_t> w_sum;     // [n_expert] for uint8 zero-point 128
@@ -42,6 +43,11 @@ struct llama_nemo_cpu_oracle {
     };
 
     bool enabled = false;
+    bool use_avx2 = false;
+    bool no_copy = false;
+    bool no_d2d = false;
+    bool no_predict = false;
+    bool pause_on_dma = false;
     int32_t kind = 0;
     int32_t dim = 0;
     int32_t rank = 0;
@@ -80,6 +86,18 @@ struct llama_nemo_cpu_oracle {
     float res_scores[10] = {};
     std::atomic<uint64_t> jobs_submitted{0};
     std::atomic<uint64_t> jobs_dropped{0};
+    std::atomic<uint64_t> jobs_completed{0};
+    std::atomic<uint64_t> jobs_paused_dma{0};
+    std::atomic<bool> dma_busy{false};
+    std::atomic<uint64_t> capture_ns{0};
+    std::atomic<uint64_t> ready_wait_ns{0};
+    std::atomic<uint64_t> predict_ns{0};
+
+    static uint64_t mono_ns() {
+        timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return uint64_t(ts.tv_sec) * 1000000000ULL + uint64_t(ts.tv_nsec);
+    }
 
     // Reusable worker scratch buffers
     std::vector<float> h_hat;
@@ -180,6 +198,16 @@ struct llama_nemo_cpu_oracle {
         if (const char * v = std::getenv("BEL_NEMO_CPU_ORACLE_TAU"); v && *v) tau = std::strtof(v, nullptr);
         if (const char * v = std::getenv("BEL_NEMO_CPU_ORACLE_BUDGET"); v && *v) budget = std::max(1, std::min(10, std::atoi(v)));
         if (const char * v = std::getenv("BEL_NEMO_CPU_ORACLE_MIN_IL"); v && *v) min_tgt_blk = std::max(0, std::atoi(v));
+        if (const char * v = std::getenv("BEL_NEMO_CPU_ORACLE_NO_COPY"); v && std::atoi(v) != 0) no_copy = true;
+        if (const char * v = std::getenv("BEL_NEMO_CPU_ORACLE_NO_D2D"); v && std::atoi(v) != 0) no_d2d = true;
+        if (const char * v = std::getenv("BEL_NEMO_CPU_ORACLE_NO_PREDICT"); v && std::atoi(v) != 0) no_predict = true;
+        if (const char * v = std::getenv("BEL_NEMO_CPU_ORACLE_PAUSE_DMA"); v && std::atoi(v) != 0) pause_on_dma = true;
+#if defined(__AVX2__)
+        use_avx2 = true;
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        use_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
+#endif
+        if (const char * v = std::getenv("BEL_NEMO_CPU_ORACLE_SCALAR"); v && std::atoi(v) != 0) use_avx2 = false;
 
         std::vector<int32_t> src_blks(n_moe), tgt_blks(n_moe);
         if (std::fread(src_blks.data(), sizeof(int32_t), n_moe, f) != (size_t) n_moe ||
@@ -210,15 +238,14 @@ struct llama_nemo_cpu_oracle {
             }
             if (kind == 1) {
                 const size_t n_el = (size_t) dim * (size_t) rank;
+                e.down_f16.resize(n_el);
+                if (std::fread(e.down_f16.data(), sizeof(uint16_t), n_el, f) != n_el) { std::fclose(f); return false; }
                 if (std::fread(tmp_h.data(), sizeof(uint16_t), n_el, f) != n_el) { std::fclose(f); return false; }
-                e.down.resize(n_el);
-                for (size_t i = 0; i < n_el; ++i) e.down[i] = fp16_to_f32(tmp_h[i]);
-                if (std::fread(tmp_h.data(), sizeof(uint16_t), n_el, f) != n_el) { std::fclose(f); return false; }
-                // Transpose up [dim, rank] -> up_t [rank, dim] for contiguous AVX2 FMA.
-                e.up_t.resize(n_el);
+                // Transpose up [dim, rank] -> up_t_f16 [rank, dim] for contiguous AVX2+F16C FMA.
+                e.up_t_f16.resize(n_el);
                 for (int32_t c = 0; c < dim; ++c) {
                     for (int32_t r = 0; r < rank; ++r) {
-                        e.up_t[(size_t) r * dim + c] = fp16_to_f32(tmp_h[(size_t) c * rank + r]);
+                        e.up_t_f16[(size_t) r * dim + c] = tmp_h[(size_t) c * rank + r];
                     }
                 }
             }
@@ -285,9 +312,11 @@ struct llama_nemo_cpu_oracle {
 
     // The exact ID fence has already made cur readable on the snapshot stream.
     cudaEvent_t capture(int32_t src_blk, const ggml_tensor * cur) {
+        if (no_copy) return nullptr;
         if (target_for(src_blk) <= src_blk || !cur || !cur->buffer || cur->type != GGML_TYPE_F32 ||
             cur->ne[0] != dim || ggml_nelements(cur) != dim || !ggml_is_contiguous(cur) ||
             ggml_backend_buffer_is_host(cur->buffer)) return nullptr;
+        const uint64_t t0 = mono_ns();
         std::unique_lock<std::mutex> lk(mu, std::try_to_lock);
         if (!lk.owns_lock() || count == snapshots.size()) {
             ++jobs_dropped;
@@ -297,6 +326,16 @@ struct llama_nemo_cpu_oracle {
         slot.src = src_blk;
         slot.epoch = epoch;
         const size_t bytes = size_t(dim) * sizeof(float);
+        if (no_d2d) {
+            if (cudaMemcpyAsync(slot.cur, cur->data, bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+                cudaEventRecord(slot.ready, stream) != cudaSuccess) GGML_ABORT("Nemo snapshot submission failed");
+            ++count;
+            ++jobs_submitted;
+            lk.unlock();
+            cv.notify_one();
+            capture_ns.fetch_add(mono_ns() - t0, std::memory_order_relaxed);
+            return slot.ready;
+        }
         if (cudaMemcpyAsync(slot.device, cur->data, bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
             cudaEventRecord(slot.taken, stream) != cudaSuccess ||
             cudaMemcpyAsync(slot.cur, slot.device, bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
@@ -305,6 +344,7 @@ struct llama_nemo_cpu_oracle {
         ++jobs_submitted;
         lk.unlock();
         cv.notify_one();
+        capture_ns.fetch_add(mono_ns() - t0, std::memory_order_relaxed);
         return slot.taken;
     }
 
@@ -329,10 +369,23 @@ struct llama_nemo_cpu_oracle {
             if (!count) return;
             const auto slot = snapshots[head];
             lk.unlock();
+            const uint64_t tw0 = mono_ns();
             if (cudaEventSynchronize(slot.ready) != cudaSuccess) GGML_ABORT("Nemo snapshot DMA failed");
+            const uint64_t tw1 = mono_ns();
+            ready_wait_ns.fetch_add(tw1 - tw0, std::memory_order_relaxed);
             int32_t ids[10] = {};
             float sc[10] = {};
-            const int32_t n = compute_predict(slot.src, slot.cur, ids, sc, 10);
+            if (pause_on_dma && dma_busy.load(std::memory_order_relaxed)) {
+                // Avoid DDR4 contention with heavy concurrent pager H2D/D2H transfers.
+                jobs_paused_dma.fetch_add(1, std::memory_order_relaxed);
+                lk.lock();
+                head = (head + 1) % snapshots.size();
+                --count;
+                continue;
+            }
+            const int32_t n = no_predict ? 0 : compute_predict(slot.src, slot.cur, ids, sc, 10);
+            predict_ns.fetch_add(mono_ns() - tw1, std::memory_order_relaxed);
+            jobs_completed.fetch_add(1, std::memory_order_relaxed);
             lk.lock();
             head = (head + 1) % snapshots.size();
             --count;
@@ -347,6 +400,61 @@ struct llama_nemo_cpu_oracle {
         }
     }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    __attribute__((target("avx2,fma,f16c")))
+    static void predict_matvecs_avx2(const entry & e, int32_t D, int32_t R, int32_t kind,
+            const float * cur, float * h_hat, float * tmp_r, const uint8_t * x_u8,
+            float x_scale, float * scores) {
+        if (kind == 1 && !e.down_f16.empty()) {
+            for (int32_t r = 0; r < R; ++r) {
+                const uint16_t * dr = e.down_f16.data() + (size_t) r * D;
+                __m256 acc0 = _mm256_setzero_ps();
+                __m256 acc1 = _mm256_setzero_ps();
+                for (int32_t c = 0; c < D; c += 16) {
+                    const __m256 d0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (dr + c)));
+                    const __m256 d1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (dr + c + 8)));
+                    acc0 = _mm256_fmadd_ps(d0, _mm256_loadu_ps(cur + c), acc0);
+                    acc1 = _mm256_fmadd_ps(d1, _mm256_loadu_ps(cur + c + 8), acc1);
+                }
+                __m256 s8 = _mm256_add_ps(acc0, acc1);
+                __m128 lo = _mm_add_ps(_mm256_castps256_ps128(s8), _mm256_extractf128_ps(s8, 1));
+                lo = _mm_hadd_ps(lo, lo);
+                lo = _mm_hadd_ps(lo, lo);
+                tmp_r[r] = _mm_cvtss_f32(lo);
+            }
+            for (int32_t r = 0; r < R; ++r) {
+                const __m256 vr = _mm256_set1_ps(tmp_r[r]);
+                const uint16_t * ur = e.up_t_f16.data() + (size_t) r * D;
+                for (int32_t c = 0; c < D; c += 8) {
+                    const __m256 u0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (ur + c)));
+                    __m256 hv = _mm256_loadu_ps(h_hat + c);
+                    hv = _mm256_fmadd_ps(u0, vr, hv);
+                    _mm256_storeu_ps(h_hat + c, hv);
+                }
+            }
+        }
+        if (x_u8 == nullptr) return;
+        const int32_t ne = e.n_expert;
+        const __m256i ones = _mm256_set1_epi16(1);
+        for (int32_t r = 0; r < ne; ++r) {
+            const int8_t * wr = e.w_i8.data() + (size_t) r * D;
+            __m256i acc = _mm256_setzero_si256();
+            for (int32_t c = 0; c < D; c += 32) {
+                const __m256i xv = _mm256_loadu_si256((const __m256i *) (x_u8 + c));
+                const __m256i wv = _mm256_loadu_si256((const __m256i *) (wr + c));
+                const __m256i p = _mm256_maddubs_epi16(xv, wv);
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p, ones));
+            }
+            __m128i lo = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+            lo = _mm_hadd_epi32(lo, lo);
+            lo = _mm_hadd_epi32(lo, lo);
+            const int32_t dot = _mm_cvtsi128_si32(lo) - 128 * e.w_sum[r];
+            const float logit = float(dot) * x_scale * e.w_scale[r];
+            scores[r] = 1.0f / (1.0f + std::exp(-logit)) + e.exp_bias[r];
+        }
+    }
+#endif
+
     int32_t compute_predict(int32_t src_blk, const float * cur, int32_t * out_ids, float * out_scores, int32_t max_k) {
         if (src_blk < 0 || src_blk >= (int32_t) entry_of_src_blk.size()) return 0;
         const int32_t m = entry_of_src_blk[src_blk];
@@ -356,78 +464,58 @@ struct llama_nemo_cpu_oracle {
         for (int32_t c = 0; c < D; ++c) {
             h_hat[c] = cur[c] * e.scale[c] + e.bias[c];
         }
-        if (kind == 1 && !e.down.empty()) {
-            const int32_t R = rank;
-            for (int32_t r = 0; r < R; ++r) {
-                const float * dr = e.down.data() + (size_t) r * D;
-                float s = 0.0f;
-#if defined(__AVX2__)
-                __m256 acc0 = _mm256_setzero_ps();
-                __m256 acc1 = _mm256_setzero_ps();
-                for (int32_t c = 0; c < D; c += 16) {
-                    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(dr + c), _mm256_loadu_ps(cur + c), acc0);
-                    acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(dr + c + 8), _mm256_loadu_ps(cur + c + 8), acc1);
-                }
-                __m256 s8 = _mm256_add_ps(acc0, acc1);
-                __m128 lo = _mm_add_ps(_mm256_castps256_ps128(s8), _mm256_extractf128_ps(s8, 1));
-                lo = _mm_hadd_ps(lo, lo);
-                lo = _mm_hadd_ps(lo, lo);
-                s = _mm_cvtss_f32(lo);
-#else
-                for (int32_t c = 0; c < D; ++c) s += dr[c] * cur[c];
-#endif
-                tmp_r[r] = s;
-            }
-            for (int32_t r = 0; r < R; ++r) {
-                const float tr = tmp_r[r];
-                const float * ur = e.up_t.data() + (size_t) r * D;
-#if defined(__AVX2__)
-                const __m256 vr = _mm256_set1_ps(tr);
-                for (int32_t c = 0; c < D; c += 8) {
-                    __m256 hv = _mm256_loadu_ps(h_hat.data() + c);
-                    hv = _mm256_fmadd_ps(_mm256_loadu_ps(ur + c), vr, hv);
-                    _mm256_storeu_ps(h_hat.data() + c, hv);
-                }
-#else
-                for (int32_t c = 0; c < D; ++c) h_hat[c] += ur[c] * tr;
-#endif
-            }
-        }
-        float amax = 0.0f;
-        for (int32_t c = 0; c < D; ++c) amax = std::max(amax, std::fabs(h_hat[c]));
-        const float x_scale = amax > 0.0f ? (amax / 127.0f) : 0.0f;
-        const float x_inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
-        for (int32_t c = 0; c < D; ++c) {
-            int v = (int) std::lrintf(h_hat[c] * x_inv) + 128;
-            x_u8[c] = (uint8_t) std::max(1, std::min(255, v));
-        }
-
         const int32_t ne = e.n_expert;
         scores.resize(ne);
         order.resize(ne);
-        const uint8_t * xp = x_u8.data();
-        for (int32_t r = 0; r < ne; ++r) {
-            const int8_t * wr = e.w_i8.data() + (size_t) r * D;
-            int32_t dot = 0;
-#if defined(__AVX2__)
-            __m256i acc = _mm256_setzero_si256();
-            const __m256i ones = _mm256_set1_epi16(1);
-            for (int32_t c = 0; c < D; c += 32) {
-                const __m256i xv = _mm256_loadu_si256((const __m256i *) (xp + c));
-                const __m256i wv = _mm256_loadu_si256((const __m256i *) (wr + c));
-                const __m256i p = _mm256_maddubs_epi16(xv, wv);
-                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p, ones));
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (use_avx2) {
+            if (kind == 1 && !e.down_f16.empty()) {
+                predict_matvecs_avx2(e, D, rank, kind, cur, h_hat.data(), tmp_r.data(), nullptr, 0.0f, scores.data());
             }
-            __m128i lo = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
-            lo = _mm_hadd_epi32(lo, lo);
-            lo = _mm_hadd_epi32(lo, lo);
-            dot = _mm_cvtsi128_si32(lo) - 128 * e.w_sum[r];
-#else
-            for (int32_t c = 0; c < D; ++c) dot += (int32_t(xp[c]) - 128) * int32_t(wr[c]);
+            float amax = 0.0f;
+            for (int32_t c = 0; c < D; ++c) amax = std::max(amax, std::fabs(h_hat[c]));
+            const float x_scale = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+            const float x_inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+            for (int32_t c = 0; c < D; ++c) {
+                int v = (int) std::lrintf(h_hat[c] * x_inv) + 128;
+                x_u8[c] = (uint8_t) std::max(1, std::min(255, v));
+            }
+            predict_matvecs_avx2(e, D, 0, 0, cur, h_hat.data(), tmp_r.data(), x_u8.data(), x_scale, scores.data());
+            for (int32_t r = 0; r < ne; ++r) order[r] = r;
+        } else
 #endif
-            const float logit = float(dot) * x_scale * e.w_scale[r];
-            scores[r] = 1.0f / (1.0f + std::exp(-logit)) + e.exp_bias[r];
-            order[r] = r;
+        {
+            if (kind == 1 && !e.down_f16.empty()) {
+                const int32_t R = rank;
+                for (int32_t r = 0; r < R; ++r) {
+                    const uint16_t * dr = e.down_f16.data() + (size_t) r * D;
+                    float s = 0.0f;
+                    for (int32_t c = 0; c < D; ++c) s += fp16_to_f32(dr[c]) * cur[c];
+                    tmp_r[r] = s;
+                }
+                for (int32_t r = 0; r < R; ++r) {
+                    const float tr = tmp_r[r];
+                    const uint16_t * ur = e.up_t_f16.data() + (size_t) r * D;
+                    for (int32_t c = 0; c < D; ++c) h_hat[c] += fp16_to_f32(ur[c]) * tr;
+                }
+            }
+            float amax = 0.0f;
+            for (int32_t c = 0; c < D; ++c) amax = std::max(amax, std::fabs(h_hat[c]));
+            const float x_scale = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+            const float x_inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+            for (int32_t c = 0; c < D; ++c) {
+                int v = (int) std::lrintf(h_hat[c] * x_inv) + 128;
+                x_u8[c] = (uint8_t) std::max(1, std::min(255, v));
+            }
+            const uint8_t * xp = x_u8.data();
+            for (int32_t r = 0; r < ne; ++r) {
+                const int8_t * wr = e.w_i8.data() + (size_t) r * D;
+                int32_t dot = 0;
+                for (int32_t c = 0; c < D; ++c) dot += (int32_t(xp[c]) - 128) * int32_t(wr[c]);
+                const float logit = float(dot) * x_scale * e.w_scale[r];
+                scores[r] = 1.0f / (1.0f + std::exp(-logit)) + e.exp_bias[r];
+                order[r] = r;
+            }
         }
         const int32_t k = std::min(max_k, ne);
         std::partial_sort(order.begin(), order.begin() + k, order.end(), [&](int32_t a, int32_t b) {

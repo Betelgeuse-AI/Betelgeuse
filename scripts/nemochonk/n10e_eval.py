@@ -37,10 +37,13 @@ from n10b_oracle_v2 import ResidualRouterOracle
 from n10b_train import EXPERT_BYTES, K, NE, NL
 from n10e_train import MultiShardDataset, fast_topk_recall
 
-# Measured hardware anchors from N10-C (RTX 3060 SM86 + NNS1 Foxin NVMe)
+# Measured hardware anchors from N10-C/N17 (RTX 3060 SM86 + NNS1 Foxin NVMe)
 LAYER_COMPUTE_MS = 1.15
-EXPERT_SSD_MS = (EXPERT_BYTES / 1e9) / 2.234 * 1e3  # 1.496 ms/expert at 2.234 GB/s
-LIVE_ONTIME_ANCHOR = {1: 0.023, 2: 0.691, 3: 0.945, 4: 0.985}
+EXPERT_SSD_MS = (EXPERT_BYTES / 1e9) / 1.742 * 1e3  # 1.919 ms/pair at 1.742 GB/s
+# Replay-anchored deadline-satisfaction weights (continuous SQ/CQ, N17 prod replay).
+LIVE_ONTIME_ANCHOR = {1: 0.013, 2: 0.105, 3: 0.252, 4: 0.301, 5: 0.335, 6: 0.364}
+# Useful partial-or-full recall weights from N17 continuous replay (crediting h1/h2 partial tails).
+DEADLINE_CREDIT = {1: 0.50, 2: 0.65, 3: 0.72, 4: 0.76, 5: 0.79, 6: 0.82}
 
 
 def calibration_metrics(scores: np.ndarray, true_ids: np.ndarray, n_bins: int = 10) -> dict:
@@ -74,8 +77,8 @@ def calibration_metrics(scores: np.ndarray, true_ids: np.ndarray, n_bins: int = 
 
 
 def threshold_sweep(scores: np.ndarray, true_ids: np.ndarray, gpu_cap: int = 1725, host_cap: int = 3662,
-                    tau_list: tuple[float, ...] = (-1e9, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.70),
-                    pf_budget: int = 4) -> list[dict]:
+                    tau_list: tuple[float, ...] = (-1e9, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.70, 0.80),
+                    pf_budget: int = 4, horizon: int = 3) -> list[dict]:
     """Cache-aware nonresident & SSD-miss precision/recall sweep with prefetch budget."""
     N, L, _ = scores.shape
     order = np.argsort(-scores, axis=2)[:, :, :K]
@@ -140,15 +143,27 @@ def threshold_sweep(scores: np.ndarray, true_ids: np.ndarray, gpu_cap: int = 172
 
         saved_mb = use_ssd * EXPERT_BYTES / max(N, 1) / 1e6
         waste_mb = wst_ssd * EXPERT_BYTES / max(N, 1) / 1e6
+        dem_ssd_mb = dem_ssd * EXPERT_BYTES / max(N, 1) / 1e6
+        dl_w = DEADLINE_CREDIT.get(horizon, min(0.85, 0.50 + 0.06 * horizon))
+        eff_saved_mb = saved_mb * dl_w
+        # Approximate physical SSD bytes: demand misses + wasted speculative reads (useful PF replaces demand).
+        phys_ssd_mb = dem_ssd_mb + waste_mb
+        # Net latency proxy: hidden SSD time at 1.742 GB/s minus waste contention penalty.
+        est_net_ms_tok = (eff_saved_mb - 1.15 * waste_mb) / 1.742
         rows.append({
             "tau": "none" if tau < -1e8 else round(float(tau), 2),
             "useful_nonres_recall": round((use_ssd + use_ram) / max(dem_nonres, 1), 4),
+            "dl_weighted_nonres_recall": round(((use_ssd + use_ram) / max(dem_nonres, 1)) * dl_w, 4),
             "useful_ssd_recall": round(use_ssd / max(dem_ssd, 1), 4),
+            "dl_weighted_ssd_recall": round((use_ssd / max(dem_ssd, 1)) * dl_w, 4),
             "ssd_precision": round(use_ssd / max(iss_ssd, 1), 4),
             "ssd_issued_per_tok": round(iss_ssd / max(N, 1), 2),
             "saved_mb_tok": round(saved_mb, 2),
+            "eff_saved_mb_tok": round(eff_saved_mb, 2),
             "wasted_mb_tok": round(waste_mb, 2),
+            "phys_ssd_mb_tok": round(phys_ssd_mb, 2),
             "net_mb_tok": round(saved_mb - waste_mb, 2),
+            "est_net_ms_tok": round(est_net_ms_tok, 3),
         })
     return rows
 
@@ -345,7 +360,8 @@ def diagnose_scaling(runs: list[dict], split_key: str, min_gain_per_doubling: fl
         cap_gap = round(y1 - so_match[1], 4)
 
     h_decay = {}
-    for hh in (1, 2, 3, 4):
+    all_h = sorted({int(r["horizon"]) for r in runs} | {1, 2, 3, 4, 5, 6})
+    for hh in all_h:
         p = _pts(hh, "scale_lr")
         if p:
             h_decay[f"h{hh}"] = round(p[-1][1], 4)
@@ -436,8 +452,8 @@ def main() -> int:
 
         t1, r10, r16, ex = fast_topk_recall(scores.reshape(-1, NE), true_ids.reshape(-1, K))
         cal = calibration_metrics(scores, true_ids)
-        sw = threshold_sweep(scores, true_ids)
-        best_tau = max(sw, key=lambda x: x["net_mb_tok"])
+        sw = threshold_sweep(scores, true_ids, horizon=h)
+        best_tau = max(sw, key=lambda x: x["est_net_ms_tok"])
         dl = estimate_deadline_satisfaction(h, sw)
         bd = session_and_transition_breakdown(scores, true_ids, meta_list)
         detailed[f"h{h}_{kind}"] = {

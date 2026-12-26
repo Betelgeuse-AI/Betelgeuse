@@ -1355,8 +1355,10 @@ llama_context::llama_context(
     LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
 
     // resolve production configuration once: explicit params > legacy env > defaults
+    const int env_prefill_min = bel_env_int("BEL_PREFILL_MIN_TOKENS", -1);
+    bel_prefill_min_tokens_explicit = (params.prefill_min_tokens > 0) || (env_prefill_min > 0);
     bel_prefill_min_tokens = params.prefill_min_tokens > 0 ? params.prefill_min_tokens
-                             : bel_env_int("BEL_PREFILL_MIN_TOKENS", 512);
+                             : (env_prefill_min > 0 ? env_prefill_min : 512);
     bel_prefill_ubatch     = params.prefill_ubatch > 0 ? params.prefill_ubatch
                              : bel_env_int("BEL_PREFILL_UBATCH", 0);
     if (bel_prefill_min_tokens < 0) bel_prefill_min_tokens = 512;
@@ -5887,6 +5889,33 @@ bool llama_context::enter_prefill_phase(int32_t n_prompt_tokens) {
     }
 
     const bool fixed_layout = moe_cache && moe_cache->has_fixed_layout();
+    if (!bel_prefill_min_tokens_explicit && !fixed_layout && moe_cache && moe_cache->has_nemo_pager()) {
+        // Account for arena teardown/rebuild, streaming passes, and cold-decode refill before wiping pager residency.
+        const double arena_gb = moe_cache->host_arena_bytes() / 1e9;
+        const double moe_gb   = moe_cache->total_moe_bytes() / 1e9;
+        double nvme_gbps = 1.742;
+        if (const char * e = std::getenv("BEL_PREFILL_NVME_GBPS"); e && *e) {
+            const double v = std::strtod(e, nullptr);
+            if (v > 0.1) nvme_gbps = v;
+        }
+        const double warm_frac = 0.5 * (moe_cache->gpu_fill_fraction() + moe_cache->host_fill_fraction());
+        const int32_t stream_ub = std::min<int32_t>(
+                std::max<int32_t>(bel_prefill_ubatch > 0 ? bel_prefill_ubatch : (int32_t) BEL_PREFILL_UBATCH_MAX_DEFAULT, 512),
+                (int32_t) BEL_PREFILL_UBATCH_MAX_DEFAULT);
+        const int32_t n_passes = std::max<int32_t>(1, (n_prompt_tokens + stream_ub - 1) / stream_ub);
+        const double t_rebuild_s = arena_gb > 0.0 ? (arena_gb / 0.368) : 0.0;
+        const double t_stream_s = double(n_passes) * (moe_gb / nvme_gbps);
+        const double t_cold_decode_s = warm_frac * (arena_gb / nvme_gbps) * 2.5;
+        const double cost_enter_s = t_rebuild_s + t_stream_s + t_cold_decode_s;
+        const double cost_stay_s = double(n_prompt_tokens) * 0.056;
+        if (cost_enter_s >= cost_stay_s) {
+            LLAMA_LOG_INFO("%s: skipping prefill phase for pager (n_prompt=%d, warm=%.2f, enter=%.1fs [reb=%.1f+str=%.1f+cold=%.1f] >= stay=%.1fs)\n",
+                    __func__, n_prompt_tokens, warm_frac, cost_enter_s, t_rebuild_s, t_stream_s, t_cold_decode_s, cost_stay_s);
+            return false;
+        }
+        LLAMA_LOG_INFO("%s: entering prefill phase for pager (n_prompt=%d, warm=%.2f, enter=%.1fs < stay=%.1fs)\n",
+                __func__, n_prompt_tokens, warm_frac, cost_enter_s, cost_stay_s);
+    }
     if (fixed_layout && !mem_governor.is_enabled() &&
             !(moe_cache && moe_cache->has_split_banks()) &&
             bel_env_int("BEL_AUTO_PREFILL_PROBE", 0) == 0) {

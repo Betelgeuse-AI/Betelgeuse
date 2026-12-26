@@ -108,6 +108,11 @@ public:
 
     bool has_fixed_layout() const;
     bool has_split_banks() const;
+    bool has_nemo_pager() const;
+    size_t host_arena_bytes() const;
+    double gpu_fill_fraction() const;
+    double host_fill_fraction() const;
+    uint64_t total_moe_bytes() const;
     int32_t perm_slots_per_group() const;
     int32_t dyn_slots_per_group() const;
     int32_t min_prefill_dyn_slots() const;

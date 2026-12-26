@@ -1416,8 +1416,9 @@ struct llama_moe_cache::impl {
                 if (const char * cop = std::getenv("BEL_NEMO_CPU_ORACLE"); cop && *cop) {
                     auto co = std::make_unique<llama_nemo_cpu_oracle>();
                     if (co->load(cop, model)) {
-                        LLAMA_LOG_INFO("Nemo CPU oracle: loaded %s (kind=%d dim=%d rank=%d tau=%.3f budget=%d min_il=%d)\n",
-                                cop, co->kind, co->dim, co->rank, co->tau, co->budget, co->min_tgt_blk);
+                        LLAMA_LOG_INFO("Nemo CPU oracle: loaded %s (kind=%d dim=%d rank=%d tau=%.3f budget=%d min_il=%d avx2=%d no_copy=%d no_d2d=%d no_pred=%d)\n",
+                                cop, co->kind, co->dim, co->rank, co->tau, co->budget, co->min_tgt_blk,
+                                (int) co->use_avx2, (int) co->no_copy, (int) co->no_d2d, (int) co->no_predict);
                         nemo_cpu_oracle = std::move(co);
                     } else {
                         LLAMA_LOG_WARN("Nemo CPU oracle: failed to load %s\n", cop);
@@ -2669,6 +2670,9 @@ struct llama_moe_cache::impl {
 #if defined(__linux__) && defined(GGML_USE_CUDA)
         if (pager) {
             pager->start(il, g.lru, fills, nemo_old_keys, overlap, n_tokens == 1);
+            if (nemo_cpu_oracle) {
+                nemo_cpu_oracle->dma_busy.store(pager->host_hits + pager->saves >= 3, std::memory_order_relaxed);
+            }
             if (nemo_tokpf.enabled) {
                 nemo_tokpf.observe_layer(il, ids_ptr, n_tokens, n_used);
             }
@@ -2878,10 +2882,37 @@ struct llama_moe_cache::impl {
         }
 #if defined(__linux__) && defined(GGML_USE_CUDA)
         if (nemo_cpu_oracle) {
-            LLAMA_LOG_INFO("Nemo CPU oracle: submitted = %llu, dropped = %llu, pending_d2d = %llu\n",
-                (unsigned long long) nemo_cpu_oracle->jobs_submitted.load(),
+            const uint64_t done = nemo_cpu_oracle->jobs_completed.load();
+            const uint64_t sub = nemo_cpu_oracle->jobs_submitted.load();
+            LLAMA_LOG_INFO("Nemo CPU oracle: submitted = %llu, done = %llu, dropped = %llu, paused_dma = %llu, pending_d2d = %llu, cap_us = %.1f, ready_us = %.1f, pred_us = %.1f\n",
+                (unsigned long long) sub,
+                (unsigned long long) done,
                 (unsigned long long) nemo_cpu_oracle->jobs_dropped.load(),
-                (unsigned long long) nemo_cpu_oracle->pending_captures);
+                (unsigned long long) nemo_cpu_oracle->jobs_paused_dma.load(),
+                (unsigned long long) nemo_cpu_oracle->pending_captures,
+                sub ? nemo_cpu_oracle->capture_ns.load() / 1000.0 / sub : 0.0,
+                done ? nemo_cpu_oracle->ready_wait_ns.load() / 1000.0 / done : 0.0,
+                done ? nemo_cpu_oracle->predict_ns.load() / 1000.0 / done : 0.0);
+        }
+        if (pager && (pager->async_io || pager->pf_slice || pager->pf_submitted > 0)) {
+            LLAMA_LOG_INFO("Nemo pager PF: aio=%d gpool=%d sub=%llu hit=%llu ssd_ot=%llu h2d_ot=%llu p0_ot=%llu late=%llu prom=%llu ws=%llu ws_mb=%.2f q_drop=%llu q_stale=%llu slk_skip=%llu avg_age_us=%.0f avg_sub_us=%.0f avg_ssd_us=%.0f avg_stage_us=%.0f\n",
+                (int) pager->async_io, pager->pf_gpu_pool,
+                (unsigned long long) pager->pf_submitted,
+                (unsigned long long) pager->pf_hits,
+                (unsigned long long) pager->pf_ontime,
+                (unsigned long long) pager->pf_h2d_ontime,
+                (unsigned long long) pager->pf_part0_ontime,
+                (unsigned long long) pager->pf_late,
+                (unsigned long long) pager->pf_promoted,
+                (unsigned long long) pager->pf_wasted,
+                pager->pf_waste_bytes / 1e6,
+                (unsigned long long) pager->pf_q_dropped,
+                (unsigned long long) pager->pf_stale_queued,
+                (unsigned long long) pager->pf_slack_skipped,
+                pager->pf_life_cnt ? pager->pf_age_ns_sum / 1000.0 / pager->pf_life_cnt : 0.0,
+                pager->pf_sub_cnt ? pager->pf_sub_delay_ns_sum / 1000.0 / pager->pf_sub_cnt : 0.0,
+                pager->pf_cqe_cnt ? pager->pf_ssd_ns_sum / 1000.0 / pager->pf_cqe_cnt : 0.0,
+                pager->pf_life_cnt ? pager->pf_stage_wait_ns_sum / 1000.0 / pager->pf_life_cnt : 0.0);
         }
 #endif
         if (stats_oracle.calls > 0) {
@@ -3510,6 +3541,48 @@ bool llama_moe_cache::has_fixed_layout() const {
     return pimpl->fixed_layout;
 }
 
+bool llama_moe_cache::has_nemo_pager() const {
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    return pimpl->pager != nullptr;
+#else
+    return false;
+#endif
+}
+
+size_t llama_moe_cache::host_arena_bytes() const {
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    return pimpl->pager ? pimpl->pager->bytes : 0;
+#else
+    return 0;
+#endif
+}
+
+double llama_moe_cache::gpu_fill_fraction() const {
+    if (pimpl->groups.empty()) return 0.0;
+    const auto & lru = pimpl->groups.front().lru;
+    return lru.n_slots > 0 ? double(lru.n_filled) / double(lru.n_slots) : 0.0;
+}
+
+double llama_moe_cache::host_fill_fraction() const {
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    if (!pimpl->pager || pimpl->pager->keys.empty()) return 0.0;
+    const size_t used = pimpl->pager->keys.size() - pimpl->pager->free_slots.size();
+    return double(used) / double(pimpl->pager->keys.size());
+#else
+    return 0.0;
+#endif
+}
+
+uint64_t llama_moe_cache::total_moe_bytes() const {
+    uint64_t total = 0;
+    for (const auto & l : pimpl->layers) {
+        for (const ggml_tensor * w : l.experts) {
+            if (w) total += ggml_nbytes(w);
+        }
+    }
+    return total;
+}
+
 bool llama_moe_cache::has_split_banks() const {
     return pimpl->split_banks || pimpl->vmm_page;
 }
@@ -3641,8 +3714,9 @@ void llama_moe_cache::nemo_cpu_oracle_set_cur(int32_t src_blk, ggml_tensor * cur
 void llama_moe_cache::nemo_begin_ubatch(const int32_t * tokens, int32_t n_tokens) {
 #if defined(__linux__) && defined(GGML_USE_CUDA)
     if (pimpl->nemo_cpu_oracle) ++pimpl->nemo_cpu_oracle->epoch;
+    if (pimpl->pager) pimpl->pager->notify_epoch();
     if (pimpl->pager && pimpl->pager->pf_slice) {
-        pimpl->pager->poll_pf_cqes();
+        pimpl->pager->poll_pf_cqes(false);
         pimpl->pager->reclaim_stale_pf(-1, -1, pimpl->groups.front().lru);
     }
     if (!pimpl->pager || !pimpl->nemo_tokpf.enabled || pimpl->groups.empty()) return;
