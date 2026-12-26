@@ -4,7 +4,10 @@
 #include "ggml-backend.h"
 #include "llama-model.h"
 
+#include <cuda_runtime_api.h>
+
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
@@ -53,9 +56,21 @@ struct llama_nemo_cpu_oracle {
     std::mutex mu;
     std::condition_variable cv;
     bool stop_flag = false;
-    bool has_job = false;
-    int32_t job_src_blk = -1;
-    std::vector<float> job_cur;
+    struct snapshot {
+        float * cur = nullptr;
+        void * device = nullptr;
+        cudaEvent_t taken = nullptr;
+        cudaEvent_t ready = nullptr;
+        int32_t src = -1;
+        uint64_t epoch = 0;
+    };
+    std::array<snapshot, 2> snapshots{};
+    cudaStream_t stream = nullptr;
+    uint64_t pending_captures = 0;
+    size_t head = 0;
+    size_t count = 0;
+    uint64_t epoch = 0;
+    uint64_t res_epoch = 0;
 
     // Completed prediction slot (consumed non-blockingly on main thread)
     bool has_result = false;
@@ -75,6 +90,13 @@ struct llama_nemo_cpu_oracle {
 
     ~llama_nemo_cpu_oracle() {
         stop_worker();
+        for (auto & slot : snapshots) {
+            if (slot.ready) cudaEventDestroy(slot.ready);
+            if (slot.taken) cudaEventDestroy(slot.taken);
+            if (slot.device) cudaFree(slot.device);
+            if (slot.cur) cudaFreeHost(slot.cur);
+        }
+        if (stream) cudaStreamDestroy(stream);
     }
 
     void stop_worker() {
@@ -236,8 +258,15 @@ struct llama_nemo_cpu_oracle {
             ++loaded_cnt;
         }
         std::fclose(f);
-        if (loaded_cnt == 0) return false;
-        job_cur.resize(dim);
+        if (loaded_cnt == 0 || cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) return false;
+        for (auto & slot : snapshots) {
+            if (cudaHostAlloc(reinterpret_cast<void **>(&slot.cur), size_t(dim) * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
+                cudaMalloc(&slot.device, size_t(dim) * sizeof(float)) != cudaSuccess ||
+                cudaEventCreateWithFlags(&slot.taken, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&slot.ready, cudaEventDisableTiming | cudaEventBlockingSync) != cudaSuccess) {
+                return false;
+            }
+        }
         h_hat.resize(dim);
         tmp_r.resize(std::max(1, rank));
         x_u8.resize(dim);
@@ -254,20 +283,29 @@ struct llama_nemo_cpu_oracle {
         return m >= 0 ? entries[m].tgt_blk : -1;
     }
 
-    // Non-blocking job submit (drops if worker is still busy so main thread never stalls).
-    void submit_async(int32_t src_blk, const float * cur) {
-        if (!enabled || !cur) return;
+    // The exact ID fence has already made cur readable on the snapshot stream.
+    cudaEvent_t capture(int32_t src_blk, const ggml_tensor * cur) {
+        if (target_for(src_blk) <= src_blk || !cur || !cur->buffer || cur->type != GGML_TYPE_F32 ||
+            cur->ne[0] != dim || ggml_nelements(cur) != dim || !ggml_is_contiguous(cur) ||
+            ggml_backend_buffer_is_host(cur->buffer)) return nullptr;
         std::unique_lock<std::mutex> lk(mu, std::try_to_lock);
-        if (!lk.owns_lock() || has_job) {
-            jobs_dropped.fetch_add(1, std::memory_order_relaxed);
-            return;
+        if (!lk.owns_lock() || count == snapshots.size()) {
+            ++jobs_dropped;
+            return nullptr;
         }
-        job_src_blk = src_blk;
-        std::memcpy(job_cur.data(), cur, (size_t) dim * sizeof(float));
-        has_job = true;
-        jobs_submitted.fetch_add(1, std::memory_order_relaxed);
+        auto & slot = snapshots[(head + count) % snapshots.size()];
+        slot.src = src_blk;
+        slot.epoch = epoch;
+        const size_t bytes = size_t(dim) * sizeof(float);
+        if (cudaMemcpyAsync(slot.device, cur->data, bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+            cudaEventRecord(slot.taken, stream) != cudaSuccess ||
+            cudaMemcpyAsync(slot.cur, slot.device, bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaEventRecord(slot.ready, stream) != cudaSuccess) GGML_ABORT("Nemo snapshot submission failed");
+        ++count;
+        ++jobs_submitted;
         lk.unlock();
         cv.notify_one();
+        return slot.taken;
     }
 
     // Non-blocking poll for completed prediction.
@@ -275,33 +313,32 @@ struct llama_nemo_cpu_oracle {
         if (!enabled) return false;
         std::unique_lock<std::mutex> lk(mu, std::try_to_lock);
         if (!lk.owns_lock() || !has_result) return false;
+        has_result = false;
+        if (res_epoch != epoch) return false;
         tgt_blk = res_tgt_blk;
         out_n = res_n;
         std::memcpy(out_ids, res_ids, (size_t) out_n * sizeof(int32_t));
         std::memcpy(out_scores, res_scores, (size_t) out_n * sizeof(float));
-        has_result = false;
         return out_n > 0;
     }
 
     void worker_loop() {
-        std::vector<float> local_cur(dim);
         for (;;) {
-            int32_t src_blk = -1;
-            {
-                std::unique_lock<std::mutex> lk(mu);
-                cv.wait(lk, [&]() { return stop_flag || has_job; });
-                if (stop_flag) return;
-                src_blk = job_src_blk;
-                std::memcpy(local_cur.data(), job_cur.data(), (size_t) dim * sizeof(float));
-                has_job = false;
-            }
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&]() { return stop_flag || count; });
+            if (!count) return;
+            const auto slot = snapshots[head];
+            lk.unlock();
+            if (cudaEventSynchronize(slot.ready) != cudaSuccess) GGML_ABORT("Nemo snapshot DMA failed");
             int32_t ids[10] = {};
             float sc[10] = {};
-            const int32_t n = compute_predict(src_blk, local_cur.data(), ids, sc, 10);
+            const int32_t n = compute_predict(slot.src, slot.cur, ids, sc, 10);
+            lk.lock();
+            head = (head + 1) % snapshots.size();
+            --count;
             if (n > 0) {
-                const int32_t tgt = target_for(src_blk);
-                std::lock_guard<std::mutex> lk(mu);
-                res_tgt_blk = tgt;
+                res_epoch = slot.epoch;
+                res_tgt_blk = target_for(slot.src);
                 res_n = n;
                 std::memcpy(res_ids, ids, (size_t) n * sizeof(int32_t));
                 std::memcpy(res_scores, sc, (size_t) n * sizeof(float));

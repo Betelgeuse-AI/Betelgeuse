@@ -45,6 +45,7 @@ struct llama_nemo_pager {
     bool async_event = false;
     bool h2d_first = false;
     bool pf_exchange = false;
+    bool pf_slice = false;
     bool submit_first = true;
     bool ev_pending = false;
     cudaEvent_t done_ev = nullptr;
@@ -83,6 +84,7 @@ struct llama_nemo_pager {
 
     // Dedicated async prefetch staging ring (never evicts GPU slots on mispredict).
     // pf_state: 0=free, 1=inflight_unbound, 2=ready_unbound, 3=copying_to_gpu, 4=inflight_bound_to_demand
+    // Sliced NSS also uses 5=queued without I/O and 6=discard after CQE.
     std::array<uint8_t, pf_experts> pf_state{};
     std::array<uint8_t, pf_experts> pf_parts_done{};
     std::array<uint8_t, pf_experts> pf_parts_issued{};
@@ -101,6 +103,8 @@ struct llama_nemo_pager {
     uint64_t pf_late = 0;
     uint64_t pf_wasted = 0;
     uint64_t pf_gated = 0;
+    uint64_t pf_waste_bytes = 0;
+    uint64_t pf_promoted = 0;
     size_t host_hits = 0;
     size_t saves = 0;
     size_t read_bytes = 0;
@@ -249,6 +253,8 @@ struct llama_nemo_pager {
         h2d_first = hf && std::atoi(hf) != 0;
         const char * pe = std::getenv("BEL_NEMO_PF_EXCHANGE");
         pf_exchange = pe && std::atoi(pe) != 0;
+        const char * slice = std::getenv("BEL_NEMO_PF_SLICE");
+        pf_slice = use_nss && pf_cap > 0 && slice && std::atoi(slice) != 0;
         const char * sf = std::getenv("BEL_NEMO_SUBMIT_FIRST");
         submit_first = !sf || std::atoi(sf) != 0;
         pf_exchange_slot.fill(-1);
@@ -321,11 +327,18 @@ struct llama_nemo_pager {
     void handle_pf_cqe(uint64_t tag, int res) {
         const int ps = int((tag & ~PF_TAG) >> 1);
         const int part = int(tag & 1);
-        const unsigned exp_len = use_nss ? unsigned(BEL_NEMO_EXPERT_BYTES) : pf_len[ps][part];
+        const unsigned exp_len = use_nss && !pf_slice ? unsigned(BEL_NEMO_EXPERT_BYTES) : pf_len[ps][part];
         if (res != int(exp_len)) GGML_ABORT("Nemo PF short read: %d / %u", res, exp_len);
         ++completed_reads;
         completed_bytes += res;
-        if (use_nss) {
+        if (pf_slice) {
+            --pf_inflight;
+            if (pf_state[ps] == 6) {
+                pf_state[ps] = 0;
+                return;
+            }
+        }
+        if (use_nss && !pf_slice) {
             for (int p = 0; p < 2; ++p) {
                 pf_part_ok[ps][p] = true;
                 if (pf_dst[ps][p] != nullptr) {
@@ -344,8 +357,8 @@ struct llama_nemo_pager {
                 --pf_demand_wait;
             }
         }
-        if (pf_parts_done[ps] == pf_parts_issued[ps]) {
-            --pf_inflight;
+        if (pf_parts_done[ps] == (pf_slice ? 2 : pf_parts_issued[ps])) {
+            if (!pf_slice) --pf_inflight;
             if (pf_state[ps] == 1) {
                 pf_state[ps] = 2; // ready (unbound)
             } else if (pf_state[ps] == 4) {
@@ -365,15 +378,58 @@ struct llama_nemo_pager {
         }
     }
 
+    void issue_projection(int s, const moe_cache_lru & lru, bool demand) {
+        const int part = pf_parts_issued[s]++;
+        const int key = pf_key[s];
+        auto * sqe = io_uring_get_sqe(&ring);
+        GGML_ASSERT(sqe && part < 2);
+        const size_t offset = nss_offset(lru.key_layer(key), lru.key_expert(key)) + size_t(part) * projection;
+        io_uring_prep_read(sqe, nss_fd, pf_stage(s, part), unsigned(projection), offset);
+        io_uring_sqe_set_data64(sqe, PF_TAG | (uint64_t(s) << 1) | uint64_t(part));
+        pf_len[s][part] = unsigned(projection);
+        ++pf_inflight;
+        if (demand) {
+            read_bytes += projection;
+            ++pf_promoted;
+        } else {
+            pf_state[s] = 1;
+            pf_bytes += projection;
+            if (part == 0) ++pf_submitted;
+        }
+    }
+
+    // Only submit one unbound projection. Demand can preempt all unissued work.
+    void pump_pf(int layer, const moe_cache_lru & lru) {
+        if (!pf_slice || pending || pf_demand_wait) return;
+        poll_pf_cqes();
+        reclaim_stale_pf(layer, -1, lru);
+        if (pf_inflight) return;
+        int best = -1;
+        for (int s = 0; s < pf_cap; ++s) {
+            if (pf_state[s] != 1 && pf_state[s] != 5) continue;
+            if (best < 0 || lru.key_layer(pf_key[s]) < lru.key_layer(pf_key[best]) ||
+                (lru.key_layer(pf_key[s]) == lru.key_layer(pf_key[best]) && pf_parts_done[s] > pf_parts_done[best])) {
+                best = s;
+            }
+        }
+        if (best >= 0) {
+            issue_projection(best, lru, false);
+            submit();
+        }
+    }
+
     void reclaim_stale_pf(int active_il, int tgt_il, const moe_cache_lru & lru) {
         for (int s = 0; s < pf_cap; ++s) {
-            if (pf_state[s] == 2 && pf_key[s] >= 0) {
+            if (pf_state[s] == 2 || (pf_slice && (pf_state[s] == 1 || pf_state[s] == 5))) {
                 const int pl = lru.key_layer(pf_key[s]);
                 if (active_il < 0 || pl <= active_il || (tgt_il >= 0 && pl > tgt_il)) {
                     pf_dir[pf_key[s]] = -1;
                     pf_key[s] = -1;
-                    pf_state[s] = 0;
-                    ++pf_wasted;
+                    if (pf_state[s] != 5) {
+                        ++pf_wasted;
+                        pf_waste_bytes += pf_slice ? size_t(pf_parts_issued[s]) * projection : BEL_NEMO_EXPERT_BYTES;
+                    }
+                    pf_state[s] = pf_parts_done[s] < pf_parts_issued[s] ? 6 : 0;
                 }
             }
         }
@@ -395,6 +451,11 @@ struct llama_nemo_pager {
         pf_dst[ps][0] = pf_dst[ps][1] = nullptr;
         pf_part_ok[ps][0] = pf_part_ok[ps][1] = false;
         pf_dir[key] = ps;
+        if (pf_slice) {
+            pf_parts_issued[ps] = 0;
+            pf_state[ps] = 5;
+            return 1;
+        }
         if (use_nss) {
             pf_parts_issued[ps] = 1;
             pf_len[ps][0] = unsigned(BEL_NEMO_EXPERT_BYTES);
@@ -435,7 +496,7 @@ struct llama_nemo_pager {
             if (rc < 0) break;
             issued += rc;
         }
-        if (issued > 0) submit();
+        if (issued > 0 && !pf_slice) submit();
     }
 
     void prefetch_submit(int active_il, int tgt_il, const moe_cache_lru & lru, const int32_t * pred_ids,
@@ -456,7 +517,7 @@ struct llama_nemo_pager {
             if (rc < 0) break;
             issued += rc;
         }
-        if (issued > 0) submit();
+        if (issued > 0 && !pf_slice) submit();
     }
 
     double eviction_score(const moe_cache_lru & lru, int key) const {
@@ -616,6 +677,17 @@ struct llama_nemo_pager {
                const std::vector<int32_t> & previous, bool overlap, bool decode) {
         host_hits = saves = read_bytes = 0;
         GGML_ASSERT(pending == 0);
+        if (pf_slice) {
+            poll_pf_cqes();
+            // Unstarted hints are ordinary misses at the exact lookup.
+            for (int s = 0; s < pf_cap; ++s) {
+                if (pf_state[s] == 5 && lru.key_layer(pf_key[s]) <= layer) {
+                    pf_dir[pf_key[s]] = -1;
+                    pf_key[s] = -1;
+                    pf_state[s] = 0;
+                }
+            }
+        }
         if (use_dbuf) {
             cur_bank ^= 1;
         } else {
@@ -715,6 +787,7 @@ struct llama_nemo_pager {
                 }
             } else if (const int ps = pf_dir[key]; ps >= 0 && (pf_state[ps] == 1 || pf_state[ps] == 2 || pf_state[ps] == 4)) {
                 ++pf_hits;
+                if (pf_slice && pf_parts_issued[ps] == 1) issue_projection(ps, lru, true);
                 const bool ok0 = pf_part_ok[ps][0];
                 const bool ok1 = pf_part_ok[ps][1];
                 if (ok0 && ok1) ++pf_ontime;

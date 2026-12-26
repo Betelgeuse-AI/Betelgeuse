@@ -715,7 +715,6 @@ struct llama_moe_cache::impl {
     std::unique_ptr<llama_nemo_pager> pager;
     std::unique_ptr<llama_nemo_oracle_gpu> nemo_oracle;
     std::unique_ptr<llama_nemo_cpu_oracle> nemo_cpu_oracle;
-    float * nemo_cpu_cur_pin = nullptr;
     llama_nemo_tokpf nemo_tokpf;
     std::vector<llama_nemo_tokpf::cand> nemo_tokpf_cands;
     std::vector<std::pair<int32_t, int32_t>> nemo_tokpf_pairs;
@@ -1417,16 +1416,9 @@ struct llama_moe_cache::impl {
                 if (const char * cop = std::getenv("BEL_NEMO_CPU_ORACLE"); cop && *cop) {
                     auto co = std::make_unique<llama_nemo_cpu_oracle>();
                     if (co->load(cop, model)) {
-                        void * cur_pin_raw = nullptr;
-                        if (cudaHostAlloc(&cur_pin_raw, (size_t) co->dim * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
-                            nemo_cpu_cur_pin = nullptr;
-                            LLAMA_LOG_WARN("Nemo CPU oracle: failed to allocate pinned cur buffer\n");
-                        } else {
-                            nemo_cpu_cur_pin = static_cast<float *>(cur_pin_raw);
-                            LLAMA_LOG_INFO("Nemo CPU oracle: loaded %s (kind=%d dim=%d rank=%d tau=%.3f budget=%d min_il=%d)\n",
-                                    cop, co->kind, co->dim, co->rank, co->tau, co->budget, co->min_tgt_blk);
-                            nemo_cpu_oracle = std::move(co);
-                        }
+                        LLAMA_LOG_INFO("Nemo CPU oracle: loaded %s (kind=%d dim=%d rank=%d tau=%.3f budget=%d min_il=%d)\n",
+                                cop, co->kind, co->dim, co->rank, co->tau, co->budget, co->min_tgt_blk);
+                        nemo_cpu_oracle = std::move(co);
                     } else {
                         LLAMA_LOG_WARN("Nemo CPU oracle: failed to load %s\n", cop);
                     }
@@ -1910,12 +1902,6 @@ struct llama_moe_cache::impl {
 
     ~impl() {
         wait_pf_worker();
-#if defined(__linux__) && defined(GGML_USE_CUDA)
-        if (nemo_cpu_cur_pin) {
-            cudaFreeHost(nemo_cpu_cur_pin);
-            nemo_cpu_cur_pin = nullptr;
-        }
-#endif
         if (pf_thread.joinable()) {
             {
                 std::lock_guard<std::mutex> lk(pf_mu);
@@ -1986,6 +1972,10 @@ struct llama_moe_cache::impl {
                 pf_on = pager->pf_ontime;
                 pf_lt = pager->pf_late;
                 pf_ws = pager->pf_wasted;
+                if (pager->pf_slice) {
+                    LLAMA_LOG_INFO("Nemo sliced prefetch: wasted_bytes=%llu promoted_tails=%llu\n",
+                            (unsigned long long) pager->pf_waste_bytes, (unsigned long long) pager->pf_promoted);
+                }
                 const int flags = fcntl(pager->use_nss ? pager->nss_fd : pager->fd, F_GETFL);
                 if (flags >= 0) {
                     direct = (flags & O_DIRECT) != 0;
@@ -2481,6 +2471,7 @@ struct llama_moe_cache::impl {
                     pager->prefetch_submit(it_fill->second, cp_tgt, groups[l.ig].lru, cp_ids, cp_sc, cp_n, nemo_cpu_oracle->tau, nemo_cpu_oracle->budget);
                 }
             }
+            if (pager && pager->pf_slice) pager->pump_pf(it_fill->second, groups[l.ig].lru);
             if (!(pager && l.has_fills))
 #endif
             if (l.has_fills && d.wait_copy != nullptr) {
@@ -2568,19 +2559,6 @@ struct llama_moe_cache::impl {
         }
         ggml_backend_tensor_get_async(backend, sel, ids_ptr, 0, ggml_nbytes(sel));
 #if defined(__linux__) && defined(GGML_USE_CUDA)
-        bool nemo_cpu_cur_copied = false;
-        int32_t nemo_cpu_tgt = -1;
-        if (nemo_cpu_oracle && pager && n_tokens == 1 && nemo_cpu_cur_pin &&
-            l.nemo_cpu_cur && l.nemo_cpu_cur->buffer &&
-            l.nemo_cpu_cur->type == GGML_TYPE_F32 &&
-            l.nemo_cpu_cur->ne[0] == nemo_cpu_oracle->dim && l.nemo_cpu_cur->ne[1] == 1 &&
-            ggml_is_contiguous(l.nemo_cpu_cur)) {
-            nemo_cpu_tgt = nemo_cpu_oracle->target_for(il);
-            if (nemo_cpu_tgt > il) {
-                ggml_backend_tensor_get_async(backend, l.nemo_cpu_cur, nemo_cpu_cur_pin, 0, (size_t) nemo_cpu_oracle->dim * sizeof(float));
-                nemo_cpu_cur_copied = true;
-            }
-        }
         bool nemo_pred_copied = false;
         int32_t * nemo_pred_ids_dst = (ids_pin && ids_pin_cap >= 160) ? (ids_pin + 100) : nemo_pred_ids_buf.data();
         float * nemo_pred_sc_dst = (ids_pin && ids_pin_cap >= 160) ? reinterpret_cast<float *>(ids_pin + 120) : nemo_pred_sc_buf.data();
@@ -2609,6 +2587,10 @@ struct llama_moe_cache::impl {
         const uint64_t nemo_between = (nemo_obs && nemo_last_copy_end_ns > 0 && nemo_t0 > nemo_last_copy_end_ns) ? (nemo_t0 - nemo_last_copy_end_ns) : 0;
         ggml_backend_synchronize(backend);
         const uint64_t nemo_t_sync = nemo_obs ? now_ns() : 0;
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+        const auto taken = nemo_cpu_oracle && n_tokens == 1 && d.wait_event ?
+                nemo_cpu_oracle->capture(il, l.nemo_cpu_cur) : nullptr;
+#endif
 
         if (trace != nullptr) {
             if (ids_ptr != ids.data()) {
@@ -2702,8 +2684,11 @@ struct llama_moe_cache::impl {
                     pager->prefetch_submit(il, cp_tgt, g.lru, cp_ids, cp_sc, cp_n, nemo_cpu_oracle->tau, nemo_cpu_oracle->budget);
                 }
             }
-            if (nemo_cpu_cur_copied) {
-                nemo_cpu_oracle->submit_async(il, nemo_cpu_cur_pin);
+            if (pager->pf_slice) pager->pump_pf(il, g.lru);
+            // Graph scratch can be reused after the device copy, independent of D2H and prediction.
+            if (taken && cudaEventQuery(taken) != cudaSuccess) {
+                ++nemo_cpu_oracle->pending_captures;
+                d.wait_event(backend, taken);
             }
             bytes = fills.size() * BEL_NEMO_EXPERT_BYTES;
             nemo_host_hits = pager->host_hits;
@@ -2891,11 +2876,14 @@ struct llama_moe_cache::impl {
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
+#if defined(__linux__) && defined(GGML_USE_CUDA)
         if (nemo_cpu_oracle) {
-            LLAMA_LOG_INFO("Nemo CPU oracle: submitted = %llu, dropped = %llu\n",
+            LLAMA_LOG_INFO("Nemo CPU oracle: submitted = %llu, dropped = %llu, pending_d2d = %llu\n",
                 (unsigned long long) nemo_cpu_oracle->jobs_submitted.load(),
-                (unsigned long long) nemo_cpu_oracle->jobs_dropped.load());
+                (unsigned long long) nemo_cpu_oracle->jobs_dropped.load(),
+                (unsigned long long) nemo_cpu_oracle->pending_captures);
         }
+#endif
         if (stats_oracle.calls > 0) {
             const double prec = stats_oracle.prefetched > 0 ? 100.0 * stats_oracle.hits / stats_oracle.prefetched : 0.0;
             LLAMA_LOG_INFO("llama_moe_cache: oracle prefetch: calls = %zu, issued = %zu, hits = %zu (prec = %.1f%%), uploaded = %.2f MiB, avg_cpu_us = %.1f\n",
@@ -3652,6 +3640,11 @@ void llama_moe_cache::nemo_cpu_oracle_set_cur(int32_t src_blk, ggml_tensor * cur
 
 void llama_moe_cache::nemo_begin_ubatch(const int32_t * tokens, int32_t n_tokens) {
 #if defined(__linux__) && defined(GGML_USE_CUDA)
+    if (pimpl->nemo_cpu_oracle) ++pimpl->nemo_cpu_oracle->epoch;
+    if (pimpl->pager && pimpl->pager->pf_slice) {
+        pimpl->pager->poll_pf_cqes();
+        pimpl->pager->reclaim_stale_pf(-1, -1, pimpl->groups.front().lru);
+    }
     if (!pimpl->pager || !pimpl->nemo_tokpf.enabled || pimpl->groups.empty()) return;
     pimpl->nemo_tokpf.begin_ubatch(tokens, n_tokens);
     if (n_tokens == 1 && !pimpl->nemo_tokpf.prefetched_this_tok) {
@@ -3662,6 +3655,7 @@ void llama_moe_cache::nemo_begin_ubatch(const int32_t * tokens, int32_t n_tokens
             pimpl->nemo_tokpf_pairs.emplace_back(c.il, c.expert);
         }
         pimpl->pager->prefetch_submit_pairs(-1, pimpl->groups.front().lru, pimpl->nemo_tokpf_pairs, pimpl->nemo_tokpf.budget);
+        if (pimpl->pager->pf_slice) pimpl->pager->pump_pf(0, pimpl->groups.front().lru);
     }
 #else
     (void) tokens; (void) n_tokens;
