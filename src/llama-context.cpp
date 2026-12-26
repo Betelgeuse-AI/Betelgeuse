@@ -3286,6 +3286,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (prof_level > 0) {
         bel_op_prof_begin(this, cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP, ubatch.n_tokens);
     }
+    if (moe_cache) {
+        moe_cache->nemo_begin_ubatch(ubatch.token, ubatch.n_tokens);
+    }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
     if (prof_level > 0) {
         if (prof_level == 1) {

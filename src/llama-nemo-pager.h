@@ -186,7 +186,9 @@ struct llama_nemo_pager {
             }
         }
         const char * orc_env = std::getenv("BEL_NEMO_ORACLE");
-        const bool has_oracle = orc_env && *orc_env;
+        const char * corc_env = std::getenv("BEL_NEMO_CPU_ORACLE");
+        const char * tpf_env = std::getenv("BEL_NEMO_TOKPF");
+        const bool has_oracle = (orc_env && *orc_env) || (corc_env && *corc_env) || (tpf_env && std::atoi(tpf_env) != 0);
         const char * nd_env = std::getenv("BEL_NEMO_NSS_DEPTH");
         nss_cap = (use_nss && nd_env && *nd_env) ? std::max(10, std::min(nss_depth, std::atoi(nd_env))) : nss_depth;
         const char * npr_env = std::getenv("BEL_NEMO_NO_PF_RESERVE");
@@ -363,14 +365,11 @@ struct llama_nemo_pager {
         }
     }
 
-    void prefetch_submit(int active_il, int tgt_il, const moe_cache_lru & lru, const int32_t * pred_ids,
-                         const float * pred_scores, int n_pred, float tau, int budget) {
-        poll_pf_cqes();
-        // Reclaim ONLY unbound ready buffers whose target layer already passed (fixes h>=2!).
+    void reclaim_stale_pf(int active_il, int tgt_il, const moe_cache_lru & lru) {
         for (int s = 0; s < pf_cap; ++s) {
             if (pf_state[s] == 2 && pf_key[s] >= 0) {
                 const int pl = lru.key_layer(pf_key[s]);
-                if (pl <= active_il || pl > tgt_il) {
+                if (active_il < 0 || pl <= active_il || (tgt_il >= 0 && pl > tgt_il)) {
                     pf_dir[pf_key[s]] = -1;
                     pf_key[s] = -1;
                     pf_state[s] = 0;
@@ -378,7 +377,71 @@ struct llama_nemo_pager {
                 }
             }
         }
-        // Bandwidth-aware admission: don't pile speculative reads onto saturated demand I/O.
+    }
+
+    int enqueue_pf_one(int tgt_il, int e, const moe_cache_lru & lru) {
+        if (e < 0 || e >= lru.n_expert) return 0;
+        if (lru.slot_map[tgt_il][e] < lru.n_slots) return 0;
+        const int key = lru.make_key(tgt_il, e);
+        if (directory[key] >= 0 || pf_dir[key] >= 0) return 0;
+        int ps = -1;
+        for (int s = 0; s < pf_cap; ++s) {
+            if (pf_state[s] == 0) { ps = s; break; }
+        }
+        if (ps < 0) return -1;
+        pf_state[ps] = 1;
+        pf_key[ps] = key;
+        pf_parts_done[ps] = 0;
+        pf_dst[ps][0] = pf_dst[ps][1] = nullptr;
+        pf_part_ok[ps][0] = pf_part_ok[ps][1] = false;
+        pf_dir[key] = ps;
+        if (use_nss) {
+            pf_parts_issued[ps] = 1;
+            pf_len[ps][0] = unsigned(BEL_NEMO_EXPERT_BYTES);
+            pf_pad[ps][0] = pf_pad[ps][1] = 0;
+            auto * sqe = io_uring_get_sqe(&ring);
+            if (!sqe) { pf_state[ps] = 0; pf_dir[key] = -1; pf_key[ps] = -1; return -1; }
+            io_uring_prep_read(sqe, nss_fd, pf_stage(ps, 0), unsigned(BEL_NEMO_EXPERT_BYTES), nss_offset(tgt_il, e));
+            io_uring_sqe_set_data64(sqe, PF_TAG | (uint64_t(ps) << 1));
+            pf_bytes += BEL_NEMO_EXPERT_BYTES;
+        } else {
+            pf_parts_issued[ps] = 2;
+            for (int part = 0; part < 2; ++part) {
+                const size_t offset = offsets[tgt_il][part] + size_t(e) * projection;
+                const size_t pad = offset % page;
+                const unsigned len = pad ? stride : projection;
+                pf_len[ps][part] = len;
+                pf_pad[ps][part] = pad;
+                auto * sqe = io_uring_get_sqe(&ring);
+                if (!sqe) { pf_state[ps] = 0; pf_dir[key] = -1; pf_key[ps] = -1; return -1; }
+                io_uring_prep_read(sqe, fd, pf_stage(ps, part), len, offset - pad);
+                io_uring_sqe_set_data64(sqe, PF_TAG | (uint64_t(ps) << 1) | uint64_t(part));
+                pf_bytes += len;
+            }
+        }
+        ++pf_inflight;
+        ++pf_submitted;
+        return 1;
+    }
+
+    void prefetch_submit_pairs(int active_il, const moe_cache_lru & lru, const std::vector<std::pair<int32_t, int32_t>> & pairs, int budget) {
+        if (pf_cap <= 0 || pairs.empty() || budget <= 0) return;
+        poll_pf_cqes();
+        reclaim_stale_pf(active_il, -1, lru);
+        int issued = 0;
+        for (const auto & [tgt_il, e] : pairs) {
+            if (issued >= budget) break;
+            const int rc = enqueue_pf_one(tgt_il, e, lru);
+            if (rc < 0) break;
+            issued += rc;
+        }
+        if (issued > 0) submit();
+    }
+
+    void prefetch_submit(int active_il, int tgt_il, const moe_cache_lru & lru, const int32_t * pred_ids,
+                         const float * pred_scores, int n_pred, float tau, int budget) {
+        poll_pf_cqes();
+        reclaim_stale_pf(active_il, -1, lru);
         if (pf_demand_gate > 0) {
             const size_t dem_exps = read_bytes / BEL_NEMO_EXPERT_BYTES;
             if (dem_exps > (size_t) pf_demand_gate) {
@@ -389,50 +452,9 @@ struct llama_nemo_pager {
         int issued = 0;
         for (int i = 0; i < n_pred && issued < budget; ++i) {
             if (pred_scores && pred_scores[i] < tau) continue;
-            const int e = pred_ids[i];
-            if (e < 0 || e >= lru.n_expert) continue;
-            if (lru.slot_map[tgt_il][e] < lru.n_slots) continue; // already in GPU
-            const int key = lru.make_key(tgt_il, e);
-            if (directory[key] >= 0) continue;                   // already in host RAM
-            if (pf_dir[key] >= 0) continue;                      // already in prefetch ring
-            int ps = -1;
-            for (int s = 0; s < pf_cap; ++s) {
-                if (pf_state[s] == 0) { ps = s; break; }
-            }
-            if (ps < 0) break;
-            pf_state[ps] = 1;
-            pf_key[ps] = key;
-            pf_parts_done[ps] = 0;
-            pf_dst[ps][0] = pf_dst[ps][1] = nullptr;
-            pf_part_ok[ps][0] = pf_part_ok[ps][1] = false;
-            pf_dir[key] = ps;
-            if (use_nss) {
-                pf_parts_issued[ps] = 1;
-                pf_len[ps][0] = unsigned(BEL_NEMO_EXPERT_BYTES);
-                pf_pad[ps][0] = pf_pad[ps][1] = 0;
-                auto * sqe = io_uring_get_sqe(&ring);
-                if (!sqe) { pf_state[ps] = 0; pf_dir[key] = -1; pf_key[ps] = -1; return; }
-                io_uring_prep_read(sqe, nss_fd, pf_stage(ps, 0), unsigned(BEL_NEMO_EXPERT_BYTES), nss_offset(tgt_il, e));
-                io_uring_sqe_set_data64(sqe, PF_TAG | (uint64_t(ps) << 1));
-                pf_bytes += BEL_NEMO_EXPERT_BYTES;
-            } else {
-                pf_parts_issued[ps] = 2;
-                for (int part = 0; part < 2; ++part) {
-                    const size_t offset = offsets[tgt_il][part] + size_t(e) * projection;
-                    const size_t pad = offset % page;
-                    const unsigned len = pad ? stride : projection;
-                    pf_len[ps][part] = len;
-                    pf_pad[ps][part] = pad;
-                    auto * sqe = io_uring_get_sqe(&ring);
-                    if (!sqe) { pf_state[ps] = 0; pf_dir[key] = -1; pf_key[ps] = -1; return; }
-                    io_uring_prep_read(sqe, fd, pf_stage(ps, part), len, offset - pad);
-                    io_uring_sqe_set_data64(sqe, PF_TAG | (uint64_t(ps) << 1) | uint64_t(part));
-                    pf_bytes += len;
-                }
-            }
-            ++pf_inflight;
-            ++pf_submitted;
-            ++issued;
+            const int rc = enqueue_pf_one(tgt_il, pred_ids[i], lru);
+            if (rc < 0) break;
+            issued += rc;
         }
         if (issued > 0) submit();
     }

@@ -125,6 +125,9 @@ public:
             ggml_tensor *& down, ggml_tensor *& up) const;
     void nemo_oracle_set_pred(int32_t src_blk, int32_t tgt_blk,
             ggml_tensor * pred_ids, ggml_tensor * pred_scores) const;
+    bool nemo_cpu_oracle_enabled() const;
+    void nemo_cpu_oracle_set_cur(int32_t src_blk, ggml_tensor * cur) const;
+    void nemo_begin_ubatch(const int32_t * tokens, int32_t n_tokens);
 
 private:
     struct impl;

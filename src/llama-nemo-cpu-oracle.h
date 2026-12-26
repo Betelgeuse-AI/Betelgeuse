@@ -1,0 +1,409 @@
+#pragma once
+
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "llama-model.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
+// Zero-GPU-cost async CPU N10R oracle using per-row INT8 quantized router weights.
+// Runs on one persistent background thread while GPU executes mixer+shared.
+// Predicts future MoE experts strictly for prefetching; model semantics are untouched.
+struct llama_nemo_cpu_oracle {
+    struct entry {
+        int32_t src_blk = -1;
+        int32_t tgt_blk = -1;
+        int32_t n_expert = 0;
+        std::vector<float> scale;       // [dim]
+        std::vector<float> bias;        // [dim]
+        std::vector<float> down;        // [rank * dim] row-major optional
+        std::vector<float> up_t;        // [rank * dim] transposed for AVX2 axpy optional
+        std::vector<int8_t> w_i8;       // [n_expert * dim]
+        std::vector<float> w_scale;     // [n_expert]
+        std::vector<int32_t> w_sum;     // [n_expert] for uint8 zero-point 128
+        std::vector<float> exp_bias;    // [n_expert] ffn_exp_probs_b
+    };
+
+    bool enabled = false;
+    int32_t kind = 0;
+    int32_t dim = 0;
+    int32_t rank = 0;
+    float tau = 0.45f;
+    int32_t budget = 4;
+    int32_t min_tgt_blk = 10; // default: let BEL_NEMO_TOKPF handle blk.3..9
+    std::vector<entry> entries;
+    std::vector<int32_t> entry_of_src_blk;
+
+    // Worker thread state
+    std::thread worker;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool stop_flag = false;
+    bool has_job = false;
+    int32_t job_src_blk = -1;
+    std::vector<float> job_cur;
+
+    // Completed prediction slot (consumed non-blockingly on main thread)
+    bool has_result = false;
+    int32_t res_tgt_blk = -1;
+    int32_t res_n = 0;
+    int32_t res_ids[10] = {};
+    float res_scores[10] = {};
+    std::atomic<uint64_t> jobs_submitted{0};
+    std::atomic<uint64_t> jobs_dropped{0};
+
+    // Reusable worker scratch buffers
+    std::vector<float> h_hat;
+    std::vector<float> tmp_r;
+    std::vector<uint8_t> x_u8;
+    std::vector<float> scores;
+    std::vector<int32_t> order;
+
+    ~llama_nemo_cpu_oracle() {
+        stop_worker();
+    }
+
+    void stop_worker() {
+        if (worker.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop_flag = true;
+            }
+            cv.notify_all();
+            worker.join();
+        }
+    }
+
+    static float fp16_to_f32(uint16_t h) {
+        return ggml_fp16_to_fp32(ggml_fp16_t(h));
+    }
+
+    static bool read_tensor_f32(const ggml_tensor * t, std::vector<float> & out) {
+        if (!t || !t->buffer) return false;
+        const size_t n = (size_t) ggml_nelements(t);
+        const bool is_host = ggml_backend_buffer_is_host(t->buffer);
+        out.resize(n);
+        if (t->type == GGML_TYPE_F32) {
+            if (is_host) {
+                std::memcpy(out.data(), t->data, n * sizeof(float));
+            } else {
+                ggml_backend_tensor_get(t, out.data(), 0, n * sizeof(float));
+            }
+            return true;
+        }
+        if (t->type == GGML_TYPE_BF16) {
+            std::vector<uint16_t> tmp;
+            const uint16_t * src = nullptr;
+            if (is_host) {
+                src = (const uint16_t *) t->data;
+            } else {
+                tmp.resize(n);
+                ggml_backend_tensor_get(t, tmp.data(), 0, n * sizeof(uint16_t));
+                src = tmp.data();
+            }
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t u = uint32_t(src[i]) << 16;
+                std::memcpy(&out[i], &u, sizeof(float));
+            }
+            return true;
+        }
+        if (t->type == GGML_TYPE_F16) {
+            std::vector<uint16_t> tmp;
+            const uint16_t * src = nullptr;
+            if (is_host) {
+                src = (const uint16_t *) t->data;
+            } else {
+                tmp.resize(n);
+                ggml_backend_tensor_get(t, tmp.data(), 0, n * sizeof(uint16_t));
+                src = tmp.data();
+            }
+            for (size_t i = 0; i < n; ++i) out[i] = fp16_to_f32(src[i]);
+            return true;
+        }
+        return false;
+    }
+
+    bool load(const char * path, const llama_model & model) {
+        FILE * f = std::fopen(path, "rb");
+        if (!f) return false;
+        char magic[4] = {};
+        uint32_t hdr[7] = {};
+        if (std::fread(magic, 1, 4, f) != 4 || std::memcmp(magic, "N10R", 4) != 0 ||
+            std::fread(hdr, sizeof(uint32_t), 7, f) != 7 || hdr[0] != 1) {
+            std::fclose(f);
+            return false;
+        }
+        kind = (int32_t) hdr[1];
+        dim = (int32_t) hdr[2];
+        rank = (int32_t) hdr[3];
+        const int32_t n_moe = (int32_t) hdr[4];
+        if (dim <= 0 || dim % 32 != 0 || n_moe <= 0 || (kind == 1 && rank <= 0)) {
+            std::fclose(f);
+            return false;
+        }
+        if (const char * v = std::getenv("BEL_NEMO_CPU_ORACLE_TAU"); v && *v) tau = std::strtof(v, nullptr);
+        if (const char * v = std::getenv("BEL_NEMO_CPU_ORACLE_BUDGET"); v && *v) budget = std::max(1, std::min(10, std::atoi(v)));
+        if (const char * v = std::getenv("BEL_NEMO_CPU_ORACLE_MIN_IL"); v && *v) min_tgt_blk = std::max(0, std::atoi(v));
+
+        std::vector<int32_t> src_blks(n_moe), tgt_blks(n_moe);
+        if (std::fread(src_blks.data(), sizeof(int32_t), n_moe, f) != (size_t) n_moe ||
+            std::fread(tgt_blks.data(), sizeof(int32_t), n_moe, f) != (size_t) n_moe) {
+            std::fclose(f);
+            return false;
+        }
+
+        const int32_t n_layers = (int32_t) model.layers.size();
+        entry_of_src_blk.assign(std::max(1, n_layers), -1);
+        entries.resize(n_moe);
+        std::vector<uint16_t> tmp_h((size_t) dim * (size_t) std::max(1, rank));
+        std::vector<float> tmp_w;
+        int loaded_cnt = 0;
+
+        for (int32_t m = 0; m < n_moe; ++m) {
+            auto & e = entries[m];
+            e.src_blk = src_blks[m];
+            e.tgt_blk = tgt_blks[m];
+            e.scale.resize(dim);
+            e.bias.resize(dim);
+            float temp = 1.0f;
+            if (std::fread(e.scale.data(), sizeof(float), dim, f) != (size_t) dim ||
+                std::fread(e.bias.data(), sizeof(float), dim, f) != (size_t) dim ||
+                std::fread(&temp, sizeof(float), 1, f) != 1) {
+                std::fclose(f);
+                return false;
+            }
+            if (kind == 1) {
+                const size_t n_el = (size_t) dim * (size_t) rank;
+                if (std::fread(tmp_h.data(), sizeof(uint16_t), n_el, f) != n_el) { std::fclose(f); return false; }
+                e.down.resize(n_el);
+                for (size_t i = 0; i < n_el; ++i) e.down[i] = fp16_to_f32(tmp_h[i]);
+                if (std::fread(tmp_h.data(), sizeof(uint16_t), n_el, f) != n_el) { std::fclose(f); return false; }
+                // Transpose up [dim, rank] -> up_t [rank, dim] for contiguous AVX2 FMA.
+                e.up_t.resize(n_el);
+                for (int32_t c = 0; c < dim; ++c) {
+                    for (int32_t r = 0; r < rank; ++r) {
+                        e.up_t[(size_t) r * dim + c] = fp16_to_f32(tmp_h[(size_t) c * rank + r]);
+                    }
+                }
+            }
+            if (m == 0 || e.src_blk < 0 || e.src_blk >= n_layers || e.tgt_blk <= e.src_blk ||
+                e.tgt_blk >= n_layers || e.tgt_blk < min_tgt_blk) {
+                continue;
+            }
+            const auto & lt = model.layers[e.tgt_blk];
+            if (!lt.ffn_gate_inp || !lt.ffn_exp_probs_b) continue;
+            if (!read_tensor_f32(lt.ffn_gate_inp, tmp_w) || !read_tensor_f32(lt.ffn_exp_probs_b, e.exp_bias)) {
+                continue;
+            }
+            const int32_t ne = (int32_t) lt.ffn_gate_inp->ne[1];
+            if ((int64_t) lt.ffn_gate_inp->ne[0] != dim || (int32_t) e.exp_bias.size() != ne) continue;
+            e.n_expert = ne;
+            e.w_i8.resize((size_t) ne * dim);
+            e.w_scale.resize(ne);
+            e.w_sum.resize(ne);
+            for (int32_t r = 0; r < ne; ++r) {
+                const float * wr = tmp_w.data() + (size_t) r * dim;
+                float amax = 0.0f;
+                for (int32_t c = 0; c < dim; ++c) amax = std::max(amax, std::fabs(wr[c]));
+                const float sc = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+                const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                e.w_scale[r] = sc;
+                int32_t sum = 0;
+                int8_t * qr = e.w_i8.data() + (size_t) r * dim;
+                for (int32_t c = 0; c < dim; ++c) {
+                    int v = (int) std::lrintf(wr[c] * inv);
+                    v = std::max(-127, std::min(127, v));
+                    qr[c] = (int8_t) v;
+                    sum += v;
+                }
+                e.w_sum[r] = sum;
+            }
+            entry_of_src_blk[e.src_blk] = m;
+            ++loaded_cnt;
+        }
+        std::fclose(f);
+        if (loaded_cnt == 0) return false;
+        job_cur.resize(dim);
+        h_hat.resize(dim);
+        tmp_r.resize(std::max(1, rank));
+        x_u8.resize(dim);
+        scores.resize(512);
+        order.resize(512);
+        enabled = true;
+        worker = std::thread([this]() { worker_loop(); });
+        return true;
+    }
+
+    int32_t target_for(int32_t src_blk) const {
+        if (!enabled || src_blk < 0 || src_blk >= (int32_t) entry_of_src_blk.size()) return -1;
+        const int32_t m = entry_of_src_blk[src_blk];
+        return m >= 0 ? entries[m].tgt_blk : -1;
+    }
+
+    // Non-blocking job submit (drops if worker is still busy so main thread never stalls).
+    void submit_async(int32_t src_blk, const float * cur) {
+        if (!enabled || !cur) return;
+        std::unique_lock<std::mutex> lk(mu, std::try_to_lock);
+        if (!lk.owns_lock() || has_job) {
+            jobs_dropped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        job_src_blk = src_blk;
+        std::memcpy(job_cur.data(), cur, (size_t) dim * sizeof(float));
+        has_job = true;
+        jobs_submitted.fetch_add(1, std::memory_order_relaxed);
+        lk.unlock();
+        cv.notify_one();
+    }
+
+    // Non-blocking poll for completed prediction.
+    bool poll_result(int32_t & tgt_blk, int32_t * out_ids, float * out_scores, int32_t & out_n) {
+        if (!enabled) return false;
+        std::unique_lock<std::mutex> lk(mu, std::try_to_lock);
+        if (!lk.owns_lock() || !has_result) return false;
+        tgt_blk = res_tgt_blk;
+        out_n = res_n;
+        std::memcpy(out_ids, res_ids, (size_t) out_n * sizeof(int32_t));
+        std::memcpy(out_scores, res_scores, (size_t) out_n * sizeof(float));
+        has_result = false;
+        return out_n > 0;
+    }
+
+    void worker_loop() {
+        std::vector<float> local_cur(dim);
+        for (;;) {
+            int32_t src_blk = -1;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&]() { return stop_flag || has_job; });
+                if (stop_flag) return;
+                src_blk = job_src_blk;
+                std::memcpy(local_cur.data(), job_cur.data(), (size_t) dim * sizeof(float));
+                has_job = false;
+            }
+            int32_t ids[10] = {};
+            float sc[10] = {};
+            const int32_t n = compute_predict(src_blk, local_cur.data(), ids, sc, 10);
+            if (n > 0) {
+                const int32_t tgt = target_for(src_blk);
+                std::lock_guard<std::mutex> lk(mu);
+                res_tgt_blk = tgt;
+                res_n = n;
+                std::memcpy(res_ids, ids, (size_t) n * sizeof(int32_t));
+                std::memcpy(res_scores, sc, (size_t) n * sizeof(float));
+                has_result = true;
+            }
+        }
+    }
+
+    int32_t compute_predict(int32_t src_blk, const float * cur, int32_t * out_ids, float * out_scores, int32_t max_k) {
+        if (src_blk < 0 || src_blk >= (int32_t) entry_of_src_blk.size()) return 0;
+        const int32_t m = entry_of_src_blk[src_blk];
+        if (m < 0) return 0;
+        const entry & e = entries[m];
+        const int32_t D = dim;
+        for (int32_t c = 0; c < D; ++c) {
+            h_hat[c] = cur[c] * e.scale[c] + e.bias[c];
+        }
+        if (kind == 1 && !e.down.empty()) {
+            const int32_t R = rank;
+            for (int32_t r = 0; r < R; ++r) {
+                const float * dr = e.down.data() + (size_t) r * D;
+                float s = 0.0f;
+#if defined(__AVX2__)
+                __m256 acc0 = _mm256_setzero_ps();
+                __m256 acc1 = _mm256_setzero_ps();
+                for (int32_t c = 0; c < D; c += 16) {
+                    acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(dr + c), _mm256_loadu_ps(cur + c), acc0);
+                    acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(dr + c + 8), _mm256_loadu_ps(cur + c + 8), acc1);
+                }
+                __m256 s8 = _mm256_add_ps(acc0, acc1);
+                __m128 lo = _mm_add_ps(_mm256_castps256_ps128(s8), _mm256_extractf128_ps(s8, 1));
+                lo = _mm_hadd_ps(lo, lo);
+                lo = _mm_hadd_ps(lo, lo);
+                s = _mm_cvtss_f32(lo);
+#else
+                for (int32_t c = 0; c < D; ++c) s += dr[c] * cur[c];
+#endif
+                tmp_r[r] = s;
+            }
+            for (int32_t r = 0; r < R; ++r) {
+                const float tr = tmp_r[r];
+                const float * ur = e.up_t.data() + (size_t) r * D;
+#if defined(__AVX2__)
+                const __m256 vr = _mm256_set1_ps(tr);
+                for (int32_t c = 0; c < D; c += 8) {
+                    __m256 hv = _mm256_loadu_ps(h_hat.data() + c);
+                    hv = _mm256_fmadd_ps(_mm256_loadu_ps(ur + c), vr, hv);
+                    _mm256_storeu_ps(h_hat.data() + c, hv);
+                }
+#else
+                for (int32_t c = 0; c < D; ++c) h_hat[c] += ur[c] * tr;
+#endif
+            }
+        }
+        float amax = 0.0f;
+        for (int32_t c = 0; c < D; ++c) amax = std::max(amax, std::fabs(h_hat[c]));
+        const float x_scale = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+        const float x_inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+        for (int32_t c = 0; c < D; ++c) {
+            int v = (int) std::lrintf(h_hat[c] * x_inv) + 128;
+            x_u8[c] = (uint8_t) std::max(1, std::min(255, v));
+        }
+
+        const int32_t ne = e.n_expert;
+        scores.resize(ne);
+        order.resize(ne);
+        const uint8_t * xp = x_u8.data();
+        for (int32_t r = 0; r < ne; ++r) {
+            const int8_t * wr = e.w_i8.data() + (size_t) r * D;
+            int32_t dot = 0;
+#if defined(__AVX2__)
+            __m256i acc = _mm256_setzero_si256();
+            const __m256i ones = _mm256_set1_epi16(1);
+            for (int32_t c = 0; c < D; c += 32) {
+                const __m256i xv = _mm256_loadu_si256((const __m256i *) (xp + c));
+                const __m256i wv = _mm256_loadu_si256((const __m256i *) (wr + c));
+                const __m256i p = _mm256_maddubs_epi16(xv, wv);
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(p, ones));
+            }
+            __m128i lo = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+            lo = _mm_hadd_epi32(lo, lo);
+            lo = _mm_hadd_epi32(lo, lo);
+            dot = _mm_cvtsi128_si32(lo) - 128 * e.w_sum[r];
+#else
+            for (int32_t c = 0; c < D; ++c) dot += (int32_t(xp[c]) - 128) * int32_t(wr[c]);
+#endif
+            const float logit = float(dot) * x_scale * e.w_scale[r];
+            scores[r] = 1.0f / (1.0f + std::exp(-logit)) + e.exp_bias[r];
+            order[r] = r;
+        }
+        const int32_t k = std::min(max_k, ne);
+        std::partial_sort(order.begin(), order.begin() + k, order.end(), [&](int32_t a, int32_t b) {
+            return scores[a] > scores[b];
+        });
+        int32_t out_n = 0;
+        for (int32_t i = 0; i < k; ++i) {
+            const int32_t id = order[i];
+            if (scores[id] < tau) break;
+            out_ids[out_n] = id;
+            out_scores[out_n] = scores[id];
+            ++out_n;
+        }
+        return out_n;
+    }
+};

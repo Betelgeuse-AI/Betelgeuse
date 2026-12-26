@@ -216,6 +216,10 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
             cb(shortcut_logits, "ffn_moe_logits", il);
             ggml_build_forward_expand(gf, shortcut_logits);
             if (moe_cache && n_tokens == 1) {
+                if (moe_cache->nemo_cpu_oracle_enabled()) {
+                    ggml_build_forward_expand(gf, cur);
+                    moe_cache->nemo_cpu_oracle_set_cur(il, cur);
+                }
                 int32_t tgt_blk = -1;
                 ggml_tensor * o_scale = nullptr, * o_bias = nullptr, * o_down = nullptr, * o_up = nullptr;
                 if (moe_cache->nemo_oracle_get(il, tgt_blk, o_scale, o_bias, o_down, o_up) &&
