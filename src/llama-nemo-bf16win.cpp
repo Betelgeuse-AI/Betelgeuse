@@ -105,6 +105,23 @@ struct llama_nemo_bf16win::impl {
 #endif
     }
 
+    void plan_router_bf16(ggml_tensor * w, device_store & ds) {
+        const int64_t cols = w->ne[0];
+        const int64_t rows = w->ne[1];
+        const uint64_t packed_bytes = (uint64_t) rows * (uint64_t) cols * sizeof(uint16_t);
+        llama_nemo_bf16win_entry e;
+        e.padded = cols;
+        e.raw = ggml_new_tensor_2d(ds.ctx.get(), GGML_TYPE_BF16, cols, rows);
+        ggml_set_name(e.raw, (std::string(w->name) + ".bf16").c_str());
+        planned.push_back({ w, {}, e });
+        entries[w] = e;
+        packed += packed_bytes;
+        saved += (size_t) ((uint64_t) rows * (uint64_t) cols * 4 - packed_bytes);
+        LLAMA_LOG_INFO("%s: %s cols=%lld rows=%lld native BF16 packed=%.1f MiB (raw %.1f MiB)\n",
+                       __func__, w->name, (long long) cols, (long long) rows,
+                       packed_bytes / 1048576.0, rows * cols * 4 / 1048576.0);
+    }
+
     void plan_one(ggml_tensor * w, device_store & ds) {
         const int64_t cols = w->ne[0];
         const int64_t rows = w->ne[1];
@@ -115,9 +132,11 @@ struct llama_nemo_bf16win::impl {
         const char * c42_env = std::getenv("BEL_NEMO_BF16_C42");
         const char * r7_env  = std::getenv("BEL_NEMO_BF16_ROW7");
         const char * ro_env  = std::getenv("BEL_NEMO_BF16_ROWOFF");
+        const char * c768_env = std::getenv("BEL_NEMO_BF16_768");
         const bool want_c42  = !c42_env || std::atoi(c42_env) != 0;
-        const bool want_r7   = (!r7_env || std::atoi(r7_env) != 0) && want_c42 && enabled("BEL_NEMO_BF16_EXACT") && cols % 512 == 0;
-        const bool want_ro   = (ro_env && std::atoi(ro_env) != 0) && want_c42 && enabled("BEL_NEMO_BF16_EXACT") && cols % 512 == 0;
+        const bool col_ok    = (cols % 512 == 0) || (c768_env && std::atoi(c768_env) != 0 && cols == 768);
+        const bool want_r7   = (!r7_env || std::atoi(r7_env) != 0) && want_c42 && enabled("BEL_NEMO_BF16_EXACT") && col_ok;
+        const bool want_ro   = (ro_env && std::atoi(ro_env) != 0) && want_c42 && enabled("BEL_NEMO_BF16_EXACT") && col_ok;
         nemo_bf16win_info info;
         if (!nemo_bf16win_probe(src, rows, cols, info, want_r7)) {
             throw std::runtime_error("nemo_bf16win: probe failed for " + std::string(w->name));
@@ -134,7 +153,7 @@ struct llama_nemo_bf16win::impl {
         e.base    = info.base;
         e.padded  = info.padded;
         e.paired  = enabled("BEL_NEMO_BF16_EXACT");
-        e.c42     = want_c42 && e.paired && info.padded == cols && cols % 512 == 0;
+        e.c42     = want_c42 && e.paired && info.padded == cols && col_ok;
         e.row_off = e.c42 && use_ro;
         e.row_base_off = (e.c42 && info.row_base) ? (int32_t) info.esc_data_bytes : -1;
         e.raw     = ggml_new_tensor_1d(ds.ctx.get(), GGML_TYPE_I8, (int64_t) raw_bytes);
@@ -163,6 +182,11 @@ struct llama_nemo_bf16win::impl {
             std::vector<uint16_t> scratch;
             const uint16_t * src = tensor_host_view(pm.w, scratch);
 
+            if (pm.e.raw && pm.e.raw->type == GGML_TYPE_BF16) {
+                ggml_backend_tensor_set(pm.e.raw, src, 0, (size_t) pm.w->ne[0] * (size_t) pm.w->ne[1] * sizeof(uint16_t));
+                release_mmap_pages(pm.w);
+                continue;
+            }
             nemo_bf16win_packed p;
             if (!nemo_bf16win_encode(src, pm.info.rows, pm.info.cols, p, pm.e.paired, pm.e.c42, pm.e.row_base_off >= 0) || !nemo_bf16win_verify(p, src)) {
                 throw std::runtime_error("nemo_bf16win: exact reconstruction failed for " + std::string(pm.w->name));
@@ -275,7 +299,11 @@ llama_nemo_bf16win::llama_nemo_bf16win(const llama_model & model,
         if (enabled("BEL_NEMO_BF16_EXACT") && std::strcmp(ggml_backend_dev_name(t.dev), "CUDA0") != 0) {
             throw std::runtime_error("N09 requires CUDA0");
         }
-        pimpl->plan_one(t.w, pimpl->by_device[t.dev]);
+        if (t.w->type == GGML_TYPE_F32 && std::getenv("BEL_NEMO_ROUTER_BF16") && std::atoi(std::getenv("BEL_NEMO_ROUTER_BF16")) == 2) {
+            pimpl->plan_router_bf16(t.w, pimpl->by_device[t.dev]);
+        } else {
+            pimpl->plan_one(t.w, pimpl->by_device[t.dev]);
+        }
     }
     for (auto & [dev, ds] : pimpl->by_device) {
         (void) dev;

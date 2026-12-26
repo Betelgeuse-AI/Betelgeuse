@@ -2523,11 +2523,13 @@ struct llama_moe_cache::impl {
         ggml_backend_tensor_get_async(backend, sel, ids_ptr, 0, ggml_nbytes(sel));
 #if defined(__linux__) && defined(GGML_USE_CUDA)
         bool nemo_pred_copied = false;
+        int32_t * nemo_pred_ids_dst = (ids_pin && ids_pin_cap >= 160) ? (ids_pin + 100) : nemo_pred_ids_buf.data();
+        float * nemo_pred_sc_dst = (ids_pin && ids_pin_cap >= 160) ? reinterpret_cast<float *>(ids_pin + 120) : nemo_pred_sc_buf.data();
         if (nemo_oracle && pager && n_tokens == 1 && l.nemo_pred_tgt >= 0 &&
             l.nemo_pred_ids && l.nemo_pred_scores &&
             l.nemo_pred_ids->buffer && l.nemo_pred_scores->buffer) {
-            ggml_backend_tensor_get_async(backend, l.nemo_pred_ids, nemo_pred_ids_buf.data(), 0, 10 * sizeof(int32_t));
-            ggml_backend_tensor_get_async(backend, l.nemo_pred_scores, nemo_pred_sc_buf.data(), 0, 10 * sizeof(float));
+            ggml_backend_tensor_get_async(backend, l.nemo_pred_ids, nemo_pred_ids_dst, 0, 10 * sizeof(int32_t));
+            ggml_backend_tensor_get_async(backend, l.nemo_pred_scores, nemo_pred_sc_dst, 0, 10 * sizeof(float));
             nemo_pred_copied = true;
         }
 #endif
@@ -2627,8 +2629,8 @@ struct llama_moe_cache::impl {
         if (pager) {
             pager->start(il, g.lru, fills, nemo_old_keys, overlap, n_tokens == 1);
             if (nemo_pred_copied) {
-                pager->prefetch_submit(il, l.nemo_pred_tgt, g.lru, nemo_pred_ids_buf.data(),
-                        nemo_pred_sc_buf.data(), 10, nemo_oracle_tau, nemo_oracle_budget);
+                pager->prefetch_submit(il, l.nemo_pred_tgt, g.lru, nemo_pred_ids_dst,
+                        nemo_pred_sc_dst, 10, nemo_oracle_tau, nemo_oracle_budget);
             }
             bytes = fills.size() * BEL_NEMO_EXPERT_BYTES;
             nemo_host_hits = pager->host_hits;

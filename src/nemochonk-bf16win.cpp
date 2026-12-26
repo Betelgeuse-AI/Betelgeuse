@@ -29,7 +29,8 @@ bool nemo_bf16win_encode(const uint16_t * data, int64_t rows, int64_t cols, nemo
     out.padded = ((cols + 255) / 256) * 256;
 
     out.paired   = paired;
-    out.c42      = c42 && paired && out.padded == cols && cols % 512 == 0;
+    const bool is_768 = c42 && paired && out.padded == cols && cols == 768;
+    out.c42      = c42 && paired && out.padded == cols && (cols % 512 == 0 || is_768);
     out.row_base = row_base && out.c42;
     const int64_t total = rows * out.padded;
     std::vector<uint8_t> r_bases;
@@ -107,7 +108,39 @@ bool nemo_bf16win_encode(const uint16_t * data, int64_t rows, int64_t cols, nemo
     if (out.row_base) {
         out.escapes.insert(out.escapes.end(), r_bases.begin(), r_bases.end());
     }
-    if (out.c42) {
+    if (out.c42 && cols == 768) {
+        const size_t nrows = (size_t) rows;
+        std::vector<uint8_t> raw_768(out.raw.size());
+        std::vector<uint8_t> codes_768(out.codes.size());
+        uint32_t * c4a = reinterpret_cast<uint32_t *>(codes_768.data());
+        uint32_t * c4b = reinterpret_cast<uint32_t *>(codes_768.data() + nrows * 32 * sizeof(uint32_t));
+        uint8_t  * c1c = codes_768.data() + nrows * 32 * 2 * sizeof(uint32_t);
+        for (size_t r = 0; r < nrows; ++r) {
+            for (size_t b = 0; b < 3; ++b) {
+                const size_t blk = r * 3 + b;
+                for (int lane = 0; lane < 32; ++lane) {
+                    uint8_t * dst_r = raw_768.data() + (blk * 32 + (size_t) lane) * 8;
+                    for (int i = 0; i < 8; ++i) {
+                        dst_r[i] = out.raw[blk * 256 + (size_t) (32 * i + lane)];
+                    }
+                }
+            }
+            const uint8_t * cp0 = out.codes.data() + (r * 3 + 0) * 96;
+            const uint8_t * cp1 = out.codes.data() + (r * 3 + 1) * 96;
+            const uint8_t * cp2 = out.codes.data() + (r * 3 + 2) * 96;
+            for (int lane = 0; lane < 32; ++lane) {
+                const uint32_t w0 = cp0[lane] | (cp0[lane + 32] << 8) | (cp0[lane + 64] << 16);
+                const uint32_t w1 = cp1[lane] | (cp1[lane + 32] << 8) | (cp1[lane + 64] << 16);
+                const uint32_t w2 = cp2[lane] | (cp2[lane + 32] << 8) | (cp2[lane + 64] << 16);
+                const size_t idx = r * 32 + (size_t) lane;
+                c4a[idx] = w0 | ((w1 & 0xffu) << 24);
+                c4b[idx] = (w1 >> 8) | ((w2 & 0xffffu) << 16);
+                c1c[idx] = (uint8_t) (w2 >> 16);
+            }
+        }
+        out.raw.swap(raw_768);
+        out.codes.swap(codes_768);
+    } else if (out.c42) {
         const size_t nb = (size_t) (total / 256);
         const size_t np = nb / 2;
         std::vector<uint8_t> raw_v2(out.raw.size());
@@ -152,7 +185,19 @@ void nemo_bf16win_decode(const nemo_bf16win_packed & p, uint16_t * out) {
                 esc_cursor = p.offsets[(size_t) blk];
             }
             uint32_t words[32];
-            if (p.c42) {
+            if (p.c42 && p.cols == 768) {
+                const size_t nrows = (size_t) p.rows;
+                const uint32_t * c4a = reinterpret_cast<const uint32_t *>(p.codes.data());
+                const uint32_t * c4b = reinterpret_cast<const uint32_t *>(p.codes.data() + nrows * 32 * sizeof(uint32_t));
+                const uint8_t  * c1c = p.codes.data() + nrows * 32 * 2 * sizeof(uint32_t);
+                for (int w = 0; w < 32; ++w) {
+                    const size_t idx = (size_t) row * 32 + (size_t) w;
+                    const uint32_t a = c4a[idx], b = c4b[idx], c = c1c[idx];
+                    words[w] = blk_rel == 0 ? (a & 0x00ffffffu)
+                             : blk_rel == 1 ? ((a >> 24) | ((b & 0xffffu) << 8))
+                             : ((b >> 16) | (c << 16));
+                }
+            } else if (p.c42) {
                 const size_t pair = (size_t) blk / 2;
                 const int b = (int) (blk & 1);
                 for (int w = 0; w < 32; ++w) {
@@ -170,7 +215,9 @@ void nemo_bf16win_decode(const nemo_bf16win_packed & p, uint16_t * out) {
             for (int i = 0; i < 256; ++i) {
                 const int64_t c = blk_rel * 256 + column(i, p.paired);
                 const unsigned code = (words[i % 32] >> (3 * (i / 32))) & 7;
-                const int64_t idx = p.c42
+                const int64_t idx = (p.c42 && p.cols == 768)
+                    ? blk * 256 + (i % 32) * 8 + (i / 32)
+                    : p.c42
                     ? (blk / 2) * 512 + (i % 32) * 16 + (blk & 1) * 8 + (i / 32)
                     : blk * 256 + i;
                 if (code == 7) {
@@ -266,7 +313,19 @@ bool nemo_bf16win_verify(const nemo_bf16win_packed & p, const uint16_t * data) {
         for (int64_t blk_rel = 0; blk_rel < blocks_per_row; ++blk_rel) {
             const int64_t blk = row * blocks_per_row + blk_rel;
             uint32_t esc_cursor = p.offsets[(size_t) blk];
-            if (p.c42) {
+            if (p.c42 && p.cols == 768) {
+                const size_t nrows = (size_t) p.rows;
+                const uint32_t * c4a = reinterpret_cast<const uint32_t *>(p.codes.data());
+                const uint32_t * c4b = reinterpret_cast<const uint32_t *>(p.codes.data() + nrows * 32 * sizeof(uint32_t));
+                const uint8_t  * c1c = p.codes.data() + nrows * 32 * 2 * sizeof(uint32_t);
+                for (int w = 0; w < 32; ++w) {
+                    const size_t idx = (size_t) row * 32 + (size_t) w;
+                    const uint32_t a = c4a[idx], b = c4b[idx], c = c1c[idx];
+                    words[w] = blk_rel == 0 ? (a & 0x00ffffffu)
+                             : blk_rel == 1 ? ((a >> 24) | ((b & 0xffffu) << 8))
+                             : ((b >> 16) | (c << 16));
+                }
+            } else if (p.c42) {
                 const size_t pair = (size_t) blk / 2;
                 const int b = (int) (blk & 1);
                 for (int w = 0; w < 32; ++w) {
@@ -283,7 +342,9 @@ bool nemo_bf16win_verify(const nemo_bf16win_packed & p, const uint16_t * data) {
             for (int i = 0; i < 256; ++i) {
                 const int64_t c = blk_rel * 256 + column(i, p.paired);
                 const unsigned code = (words[i % 32] >> (3 * (i / 32))) & 7;
-                const int64_t idx = p.c42
+                const int64_t idx = (p.c42 && p.cols == 768)
+                    ? blk * 256 + (i % 32) * 8 + (i / 32)
+                    : p.c42
                     ? (blk / 2) * 512 + (i % 32) * 16 + (blk & 1) * 8 + (i / 32)
                     : blk * 256 + i;
                 if (code == 7) {

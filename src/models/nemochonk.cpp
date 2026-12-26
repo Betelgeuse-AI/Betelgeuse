@@ -415,6 +415,10 @@ ggml_tensor * llama_model_nemochonk::graph::mm_bf16win(ggml_tensor * w, ggml_ten
     if (!ggml_is_contiguous(x)) {
         x = ggml_cont(ctx0, x);
     }
+    if (e->raw && e->raw->type == GGML_TYPE_BF16) {
+        ggml_tensor * rw = x->ne[1] > 1 ? ggml_cast(ctx0, e->raw, GGML_TYPE_F32) : e->raw;
+        return ggml_mul_mat(ctx0, rw, x);
+    }
     ggml_tensor * args[5] = { x, e->raw, e->codes, e->offsets, e->escapes };
     static char native[] = "nemo_bf16win_native";
     static char regular[] = "nemo_bf16win_mm";

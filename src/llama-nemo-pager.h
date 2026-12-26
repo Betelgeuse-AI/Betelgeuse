@@ -38,6 +38,7 @@ struct llama_nemo_pager {
     int host_sample = 64;
     bool use_dbuf = false;
     bool use_split2 = false;
+    bool use_sqpoll = false;
     std::array<int, pf_experts> pf_exchange_slot;
     std::array<int, nss_depth> exchange;
     int exchanges = 0;
@@ -190,6 +191,9 @@ struct llama_nemo_pager {
         nss_cap = (use_nss && nd_env && *nd_env) ? std::max(10, std::min(nss_depth, std::atoi(nd_env))) : nss_depth;
         const char * npr_env = std::getenv("BEL_NEMO_NO_PF_RESERVE");
         pf_cap = (!has_oracle && npr_env && std::atoi(npr_env) != 0) ? 0 : pf_experts;
+        if (const char * pc_env = std::getenv("BEL_NEMO_PF_CAP"); pc_env && *pc_env) {
+            pf_cap = std::max(0, std::min(pf_experts, std::atoi(pc_env)));
+        }
         const char * db_env = std::getenv("BEL_NEMO_DBUF");
         use_dbuf = use_nss && db_env && std::atoi(db_env) != 0;
         nss_total = use_dbuf ? (nss_cap * 2) : nss_cap;
@@ -247,7 +251,16 @@ struct llama_nemo_pager {
         submit_first = !sf || std::atoi(sf) != 0;
         pf_exchange_slot.fill(-1);
         for (int i = slots - 1; i >= 0; --i) free_slots.push_back(i);
-        if (io_uring_queue_init(depth + pf_experts * 2, &ring, 0) < 0) {
+        const char * sqp_env = std::getenv("BEL_NEMO_SQPOLL");
+        use_sqpoll = sqp_env && std::atoi(sqp_env) != 0;
+        if (use_sqpoll) {
+            io_uring_params params{};
+            params.flags = IORING_SETUP_SQPOLL;
+            params.sq_thread_idle = 2000;
+            if (io_uring_queue_init_params(depth + pf_experts * 2, &ring, &params) < 0) {
+                throw std::runtime_error("Nemo io_uring SQPOLL setup failed");
+            }
+        } else if (io_uring_queue_init(depth + pf_experts * 2, &ring, 0) < 0) {
             throw std::runtime_error("Nemo io_uring setup failed");
         }
         initialized = true;
@@ -276,8 +289,8 @@ struct llama_nemo_pager {
         if (cudaEventCreateWithFlags(&done_ev, cudaEventDisableTiming) != cudaSuccess) {
             throw std::runtime_error("Nemo DMA event creation failed");
         }
-        LLAMA_LOG_INFO("Nemo pager: GPU %d, host %d slots, stage=%d+%d (nss=%d dbuf=%d split2=%d hsample=%d host_pol=%d pf_gate=%d)\n",
-                lru.n_slots, slots, nss_total, pf_cap, (int) use_nss, (int) use_dbuf, (int) use_split2, host_sample, host_policy, pf_demand_gate);
+        LLAMA_LOG_INFO("Nemo pager: GPU %d, host %d slots, stage=%d+%d (nss=%d dbuf=%d split2=%d sqpoll=%d hsample=%d host_pol=%d pf_gate=%d)\n",
+                lru.n_slots, slots, nss_total, pf_cap, (int) use_nss, (int) use_dbuf, (int) use_split2, (int) use_sqpoll, host_sample, host_policy, pf_demand_gate);
     }
 
     char * host(int slot, int part) const {
@@ -504,6 +517,11 @@ struct llama_nemo_pager {
     }
 
     void submit() {
+        if (use_sqpoll) {
+            const int n = io_uring_submit(&ring);
+            if (n < 0 && n != -EINTR) GGML_ABORT("Nemo submission failed: %d", n);
+            return;
+        }
         while (io_uring_sq_ready(&ring)) {
             const int n = io_uring_submit(&ring);
             if (n <= 0 && n != -EINTR) GGML_ABORT("Nemo submission failed: %d", n);

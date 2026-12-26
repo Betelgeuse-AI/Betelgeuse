@@ -361,6 +361,86 @@ static __global__ __launch_bounds__(kThreads) void nemo_window_native_mv_c42_row
     }
 }
 
+static __global__ __launch_bounds__(64) void nemo_window_native_mv_c42_768(
+        const uint2 * __restrict__ raw_b, const uint32_t * __restrict__ c4a, const uint32_t * __restrict__ c4b,
+        const uint8_t * __restrict__ c1c, const uint32_t * __restrict__ offs, const uint8_t * __restrict__ escapes,
+        const float2 * __restrict__ x, float * __restrict__ dst, int rows, unsigned base, int row_base_off, bool row_off) {
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (row >= rows) {
+        return;
+    }
+    if (row_base_off >= 0) {
+        base = __ldg(escapes + row_base_off + row);
+    }
+    const int lane = threadIdx.x & 31;
+    const unsigned lmask = (1u << lane) - 1u;
+    const size_t cidx = (size_t) row * 32 + lane;
+    const uint32_t a = __ldcs(c4a + cidx);
+    const uint32_t b = __ldcs(c4b + cidx);
+    const uint32_t c = __ldcs(c1c + cidx);
+    const uint32_t bits[3] = { a & 0x00ffffffu, (a >> 24) | ((b & 0xffffu) << 8), (b >> 16) | (c << 16) };
+    unsigned cur = row_off ? __ldg(offs + row) : 0u;
+    float sums[6] = {};
+#pragma unroll
+    for (int blk = 0; blk < 3; ++blk) {
+        const uint2 rv = __ldcs(raw_b + ((size_t) row * 3 + blk) * 32 + lane);
+        if (!row_off) {
+            cur = __ldg(offs + (size_t) row * 3 + blk);
+        }
+        unsigned words[8];
+        nemo_decode_c42_block_ro(rv.x, rv.y, cur, bits[blk], escapes, base, lmask, words);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 v = __ldg(x + blk * 128 + i * 32 + lane);
+            const int s = (4 * blk + i) % 6;
+            sums[s] = fmaf(__uint_as_float(words[2 * i] << 16), v.x, sums[s]);
+            sums[s] = fmaf(__uint_as_float(words[2 * i + 1] << 16), v.y, sums[s]);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        sums[i] = warp_reduce_sum(sums[i]);
+    }
+    if (lane == 0) {
+        dst[row] = ((sums[0] + sums[4]) + sums[2]) + ((sums[1] + sums[5]) + sums[3]);
+    }
+}
+
+static __global__ void nemo_window_unpack_c42_768(
+        const uint2 * __restrict__ raw_b, const uint32_t * __restrict__ c4a, const uint32_t * __restrict__ c4b,
+        const uint8_t * __restrict__ c1c, const uint32_t * __restrict__ offs, const uint8_t * __restrict__ escapes,
+        unsigned base, int row_base_off, bool row_off, uint16_t * __restrict__ dst, int first_row, int row_count) {
+    const int row_rel = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (row_rel >= row_count) {
+        return;
+    }
+    const int row = first_row + row_rel;
+    const int lane = threadIdx.x & 31;
+    const unsigned lmask = (1u << lane) - 1u;
+    if (row_base_off >= 0) {
+        base = __ldg(escapes + row_base_off + row);
+    }
+    const size_t cidx = (size_t) row * 32 + lane;
+    const uint32_t a = __ldcs(c4a + cidx);
+    const uint32_t b = __ldcs(c4b + cidx);
+    const uint32_t c = __ldcs(c1c + cidx);
+    const uint32_t bits[3] = { a & 0x00ffffffu, (a >> 24) | ((b & 0xffffu) << 8), (b >> 16) | (c << 16) };
+    unsigned cur = row_off ? __ldg(offs + row) : 0u;
+#pragma unroll
+    for (int blk = 0; blk < 3; ++blk) {
+        const uint2 rv = __ldcs(raw_b + ((size_t) row * 3 + blk) * 32 + lane);
+        if (!row_off) {
+            cur = __ldg(offs + (size_t) row * 3 + blk);
+        }
+        unsigned words[8];
+        nemo_decode_c42_block_ro(rv.x, rv.y, cur, bits[blk], escapes, base, lmask, words);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            dst[(size_t) row_rel * 768 + blk * 256 + (i / 2) * 64 + 2 * lane + (i & 1)] = words[i];
+        }
+    }
+}
+
 static __global__ void nemo_window_unpack_c42_rowoff(const uint4 * __restrict__ raw_v2,
         const uint32_t * __restrict__ c4, const uint16_t * __restrict__ c2,
         const uint32_t * __restrict__ row_off, const uint8_t * __restrict__ escapes,
@@ -513,8 +593,17 @@ static void nemo_bf16win_mm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             return;
         }
         if (tokens == 1 && cols == 768 && padded == cols) {
-            nemo_window_native_mv<6><<<blocks, threads, 0, ctx.stream()>>>(
-                raw_p, codes_p, offs_p, escs_p, (const float2 *) x_p, dst_p, rows, cols, base);
+            if (is_c42) {
+                const uint32_t * c4a = (const uint32_t *) codes_p;
+                const uint32_t * c4b = (const uint32_t *) (codes_p + (size_t) rows * 32 * sizeof(uint32_t));
+                const uint8_t  * c1c = codes_p + (size_t) rows * 32 * 2 * sizeof(uint32_t);
+                const int b64 = (int) ((rows * 32 + 63) / 64);
+                nemo_window_native_mv_c42_768<<<b64, 64, 0, ctx.stream()>>>(
+                    (const uint2 *) raw_p, c4a, c4b, c1c, offs_p, escs_p, (const float2 *) x_p, dst_p, rows, base, row_base_off, is_rowoff);
+            } else {
+                nemo_window_native_mv<6><<<blocks, threads, 0, ctx.stream()>>>(
+                    raw_p, codes_p, offs_p, escs_p, (const float2 *) x_p, dst_p, rows, cols, base);
+            }
             return;
         }
         // Let native dispatch select activation precision and tensor-core math for prefill.
@@ -522,7 +611,14 @@ static void nemo_bf16win_mm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         ggml_cuda_pool_alloc<uint16_t> tmp(ctx.pool(), tile * cols);
         for (int64_t row = 0; row < rows; row += tile) {
             const int64_t n = std::min(tile, rows - row);
-            if (is_c42 && padded == cols && cols % 512 == 0) {
+            if (is_c42 && padded == cols && cols == 768) {
+                const uint32_t * c4a = (const uint32_t *) codes_p;
+                const uint32_t * c4b = (const uint32_t *) (codes_p + (size_t) rows * 32 * sizeof(uint32_t));
+                const uint8_t  * c1c = codes_p + (size_t) rows * 32 * 2 * sizeof(uint32_t);
+                nemo_window_unpack_c42_768<<<(n + 3) / 4, threads, 0, ctx.stream()>>>(
+                    (const uint2 *) raw_p, c4a, c4b, c1c, offs_p, escs_p, base, row_base_off, is_rowoff,
+                    tmp.get(), (int) row, (int) n);
+            } else if (is_c42 && padded == cols && cols % 512 == 0) {
                 const uint32_t * c4 = (const uint32_t *) codes_p;
                 const uint16_t * c2 = (const uint16_t *) (codes_p + total_pairs * 32 * sizeof(uint32_t));
                 if (is_rowoff) {
