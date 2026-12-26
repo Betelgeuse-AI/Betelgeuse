@@ -150,6 +150,9 @@ static bool server_prepare_params(common_params & params, server_role_type role_
             params.n_batch = params.n_ubatch;
         }
 
+        if (params.n_parallel < 0 && !params.glimmer_mode.empty()) {
+            params.n_parallel = 1; // every Glimmer slot reserves RAM and VRAM for a whole context
+        }
         if (params.n_parallel < 0) {
             SRV_TRC("%s", "n_parallel is set to auto, using n_parallel = 4 and kv_unified = true\n");
 

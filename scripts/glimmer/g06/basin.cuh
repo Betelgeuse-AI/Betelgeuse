@@ -30,7 +30,8 @@ struct g06_basin_cache {
     OasisGgmlConfig cfg;
     ggml_cuda_custom_dispatch ops[layers];
     int indices[layers];
-    float * pending = nullptr;
+    float * pending = nullptr; // one block per slot: a commit may still read it in the background
+    int slots = 1, slot = 0; // slot: the conversation of the current batch
     int pos = 0, count = 0, visited = 0;
     bool prefill = false;
     int solo_depth = 0;
@@ -40,8 +41,11 @@ struct g06_basin_cache {
         if (rc != OasisGgmlStatus::OK) GGML_ABORT("BasinKV %d: %s", int(rc), pool.last_error().c_str());
     }
 
-    void init(llama_model * model, int capacity, int bits, ggml_cuda_custom_dispatch::callback callback) {
+    float * saved(int l) const { return pending + (slot * layers + l) * pitch; }
+
+    static OasisGgmlConfig config(int capacity, int bits) {
         GGML_ASSERT(bits == 4 || bits == 8);
+        OasisGgmlConfig cfg;
         cfg.n_full_layers = layers;
         cfg.n_head_q = 32;
         cfg.n_head_kv = 2;
@@ -51,14 +55,21 @@ struct g06_basin_cache {
         cfg.max_seq_len = std::max(capacity, 8448);
         cfg.index_mode = OasisIndexMode::SPHERE_INT4;
         cfg.host_quant = bits == 4 ? OasisHostQuantMode::WHT_INT4 : OasisHostQuantMode::INT8;
+        return cfg;
+    }
+
+    void init(llama_model * model, int capacity, int bits, ggml_cuda_custom_dispatch::callback callback, int n_slots = 1) {
+        cfg = config(capacity, bits);
+        slots = n_slots;
         const auto est = OasisGgmlPool::estimate_memory_footprint(cfg);
         printf("basin_est gpu_hot_mib=%.2f gpu_index_mib=%.2f gpu_meta_mib=%.2f gpu_total_mib=%.2f host_pinned_mib=%.2f max_blocks=%d\n",
                est.gpu_hot_kv_bytes / 1048576.0, est.gpu_index_bytes / 1048576.0,
                est.gpu_metadata_bytes / 1048576.0, est.gpu_total_bytes / 1048576.0,
                est.host_pinned_kv_bytes / 1048576.0, cfg.max_blocks());
-        check(pool.init(cfg, 1));
-        check(pool.ensure_slot(0));
-        CU(cudaMalloc(&pending, sizeof(float) * layers * pitch));
+        check(pool.init(cfg, slots));
+        // Allocate every slot now: a failure later would end the running conversations.
+        for (int i = 0; i < slots; ++i) check(pool.ensure_slot(i));
+        CU(cudaMalloc(&pending, sizeof(float) * slots * layers * pitch));
         int found = 0;
         for (const auto & item : llama_internal_get_tensor_map(model)) {
             int il;
@@ -78,24 +89,26 @@ struct g06_basin_cache {
         printf("basin layers=%d host_bits=%d hot=%d capacity=%d index=sphere4\n", found, bits, cfg.hot_kv_len(), cfg.max_seq_len);
     }
 
-    void reset() {
+    void reset(int id = 0) {
         if (pending) {
             check(pool.sync_background());
-            check(pool.reset_all());
+            check(pool.reset_slot(id));
         }
     }
 
-    void truncate(int new_len) {
+    void truncate(int new_len, int id = 0) {
         if (!pending) return;
         check(pool.sync_background());
-        check(pool.slot_pool(0)->truncate_all(new_len));
+        check(pool.slot_pool(id)->truncate_all(new_len));
         for (int l = 0; l < layers; ++l) {
-            GGML_ASSERT(pool.slot_pool(0)->layer_state(l).seq_len == new_len);
+            GGML_ASSERT(pool.slot_pool(id)->layer_state(l).seq_len == new_len);
         }
     }
 
-    void begin(int start, int n, bool pp, int depth = 0) {
+    void begin(int start, int n, bool pp, int depth = 0, int id = 0) {
         if (!pending) return;
+        GGML_ASSERT(id >= 0 && id < slots);
+        slot = id;
         GGML_ASSERT(pp || n <= max_verify);
         GGML_ASSERT(!depth || (!pp && n == 3 * depth + 2));
         solo_depth = depth;
@@ -116,19 +129,19 @@ struct g06_basin_cache {
         auto * k = static_cast<float *>(dst->src[1]->data);
         auto * v = static_cast<float *>(dst->src[2]->data);
         auto * out = static_cast<half *>(dst->data);
-        const int len = dst->ne[0], slot = 0;
+        const int len = dst->ne[0];
         check(pool.verify_prepare_batch_f32(l, &slot, &pos, 1, prefill ? 1 : count, len, true, k, v,
                 out, out + 256 * len, out + 512 * len, nullptr, stream));
         if (prefill) {
             add_chunk<<<count, 256, 0, stream>>>(out, k, v, cfg.hot_kv_len(), len, count);
-            check(pool.append_prefill_chunk_slot_f32(0, l, k, v, pos, count, OasisGgmlLayout::GGML_NHD, stream));
-            check(pool.submit_lookahead_slot_f32(0, l, q + (count - 1) * 4096, stream));
+            check(pool.append_prefill_chunk_slot_f32(slot, l, k, v, pos, count, OasisGgmlLayout::GGML_NHD, stream));
+            check(pool.submit_lookahead_slot_f32(slot, l, q + (count - 1) * 4096, stream));
         } else {
             if (solo_depth) {
                 solo_tail_mask<<<1, dim3(max_verify, max_verify), 0, stream>>>(out + 512 * len, cfg.hot_kv_len(), len, count, solo_depth + 1);
                 CU(cudaGetLastError());
             }
-            float * save = pending + l * pitch;
+            float * save = saved(l);
             CU(cudaMemcpyAsync(save, q, count * 4096 * sizeof(float), cudaMemcpyDeviceToDevice, stream));
             CU(cudaMemcpyAsync(save + 4096 * count, k, count * 256 * sizeof(float), cudaMemcpyDeviceToDevice, stream));
             CU(cudaMemcpyAsync(save + 4352 * count, v, count * 256 * sizeof(float), cudaMemcpyDeviceToDevice, stream));
@@ -140,13 +153,12 @@ struct g06_basin_cache {
         if (!pending) return;
         GGML_ASSERT(!solo_depth || committed <= solo_depth + 1);
         GGML_ASSERT(visited == (1 << layers) - 1 && committed > 0 && committed <= count);
-        const int slot = 0;
         for (int l = 0; l < layers; ++l) {
             if (!prefill) {
-                float * save = pending + l * pitch;
+                float * save = saved(l);
                 check(pool.verify_commit_batch_f32(l, &slot, &pos, 1, committed, save, save + 4096 * count, save + 4352 * count));
             }
-            GGML_ASSERT(pool.slot_pool(0)->layer_state(l).seq_len == pos + committed);
+            GGML_ASSERT(pool.slot_pool(slot)->layer_state(l).seq_len == pos + committed);
         }
         if (prefill || !async_decode) check(pool.sync_background());
     }

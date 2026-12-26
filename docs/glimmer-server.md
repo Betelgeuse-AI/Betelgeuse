@@ -1,6 +1,6 @@
 # Glimmer packed server and CLI
 
-This is an opt-in, single-slot Linux x86-64 CUDA SM86 backend for `Muse-Glimmer-1.5-30B` (`FQ4_G256`).
+This is an opt-in Linux x86-64 CUDA SM86 backend for `Muse-Glimmer-1.5-30B` (`FQ4_G256`).
 The original [RC1](glimmer-rc1.md) describes the earlier generic executor. Pass `--glimmer-mode` to
 `bel-server` or `bel-cli` to enable the packed MT12 / ZipVerify / BasinKV engine. Omitting
 `--glimmer-mode` keeps the generic executor.
@@ -160,8 +160,19 @@ python3 scripts/glimmer/validate_server.py --agent --tokens 64
 - The target is the validated 14,381,453,504-byte FQ4_G256 GGUF. The original token embedding remains mapped. The same MT12 codec used in G06 losslessly packs the other 417 projections. No target requantization. The [G05 audit](../research/glimmer/g05/REPORT.md) checked the weight bytes, not bitwise equivalence of floating-point execution.
 - Use the specified mixed-precision drafts, not the original FQ4 assistant. The engine refuses other file sizes and FQ4 draft projections to avoid the large cuBLAS dequantization allocation. Do not also pass generic speculative flags. The profile owns layer placement, KV formats, batches and graph workspace. Use trusted local weights and leave research environment overrides unset.
 - DMA4 and BasinKV use the existing non-capturable custom-op dispatch markers. There is no process-wide CUDA graph disable. Grouped prefill, compressed GEMV and ZipVerify reuse the G02E-G06 kernel headers. `da2` selects 7 or 15 proposals via cumulative confidence; `da` measures verification costs. Each accepted token must match the target sampler. Failed suffixes are removed from target KV before committed rows update BasinKV and the assistant.
-- One active sequence. Requests beyond capacity are rejected or capped to remaining space, not shifted. Cancellation is polled between prefill chunks and verification rounds. A single in-memory prompt checkpoint can be restored for matching or extending prompts; unrelated prefixes reset all tiers. Exact repeats needing a fresh host sample are recomputed. This is not a general multi-prefix or disk KV cache.
+- One active sequence per slot (see [Several conversations](#several-conversations)). Requests beyond capacity are rejected or capped to remaining space, not shifted. Cancellation is polled between prefill chunks and verification rounds. One in-memory prompt checkpoint per slot can be restored for matching or extending prompts; unrelated prefixes reset all tiers of the slot. Exact repeats needing a fresh host sample are recomputed. This is not a general multi-prefix or disk KV cache.
 - Native KV through 4096 positions. Above 4096, 13 global layers use async BasinKV (INT8 by default, WHT4 with `--glimmer-basin 4`). SoloSpec opens the provisional mask only for draft queries and commits only verified causal rows. Budget checks are conservative startup checks, not an OOM recovery system. Images need `--mmproj` (see [Images](#images)); no audio or video, embeddings, arbitrary LoRA, logprobs, user grammars or JSON schema mode. Tool-call grammar uses the common target sampler.
+
+## Several conversations
+
+`--parallel N` (1 to 8, default 1) serves N conversations from one copy of the weights. `-c` is the context of each slot, not a total to divide.
+
+- Each slot has its own KV, BasinKV tiers, draft KV and prompt checkpoint, so agents that take turns keep their prefixes. A new request goes to the free slot that can reuse the most of it.
+- Busy slots take turns: one prefill chunk or one verification round each. They never share a batch, so the total speed is a bit below that of one conversation, divided between them. Encoding an image is one step, and the other slots wait for it. The times of a request include the turns of the other slots.
+- A session saved with `--slot-save-path` loads only into a server with the same `--parallel` and `-c`.
+- Every extra slot needs VRAM for its BasinKV hot set and sliding-window KV, on top of the 11,600 MiB of the first. The server prints the amount at startup and refuses to start when it does not fit. Host RAM for the BasinKV cold tier is also per slot. Both are allocated at startup.
+- `agent` promotes gate projections only while no slot reads a prompt, so the other slots decode slower during a long prefill.
+- Not available with `--glimmer-mode solo`, IQ3 weights or `--glimmer-mmproj-mode dynamic`; `auto` uses the CPU projector.
 
 ## Agent profile and round telemetry
 

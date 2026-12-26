@@ -2969,7 +2969,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--glimmer-mmproj-mode"}, "MODE",
         "image projector placement for Glimmer: cpu (host projector), gpu (permanently resident), "
-        "dynamic (temporary GPU residency with target/draft eviction around image encoding), auto (dynamic with CPU fallback). "
+        "dynamic (temporary GPU residency with target/draft eviction around image encoding), auto (dynamic with CPU fallback, cpu with several slots). "
         "Default: legacy mapping from --no-mmproj-offload. Legacy env: BEL_GLIMMER_MMPROJ_MODE",
         [](common_params & params, const std::string & value) {
             if (value != "cpu" && value != "gpu" && value != "dynamic" && value != "auto") {

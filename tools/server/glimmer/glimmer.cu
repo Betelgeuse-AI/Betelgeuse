@@ -97,14 +97,26 @@ void check_file(const std::string & path, int64_t bytes, const char * descriptio
     }
 }
 
-void save_state(llama_context * ctx, std::vector<uint8_t> & data) {
-    data.resize(llama_state_seq_get_size(ctx, 0));
-    GGML_ASSERT(llama_state_seq_get_data(ctx, data.data(), data.size(), 0) == data.size());
+void save_state(llama_context * ctx, int seq, std::vector<uint8_t> & data) {
+    data.resize(llama_state_seq_get_size(ctx, seq));
+    GGML_ASSERT(llama_state_seq_get_data(ctx, data.data(), data.size(), seq) == data.size());
 }
 
-void restore_state(llama_context * ctx, const std::vector<uint8_t> & data) {
-    GGML_ASSERT(llama_state_seq_set_data(ctx, data.data(), data.size(), 0) == data.size());
+bool restore_state(llama_context * ctx, int seq, const std::vector<uint8_t> & data) {
+    return llama_state_seq_set_data(ctx, data.data(), data.size(), seq) == data.size();
 }
+
+// What one conversation keeps between requests. Its id is the sequence in both contexts and the BasinKV slot.
+struct conversation {
+    int id = 0;
+    tokens prefix, continuation;
+    std::vector<glimmer_media> prefix_media;
+    llama_token first = LLAMA_TOKEN_NULL;
+    std::vector<uint8_t> target_state, draft_state;
+    llama_sampler * greedy = nullptr;
+    bool gpu_pick = false;
+    bool cached_greedy = false;
+};
 } // namespace
 
 static llama_model * open_model_iq3(const char * path, const std::vector<std::string> & spill_names, bool all_cpu = false) {
@@ -163,7 +175,9 @@ struct glimmer_engine::impl {
     llama_adapter_lora * adapter = nullptr;
     llama_batch_ext * b = nullptr;
     const llama_vocab * vocab = nullptr;
-    llama_sampler_seq_config greedy = {};
+    std::vector<conversation> convs;
+    int active = 0; // requests inside generate()
+    int prefills = 0; // of them, those that need the large graph
     g04_assistant dft;
     int nv = 202048;
     int capacity = 0;
@@ -173,8 +187,6 @@ struct glimmer_engine::impl {
     bool ngram = false;
     bool trace = false;
     bool df = false;
-    bool gpu_pick = false;
-    bool cached_greedy = false;
     bool workspace = false;
     bool split = false;
     bool iq3 = false;
@@ -221,10 +233,6 @@ struct glimmer_engine::impl {
     std::atomic<double> t_mm_vram_free{0.0};
     u32 * extra = nullptr;
     static constexpr int small_batch = 64;
-    tokens prefix, continuation;
-    std::vector<glimmer_media> prefix_media;
-    llama_token first = LLAMA_TOKEN_NULL;
-    std::vector<uint8_t> target_state, draft_state;
 
     // Static compression / KV residency snapshots set once in init().
     std::string draft_type = "none";
@@ -306,7 +314,7 @@ struct glimmer_engine::impl {
         dft.release();
         if (b) llama_batch_ext_free(b);
         if (ctx) llama_free(ctx);
-        if (greedy.sampler) llama_sampler_free(greedy.sampler);
+        for (auto & c : convs) if (c.greedy) llama_sampler_free(c.greedy);
         if (adapter) llama_adapter_lora_free(adapter);
         g6basin.release();
         if (extra) CU(cudaFree(extra));
@@ -334,6 +342,9 @@ struct glimmer_engine::impl {
         if (cfg.basin_bits != 0 && cfg.basin_bits != 4 && cfg.basin_bits != 8) {
             throw std::runtime_error("--glimmer-basin must be 4 or 8");
         }
+        const int slots = cfg.slots;
+        if (slots < 1 || slots > 8) throw std::runtime_error("Glimmer supports 1..8 slots");
+        if (slots > 1 && solo) throw std::runtime_error("several Glimmer slots need a mode other than solo");
         const bool cold = capacity > 4096 || cfg.basin_bits != 0;
         const int bits = cfg.basin_bits == 4 ? 4 : 8;
         basin_bits = cold ? bits : 0;
@@ -400,7 +411,7 @@ struct glimmer_engine::impl {
         while (std::getline(info, line)) {
             long available;
             if (sscanf(line.c_str(), "MemAvailable: %ld", &available) == 1) {
-                const double kv = cold ? double(std::max(capacity, 8448)) * (bits == 8 ? 6864 : 3536) / mib : 0;
+                const double kv = cold ? double(std::max(capacity, 8448)) * (bits == 8 ? 6864 : 3536) / mib * slots : 0;
                 if (available / 1024. < kv + 1828 + 1024 + 2560 + cfg.projector_mib) throw std::runtime_error("insufficient host memory for Glimmer and KV reserve");
                 break;
             }
@@ -498,7 +509,9 @@ struct glimmer_engine::impl {
             fprintf(stderr, "glimmer iq3 plan: resident_mib=%.1f budget_mib=%.1f spill=%zu tensors %.1f MiB ubatch=%d free_mib=%.1f headroom_mib=%.0f\n",
                     resident / mib, budget_mib, iq3_spill_names.size(), spill_bytes / mib, iq3_ubatch, free_b / mib, headroom_mib);
         }
-        setenv("BEL_GRAPH_CACHE_SLOTS", "4", 0);
+        if (slots > 1 && (iq3 || cfg.mmproj_mode == 2)) throw std::runtime_error("several Glimmer slots need FQ4 weights and no dynamic image projector");
+        // A cached graph belongs to one sequence.
+        setenv("BEL_GRAPH_CACHE_SLOTS", std::to_string(std::min(16, 4 * slots)).c_str(), 0);
         gws.gate_spill = true;
         gws.offload = cold ? 156 : df ? 121 : solo ? 52 : 24;
         gws.ubatch = cold ? (mix ? 512 : 256) : df || solo ? 128 : 512;
@@ -522,6 +535,21 @@ struct glimmer_engine::impl {
         if (cold && solo) {
             gws.offload = 72;
             arena = 10620;
+        }
+        // The first slot is part of the profile. Every other one adds its BasinKV hot set and index, the sliding-window
+        // KV (39 layers, 2 heads of 128, Q4_0) and the KV of the draft (measured, about 40 MiB). Without BasinKV the
+        // 13 global layers are in the native KV.
+        double slot_mib = 0;
+        if (slots > 1) {
+            if (cold) slot_mib += OasisGgmlPool::estimate_memory_footprint(g06_basin_cache::config(std::max(4096, capacity), bits)).gpu_total_bytes / mib +
+                                  sizeof(float) * g06_basin_cache::layers * g06_basin_cache::pitch / mib;
+            else slot_mib += 13. * 2 * ggml_row_size(GGML_TYPE_Q4_0, 256) * std::max(4096, capacity) / mib;
+            slot_mib += 39. * 2 * ggml_row_size(GGML_TYPE_Q4_0, 256) * (2048 + gws.ubatch) / mib + (df ? 40 : 0);
+            const double missing = 11600 + cfg.vram_reserve_mib + slot_mib * (slots - 1) - free_b / mib;
+            if (missing > 0) {
+                throw std::runtime_error("not enough GPU memory for " + std::to_string(slots) + " Glimmer slots (" +
+                        std::to_string(int(missing) + 1) + " MiB short): lower --parallel or -c");
+            }
         }
         model = iq3 ? open_model_iq3(path.c_str(), iq3_spill_names, cfg.mmproj_mode == 2) : open_model(path.c_str(), false, false);
         if (!model || llama_model_n_layer(model) != 52 || llama_model_n_embd(model) != 6656) throw std::runtime_error("invalid Glimmer model");
@@ -596,23 +624,33 @@ struct glimmer_engine::impl {
             if (!adapter) throw std::runtime_error("cannot load SoloSpec adapter");
         }
         auto cp = llama_context_default_params();
-        cp.n_ctx = std::max(4096, capacity);
+        // One KV stream per slot, so that a batch only attends to the cells of its own conversation.
+        cp.n_ctx = std::max(4096, capacity) * slots;
+        cp.n_seq_max = slots;
+        cp.kv_unified = false;
         cp.swa_full = false;
         cp.n_batch = cp.n_ubatch = gws.ubatch;
         cp.n_threads = cp.n_threads_batch = 6;
-        cp.n_outputs_max = cp.n_outputs_max_per_seq = df || solo ? 16 : 1;
+        cp.n_outputs_max_per_seq = df || solo ? 16 : 1;
+        cp.n_outputs_max = std::max<int>(cp.n_outputs_max_per_seq, slots);
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         cp.type_k = cp.type_v = GGML_TYPE_Q4_0;
         if (cold) {
             g6basin.async_decode = true;
-            g6basin.init(model, cp.n_ctx, bits, g6_stage_kv);
+            g6basin.init(model, std::max(4096, capacity), bits, g6_stage_kv, slots);
         }
-        gpu_pick = !solo;
-        if (gpu_pick) {
-            greedy.sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
-            llama_sampler_chain_add(greedy.sampler, llama_sampler_init_greedy());
-            cp.samplers = &greedy;
-            cp.n_samplers = 1;
+        convs.resize(slots);
+        std::vector<llama_sampler_seq_config> samplers;
+        for (int i = 0; i < slots; ++i) {
+            convs[i].id = i;
+            convs[i].gpu_pick = !solo;
+            if (solo) continue;
+            convs[i].greedy = new_greedy();
+            samplers.push_back({i, convs[i].greedy});
+        }
+        if (!samplers.empty()) {
+            cp.samplers = samplers.data();
+            cp.n_samplers = samplers.size();
         }
         ctx = llama_init_from_model(model, cp);
         if (!ctx) throw std::runtime_error("cannot create packed target context");
@@ -621,7 +659,7 @@ struct glimmer_engine::impl {
         if (df) {
             if (cfg.mmproj_mode == 2 && iq3) init_draft_dynamic(draft.c_str());
             else {
-                dft.init(draft.c_str(), ctx, 6, GGML_TYPE_Q4_0);
+                dft.init(draft.c_str(), ctx, 6, GGML_TYPE_Q4_0, slots);
                 if (cfg.mmproj_mode == 2) draft_path_store = draft;
             }
         }
@@ -660,6 +698,8 @@ struct glimmer_engine::impl {
             s_basin_gpu_total_bytes = est.gpu_total_bytes;
             s_basin_host_pinned_bytes = est.host_pinned_kv_bytes;
         }
+        if (slots > 1) fprintf(stderr, "glimmer: %d slots of %d positions, %.0f MiB on the GPU and up to %.0f MiB of RAM for each\n",
+                slots, capacity, slot_mib, s_basin_host_pinned_bytes / mib);
         t_ubatch.store(gws.ubatch, std::memory_order_relaxed);
         t_last_free_mib.store(free_b / mib, std::memory_order_relaxed);
         fprintf(stderr, "glimmer: MT12 mode=%s context=%d batch=%d basin=%d DMA=%d ZipVerify=%d draft=%s ngram=%d trace=%d\n",
@@ -881,7 +921,7 @@ struct glimmer_engine::impl {
             // buffers via a ubatch-16 reserve switch to make room for the projector.
             if (prefill_ubatch_rows > 16) llama_internal_glimmer_reserve(ctx, 16);
             const int draft_pos_max = llama_memory_seq_pos_max(llama_get_memory(dft.ctx), 0);
-            if (draft_pos_max >= 0) save_state(dft.ctx, draft_saved_state);
+            if (draft_pos_max >= 0) save_state(dft.ctx, 0, draft_saved_state);
             if (dft.batch) { llama_batch_ext_free(dft.batch); dft.batch = nullptr; }
             llama_free(dft.ctx);
             dft.ctx = nullptr;
@@ -941,7 +981,7 @@ struct glimmer_engine::impl {
         for (auto & g : mig_draft_groups) if (g.evicted) migrate_group(mig_draft, g);
         if (draft_released) {
             dft.init(draft_path_store.c_str(), ctx, 6, GGML_TYPE_Q4_0);
-            if (!draft_saved_state.empty()) restore_state(dft.ctx, draft_saved_state);
+            if (!draft_saved_state.empty()) restore_state(dft.ctx, 0, draft_saved_state);
             draft_saved_state.clear();
             draft_released = false;
         }
@@ -958,18 +998,25 @@ struct glimmer_engine::impl {
     static constexpr uint32_t SESSION_MAGIC = 0x31534742; // BGS1
     static constexpr uint32_t SESSION_VERSION = 1;
 
-    bool session_save_impl(const std::string & path, int & n_tokens) {
+    bool session_save_impl(conversation & c, const std::string & path, int & n_tokens) {
+        const auto & prefix = c.prefix;
+        const auto & prefix_media = c.prefix_media;
+        const auto & target_state = c.target_state;
+        const auto & draft_state = c.draft_state;
         n_tokens = 0;
         if (prefix.empty() || target_state.empty()) return false;
         llama_synchronize(ctx);
         if (dft.ctx) llama_synchronize(dft.ctx);
         std::vector<uint8_t> basin_bytes;
         if (g6basin.pending) {
-            const int32_t seq_len = g6basin.pool.slot_pool(0)->layer_state(0).seq_len;
+            const int32_t seq_len = g6basin.pool.slot_pool(c.id)->layer_state(0).seq_len;
             if (seq_len < int32_t(prefix.size())) return false;
-            if (seq_len > int32_t(prefix.size())) g6basin.truncate(int(prefix.size()));
+            if (seq_len > int32_t(prefix.size())) {
+                g6basin.truncate(int(prefix.size()), c.id);
+                c.continuation.clear(); // the answer left BasinKV, so the next turn starts from the checkpoint
+            }
             g6basin.check(g6basin.pool.sync_background());
-            g6basin.check(g6basin.pool.export_slot_state(0, basin_bytes));
+            g6basin.check(g6basin.pool.export_slot_state(c.id, basin_bytes));
             if (basin_bytes.empty()) return false;
         }
         const std::string tmp = path + ".tmp";
@@ -977,7 +1024,7 @@ struct glimmer_engine::impl {
         if (!ofs) return false;
         auto wr = [&](const void * p, size_t n) { ofs.write(static_cast<const char *>(p), n); };
         const uint32_t magic = SESSION_MAGIC, version = SESSION_VERSION;
-        const uint32_t n_ctx = uint32_t(llama_n_ctx(ctx));
+        const uint32_t n_ctx = uint32_t(llama_n_ctx_seq(ctx));
         const uint64_t n_tok = prefix.size(), n_med = prefix_media.size();
         const uint64_t tgt_size = target_state.size(), dft_size = df ? draft_state.size() : 0, basin_size = basin_bytes.size();
         wr(&magic, sizeof(magic)); wr(&version, sizeof(version)); wr(&n_ctx, sizeof(n_ctx));
@@ -1003,7 +1050,7 @@ struct glimmer_engine::impl {
         return true;
     }
 
-    bool session_restore_impl(const std::string & path, std::vector<llama_token> & out_tokens) {
+    bool session_restore_impl(conversation & c, const std::string & path, std::vector<llama_token> & out_tokens) {
         out_tokens.clear();
         std::ifstream ifs(path, std::ios::binary);
         if (!ifs) return false;
@@ -1013,9 +1060,9 @@ struct glimmer_engine::impl {
         uint32_t magic = 0, version = 0, n_ctx = 0;
         if (!rd(&magic, sizeof(magic)) || magic != SESSION_MAGIC) return false;
         if (!rd(&version, sizeof(version)) || version != SESSION_VERSION) return false;
-        if (!rd(&n_ctx, sizeof(n_ctx)) || n_ctx != uint32_t(llama_n_ctx(ctx))) return false;
+        if (!rd(&n_ctx, sizeof(n_ctx)) || n_ctx != uint32_t(llama_n_ctx_seq(ctx))) return false;
         uint64_t n_tok = 0;
-        if (!rd(&n_tok, sizeof(n_tok)) || n_tok > llama_n_ctx(ctx)) return false;
+        if (!rd(&n_tok, sizeof(n_tok)) || n_tok == 0 || n_tok > llama_n_ctx_seq(ctx)) return false;
         std::vector<llama_token> toks;
         toks.resize(size_t(n_tok));
         if (n_tok && !rd(toks.data(), size_t(n_tok) * sizeof(llama_token))) return false;
@@ -1043,41 +1090,51 @@ struct glimmer_engine::impl {
         if (!rd_blob(tgt) || tgt.empty()) return false;
         if (!rd_blob(dft_blob)) return false;
         if (!rd_blob(basin_bytes)) return false;
-        if (g6basin.pending && basin_bytes.empty()) return false;
+        if ((g6basin.pending && basin_bytes.empty()) || (df && dft_blob.empty())) return false;
         llama_synchronize(ctx);
         if (dft.ctx) llama_synchronize(dft.ctx);
-        restore_state(ctx, tgt);
-        target_state = std::move(tgt);
-        draft_state = std::move(dft_blob);
-        if (df && dft.ctx && !draft_state.empty()) restore_state(dft.ctx, draft_state);
+        const auto fail = [&] {
+            c.prefix.clear(); c.prefix_media.clear(); c.target_state.clear(); c.draft_state.clear();
+            c.continuation.clear(); c.cached_greedy = false;
+            g6basin.reset(c.id);
+            clear(ctx, c);
+            if (dft.ctx) clear(dft.ctx, c);
+            return false;
+        };
+        // The state of a server with another --parallel does not load.
+        if (!restore_state(ctx, c.id, tgt) ||
+            llama_memory_seq_pos_max(llama_get_memory(ctx), c.id) != int(toks.size()) - 1) return fail();
+        if (df && (!restore_state(dft.ctx, c.id, dft_blob) ||
+            llama_memory_seq_pos_max(llama_get_memory(dft.ctx), c.id) != int(toks.size()) - 1)) return fail();
+        c.target_state = std::move(tgt);
+        c.draft_state = std::move(dft_blob);
         if (g6basin.pending) {
-            g6basin.reset();
-            g6basin.check(g6basin.pool.import_slot_state(0, basin_bytes.data(), basin_bytes.size()));
-            if (g6basin.pool.slot_pool(0)->layer_state(0).seq_len != int32_t(toks.size())) {
-                prefix.clear(); prefix_media.clear(); target_state.clear(); draft_state.clear();
-                continuation.clear(); cached_greedy = false;
-                g6basin.reset();
-                llama_memory_clear(llama_get_memory(ctx), true);
-                if (dft.ctx) llama_memory_clear(llama_get_memory(dft.ctx), true);
-                return false;
-            }
+            g6basin.reset(c.id);
+            if (g6basin.pool.import_slot_state(c.id, basin_bytes.data(), basin_bytes.size()) != OasisGgmlStatus::OK ||
+                g6basin.pool.slot_pool(c.id)->layer_state(0).seq_len != int32_t(toks.size())) return fail();
         }
-        prefix = toks;
-        prefix_media = std::move(media);
-        continuation.clear();
-        cached_greedy = false;
-        t_pos.store(int(prefix.size()), std::memory_order_relaxed);
-        t_last_prefill_done.store(int(prefix.size()), std::memory_order_relaxed);
+        c.prefix = toks;
+        c.prefix_media = std::move(media);
+        c.continuation.clear();
+        c.cached_greedy = false;
+        t_pos.store(int(toks.size()), std::memory_order_relaxed);
+        t_last_prefill_done.store(int(toks.size()), std::memory_order_relaxed);
         out_tokens = std::move(toks);
         fprintf(stderr, "glimmer session: restored %zu tokens from %s\n", out_tokens.size(), path.c_str());
         return true;
     }
 
-    void submit(int pos, const tokens & ids, int depth) {
+    static llama_sampler * new_greedy() {
+        auto * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+        llama_sampler_chain_add(chain, llama_sampler_init_greedy());
+        return chain;
+    }
+
+    void submit(const conversation & c, int pos, const tokens & ids, int depth) {
         llama_batch_ext_clear(b);
         for (int i = 0; i < int(ids.size()); ++i) {
             int p = pos + i;
-            GGML_ASSERT(llama_batch_ext_add_token(b, 0, ids[i]) == i);
+            GGML_ASSERT(llama_batch_ext_add_token(b, c.id, ids[i]) == i);
             GGML_ASSERT(llama_batch_ext_set_pos(b, i, &p));
             GGML_ASSERT(llama_batch_ext_set_output_logits(b, i, true));
         }
@@ -1087,8 +1144,8 @@ struct glimmer_engine::impl {
         llama_synchronize(ctx);
     }
 
-    llama_token pick(int row, bool proposal = false) {
-        if (gpu_pick) {
+    llama_token pick(const conversation & c, int row, bool proposal = false) {
+        if (c.gpu_pick) {
             const auto id = llama_get_sampled_token_ith(ctx, row);
             GGML_ASSERT(!proposal && id >= 0 && id < nv);
             return id;
@@ -1105,10 +1162,16 @@ struct glimmer_engine::impl {
         return top - logits;
     }
 
-    void rollback(int end) {
+    void rollback(const conversation & c, int end) {
         auto mem = llama_get_memory(ctx);
-        GGML_ASSERT(llama_memory_seq_rm(mem, 0, end, -1));
-        GGML_ASSERT(llama_memory_seq_pos_max(mem, 0) == end - 1);
+        GGML_ASSERT(llama_memory_seq_rm(mem, c.id, end, -1));
+        GGML_ASSERT(llama_memory_seq_pos_max(mem, c.id) == end - 1);
+    }
+
+    void clear(llama_context * context, const conversation & c) {
+        auto mem = llama_get_memory(context);
+        if (convs.size() == 1) llama_memory_clear(mem, true);
+        else GGML_ASSERT(llama_memory_seq_rm(mem, c.id, -1, -1));
     }
 
     void set_phase_iq3(bool decode) {
@@ -1163,6 +1226,8 @@ struct glimmer_engine::impl {
     }
 
     void set_phase(bool decode) {
+        // The large graph stays while any slot still needs it.
+        if (decode && prefills) return;
         if (iq3) { set_phase_iq3(decode); return; }
         const int rows = decode ? small_batch : gws.ubatch;
         if (!split || int(llama_n_ubatch(ctx)) == rows) return;
@@ -1234,30 +1299,40 @@ struct glimmer_engine::impl {
         if (trace) fprintf(stderr, "glimmer_phase: rows=%d promoted=%d free_before=%.2f ms=%.2f\n", rows, count, free_b / mib, now_ms() - start);
     }
 
-    int reuse_continuation(const tokens & input) {
-        const int start = int(prefix.size());
+    // End of the part of the input that the KV holds after the prefix.
+    static int continuation_end(const conversation & c, const tokens & input) {
+        const int start = int(c.prefix.size());
         int end = start;
         // Leave one token to produce fresh next-token logits.
-        while (end + 1 < int(input.size()) && end - start < int(continuation.size()) &&
-               input[end] == continuation[end - start]) ++end;
+        while (end + 1 < int(input.size()) && end - start < int(c.continuation.size()) &&
+               input[end] == c.continuation[end - start]) ++end;
+        return end;
+    }
+
+    int reuse_continuation(const conversation & c, const tokens & input) {
+        const auto & continuation = c.continuation;
+        const int start = int(c.prefix.size());
+        const int end = continuation_end(c, input);
         if (end == start) return 0;
         auto covers = [&](llama_context * context, int window) {
             const auto mem = llama_get_memory(context);
-            const auto first_pos = llama_memory_seq_pos_min(mem, 0);
+            const auto first_pos = llama_memory_seq_pos_min(mem, c.id);
             return first_pos >= 0 && first_pos <= std::max(0, end - window) &&
-                   llama_memory_seq_pos_max(mem, 0) == start + int(continuation.size()) - 1;
+                   llama_memory_seq_pos_max(mem, c.id) == start + int(continuation.size()) - 1;
         };
         if (!covers(ctx, llama_model_n_swa(model)) || !covers(dft.ctx, 2048)) return 0;
         if (end < start + int(continuation.size())) {
-            g6basin.truncate(end);
-            rollback(end);
-            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(dft.ctx), 0, end, -1));
+            g6basin.truncate(end, c.id);
+            rollback(c, end);
+            GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(dft.ctx), c.id, end, -1));
         }
         return end;
     }
 
     // The rows of an image are not tokens: compare its content, or a new picture of the same size would hit the old KV.
-    bool same_prefix(const tokens & input, const std::vector<glimmer_media> & media) const {
+    static bool same_prefix(const conversation & c, const tokens & input, const std::vector<glimmer_media> & media) {
+        const auto & prefix = c.prefix;
+        const auto & prefix_media = c.prefix_media;
         if (prefix.empty() || input.size() < prefix.size() || media.size() < prefix_media.size()) return false;
         if (!std::equal(prefix.begin(), prefix.end(), input.begin())) return false;
         for (size_t i = 0; i < prefix_media.size(); ++i) {
@@ -1266,10 +1341,11 @@ struct glimmer_engine::impl {
         return media.size() == prefix_media.size() || media[prefix_media.size()].pos >= int(prefix.size());
     }
 
-    bool prefill(const tokens & input, const std::vector<glimmer_media> & media, int start, const std::function<bool()> & cancelled) {
+    bool prefill(const conversation & c, const tokens & input, const std::vector<glimmer_media> & media, int start,
+                 const std::function<bool()> & cancelled, const std::function<void()> & pause) {
         const int end = int(input.size());
         const llama_token * data = input.data();
-        if (df && end - start >= 2048) llama_memory_clear(llama_get_memory(dft.ctx), true);
+        if (df && end - start >= 2048) clear(dft.ctx, c);
         const int hidden = llama_model_n_embd(model);
         size_t next_media = 0;
         while (next_media < media.size() && media[next_media].end() <= start) ++next_media;
@@ -1294,14 +1370,14 @@ struct glimmer_engine::impl {
             for (int j = 0; j < n; ++j) {
                 int p = i + j;
                 if (image) {
-                    GGML_ASSERT(llama_batch_ext_add_embd(b, 0, {rows + size_t(p - image->pos) * hidden, 1, size_t(hidden)}) == j);
+                    GGML_ASSERT(llama_batch_ext_add_embd(b, c.id, {rows + size_t(p - image->pos) * hidden, 1, size_t(hidden)}) == j);
                 } else {
-                    GGML_ASSERT(llama_batch_ext_add_token(b, 0, data[p]) == j);
+                    GGML_ASSERT(llama_batch_ext_add_token(b, c.id, data[p]) == j);
                 }
                 GGML_ASSERT(llama_batch_ext_set_pos(b, j, &p));
                 GGML_ASSERT(llama_batch_ext_set_output_logits(b, j, i + n == end && j == n - 1));
             }
-            g6basin.begin(i, n, true);
+            g6basin.begin(i, n, true, 0, c.id);
             GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b) == 0);
             if (g6basin.pending) {
                 llama_synchronize(ctx);
@@ -1309,7 +1385,7 @@ struct glimmer_engine::impl {
             }
             if (df) {
                 int skip = std::max(0, end - 2048 - i);
-                if (skip < n) dft.inject(i, n, skip);
+                if (skip < n) dft.inject(i, n, skip, c.id);
             }
             if (image && i + n == image->end()) {
                 llama_synchronize(ctx); // the rows must outlive the decode
@@ -1325,6 +1401,12 @@ struct glimmer_engine::impl {
             }
             t_last_prefill_done.store(i + n, std::memory_order_relaxed);
             t_pos.store(i + n, std::memory_order_relaxed);
+            // The logits of the last chunk are still needed.
+            if (pause && i + n < end) {
+                llama_synchronize(ctx);
+                pause();
+                t_phase.store(1, std::memory_order_relaxed);
+            }
         }
         llama_synchronize(ctx);
         return true;
@@ -1338,6 +1420,16 @@ glimmer_engine::glimmer_engine(const std::string & path, int capacity, const gli
 glimmer_engine::~glimmer_engine() = default;
 llama_model * glimmer_engine::model() const { return state->model; }
 llama_context * glimmer_engine::context() const { return state->ctx; }
+
+int glimmer_engine::match(int slot, const tokens & prompt, const std::vector<glimmer_media> & media, bool greedy) const {
+    const auto & c = state->convs.at(slot);
+    if (!impl::same_prefix(c, prompt, media) || (prompt.size() == c.prefix.size() && (!c.cached_greedy || !greedy))) return 0;
+    return state->split ? impl::continuation_end(c, prompt) : int(c.prefix.size());
+}
+
+bool glimmer_engine::has_prefix(int slot) const {
+    return !state->convs.at(slot).prefix.empty();
+}
 
 glimmer_telemetry glimmer_engine::telemetry() const {
     const auto & s = *state;
@@ -1353,6 +1445,7 @@ glimmer_telemetry glimmer_engine::telemetry() const {
     const int tp = s.t_last_token_phase.load(std::memory_order_relaxed);
     out.last_token_phase = glimmer_phases::name(static_cast<glimmer_phases::phase>(tp >= 0 && tp <= 6 ? tp : 0));
     out.capacity = s.capacity;
+    out.slots = int(s.convs.size());
     out.pos = s.t_pos.load(std::memory_order_relaxed);
     out.basin_bits = s.basin_bits;
     out.basin_hot_len = s.s_basin_hot_len;
@@ -1445,8 +1538,8 @@ glimmer_telemetry glimmer_engine::telemetry() const {
 
 bool glimmer_engine::prepare_projector_gpu(size_t needed_mib) { return state->prepare_projector_gpu_impl(needed_mib); }
 void glimmer_engine::restore_projector_gpu() { state->restore_projector_gpu_impl(); }
-bool glimmer_engine::session_save(const std::string & path, int & n_tokens) { return state->session_save_impl(path, n_tokens); }
-bool glimmer_engine::session_restore(const std::string & path, std::vector<llama_token> & out_tokens) { return state->session_restore_impl(path, out_tokens); }
+bool glimmer_engine::session_save(int slot, const std::string & path, int & n_tokens) { return state->session_save_impl(state->convs.at(slot), path, n_tokens); }
+bool glimmer_engine::session_restore(int slot, const std::string & path, std::vector<llama_token> & out_tokens) { return state->session_restore_impl(state->convs.at(slot), path, out_tokens); }
 
 double glimmer_engine::vram_free_mib() {
     size_t fb = 0, tb = 0;
@@ -1462,76 +1555,84 @@ void glimmer_engine::mmproj_cache_hit() { state->t_mm_cache_hits.fetch_add(1, st
 
 glimmer_stats glimmer_engine::generate(const tokens & prompt, const std::vector<glimmer_media> & media, int limit, bool cache,
                                         const std::function<bool(llama_token)> & emit, const std::function<bool()> & cancelled,
-                                        const std::function<llama_token(int)> & sample) {
+                                        const std::function<llama_token(int)> & sample, int slot, const std::function<void()> & pause) {
     auto & s = *state;
+    auto & c = s.convs.at(slot);
     glimmer_stats stats;
     if (prompt.empty() || limit <= 0) return stats;
     const double start = now_ms();
+    struct in_flight {
+        impl & s;
+        in_flight(impl & s) : s(s) { ++s.active; }
+        ~in_flight() { if (!--s.active) s.t_phase.store(0, std::memory_order_relaxed); }
+    } in_flight(s);
     const bool gpu = !sample && !s.adapter;
-    if (gpu != s.gpu_pick) {
+    if (gpu != c.gpu_pick) {
         if (gpu) {
-            llama_sampler_free(s.greedy.sampler);
-            s.greedy.sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
-            llama_sampler_chain_add(s.greedy.sampler, llama_sampler_init_greedy());
+            llama_sampler_free(c.greedy);
+            c.greedy = impl::new_greedy();
         }
-        GGML_ASSERT(llama_set_sampler(s.ctx, 0, gpu ? s.greedy.sampler : nullptr));
-        s.gpu_pick = gpu;
+        GGML_ASSERT(llama_set_sampler(s.ctx, c.id, gpu ? c.greedy : nullptr));
+        c.gpu_pick = gpu;
     }
-    auto target_pick = [&](int row) { return sample ? sample(row) : s.pick(row); };
+    auto target_pick = [&](int row) { return sample ? sample(row) : s.pick(c, row); };
     const int pp = int(prompt.size());
     s.t_requests.fetch_add(1, std::memory_order_relaxed);
     s.t_last_prompt_tokens.store(pp, std::memory_order_relaxed);
     s.t_current_generated.store(0, std::memory_order_relaxed);
     s.t_phase.store(1, std::memory_order_relaxed);
-    const bool reusable = prompt.size() > s.prefix.size() || (prompt.size() == s.prefix.size() && s.cached_greedy && !sample);
+    const bool reusable = prompt.size() > c.prefix.size() || (prompt.size() == c.prefix.size() && c.cached_greedy && !sample);
     if (s.adapter && !media.empty()) throw std::runtime_error("--glimmer-mode solo does not support images");
-    if (cache && reusable && s.same_prefix(prompt, media)) {
+    if (cache && reusable && impl::same_prefix(c, prompt, media)) {
         if (s.split) {
-            stats.cached = s.reuse_continuation(prompt);
+            stats.cached = s.reuse_continuation(c, prompt);
             if (stats.cached) s.t_continuation_reuses.fetch_add(1, std::memory_order_relaxed);
         }
         if (!stats.cached) {
-            stats.cached = int(s.prefix.size());
-            g6basin.truncate(stats.cached);
-            restore_state(s.ctx, s.target_state);
-            if (s.df) restore_state(s.dft.ctx, s.draft_state);
+            stats.cached = int(c.prefix.size());
+            g6basin.truncate(stats.cached, c.id);
+            GGML_ASSERT(restore_state(s.ctx, c.id, c.target_state));
+            GGML_ASSERT(llama_memory_seq_pos_max(llama_get_memory(s.ctx), c.id) == stats.cached - 1);
+            if (s.df) GGML_ASSERT(restore_state(s.dft.ctx, c.id, c.draft_state));
         }
     } else {
-        s.prefix.clear();
-        g6basin.reset();
-        llama_memory_clear(llama_get_memory(s.ctx), true);
-        if (s.df) llama_memory_clear(llama_get_memory(s.dft.ctx), true);
+        c.prefix.clear();
+        g6basin.reset(c.id);
+        s.clear(s.ctx, c);
+        if (s.df) s.clear(s.dft.ctx, c);
     }
     s.t_last_cached_tokens.store(stats.cached, std::memory_order_relaxed);
     s.t_last_prefill_done.store(stats.cached, std::memory_order_relaxed);
     s.t_pos.store(stats.cached, std::memory_order_relaxed);
-    s.continuation.clear();
+    c.continuation.clear();
     if (stats.cached < pp) {
-        if (pp - stats.cached > s.small_batch) s.set_phase(false);
+        const int large = pp - stats.cached > s.small_batch;
+        if (large) s.set_phase(false);
+        s.prefills += large;
         bool done = false;
         try {
-            done = s.prefill(prompt, media, stats.cached, cancelled);
+            done = s.prefill(c, prompt, media, stats.cached, cancelled, pause);
         } catch (...) {
+            s.prefills -= large;
             // The KV holds part of this prompt: drop the cache so the next request starts clean.
-            s.prefix.clear();
+            c.prefix.clear();
             llama_synchronize(s.ctx);
-            s.t_phase.store(0, std::memory_order_relaxed);
             throw;
         }
+        s.prefills -= large;
         if (!done) {
-            s.prefix.clear();
+            c.prefix.clear();
             llama_synchronize(s.ctx);
-            s.t_phase.store(0, std::memory_order_relaxed);
             return stats;
         }
-        s.first = target_pick(-1);
-        s.cached_greedy = !sample;
+        c.first = target_pick(-1);
+        c.cached_greedy = !sample;
         if (cache) {
-            save_state(s.ctx, s.target_state);
-            if (s.df) save_state(s.dft.ctx, s.draft_state);
-            s.prefix = prompt;
-            s.prefix_media = media;
-            for (auto & m : s.prefix_media) m.encode = nullptr; // it refers to the finished request
+            save_state(s.ctx, c.id, c.target_state);
+            if (s.df) save_state(s.dft.ctx, c.id, c.draft_state);
+            c.prefix = prompt;
+            c.prefix_media = media;
+            for (auto & m : c.prefix_media) m.encode = nullptr; // it refers to the finished request
         }
     }
     s.set_phase(true);
@@ -1559,7 +1660,7 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, const std::vector<
     controller policy;
     int emitted = 0;
     tokens next;
-    auto anchor = s.first;
+    auto anchor = c.first;
     while (emitted < limit && !cancelled()) {
         const int pos = pp + emitted;
         const int room = s.capacity - pos;
@@ -1581,7 +1682,7 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, const std::vector<
                 }
             }
             if (!copied) {
-                s.dft.propose(pos, 15, ids);
+                s.dft.propose(pos, 15, ids, c.id);
                 const int width = s.mode == "da" ? policy.choose_dflash(s.dft.confidence) : policy.choose_dflash_margin(s.dft.confidence, [] { const char * e = getenv("G11_DFLASH_MARGIN"); return e ? atof(e) : 0.25; }());
                 ids.resize(width + 1);
             }
@@ -1592,8 +1693,8 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, const std::vector<
         }
         const double verify = now_ms();
         stats.proposal_ms += verify - t;
-        g6basin.begin(pos, int(ids.size()), false, joint ? depth : 0);
-        s.submit(pos, ids, joint ? depth : 0);
+        g6basin.begin(pos, int(ids.size()), false, joint ? depth : 0, c.id);
+        s.submit(c, pos, ids, joint ? depth : 0);
         const double elapsed = now_ms() - verify;
         stats.verify_ms += elapsed;
         stats.proposed += width;
@@ -1611,7 +1712,7 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, const std::vector<
             if (current == glimmer_phases::reasoning) ++rd_reasoning;
             else if (current != glimmer_phases::transition) ++rd_output;
             rd_last_phase = int(current);
-            if (cache && s.split) s.continuation.push_back(anchor);
+            if (cache && s.split) c.continuation.push_back(anchor);
             ++committed;
             ++emitted;
             stop = !emit(anchor) || llama_vocab_is_eog(s.vocab, anchor) || emitted == limit;
@@ -1621,13 +1722,13 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, const std::vector<
         next.clear();
         // Only the causal prefix enters KV. Mask rows predict candidates for the next round.
         if (joint && !stop) {
-            for (int k = 0; k < depth; ++k) next.push_back(s.pick(depth + 1 + committed + k, true));
+            for (int k = 0; k < depth; ++k) next.push_back(s.pick(c, depth + 1 + committed + k, true));
         }
-        if (committed < int(ids.size())) s.rollback(pos + committed);
+        if (committed < int(ids.size())) s.rollback(c, pos + committed);
         g6basin.finish(committed);
         if (s.df) {
             policy.update(width, elapsed);
-            s.dft.inject(pos, committed);
+            s.dft.inject(pos, committed, 0, c.id);
         }
         if (lookup) {
             history.insert(history.end(), ids.begin(), ids.begin() + committed);
@@ -1680,6 +1781,12 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, const std::vector<
                     width ? double(committed - 1) / width : 0., verify - t, elapsed, rd_ms, committed * 1000. / rd_ms);
         }
         if (stop) break;
+        if (pause) {
+            pause();
+            if (cancelled()) break;
+            s.set_phase(true); // another slot may have read a prompt
+            s.t_phase.store(2, std::memory_order_relaxed);
+        }
     }
     stats.emitted = emitted;
     stats.decode_ms = now_ms() - begin;
@@ -1687,13 +1794,12 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, const std::vector<
     if (stats.decode_ms > 0.0 && emitted > 0) {
         s.t_last_req_decode_tps.store(1000.0 * emitted / stats.decode_ms, std::memory_order_relaxed);
     }
-    s.t_phase.store(0, std::memory_order_relaxed);
     const int rounds = std::max(1, stats.rounds);
     size_t free_b, total_b;
     CU(cudaMemGetInfo(&free_b, &total_b));
     s.t_last_free_mib.store(free_b / mib, std::memory_order_relaxed);
-    fprintf(stderr, "glimmer: mode=%s pp=%d cached=%d pp_ms=%.2f emitted=%d rounds=%d commit=%.3f proposal_ms/rd=%.3f verify_ms/rd=%.3f decode_ms=%.2f free_mib=%.2f\n",
-            s.mode.c_str(), pp, stats.cached, stats.prompt_ms, emitted, stats.rounds, double(emitted) / rounds,
+    fprintf(stderr, "glimmer: slot=%d mode=%s pp=%d cached=%d pp_ms=%.2f emitted=%d rounds=%d commit=%.3f proposal_ms/rd=%.3f verify_ms/rd=%.3f decode_ms=%.2f free_mib=%.2f\n",
+            c.id, s.mode.c_str(), pp, stats.cached, stats.prompt_ms, emitted, stats.rounds, double(emitted) / rounds,
             stats.proposal_ms / rounds, stats.verify_ms / rounds, stats.decode_ms, free_b / mib);
     return stats;
 }
