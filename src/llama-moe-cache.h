@@ -132,6 +132,8 @@ public:
             ggml_tensor * pred_ids, ggml_tensor * pred_scores) const;
     bool nemo_cpu_oracle_enabled() const;
     void nemo_cpu_oracle_set_cur(int32_t src_blk, ggml_tensor * cur) const;
+    bool nemo_laplace_enabled() const;
+    void nemo_laplace_set_tensors(int32_t blk, ggml_tensor * shortcut, ggml_tensor * logits) const;
     void nemo_begin_ubatch(const int32_t * tokens, int32_t n_tokens);
 
 private:
