@@ -572,7 +572,8 @@ static void nemo_bf16win_mm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
                 const uint32_t * c4 = (const uint32_t *) codes_p;
                 const uint16_t * c2 = (const uint16_t *) (codes_p + total_pairs * 32 * sizeof(uint32_t));
                 if (is_rowoff) {
-                    if (rows >= 32768) {
+                    static const bool use_t128 = getenv("BEL_NEMO_BF16_T128") && atoi(getenv("BEL_NEMO_BF16_T128")) != 0;
+                    if (use_t128 || rows >= 32768) {
                         const int b128 = (int) ((rows * 32 + 127) / 128);
                         nemo_window_native_mv_c42_rowoff<128><<<b128, 128, 0, ctx.stream()>>>(
                             (const uint4 *) raw_p, c4, c2, offs_p, escs_p, (const float2 *) x_p, dst_p, rows, cols, base, row_base_off);
