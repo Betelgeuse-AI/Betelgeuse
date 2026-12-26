@@ -1,6 +1,7 @@
 #include "speculative.h"
 
 #include "common.h"
+#include "draft-width.h"
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "llama.h"
@@ -1635,12 +1636,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
 
+    std::vector<common_draft_width> widths;
+
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
+        widths.resize(n_seq);
 
         llama_set_embeddings_layer_inp_attn(this->params.ctx_tgt, true);
 
@@ -1657,6 +1661,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // reseed per request rather than per round, or two identical requests differ
             dflash2_seed[seq_id] = -1;
+            widths[seq_id].reset(this->params.n_max, this->params.auto_cost);
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
@@ -1709,7 +1714,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             auto & dp = dparams[seq_id];
 
             const int32_t beg            = i_block_beg[seq_id];
-            const int32_t n_block_tokens = n_block[seq_id];
+            const int32_t n_block_tokens = widths[seq_id].cost > 0.0f ? widths[seq_id].width + 1 : n_block[seq_id];
 
             auto & result = *dp.result;
 
@@ -1798,6 +1803,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     dp.result_conf->clear();
                 }
             }
+            // the caller cuts the draft to dp.n_max
+            widths[seq_id].sent = dp.n_max > 0 ? std::min(dp.n_max, (int32_t) result.size()) : (int32_t) result.size();
+        }
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (!is_other) {
+            widths[seq_id].accept(n_accepted);
         }
     }
 };
