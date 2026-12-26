@@ -2339,6 +2339,8 @@ public:
             cfg.draft_path = params.glimmer_draft;
             cfg.solo_path = params.glimmer_solo;
             cfg.basin_bits = params.glimmer_basin;
+            cfg.kv = params.glimmer_kv;
+            cfg.ubatch = params.glimmer_ubatch;
             cfg.ngram = params.glimmer_ngram > 0;
             cfg.trace = params.glimmer_trace > 0;
             {
