@@ -459,6 +459,28 @@ llama_pos llama_memory_recurrent::seq_pos_max(llama_seq_id seq_id) const {
     return result;
 }
 
+bool llama_memory_recurrent::commit_contiguous(llama_seq_id seq_id, llama_pos p0, uint32_t n_tokens) {
+    if (size == 0 || seq_id < 0 || n_tokens == 0) {
+        return false;
+    }
+    auto & cell = cells[0];
+    cell.pos = p0 + (llama_pos) n_tokens - 1;
+    cell.seq_id.clear();
+    cell.seq_id.insert(seq_id);
+    cell.src = 0;
+    cell.src0 = 0;
+    cell.tail = 0;
+    cell.rs_max = 0;
+    cell.rs_pend = 0;
+    cell.rs_rep = 0;
+    head = 0;
+    used = 1;
+    if ((size_t) seq_id < rs_idx.size()) {
+        rs_idx[seq_id] = 0;
+    }
+    return true;
+}
+
 void llama_memory_recurrent::set_rs_idx(llama_seq_id seq_id, uint32_t idx) {
     if (seq_id < 0) {
         std::fill(rs_idx.begin(), rs_idx.end(), 0);

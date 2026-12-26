@@ -3869,3 +3869,32 @@ void llama_moe_cache::nemo_begin_ubatch(const int32_t * tokens, int32_t n_tokens
     (void) tokens; (void) n_tokens;
 #endif
 }
+
+bool llama_moe_cache::nemo_pager_borrow(nemo_borrow_info & out) const {
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    if (!pimpl->pager || pimpl->groups.empty()) return false;
+    const auto & g = pimpl->groups.front();
+    if (g.banks.size() != 2 || !g.banks[0] || !g.banks[1]) return false;
+    out.gguf_fd = pimpl->pager->fd;
+    out.nss_fd  = pimpl->pager->use_nss ? pimpl->pager->nss_fd : -1;
+    out.gpu_bank0 = g.banks[0]->data;
+    out.gpu_bank0_bytes = ggml_nbytes(g.banks[0]);
+    out.gpu_bank1 = g.banks[1]->data;
+    out.gpu_bank1_bytes = ggml_nbytes(g.banks[1]);
+    return true;
+#else
+    (void) out;
+    return false;
+#endif
+}
+
+void llama_moe_cache::nemo_pager_invalidate_gpu() {
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    if (!pimpl->pager || pimpl->groups.empty()) return;
+    auto & g = pimpl->groups.front();
+    g.lru.resize_dynamic(g.lru.n_slots);
+    if (pimpl->pager) {
+        pimpl->pager->notify_epoch();
+    }
+#endif
+}

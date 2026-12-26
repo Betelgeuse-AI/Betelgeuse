@@ -16,6 +16,7 @@
 #include "llama-model.h"
 #include "llama-moe-cache.h"
 #include "llama-nemo-bf16win.h"
+#include "llama-nemo-prefill.h"
 #include "llama-nemochonk-trace.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
@@ -3675,6 +3676,262 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify, llama_
 
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
+
+    // Opt-in NemoChonk layer-major SSD-streamed prefill (BEL_NEMO_LAYER_PREFILL=1)
+    static const int nemo_lp_min = []() {
+        const char * e = std::getenv("BEL_NEMO_LAYER_PREFILL");
+        if (!e || std::atoi(e) == 0) return 0;
+        const char * m = std::getenv("BEL_NEMO_PF_MIN");
+        return (m && std::atoi(m) > 0) ? std::atoi(m) : 512;
+    }();
+    if (nemo_lp_min > 0 && n_tokens_all >= (uint32_t) nemo_lp_min) {
+        fprintf(stderr, "nemo-prefill: check T=%u arch=%d no_alloc=%d out_all=%d trn=%d lora=%zu embd_empty=%d gpu=%d\n",
+            n_tokens_all, (int) model.arch, (int) model.no_alloc(), (int) output_all, (int) cparams.training,
+            loras->size(), (int) batch_inp.embd.empty(), (int) (prefill_gpu_backend != nullptr));
+        fflush(stderr);
+    }
+    if (nemo_lp_min > 0 && model.arch == LLM_ARCH_NEMOCHONK && !model.no_alloc() &&
+            !output_all && !cparams.training && loras->empty() &&
+            n_tokens_all >= (uint32_t) nemo_lp_min && batch_inp.embd.empty() &&
+            prefill_gpu_backend != nullptr) {
+        auto * hyb = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+        auto * kv_attn = hyb ? hyb->get_mem_attn() : nullptr;
+        auto * kv_idx  = hyb ? hyb->get_mem_idx()  : nullptr;
+        auto * recr    = hyb ? hyb->get_mem_recr() : nullptr;
+        if (!kv_attn || !kv_idx || !recr || kv_attn->is_v_trans() ||
+                kv_attn->get_n_stream() != 1 || kv_idx->get_n_stream() != 1 ||
+                hyb->has_host_attn()) {
+            LLAMA_LOG_WARN("nemo-prefill: skip mem hyb=%d kv=%d idx=%d recr=%d vt=%d ns=%u/%u host=%d\n",
+                hyb != nullptr, kv_attn != nullptr, kv_idx != nullptr, recr != nullptr,
+                kv_attn ? (int) kv_attn->is_v_trans() : -1,
+                kv_attn ? kv_attn->get_n_stream() : 0, kv_idx ? kv_idx->get_n_stream() : 0,
+                hyb ? (int) hyb->has_host_attn() : -1);
+        } else if (kv_attn && kv_idx && recr && !kv_attn->is_v_trans() &&
+                kv_attn->get_n_stream() == 1 && kv_idx->get_n_stream() == 1 &&
+                !hyb->has_host_attn()) {
+            // Require single sequence 0 with contiguous positions [p0, p0 + T)
+            bool ok = (batch_inp.tokens.size() == n_tokens_all);
+            const llama_pos p0 = ok ? batch_inp.tokens[0].pos[0] : 0;
+            const llama_seq_id sid = (ok && !batch_inp.tokens[0].seq_ids.empty()) ? *batch_inp.tokens[0].seq_ids.begin() : -1;
+            if (sid != 0 || p0 < 0 || uint64_t(p0) + n_tokens_all > kv_attn->get_size()) ok = false;
+            std::vector<int32_t> tok_ids;
+            std::vector<int32_t> out_idxs;
+            if (ok) {
+                tok_ids.resize(n_tokens_all);
+                for (uint32_t i = 0; i < n_tokens_all; ++i) {
+                    const auto & tk = batch_inp.tokens[i];
+                    if (tk.seq_ids.size() != 1 || *tk.seq_ids.begin() != sid || tk.pos[0] != p0 + (llama_pos) i) {
+                        ok = false; break;
+                    }
+                    tok_ids[i] = tk.id;
+                    if (tk.output) out_idxs.push_back((int32_t) i);
+                }
+            }
+            // If p0 > 0, check existing cells [0..p0) belong to sid
+            if (ok && p0 > 0 && kv_attn->seq_pos_max(sid) != p0 - 1) ok = false;
+            if (!ok) {
+                LLAMA_LOG_WARN("nemo-prefill: skip batch T=%u tok_sz=%zu sid=%d p0=%d kv_sz=%u maxpos=%d\n",
+                    n_tokens_all, batch_inp.tokens.size(), (int) sid, (int) p0, kv_attn->get_size(),
+                    sid >= 0 ? (int) kv_attn->seq_pos_max(sid) : -99);
+            }
+
+            if (ok && model.tok_embd && model.tok_embd->type == GGML_TYPE_BF16) {
+                ggml_backend_dev_t dev = ggml_backend_get_device(prefill_gpu_backend);
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+                auto fn = (ggml_backend_cuda_nemo_prefill_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_nemo_prefill");
+                if (fn) {
+                    const auto & hp = model.hparams;
+                    std::vector<nemo_prefill_layer> pl(hp.n_layer());
+                    std::vector<std::array<size_t, 2>> gguf_offs;
+                    int gguf_fd = -1;
+                    int32_t moe_i = 0;
+                    auto is_f32 = [](const ggml_tensor * t) { return t && t->type == GGML_TYPE_F32 ? 1 : 0; };
+                    for (uint32_t il = 0; il < hp.n_layer(); ++il) {
+                        const auto & ml = model.layers[il];
+                        auto & dst = pl[il];
+                        dst.il = (int32_t) il;
+                        dst.is_recr = hp.is_recr(il) ? 1 : 0;
+                        dst.is_moe = hp.n_ff_exp(il) > 0 ? 1 : 0;
+                        dst.is_dense_ffn = (!dst.is_moe && hp.n_ff(il) > 0) ? 1 : 0;
+                        dst.attn_norm = (const float *) ml.attn_norm->data;
+                        dst.hc_attn_read = (const float *) ml.hc_attn_read->data;
+                        dst.hc_attn_write = (const float *) ml.hc_attn_write->data;
+                        dst.hc_attn_mix = (const float *) ml.hc_attn_mix->data;
+                        if (ml.ffn_norm) {
+                            dst.ffn_norm = (const float *) ml.ffn_norm->data;
+                            dst.hc_ffn_read = (const float *) ml.hc_ffn_read->data;
+                            dst.hc_ffn_write = (const float *) ml.hc_ffn_write->data;
+                            dst.hc_ffn_mix = (const float *) ml.hc_ffn_mix->data;
+                        }
+                        dst.wq = ml.wq->data; dst.wq_f32 = is_f32(ml.wq);
+                        dst.wk = ml.wk->data; dst.wk_f32 = is_f32(ml.wk);
+                        dst.wv = ml.wv->data; dst.wv_f32 = is_f32(ml.wv);
+                        dst.wo = ml.wo->data; dst.wo_f32 = is_f32(ml.wo);
+                        if (dst.is_recr) {
+                            dst.wg = ml.wg->data; dst.wg_f32 = is_f32(ml.wg);
+                            dst.ssm_conv1d = (const float *) ml.ssm_conv1d->data;
+                            dst.ssm_alpha = ml.ssm_alpha->data; dst.ssm_alpha_f32 = is_f32(ml.ssm_alpha);
+                            dst.ssm_beta  = ml.ssm_beta->data;  dst.ssm_beta_f32  = is_f32(ml.ssm_beta);
+                            dst.ssm_a = (const float *) ml.ssm_a->data;
+                            dst.ssm_dt_b = (const float *) ml.ssm_dt_b->data;
+                            dst.ssm_norm = (const float *) ml.ssm_norm->data;
+                            dst.r_state = (float *) recr->r_l[il]->data;
+                            dst.s_state = (float *) recr->s_l[il]->data;
+                        } else {
+                            dst.indexer_q_norm = (const float *) ml.indexer_q_norm->data;
+                            dst.indexer_q_norm_b = (const float *) ml.indexer_q_norm_b->data;
+                            dst.indexer_k_norm = (const float *) ml.indexer_k_norm->data;
+                            dst.indexer_k_norm_b = (const float *) ml.indexer_k_norm_b->data;
+                            dst.indexer_attn_q_b = ml.indexer_attn_q_b->data; dst.idx_qb_f32 = is_f32(ml.indexer_attn_q_b);
+                            dst.indexer_attn_k = ml.indexer_attn_k->data; dst.idx_k_f32 = is_f32(ml.indexer_attn_k);
+                            dst.indexer_proj = ml.indexer_proj->data; dst.idx_proj_f32 = is_f32(ml.indexer_proj);
+                            auto * tk = kv_attn->get_k_storage((int32_t) il);
+                            auto * tv = kv_attn->get_v_storage((int32_t) il);
+                            auto * ti = kv_idx->get_k_storage((int32_t) il);
+                            dst.kv_k = tk->data; dst.kv_v = tv->data; dst.idx_k = ti->data;
+                            dst.kv_is_f32 = tk->type == GGML_TYPE_F32 ? 1 : 0;
+                            dst.idx_is_f32 = ti->type == GGML_TYPE_F32 ? 1 : 0;
+                            dst.kv_cap = kv_attn->get_size();
+                        }
+                        auto is_host_t = [](const ggml_tensor * t) {
+                            return t && t->buffer && ggml_backend_buft_is_host(ggml_backend_buffer_get_type(t->buffer));
+                        };
+                        if (dst.is_dense_ffn) {
+                            dst.ffn_up = ml.ffn_up->data; dst.ffn_up_f32 = is_f32(ml.ffn_up);
+                            dst.ffn_down = ml.ffn_down->data; dst.ffn_down_f32 = is_f32(ml.ffn_down);
+                            if (is_host_t(ml.ffn_up))   dst.host_mask |= (1u << 0);
+                            if (is_host_t(ml.ffn_down)) dst.host_mask |= (1u << 1);
+                        }
+                        if (dst.is_moe) {
+                            dst.moe_idx = moe_i++;
+                            dst.hc_moe_read = (const float *) ml.hc_moe_read->data;
+                            dst.ffn_pre_exp_norm = (const float *) ml.ffn_pre_exp_norm->data;
+                            dst.ffn_gate_inp = ml.ffn_gate_inp->data; dst.gate_inp_is_f32 = is_f32(ml.ffn_gate_inp);
+                            dst.ffn_exp_probs_b = (const float *) ml.ffn_exp_probs_b->data;
+                            dst.ffn_latent_down = ml.ffn_latent_down->data; dst.lat_down_f32 = is_f32(ml.ffn_latent_down);
+                            dst.ffn_latent_up = ml.ffn_latent_up->data; dst.lat_up_f32 = is_f32(ml.ffn_latent_up);
+                            dst.ffn_routed_norm = (const float *) ml.ffn_routed_norm->data;
+                            dst.ffn_up_shexp = ml.ffn_up_shexp->data; dst.sh_up_f32 = is_f32(ml.ffn_up_shexp);
+                            dst.ffn_down_shexp = ml.ffn_down_shexp->data; dst.sh_down_f32 = is_f32(ml.ffn_down_shexp);
+                            if (is_host_t(ml.ffn_up_shexp))    dst.host_mask |= (1u << 2);
+                            if (is_host_t(ml.ffn_down_shexp))  dst.host_mask |= (1u << 3);
+                            if (is_host_t(ml.ffn_latent_down)) dst.host_mask |= (1u << 4);
+                            if (is_host_t(ml.ffn_latent_up))   dst.host_mask |= (1u << 5);
+                            size_t off_u = 0, off_d = 0;
+                            int fu = model.nemo_expert_file(ml.ffn_up_exps, off_u);
+                            int fd = model.nemo_expert_file(ml.ffn_down_exps, off_d);
+                            if (fu >= 0 && fd >= 0) {
+                                gguf_fd = fu;
+                                gguf_offs.push_back({ off_u, off_d });
+                            }
+                        }
+                    }
+
+                    // Ensure output logits buffer has room
+                    const int32_t n_out = (int32_t) out_idxs.size();
+                    if (n_out > 0) {
+                        output_reserve(n_out);
+                        std::fill(output_ids.begin(), output_ids.end(), -1);
+                        for (int32_t oi = 0; oi < n_out; ++oi) {
+                            output_ids[out_idxs[oi]] = oi;
+                        }
+                        n_outputs = n_out;
+                    }
+
+                    // Gather token embeddings safely whether tok_embd is on CPU or GPU
+                    std::vector<float> tok_embd_host;
+                    const bool embd_is_host = model.tok_embd->buffer && ggml_backend_buft_is_host(ggml_backend_buffer_get_type(model.tok_embd->buffer));
+                    if (!embd_is_host) {
+                        const int64_t ne0 = model.tok_embd->ne[0];
+                        const size_t row_b = size_t(ne0) * sizeof(uint16_t);
+                        tok_embd_host.resize(size_t(n_tokens_all) * ne0);
+                        std::vector<uint16_t> row_bf16(ne0);
+                        for (uint32_t i = 0; i < n_tokens_all; ++i) {
+                            ggml_backend_tensor_get(model.tok_embd, row_bf16.data(), size_t(tok_ids[i]) * row_b, row_b);
+                            float * dst_row = tok_embd_host.data() + size_t(i) * ne0;
+                            for (int64_t c = 0; c < ne0; ++c) {
+                                uint32_t u = uint32_t(row_bf16[c]) << 16;
+                                std::memcpy(&dst_row[c], &u, sizeof(float));
+                            }
+                        }
+                    }
+
+                    // Borrow pager GPU banks (zero host victim arena teardown!)
+                    llama_moe_cache::nemo_borrow_info bi{};
+                    const bool borrowed = moe_cache && moe_cache->nemo_pager_borrow(bi);
+                    const int ext_nss_fd = borrowed ? bi.nss_fd : -1;
+                    const char * nss_path = std::getenv("BEL_NEMO_NSS");
+                    if (borrowed && bi.gguf_fd >= 0 && gguf_fd < 0) gguf_fd = bi.gguf_fd;
+
+                    // Zero recurrent state if starting at p0 == 0
+                    if (p0 == 0) {
+                        for (uint32_t il = 0; il < hp.n_layer(); ++il) {
+                            if (hp.is_recr(il)) {
+                                ggml_backend_tensor_memset(recr->r_l[il], 0, 0, ggml_nbytes(recr->r_l[il]));
+                                ggml_backend_tensor_memset(recr->s_l[il], 0, 0, ggml_nbytes(recr->s_l[il]));
+                            }
+                        }
+                    }
+
+                    nemo_prefill_desc desc{};
+                    desc.n_layer = (int32_t) hp.n_layer();
+                    desc.n_moe = moe_i;
+                    desc.ssm_decay_min = hp.ssm_decay_min;
+                    desc.rms_eps = hp.f_norm_rms_eps;
+                    desc.ln_eps = hp.f_norm_eps;
+                    desc.relu_clamp = hp.relu_clamp;
+                    desc.expert_weights_scale = hp.expert_weights_scale;
+                    desc.expert_weights_norm = hp.expert_weights_norm ? 1 : 0;
+                    desc.layers = pl.data();
+                    desc.output_norm = (const float *) model.output_norm->data;
+                    desc.hc_head_read = (const float *) model.hc_head_read->data;
+                    desc.output_weight = model.output->data;
+                    desc.output_f32 = is_f32(model.output);
+                    desc.output_host = (model.output->buffer && ggml_backend_buft_is_host(ggml_backend_buffer_get_type(model.output->buffer))) ? 1 : 0;
+                    desc.tok_embd_host = tok_embd_host.empty() ? nullptr : tok_embd_host.data();
+                    desc.tok_embd_bf16_table = tok_embd_host.empty() ? (const uint16_t *) model.tok_embd->data : nullptr;
+                    desc.tok_ids = tok_ids.data();
+                    desc.n_tokens = (int32_t) n_tokens_all;
+                    desc.p0 = (int32_t) p0;
+                    if (const char * ce = std::getenv("BEL_NEMO_PF_CHUNK"); ce && std::atoi(ce) > 0) desc.chunk_tokens = std::atoi(ce);
+                    if (const char * se = std::getenv("BEL_NEMO_PF_SLAB");  se && std::atoi(se) > 0) desc.slab_experts = std::atoi(se);
+                    if (const char * te = std::getenv("BEL_NEMO_PF_TILE");  te && std::atoi(te) > 0) desc.tile_tokens  = std::atoi(te);
+                    desc.out_tok_idxs = out_idxs.data();
+                    desc.n_out = n_out;
+                    desc.logits_out = logits.data;
+                    if (borrowed) {
+                        desc.borrow_gpu0 = bi.gpu_bank0; desc.borrow_gpu0_bytes = bi.gpu_bank0_bytes;
+                        desc.borrow_gpu1 = bi.gpu_bank1; desc.borrow_gpu1_bytes = bi.gpu_bank1_bytes;
+                    }
+                    nemo_prefill_stats pstats{};
+                    desc.stats = &pstats;
+
+                    synchronize();
+                    const int rc = llama_nemo_prefill_exec(fn, prefill_gpu_backend, desc, ext_nss_fd, nss_path, gguf_fd, gguf_offs);
+                    if (borrowed) {
+                        moe_cache->nemo_pager_invalidate_gpu();
+                    }
+                    if (rc == 0) {
+                        kv_attn->commit_contiguous(sid, p0, n_tokens_all);
+                        kv_idx->commit_contiguous(sid, p0, n_tokens_all);
+                        recr->commit_contiguous(sid, p0, n_tokens_all);
+                        const double pps = double(n_tokens_all) / (pstats.total_ms * 1e-3);
+                        fprintf(stderr, "nemo-prefill: T=%u p0=%d chunks=%d total=%.1f ms (%.1f pp/s) | trunk=%.1f gdp=%.1f idx=%.1f attn=%.1f wait_ssd=%.1f h2d=%.1f gemm=%.1f misc=%.1f head=%.1f | ssd=%.2f GB (%.2f GB/s) exp=%llu/%llu\n",
+                            n_tokens_all, (int) p0, pstats.n_chunks, pstats.total_ms, pps,
+                            pstats.trunk_ms, pstats.gdp_ms, pstats.mqa_idx_ms, pstats.mqa_attn_ms,
+                            pstats.moe_wait_ssd_ms, pstats.moe_h2d_ms, pstats.moe_gemm_ms, pstats.moe_misc_ms, pstats.head_ms,
+                            pstats.ssd_bytes_read / 1e9, (pstats.ssd_bytes_read / 1e9) / std::max(1e-6, pstats.total_ms * 1e-3),
+                            (unsigned long long) pstats.experts_loaded, (unsigned long long) pstats.experts_skipped);
+                        fflush(stderr);
+                        if (t_compute_start_us == 0) t_compute_start_us = ggml_time_us();
+                        n_queued_tokens += n_tokens_all;
+                        return 0;
+                    }
+                    LLAMA_LOG_WARN("nemo-prefill: failed (rc=%d), falling back to standard decode\n", rc);
+                }
+            }
+        }
+    }
 
     if (prefill_phase_active && n_tokens_all == 1) {
         exit_prefill_phase();

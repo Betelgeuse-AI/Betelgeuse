@@ -60,6 +60,7 @@ public:
 
     // find a contiguous slot of memory cells and emplace the ubatch there
     bool find_slot(const llama_ubatch & ubatch);
+    bool commit_contiguous(llama_seq_id seq_id, llama_pos p0, uint32_t n_tokens);
 
     bool get_can_shift() const override;
 

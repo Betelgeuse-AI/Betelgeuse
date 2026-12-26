@@ -1331,6 +1331,32 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     return layers[ikv].k;
 }
 
+ggml_tensor * llama_kv_cache::get_v_storage(int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    return layers[ikv].v;
+}
+
+bool llama_kv_cache::commit_contiguous(llama_seq_id seq_id, llama_pos p0, uint32_t n_tokens) {
+    if (n_stream != 1 || seq_id < 0 || seq_id >= (llama_seq_id) LLAMA_MAX_SEQ) {
+        return false;
+    }
+    auto & cells = v_cells[0];
+    if (p0 < 0 || uint64_t(p0) + n_tokens > cells.size()) {
+        return false;
+    }
+    for (uint32_t i = 0; i < n_tokens; ++i) {
+        const uint32_t c = uint32_t(p0) + i;
+        if (!cells.is_empty(c)) {
+            cells.rm(c);
+        }
+        cells.pos_set(c, p0 + (llama_pos) i);
+        cells.seq_add(c, seq_id);
+    }
+    v_heads[0] = (uint32_t(p0) + n_tokens) % cells.size();
+    return true;
+}
+
 void llama_kv_cache::set_host_store(qsa_host::store * store) {
     if (store && !host_backed) throw std::logic_error("QSA host store requires a host-backed KV cache");
     host_store = store;

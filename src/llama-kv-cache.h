@@ -173,6 +173,9 @@ public:
 
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
+    ggml_tensor * get_v_storage(int32_t il) const;
+    bool is_v_trans() const { return v_trans; }
+    bool commit_contiguous(llama_seq_id seq_id, llama_pos p0, uint32_t n_tokens);
     void set_host_store(qsa_host::store * store);
     void prepare_host_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
 

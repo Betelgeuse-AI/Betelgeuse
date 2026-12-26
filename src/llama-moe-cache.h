@@ -135,6 +135,16 @@ public:
     bool nemo_laplace_enabled() const;
     void nemo_laplace_set_tensors(int32_t blk, ggml_tensor * shortcut, ggml_tensor * logits) const;
     void nemo_begin_ubatch(const int32_t * tokens, int32_t n_tokens);
+    struct nemo_borrow_info {
+        int gguf_fd = -1;
+        int nss_fd  = -1;
+        void * gpu_bank0 = nullptr;
+        size_t gpu_bank0_bytes = 0;
+        void * gpu_bank1 = nullptr;
+        size_t gpu_bank1_bytes = 0;
+    };
+    bool nemo_pager_borrow(nemo_borrow_info & out) const;
+    void nemo_pager_invalidate_gpu();
 
 private:
     struct impl;

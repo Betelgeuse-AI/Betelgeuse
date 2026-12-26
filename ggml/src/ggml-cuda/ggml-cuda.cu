@@ -3361,6 +3361,8 @@ void ggml_backend_cuda_set_prefill_stream_plan(ggml_backend_t backend, struct gg
     cuda_ctx->prefill_plan = plan;
 }
 
+extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * desc);
+
 static int ggml_backend_cuda_moe_cache_overlap_max_batch(ggml_backend_t backend, enum ggml_type type) {
     if (!ggml_is_quantized(type)) {
         return 0;
@@ -6156,6 +6158,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_set_prefill_stream_plan") == 0) {
         return (void *)ggml_backend_cuda_set_prefill_stream_plan;
+    }
+    if (strcmp(name, "ggml_backend_cuda_nemo_prefill") == 0) {
+        return (void *)ggml_backend_cuda_nemo_prefill;
     }
 #if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP)
     if (strcmp(name, "ggml_backend_cuda_vmm_page") == 0) {
