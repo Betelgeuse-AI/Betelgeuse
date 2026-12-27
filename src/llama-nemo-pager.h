@@ -1334,7 +1334,7 @@ struct llama_nemo_pager {
 
     double eviction_score(const moe_cache_lru & lru, int key) const {
         if (reuse) {
-            return reuse->eviction_score(lru, key);
+            return reuse->host_eviction_score(lru, key);
         }
         const double age = lru.eff_age(key);
         return (pressure || host_policy == 2) ? age / std::sqrt(std::max(1.0, 2.0 * lru.crf[key] - 1.0)) : age;
@@ -1627,7 +1627,7 @@ struct llama_nemo_pager {
             retire_pending();
         }
         if (reuse) {
-            reuse->observe(lru, layer);
+            reuse->observe(lru, layer, decode);
             reuse->recycle(lru, directory);
         }
         // Pass 0: submit NNS1 O_DIRECT SSD reads immediately (or hold in Q1 on SSD-overflow MQA layers).

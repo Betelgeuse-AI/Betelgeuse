@@ -24,6 +24,15 @@ struct llama_nemo_reuse {
         int feature = 0;
     };
 
+    struct epoch {
+        int64_t prompt_end = -1;
+        int64_t decode_end = -1;
+        int64_t bridge_first = 0;
+        int64_t bridge_last = -1;
+    };
+
+    bool bridge = false;
+    std::vector<epoch> epochs;
     std::vector<history> state;
     std::vector<uint8_t> prior;
     std::array<uint8_t, ages * groups * bursts> rates{};
@@ -46,6 +55,10 @@ struct llama_nemo_reuse {
             const double w = 1.0 + r / 32.0;
             inv_w4[(size_t) r] = 1.0 / (w * w * w * w);
         }
+        if (const char * e = std::getenv("BEL_NEMO_REUSE_EPOCH"); e && std::atoi(e) != 0) {
+            epochs.resize(lru.clock.size());
+            bridge = std::atoi(e) == 2;
+        }
         if (const char * e = std::getenv("BEL_NEMO_REUSE_MAX_LOANS"); e && *e) {
             max_loans = std::max(0, std::atoi(e));
         }
@@ -60,7 +73,20 @@ struct llama_nemo_reuse {
         }
     }
 
-    void observe(const moe_cache_lru & lru, int layer) {
+    void observe(const moe_cache_lru & lru, int layer, bool decode) {
+        if (!epochs.empty()) {
+            epoch & ep = epochs[layer];
+            if (decode) {
+                ep.decode_end = lru.clock[layer];
+            } else {
+                // Capture the previous decode once, not once per prompt microbatch.
+                if (bridge && ep.decode_end > ep.prompt_end) {
+                    ep.bridge_first = std::max(ep.prompt_end + 1, ep.decode_end - 128);
+                    ep.bridge_last = ep.decode_end;
+                }
+                ep.prompt_end = lru.clock[layer];
+            }
+        }
         for (int expert : lru.uniq) {
             const int key = lru.make_key(layer, expert);
             history & h = state[key];
@@ -81,6 +107,23 @@ struct llama_nemo_reuse {
         const int64_t age = std::max<int64_t>(1, lru.clock[lru.key_layer(key)] - h.last);
         const int bin = 1 + (age >= 2) + (age >= 4) + (age >= 8) + (age >= 16) + (age >= 32) + (age >= 48) + (age >= 64) + (age >= 96);
         return (age + 8) * inv_w4[rates[bin * groups * bursts + h.feature]];
+    }
+
+    double host_eviction_score(const moe_cache_lru & lru, int key) const {
+        const double score = eviction_score(lru, key);
+        if (!epochs.empty()) {
+            const int layer = lru.key_layer(key);
+            const epoch & ep = epochs[layer];
+            const int64_t last = state[key].last;
+            // Give prompt pairs a grace period, then prefer pairs used by this decode.
+            if (ep.prompt_end >= 0 && lru.clock[layer] - ep.prompt_end >= 64) {
+                return last <= ep.prompt_end ? 4.0 * score : score;
+            }
+            if (last >= ep.bridge_first && last <= ep.bridge_last) {
+                return 0.25 * score;
+            }
+        }
+        return score;
     }
 
     void recycle(moe_cache_lru & lru, const std::vector<int> & directory) {
