@@ -3980,6 +3980,37 @@ void llama_moe_cache::nemo_pager_restore_seeded(const void * seed_entries_vec, n
     const bool want_gpu_seed = (sg_env && std::atoi(sg_env) != 0);
     const int32_t gpu_cap = want_gpu_seed ? (g.lru.n_slots - g.lru.fixed) : 0;
     const int32_t n_host = int32_t(p.keys.size());
+    std::vector<uint8_t> promoted(seeded.size(), 0);
+    std::vector<int32_t> layer_gpu_cnt(g.lru.slot_map.size(), 0);
+    int32_t gpu_used = 0;
+
+    // Step 1: Register experts already copied D2D into borrowed GPU bank tail slots (zero PCIe copy).
+    std::vector<uint8_t> gpu_slot_used(size_t(g.lru.n_slots), 0);
+    for (size_t i = 0; i < seeded.size(); ++i) {
+        const auto & se = seeded[i];
+        if (se.gpu_slot < g.lru.fixed || se.gpu_slot >= g.lru.n_slots) continue;
+        if (se.il < 0 || size_t(se.il) >= g.lru.slot_map.size() || !g.lru.slot_map[se.il]) continue;
+        if (se.expert < 0 || se.expert >= g.lru.n_expert || gpu_slot_used[size_t(se.gpu_slot)]) continue;
+        const int32_t key = g.lru.make_key(se.il, se.expert);
+        if (g.lru.slot_map[se.il][se.expert] < g.lru.n_slots) continue;
+        const int32_t gs = se.gpu_slot;
+        g.lru.slot_map[se.il][se.expert] = gs;
+        g.lru.key_of[gs] = key;
+        g.lru.crf[key] = std::max(1.0f, std::min(64.0f, se.score));
+        g.lru.last_use[key] = g.lru.clock[se.il];
+        g.lru.move(gs, g.lru.class_of(key));
+        g.lru.n_filled++;
+        gpu_slot_used[size_t(gs)] = 1;
+        promoted[i] = 1;
+        layer_gpu_cnt[se.il]++;
+        gpu_used++;
+    }
+    int32_t next_free_gpu = g.lru.fixed;
+    auto alloc_free_gpu = [&]() -> int32_t {
+        while (next_free_gpu < g.lru.n_slots && gpu_slot_used[size_t(next_free_gpu)]) next_free_gpu++;
+        return next_free_gpu < g.lru.n_slots ? next_free_gpu++ : -1;
+    };
+
     std::vector<int32_t> order(seeded.size());
     for (size_t i = 0; i < seeded.size(); ++i) order[i] = int32_t(i);
     std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
@@ -3988,18 +4019,16 @@ void llama_moe_cache::nemo_pager_restore_seeded(const void * seed_entries_vec, n
     });
 
     const int32_t per_layer_gpu = gpu_cap / std::max<int32_t>(1, int32_t(g.layers.size()));
-    std::vector<int32_t> layer_gpu_cnt(g.lru.slot_map.size(), 0);
-    std::vector<uint8_t> promoted(seeded.size(), 0);
-    int32_t gpu_used = 0;
 
     auto promote_one = [&](size_t idx) {
         const auto & se = seeded[idx];
+        if (se.gpu_slot >= 0) return;
         if (se.il < 0 || size_t(se.il) >= g.lru.slot_map.size() || !g.lru.slot_map[se.il]) return;
         if (se.expert < 0 || se.expert >= g.lru.n_expert || se.host_slot < 0 || se.host_slot >= n_host) return;
         const int32_t key = g.lru.make_key(se.il, se.expert);
         if (g.lru.slot_map[se.il][se.expert] < g.lru.n_slots) return;
-        const int32_t gs = g.lru.fixed + gpu_used;
-        if (gs >= g.lru.n_slots) return;
+        const int32_t gs = alloc_free_gpu();
+        if (gs < 0) return;
         g.lru.slot_map[se.il][se.expert] = gs;
         g.lru.key_of[gs] = key;
         g.lru.crf[key] = std::max(1.0f, std::min(64.0f, se.score));
@@ -4008,24 +4037,46 @@ void llama_moe_cache::nemo_pager_restore_seeded(const void * seed_entries_vec, n
         g.lru.n_filled++;
         llama_nemo_pager::check(cudaMemcpyAsync(p.banks[0] + size_t(gs) * p.projection, p.host(se.host_slot, 0), p.projection, cudaMemcpyHostToDevice, p.stream));
         llama_nemo_pager::check(cudaMemcpyAsync(p.banks[1] + size_t(gs) * p.projection, p.host(se.host_slot, 1), p.projection, cudaMemcpyHostToDevice, p.stream));
+        gpu_slot_used[size_t(gs)] = 1;
         promoted[idx] = 1;
         layer_gpu_cnt[se.il]++;
         gpu_used++;
     };
 
+    int32_t dma_promoted_cap = gpu_cap;
     for (int32_t idx : order) {
-        if (gpu_used >= gpu_cap) break;
+        if (gpu_used >= dma_promoted_cap) break;
         const auto & se = seeded[idx];
-        if (se.il >= 0 && size_t(se.il) < layer_gpu_cnt.size() && layer_gpu_cnt[se.il] < per_layer_gpu) {
+        if (!promoted[size_t(idx)] && se.il >= 0 && size_t(se.il) < layer_gpu_cnt.size() && layer_gpu_cnt[se.il] < per_layer_gpu) {
             promote_one(size_t(idx));
         }
     }
     for (int32_t idx : order) {
-        if (gpu_used >= gpu_cap) break;
+        if (gpu_used >= dma_promoted_cap) break;
         if (!promoted[size_t(idx)]) promote_one(size_t(idx));
     }
 
     // Disjoint host population: promoted experts free their host slots for new decode misses.
+    const char * sr_env = std::getenv("BEL_NEMO_PF_SEED_REUSE");
+    const bool seed_reuse = p.reuse && sr_env && std::atoi(sr_env) != 0;
+    float max_seed_score = 1.0f;
+    if (seed_reuse) {
+        for (const auto & se : seeded) {
+            if (se.score > max_seed_score) max_seed_score = se.score;
+        }
+        for (int32_t il : g.layers) {
+            p.reuse->seed_epoch(il, g.lru.clock[il]);
+        }
+    }
+    if (seed_reuse) {
+        for (size_t i = 0; i < seeded.size(); ++i) {
+            if (!promoted[i]) continue;
+            const auto & se = seeded[i];
+            const int32_t key = g.lru.make_key(se.il, se.expert);
+            const float rel = std::max(0.0f, se.score) / max_seed_score;
+            p.reuse->seed_key(key, g.lru.clock[se.il], 1.0f + 3.0f * rel);
+        }
+    }
     std::vector<uint8_t> slot_used(size_t(n_host), 0);
     int32_t host_seeded = 0;
     for (size_t i = 0; i < seeded.size(); ++i) {
@@ -4038,6 +4089,10 @@ void llama_moe_cache::nemo_pager_restore_seeded(const void * seed_entries_vec, n
         p.directory[key] = se.host_slot;
         p.keys[size_t(se.host_slot)] = key;
         p.second_chance[size_t(se.host_slot)] = 1;
+        if (seed_reuse) {
+            const float rel = std::max(0.0f, se.score) / max_seed_score;
+            p.reuse->seed_key(key, g.lru.clock[se.il], 1.0f + 3.0f * rel);
+        }
         slot_used[size_t(se.host_slot)] = 1;
         host_seeded++;
     }

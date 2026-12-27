@@ -1676,6 +1676,48 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
     size_t b0_off = 0, b0_cap = desc->borrow_gpu0 ? desc->borrow_gpu0_bytes : 0;
     uint8_t * b1_ptr = (uint8_t *) desc->borrow_gpu1;
     size_t b1_off = 0, b1_cap = desc->borrow_gpu1 ? desc->borrow_gpu1_bytes : 0;
+
+    // Optional direct GPU tail-seeding into unused upper slots of borrowed banks[0..1].
+    int32_t gpu_seed_base = 0;
+    int32_t gpu_seed_count = 0;
+    int32_t gpu_seed_next = 0;
+    int32_t gpu_seed_base_quota = 0;
+    int32_t gpu_seed_rem_quota = 0;
+    std::vector<int32_t> seed_dst_gpu;
+    {
+        const char * sgd_env = std::getenv("BEL_NEMO_PF_SEED_GPU_DIRECT");
+        const bool want_gd = sgd_env && std::atoi(sgd_env) != 0;
+        const bool is_final_single = (T_total <= C_max);
+        if (want_gd && is_final_single && desc->seed_out && b0_ptr && b1_ptr && desc->n_moe > 0) {
+            const int32_t n_bank_slots = int32_t(std::min(b0_cap, b1_cap) / NP_PROJ_BYTES);
+            // Leave the very last aligned slot boundary safe so gpu_slot stays strictly < g.lru.n_slots.
+            const int32_t safe_slots = std::max(0, n_bank_slots - 1);
+            // Reserve conservatively so all 65536 GPU streams + scratch stay resident in b0/b1.
+            const int req_n = (std::getenv("BEL_NEMO_PF_SEED_GPU_N") && std::atoi(std::getenv("BEL_NEMO_PF_SEED_GPU_N")) > 0)
+                ? std::atoi(std::getenv("BEL_NEMO_PF_SEED_GPU_N"))
+                : (desc->p0 + T_total > 69632 ? 448 : 504);
+            const size_t min_work_bytes = size_t(C_max) * S * D * sizeof(float)
+                + 2 * mxfp4_slab_bytes + bf16_slab_bytes
+                + size_t(desc->p0 + T_total) * NP_HEAD_DIM * 4
+                + size_t(1100) * 1024 * 1024; // tile, MoE, and indexer scratch with margin
+            const size_t total_b = b0_cap + b1_cap;
+            int32_t max_fit = (total_b > min_work_bytes) ? int32_t((total_b - min_work_bytes) / (2 * NP_PROJ_BYTES)) : 0;
+            gpu_seed_count = std::min({ safe_slots / 2, req_n, max_fit });
+            if (gpu_seed_count > 0) {
+                const size_t res_b = size_t(gpu_seed_count) * NP_PROJ_BYTES;
+                b0_cap -= res_b;
+                b1_cap -= res_b;
+                gpu_seed_base = safe_slots - gpu_seed_count;
+                gpu_seed_next = gpu_seed_base;
+                gpu_seed_base_quota = gpu_seed_count / desc->n_moe;
+                gpu_seed_rem_quota = gpu_seed_count % desc->n_moe;
+                seed_dst_gpu.assign(size_t(E), -1);
+                fprintf(stderr, "nemo-prefill: gpu_direct_seed slots=[%d,%d) (%d slots, %.1f MiB/bank)\n",
+                        gpu_seed_base, safe_slots, gpu_seed_count, res_b / 1048576.0);
+                fflush(stderr);
+            }
+        }
+    }
     auto b0_alloc = [&](size_t bytes) -> void * {
         size_t need = align_up(bytes);
         if (b0_ptr && b0_off + need <= b0_cap) {
@@ -2582,9 +2624,10 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
             }
 
             // Rank experts for zero-extra-SSD layer-major seeding on the final chunk.
-            const bool do_seed_layer = (seed_avail_slots > 0 && (chunk_p0 + C >= T_total));
+            const bool do_seed_layer = ((seed_avail_slots > 0 || gpu_seed_count > 0) && (chunk_p0 + C >= T_total));
             if (do_seed_layer) {
                 seed_dst_slot.assign(size_t(E), -1);
+                if (gpu_seed_count > 0) seed_dst_gpu.assign(size_t(E), -1);
                 seed_score.assign(size_t(E), 0.0f);
                 if (seed_mode == 1) {
                     // Smooth exponential recency + prompt-tail spike + 256-tok window reuse regularity.
@@ -2632,6 +2675,13 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
                     if (seed_score[size_t(a)] != seed_score[size_t(b)]) return seed_score[size_t(a)] > seed_score[size_t(b)];
                     return a < b;
                 });
+                int32_t g_quota = (gpu_seed_count > 0) ? (gpu_seed_base_quota + (l.moe_idx < gpu_seed_rem_quota ? 1 : 0)) : 0;
+                g_quota = std::min<int32_t>(g_quota, (gpu_seed_base + gpu_seed_count) - gpu_seed_next);
+                int32_t g_end = 0;
+                for (int i = 0; i < g_quota && i < E; ++i) {
+                    seed_dst_gpu[size_t(erank[size_t(i)])] = gpu_seed_next++;
+                    g_end = i + 1;
+                }
                 int32_t quota = seed_base_quota + (l.moe_idx < seed_rem_quota ? 1 : 0);
                 if (seed_mode == 1 && desc->n_moe == 28) {
                     // Allocate ~35% more host seed slots to early MoE layers (blk.3..9) which have broader routing.
@@ -2648,7 +2698,7 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
                     }
                 }
                 quota = std::min<int32_t>(quota, desc->seed_host_total_slots - seed_next_slot);
-                for (int i = 0; i < quota && i < E; ++i) {
+                for (int i = g_end; i < g_end + quota && i < E; ++i) {
                     seed_dst_slot[size_t(erank[size_t(i)])] = seed_next_slot++;
                 }
             }
@@ -2763,12 +2813,22 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
                         const uint8_t * src_slab = reinterpret_cast<const uint8_t *>(reqs[buf].up_host);
                         for (int ei = 0; ei < ec; ++ei) {
                             const int e = e0 + ei;
+                            if (gpu_seed_count > 0) {
+                                const int32_t gs = seed_dst_gpu[size_t(e)];
+                                if (gs >= 0) {
+                                    const uint8_t * d_src = slab_ptr + size_t(ei) * NP_EXP_PAIR_BYTES;
+                                    NP_CUDA(cudaMemcpyAsync(b0_ptr + size_t(gs) * NP_PROJ_BYTES, d_src, NP_PROJ_BYTES, cudaMemcpyDeviceToDevice, ctx.compute_s));
+                                    NP_CUDA(cudaMemcpyAsync(b1_ptr + size_t(gs) * NP_PROJ_BYTES, d_src + NP_PROJ_BYTES, NP_PROJ_BYTES, cudaMemcpyDeviceToDevice, ctx.compute_s));
+                                    desc->seed_out->push_back({ l.il, e, -1, seed_score[size_t(e)], gs });
+                                    continue;
+                                }
+                            }
                             const int32_t hs = seed_dst_slot[size_t(e)];
                             if (hs < 0) continue;
                             std::memcpy(desc->seed_host_base + size_t(hs) * NP_EXP_PAIR_BYTES,
                                         src_slab + size_t(ei) * NP_EXP_PAIR_BYTES,
                                         NP_EXP_PAIR_BYTES);
-                            desc->seed_out->push_back({ l.il, e, hs, seed_score[size_t(e)] });
+                            desc->seed_out->push_back({ l.il, e, hs, seed_score[size_t(e)], -1 });
                         }
                     }
                     NP_CUDA(cudaEventRecord(ev_comp[buf], ctx.compute_s));

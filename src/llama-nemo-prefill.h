@@ -145,6 +145,7 @@ struct nemo_prefill_seed_entry {
     int32_t expert = -1;
     int32_t host_slot = -1;
     float   score = 0.0f;
+    int32_t gpu_slot = -1; // >= 0 when already copied D2D into banks[0..1][gpu_slot]
 };
 
 struct nemo_prefill_desc {

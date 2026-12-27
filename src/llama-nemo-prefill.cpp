@@ -87,7 +87,7 @@ struct np_ssd_streamer {
         n_moe = n_moe_;
         n_expert = n_exp_;
         slab_experts = slab_exp_;
-        ring_slots = std::min(MAX_RING_SLOTS, std::max(4, req_ring_slots));
+        ring_slots = std::min(MAX_RING_SLOTS, std::max(2, req_ring_slots));
         gguf_offsets = off;
         gguf_fd = ext_gguf_fd;
 

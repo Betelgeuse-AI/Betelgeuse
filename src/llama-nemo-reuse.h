@@ -32,8 +32,12 @@ struct llama_nemo_reuse {
     };
 
     bool bridge = false;
+    float slow_hl = 128.0f;
+    float slow_pwr = 0.0f;
     std::vector<epoch> epochs;
     std::vector<history> state;
+    std::vector<float> slow_ema;
+    std::vector<int64_t> slow_last;
     std::vector<uint8_t> prior;
     std::array<uint8_t, ages * groups * bursts> rates{};
     std::array<double, 256> inv_w4{};
@@ -71,6 +75,35 @@ struct llama_nemo_reuse {
         if (const char * e = std::getenv("BEL_NEMO_REUSE_GPU"); e && *e) {
             gpu_evict = std::atoi(e) != 0;
         }
+        if (const char * e = std::getenv("BEL_NEMO_REUSE_SLOW_PWR"); e && *e) {
+            slow_pwr = std::max(0.0f, std::strtof(e, nullptr));
+            if (slow_pwr > 0.0f) {
+                slow_ema.assign(prior.size(), 0.0f);
+                slow_last.assign(prior.size(), -10000);
+            }
+        }
+        if (const char * e = std::getenv("BEL_NEMO_REUSE_SLOW_HL"); e && *e) {
+            slow_hl = std::max(16.0f, std::strtof(e, nullptr));
+        }
+    }
+
+    static int burst_bin(float v) {
+        return (v >= 1.01f) + (v >= 1.25f) + (v >= 1.6f) + (v >= 2) + (v >= 2.75f) + (v >= 4) + (v >= 7);
+    }
+
+    // Seed epoch boundary and reuse metadata after layer-major prefill bypasses observe().
+    void seed_epoch(int layer, int64_t clock_val) {
+        if (!epochs.empty() && layer >= 0 && size_t(layer) < epochs.size()) {
+            epochs[layer].prompt_end = clock_val;
+        }
+    }
+
+    void seed_key(int key, int64_t clock_val, float recent_val) {
+        if (key < 0 || size_t(key) >= state.size()) return;
+        history & h = state[key];
+        h.last = clock_val;
+        h.recent = recent_val;
+        h.feature = prior[key] * bursts + burst_bin(recent_val);
     }
 
     void observe(const moe_cache_lru & lru, int layer, bool decode) {
@@ -94,7 +127,12 @@ struct llama_nemo_reuse {
             const float v = 1 + h.recent * std::exp2((h.last - t) / 16.0f);
             h.last = t;
             h.recent = v;
-            h.feature = prior[key] * bursts + (v >= 1.01f) + (v >= 1.25f) + (v >= 1.6f) + (v >= 2) + (v >= 2.75f) + (v >= 4) + (v >= 7);
+            h.feature = prior[key] * bursts + burst_bin(v);
+            if (decode && slow_pwr > 0.0f) {
+                const int64_t dt = (slow_last[key] > -5000) ? std::max<int64_t>(0, t - slow_last[key]) : 10000;
+                slow_last[key] = t;
+                slow_ema[key] = 1.0f + slow_ema[key] * std::exp2(-float(dt) / slow_hl);
+            }
         }
     }
 
@@ -110,18 +148,22 @@ struct llama_nemo_reuse {
     }
 
     double host_eviction_score(const moe_cache_lru & lru, int key) const {
-        const double score = eviction_score(lru, key);
+        double score = eviction_score(lru, key);
+        const int layer = lru.key_layer(key);
         if (!epochs.empty()) {
-            const int layer = lru.key_layer(key);
             const epoch & ep = epochs[layer];
             const int64_t last = state[key].last;
             // Give prompt pairs a grace period, then prefer pairs used by this decode.
             if (ep.prompt_end >= 0 && lru.clock[layer] - ep.prompt_end >= 64) {
-                return last <= ep.prompt_end ? 4.0 * score : score;
+                if (last <= ep.prompt_end) score *= 4.0;
+            } else if (last >= ep.bridge_first && last <= ep.bridge_last) {
+                score *= 0.25;
             }
-            if (last >= ep.bridge_first && last <= ep.bridge_last) {
-                return 0.25 * score;
-            }
+        }
+        if (slow_pwr > 0.0f && slow_last[key] > -5000) {
+            const int64_t dt = std::max<int64_t>(0, lru.clock[layer] - slow_last[key]);
+            const float e = slow_ema[key] * std::exp2(-float(dt) / slow_hl);
+            score /= std::pow(1.0 + e, double(slow_pwr));
         }
         return score;
     }
