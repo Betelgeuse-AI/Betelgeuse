@@ -9,31 +9,43 @@
 
 struct io_uring;
 
-// Lossless F16 256-token paged KV store for NemoChonk sparse MQA layers.
+// Lossless F16 paged KV store for NemoChonk sparse MQA layers.
 // Indexer keys (idx_k) remain authoritative and GPU-resident.
-// Backing is either RAM-only or O_DIRECT SSD-backed with a bounded RAM page cache.
+// RAM-only mode uses contiguous 256-token mapped pages for zero-copy GPU Split-K.
+// SSD overflow mode defaults to 4 KiB (8-row) K/V sub-pages with O_DIRECT io_uring
+// readv coalescing (256 KiB page fallback via BEL_NEMO_BASINKV_SUBPAGE=0).
 class llama_basinkv {
 public:
-    static constexpr int32_t PAGE_TOKENS     = 256;
-    static constexpr int32_t HEAD_DIM        = 256;
-    static constexpr size_t  ROW_BYTES       = size_t(HEAD_DIM) * sizeof(uint16_t);     // 512 B (F16)
-    static constexpr size_t  PART_PAGE_BYTES = size_t(PAGE_TOKENS) * ROW_BYTES;         // 128 KiB (K or V)
-    static constexpr size_t  PAGE_BYTES      = PART_PAGE_BYTES * 2;                     // 256 KiB (K + V)
+    static constexpr int32_t PAGE_TOKENS       = 256;
+    static constexpr int32_t HEAD_DIM          = 256;
+    static constexpr size_t  ROW_BYTES         = size_t(HEAD_DIM) * sizeof(uint16_t);     // 512 B (F16)
+    static constexpr size_t  PART_PAGE_BYTES   = size_t(PAGE_TOKENS) * ROW_BYTES;         // 128 KiB (K or V)
+    static constexpr size_t  PAGE_BYTES        = PART_PAGE_BYTES * 2;                     // 256 KiB (K + V)
+    static constexpr int32_t SUBPAGE_ROWS      = 8;                                       // 8 F16 rows = 4 KiB
+    static constexpr size_t  SUBPAGE_BYTES     = size_t(SUBPAGE_ROWS) * ROW_BYTES;        // 4 KiB (K or V)
+    static constexpr int32_t SUBPAGES_PER_PART = PAGE_TOKENS / SUBPAGE_ROWS;              // 32
 
     struct stats {
-        uint64_t ssd_read_bytes  = 0;
-        uint64_t ssd_write_bytes = 0;
-        uint64_t ssd_read_pages  = 0;
-        uint64_t ssd_write_pages = 0;
-        uint64_t ram_hits        = 0;
-        uint64_t ram_misses      = 0;
-        uint64_t evictions       = 0;
-        uint64_t h2d_bytes       = 0;
-        uint64_t d2h_bytes       = 0;
-        uint64_t rows_appended   = 0;
-        uint64_t rows_gathered   = 0;
-        double   gather_ms       = 0.0;
-        double   flush_ms        = 0.0;
+        uint64_t ssd_read_bytes     = 0; // physical SSD bytes read (4 KiB sub-pages or 256 KiB pages)
+        uint64_t ssd_write_bytes    = 0; // physical SSD bytes written
+        uint64_t ssd_read_pages     = 0; // physical sub-pages (or pages) read
+        uint64_t ssd_write_pages    = 0; // physical sub-pages (or pages) written
+        uint64_t logical_miss_bytes = 0; // unique K/V row halves (512 B each) that required an SSD read
+        uint64_t logical_req_bytes  = 0; // total K+V row bytes requested by attention
+        uint64_t io_read_ops        = 0; // io_uring SQEs / pread calls after coalescing
+        uint64_t io_coalesced_runs  = 0; // readv calls combining >= 2 contiguous sub-pages
+        uint64_t ram_hits           = 0;
+        uint64_t ram_misses         = 0;
+        uint64_t row_hits           = 0; // attention rows whose K and V were both RAM-resident
+        uint64_t row_misses         = 0;
+        uint64_t evictions          = 0;
+        uint64_t h2d_bytes          = 0;
+        uint64_t d2h_bytes          = 0;
+        uint64_t rows_appended      = 0;
+        uint64_t rows_gathered      = 0;
+        double   gather_ms          = 0.0;
+        double   flush_ms           = 0.0;
+        double   io_wait_ms         = 0.0;
     };
 
     // Optional FluxAeros coordination callback (e.g. pause expert prefetch during KV SSD burst).
@@ -63,9 +75,10 @@ public:
     int32_t n_ctx() const { return ctx_cap; }
     int32_t n_pages_per_layer() const { return n_pages; }
     int32_t top_k() const { return topk_cap; }
-    size_t  ram_budget_bytes() const { return size_t(ram_slots) * PAGE_BYTES; }
+    size_t  ram_budget_bytes() const { return pool_bytes; }
     size_t  ssd_backing_bytes() const { return use_ssd ? size_t(n_mqa) * size_t(n_pages) * PAGE_BYTES : 0; }
     bool    is_ssd_backed() const { return use_ssd; }
+    bool    is_subpage_mode() const { return subpage_mode; }
     bool    is_zc_enabled() const { return zc_enabled; }
     const std::string & ssd_file_path() const { return backing_path; }
 
@@ -114,9 +127,40 @@ private:
         uint8_t  ref    = 0;
     };
 
+    struct sub_slot_meta {
+        uint32_t key   = UINT32_MAX;
+        uint8_t  flags = 0; // bit 0: dirty, bit 1: pinned, bit 2: ref
+        uint8_t  pad[3] = {};
+        bool dirty()  const { return (flags & 1u) != 0; }
+        bool pinned() const { return (flags & 2u) != 0; }
+        bool ref()    const { return (flags & 4u) != 0; }
+        void set_dirty(bool v)  { flags = v ? (flags | 1u) : (flags & ~1u); }
+        void set_pinned(bool v) { flags = v ? (flags | 2u) : (flags & ~2u); }
+        void set_ref(bool v)    { flags = v ? (flags | 4u) : (flags & ~4u); }
+    };
+
+    struct sub_miss_req {
+        uint64_t off;
+        int32_t  slot;
+        uint32_t key;
+    };
+
     uint8_t * slot_ptr(int32_t slot) const { return pool_base + size_t(slot) * PAGE_BYTES; }
+    uint8_t * sub_slot_ptr(int32_t slot) const { return pool_base + size_t(slot) * SUBPAGE_BYTES; }
     uint64_t  page_file_off(int32_t mi, int32_t pi) const {
         return (uint64_t(mi) * uint64_t(n_pages) + uint64_t(pi)) * uint64_t(PAGE_BYTES);
+    }
+    uint32_t  make_sub_key(int32_t mi, int32_t row_sp, int32_t is_v) const {
+        return uint32_t((size_t(mi) * size_t(n_sub_parts) + size_t(row_sp)) * 2 + size_t(is_v));
+    }
+    uint64_t  sub_file_off(uint32_t key) const {
+        const uint64_t is_v   = key & 1u;
+        const uint64_t q      = key >> 1;
+        const uint64_t mi     = q / uint64_t(n_sub_parts);
+        const uint64_t row_sp = q - mi * uint64_t(n_sub_parts);
+        const uint64_t pi     = row_sp >> 5; // SUBPAGES_PER_PART == 32
+        const uint64_t sp     = row_sp & 31;
+        return page_file_off(int32_t(mi), int32_t(pi)) + (is_v ? PART_PAGE_BYTES : 0) + sp * SUBPAGE_BYTES;
     }
 
     int32_t acquire_page(int32_t mi, int32_t pi, bool load_from_ssd);
@@ -127,20 +171,38 @@ private:
                              const std::vector<int32_t> & mis,
                              const std::vector<int32_t> & pis);
 
+    int32_t alloc_sub_slot(uint32_t key);
+    int32_t acquire_subpage(uint32_t key, bool load_from_ssd);
+    bool    flush_sub_slot(int32_t slot);
+    bool    load_sub_slot_sync(int32_t slot, uint32_t key);
+    bool    load_sub_slots_batch(std::vector<sub_miss_req> & reqs);
+
     mutable std::mutex mu;
     int32_t n_mqa    = 0;
     int32_t ctx_cap  = 0;
     int32_t n_pages  = 0;
+    int32_t n_sub_parts = 0; // n_pages * SUBPAGES_PER_PART
     int32_t topk_cap = 2048;
     int32_t ram_slots = 0;
+    int32_t ram_sub_slots = 0;
     int32_t clock_hand = 0;
     std::vector<int32_t> il_to_mi; // sized to max(il)+1, -1 if not managed
 
     uint8_t * pool_base = nullptr;
     size_t    pool_bytes = 0;
-    std::vector<int32_t>   dir;   // [n_mqa * n_pages] -> slot or -1
-    std::vector<slot_meta> slots;
-    std::vector<uint8_t>   page_written; // [n_mqa * n_pages] -> 1 if ever written
+    std::vector<int32_t>       dir;          // [n_mqa * n_pages] -> slot or -1
+    std::vector<slot_meta>     slots;
+    std::vector<uint8_t>       page_written; // [n_mqa * n_pages] -> 1 if ever written
+
+    // 4 KiB sub-page overflow state (used when subpage_mode == true)
+    bool                       subpage_mode = false;
+    int32_t                    subpage_qd = 32;
+    int32_t                    subpage_coalesce_iov = 32;
+    std::vector<int32_t>       sub_dir;      // [n_mqa * n_sub_parts * 2] -> slot or -1
+    std::vector<sub_slot_meta> sub_slots;
+    std::vector<uint8_t>       sub_written;  // [n_mqa * n_sub_parts * 2] -> 1 if ever written
+    uint8_t *                  bulk_io_buf = nullptr;
+    size_t                     bulk_io_bytes = 0;
 
     bool        use_ssd = false;
     bool        direct_io = false;
@@ -158,11 +220,17 @@ private:
     void *       io_cb_user = nullptr;
 
     // Reusable scratch vectors for gather_rows (avoids per-token heap allocation).
-    std::vector<int32_t> scratch_pinned;
-    std::vector<int32_t> scratch_miss_slots;
-    std::vector<int32_t> scratch_miss_mis;
-    std::vector<int32_t> scratch_miss_pis;
-    std::vector<int32_t> scratch_page_ids;
+    std::vector<int32_t>      scratch_pinned;
+    std::vector<int32_t>      scratch_miss_slots;
+    std::vector<int32_t>      scratch_miss_mis;
+    std::vector<int32_t>      scratch_miss_pis;
+    std::vector<int32_t>      scratch_page_ids;
+    std::vector<sub_miss_req> scratch_sub_reqs;
+    std::vector<uint32_t>     scratch_k_seen;
+    std::vector<uint32_t>     scratch_v_seen;
+    std::vector<int32_t>      scratch_k_slots;
+    std::vector<int32_t>      scratch_v_slots;
+    uint32_t                  gather_gen = 1;
 
     stats st{};
 };

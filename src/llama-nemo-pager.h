@@ -923,6 +923,7 @@ struct llama_nemo_pager {
 
     void pump_pf_chain() {
         if (!pf_chain || async_io || !pf_slice || pending || pf_demand_wait || pf_inflight || last_active_il < 0) return;
+        if (kv_io_busy.load(std::memory_order_relaxed)) return;
         // Reclaim stale unbound hints/slots before choosing the next projection.
         for (int s = 0; s < pf_cap; ++s) {
             if (pf_state[s] == 2 || pf_state[s] == 1 || pf_state[s] == 5) {
@@ -1022,6 +1023,7 @@ struct llama_nemo_pager {
             return;
         }
         if (!pf_slice || pending || pf_demand_wait) return;
+        if (kv_io_busy.load(std::memory_order_relaxed)) return;
         poll_pf_cqes();
         reclaim_stale_pf(layer, -1, lru);
         if (pf_inflight) return;
@@ -1124,6 +1126,7 @@ struct llama_nemo_pager {
 
     void prefetch_submit_pairs(int active_il, const moe_cache_lru & lru, const std::vector<std::pair<int32_t, int32_t>> & pairs, int budget) {
         if (pf_cap <= 0 || pairs.empty() || budget <= 0) return;
+        if (kv_io_busy.load(std::memory_order_relaxed)) return;
         if (async_io) {
             int issued = 0;
             {

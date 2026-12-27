@@ -1121,6 +1121,174 @@ __global__ __launch_bounds__(256, 4) void np_mqa_sparse_topk_16h(
     }
 }
 
+// 3-stage cp.async sparse MQA with 1 __syncthreads() per tile and 2 tiles in flight during compute.
+__global__ __launch_bounds__(256, 3) void np_mqa_sparse_topk_16h_st3(
+        const float * __restrict__ q,          // [Q_cnt, 16, 256]
+        const void  * __restrict__ k_cache,
+        const void  * __restrict__ v_cache,
+        const int32_t * __restrict__ topk_idx, // [Q_cnt, topk] or nullptr if n_vis <= topk
+        float * __restrict__ out,              // [Q_cnt, 16, 256]
+        int q_pos0, int topk, float scale) {
+    const int qi = blockIdx.x;
+    const int n_vis = q_pos0 + qi + 1;
+    const int K = (n_vis < topk) ? n_vis : topk;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int h0 = warp * 2;
+    const int h1 = h0 + 1;
+    const int32_t * idxs = (n_vis <= topk || !topk_idx) ? nullptr : (topk_idx + int64_t(qi) * topk);
+
+    const float * qv0 = q + (int64_t(qi) * NP_HEAD + h0) * NP_HEAD_DIM;
+    const float * qv1 = q + (int64_t(qi) * NP_HEAD + h1) * NP_HEAD_DIM;
+
+    constexpr float LOG2E = 1.4426950408889634f;
+    const float qscale = scale * LOG2E;
+    float qf0[8], qf1[8];
+    float acc0[8] = {0}, acc1[8] = {0};
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int d = lane * 8 + i;
+        qf0[i] = qv0[d] * qscale;
+        qf1[i] = qv1[d] * qscale;
+    }
+
+    float m0 = -1e30f, l0 = 0.0f;
+    float m1 = -1e30f, l1 = 0.0f;
+
+    constexpr int TILE = 8;
+    constexpr int STAGES = 3;
+    __shared__ __align__(16) __half s_k[STAGES][TILE][NP_HEAD_DIM];
+    __shared__ __align__(16) __half s_v[STAGES][TILE][NP_HEAD_DIM];
+
+    auto issue_tile = [&](int buf, int t0) {
+        const int cnt = min(TILE, K - t0);
+        const bool active = (warp < cnt);
+        const int j = active ? (idxs ? __ldg(&idxs[t0 + warp]) : (t0 + warp)) : -1;
+        const bool valid = active && (j >= 0 && j < n_vis);
+        const int64_t row_off = valid ? (int64_t(j) * NP_HEAD_DIM) : 0;
+        const uint4 * kp = reinterpret_cast<const uint4 *>((const __half *)k_cache + row_off) + lane;
+        const uint4 * vp = reinterpret_cast<const uint4 *>((const __half *)v_cache + row_off) + lane;
+        np_cp_async16(reinterpret_cast<uint4 *>(s_k[buf][warp]) + lane, kp, valid);
+        np_cp_async16(reinterpret_cast<uint4 *>(s_v[buf][warp]) + lane, vp, valid);
+        np_cp_async_commit();
+    };
+
+    const int n_tiles = (K + TILE - 1) / TILE;
+    if (n_tiles > 0) issue_tile(0, 0);
+    if (n_tiles > 1) issue_tile(1, TILE);
+
+    int buf = 0;
+    for (int ti = 0; ti < n_tiles; ++ti) {
+        const int t0 = ti * TILE;
+        const int cnt = min(TILE, K - t0);
+
+        if (ti + 1 < n_tiles) {
+            np_cp_async_wait<1>();
+        } else {
+            np_cp_async_wait<0>();
+        }
+        // Single barrier per tile: makes buf=ti%3 visible and guarantees (ti+2)%3==(ti-1)%3 reads completed.
+        __syncthreads();
+
+        if (ti + 2 < n_tiles) {
+            const int nbuf = (buf == 2) ? 0 : (buf + 1);
+            const int pbuf = (nbuf == 2) ? 0 : (nbuf + 1); // (ti+2)%3
+            issue_tile(pbuf, (ti + 2) * TILE);
+        }
+
+        float d0_arr[TILE], d1_arr[TILE];
+        float mn0 = m0, mn1 = m1;
+        #pragma unroll
+        for (int r = 0; r < TILE; ++r) {
+            if (r >= cnt) break;
+            const uint4 k4 = reinterpret_cast<const uint4 *>(s_k[buf][r])[lane];
+            const __half2 * kh2 = reinterpret_cast<const __half2 *>(&k4);
+            float d0 = 0.0f, d1 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 kf = __half22float2(kh2[i]);
+                d0 = fmaf(qf0[2 * i],     kf.x, d0);
+                d0 = fmaf(qf0[2 * i + 1], kf.y, d0);
+                d1 = fmaf(qf1[2 * i],     kf.x, d1);
+                d1 = fmaf(qf1[2 * i + 1], kf.y, d1);
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                d0 += __shfl_xor_sync(0xffffffff, d0, off);
+                d1 += __shfl_xor_sync(0xffffffff, d1, off);
+            }
+            d0_arr[r] = d0;
+            d1_arr[r] = d1;
+            mn0 = fmaxf(mn0, d0);
+            mn1 = fmaxf(mn1, d1);
+        }
+
+        const float eo0 = exp2f(m0 - mn0);
+        const float eo1 = exp2f(m1 - mn1);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc0[i] *= eo0;
+            acc1[i] *= eo1;
+        }
+        l0 *= eo0; m0 = mn0;
+        l1 *= eo1; m1 = mn1;
+
+        #pragma unroll
+        for (int r = 0; r < TILE; ++r) {
+            if (r >= cnt) break;
+            const float en0 = exp2f(d0_arr[r] - m0);
+            const float en1 = exp2f(d1_arr[r] - m1);
+            l0 += en0;
+            l1 += en1;
+            const uint4 v4 = reinterpret_cast<const uint4 *>(s_v[buf][r])[lane];
+            const __half2 * vh2 = reinterpret_cast<const __half2 *>(&v4);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 vf = __half22float2(vh2[i]);
+                acc0[2*i]   = fmaf(vf.x, en0, acc0[2*i]);
+                acc0[2*i+1] = fmaf(vf.y, en0, acc0[2*i+1]);
+                acc1[2*i]   = fmaf(vf.x, en1, acc1[2*i]);
+                acc1[2*i+1] = fmaf(vf.y, en1, acc1[2*i+1]);
+            }
+        }
+        buf = (buf == 2) ? 0 : (buf + 1);
+    }
+
+    float * ov0 = out + (int64_t(qi) * NP_HEAD + h0) * NP_HEAD_DIM;
+    float * ov1 = out + (int64_t(qi) * NP_HEAD + h1) * NP_HEAD_DIM;
+    const float inv0 = 1.0f / fmaxf(l0, 1e-30f);
+    const float inv1 = 1.0f / fmaxf(l1, 1e-30f);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int d = lane * 8 + i;
+        ov0[d] = acc0[i] * inv0;
+        ov1[d] = acc1[i] * inv1;
+    }
+}
+
+// 2D packed Lightning Indexer combine over BF16 single-GEMM output [qc, 4, k_stride].
+__global__ void np_idx_combine_scores_packed_bf16(
+        const __nv_bfloat16 * __restrict__ dots, // [qc, 4, k_stride]
+        const float * __restrict__ iw,           // [qc, 4]
+        float * __restrict__ scores,             // [qc, k_stride]
+        int k_stride, int q_pos0, float w_scale) {
+    const int j  = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    const int qi = int(blockIdx.y);
+    if (j >= k_stride) return;
+    if (j > q_pos0 + qi) {
+        scores[int64_t(qi) * k_stride + j] = -INFINITY;
+        return;
+    }
+    const __nv_bfloat16 * dr = dots + int64_t(qi) * 4 * k_stride + j;
+    const float * w  = iw + qi * NP_IDX_H;
+    float s = fmaxf(__bfloat162float(dr[0]),                   0.0f) * (w[0] * w_scale)
+            + fmaxf(__bfloat162float(dr[k_stride]),            0.0f) * (w[1] * w_scale)
+            + fmaxf(__bfloat162float(dr[int64_t(2)*k_stride]), 0.0f) * (w[2] * w_scale)
+            + fmaxf(__bfloat162float(dr[int64_t(3)*k_stride]), 0.0f) * (w[3] * w_scale);
+    scores[int64_t(qi) * k_stride + j] = s;
+}
+
 // 2D packed Lightning Indexer combine over single-GEMM output [qc, 4, k_stride] (no integer division).
 __global__ void np_idx_combine_scores_packed(
         const float * __restrict__ dots, // [qc, 4, k_stride]
@@ -1645,7 +1813,14 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
 
     // MQA indexer scratch (query-tiled & auto-sized for O(1) VRAM up to 1M context!)
     const int Q_TILE = (max_kv_cap > 262144) ? 16 : ((max_kv_cap > 131072) ? 32 : 64);
+    const char * ib_env = std::getenv("BEL_NEMO_PF_IDX_BF16");
+    const bool idx_bf16 = (ib_env && std::atoi(ib_env) != 0);
+    const char * st3_env = std::getenv("BEL_NEMO_PF_MQA_ST3");
+    const bool mqa_st3 = (st3_env && std::atoi(st3_env) != 0);
+    const char * sm_env = std::getenv("BEL_NEMO_PF_SEED_MODE");
+    const int seed_mode = sm_env ? std::atoi(sm_env) : 0;
     float * d_idx_scores = nullptr, * d_idx_dots_flat = nullptr;
+    __nv_bfloat16 * d_idx_dots_flat_bf16 = nullptr;
     int32_t * d_idx_topk = nullptr;
     __nv_bfloat16 * d_idx_q_bf16 = nullptr, * d_idx_k_bf16 = nullptr;
     const size_t idx_score_cap = size_t(Q_TILE) * std::max(1, max_kv_cap);
@@ -1655,13 +1830,17 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
     if (need_indexer) {
         d_idx_k_bf16    = (__nv_bfloat16 *) np_gpu_alloc(size_t(max_kv_cap) * NP_IDX_D * sizeof(__nv_bfloat16));
         d_idx_scores    = (float *) np_gpu_alloc(idx_score_cap * sizeof(float));
-        d_idx_dots_flat = (float *) np_gpu_alloc(idx_score_cap * 4 * sizeof(float));
+        if (idx_bf16) {
+            d_idx_dots_flat_bf16 = (__nv_bfloat16 *) np_gpu_alloc(idx_score_cap * 4 * sizeof(__nv_bfloat16));
+        } else {
+            d_idx_dots_flat = (float *) np_gpu_alloc(idx_score_cap * 4 * sizeof(float));
+        }
     }
     if (!d_cur || !d_cur_bf16 || !d_short || !d_mix || !d_ffn_h || !d_ffn_h_bf16 || !d_out_tmp || !d_logits_t ||
         !d_gdp_q || !d_gdp_k || !d_gdp_v || !d_gdp_a || !d_gdp_b ||
         !d_latent_bf16 || !d_routed_out || !d_topk_ids_t || !d_topk_w_t || !d_tok_idx || !d_wt_sorted ||
         !d_xe || !d_he || !d_ye || !d_idx_topk || !d_idx_q_bf16 ||
-        (need_indexer && (!d_idx_k_bf16 || !d_idx_scores || !d_idx_dots_flat))) {
+        (need_indexer && (!d_idx_k_bf16 || !d_idx_scores || (!idx_bf16 && !d_idx_dots_flat) || (idx_bf16 && !d_idx_dots_flat_bf16)))) {
         fprintf(stderr, "nemo-prefill: OOM allocating scratch buffers (T=%d max_kv=%d Q_TILE=%d)\n", T_total, max_kv_cap, Q_TILE);
         cleanup_owned();
         return -1;
@@ -1962,17 +2141,31 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
                     np_f32_to_bf16<<<(nq + 255) / 256, 256, 0, ctx.compute_s>>>(
                         d_iq + size_t(qt0) * NP_IDX_H * NP_IDX_D, d_idx_q_bf16, nq);
                     const float alpha = 1.0f, beta = 0.0f;
-                    NP_CUBLAS(cublasGemmEx(ctx.blas, CUBLAS_OP_T, CUBLAS_OP_N, k_vis, qc * NP_IDX_H, NP_IDX_D, &alpha,
-                        d_idx_k_bf16, CUDA_R_16BF, NP_IDX_D,
-                        d_idx_q_bf16, CUDA_R_16BF, NP_IDX_D,
-                        &beta, d_idx_dots_flat, CUDA_R_32F, k_vis,
-                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-                    pt1(prof_mqa_idx_mm);
-                    pt0();
-                    dim3 grid_comb((k_vis + 255) / 256, qc);
-                    np_idx_combine_scores_packed<<<grid_comb, 256, 0, ctx.compute_s>>>(
-                        d_idx_dots_flat, d_iw + size_t(qt0) * NP_IDX_H, d_idx_scores, k_vis, qpos0, idx_w_scale);
-                    pt1(prof_mqa_idx_comb);
+                    if (idx_bf16) {
+                        NP_CUBLAS(cublasGemmEx(ctx.blas, CUBLAS_OP_T, CUBLAS_OP_N, k_vis, qc * NP_IDX_H, NP_IDX_D, &alpha,
+                            d_idx_k_bf16, CUDA_R_16BF, NP_IDX_D,
+                            d_idx_q_bf16, CUDA_R_16BF, NP_IDX_D,
+                            &beta, d_idx_dots_flat_bf16, CUDA_R_16BF, k_vis,
+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                        pt1(prof_mqa_idx_mm);
+                        pt0();
+                        dim3 grid_comb((k_vis + 255) / 256, qc);
+                        np_idx_combine_scores_packed_bf16<<<grid_comb, 256, 0, ctx.compute_s>>>(
+                            d_idx_dots_flat_bf16, d_iw + size_t(qt0) * NP_IDX_H, d_idx_scores, k_vis, qpos0, idx_w_scale);
+                        pt1(prof_mqa_idx_comb);
+                    } else {
+                        NP_CUBLAS(cublasGemmEx(ctx.blas, CUBLAS_OP_T, CUBLAS_OP_N, k_vis, qc * NP_IDX_H, NP_IDX_D, &alpha,
+                            d_idx_k_bf16, CUDA_R_16BF, NP_IDX_D,
+                            d_idx_q_bf16, CUDA_R_16BF, NP_IDX_D,
+                            &beta, d_idx_dots_flat, CUDA_R_32F, k_vis,
+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+                        pt1(prof_mqa_idx_mm);
+                        pt0();
+                        dim3 grid_comb((k_vis + 255) / 256, qc);
+                        np_idx_combine_scores_packed<<<grid_comb, 256, 0, ctx.compute_s>>>(
+                            d_idx_dots_flat, d_iw + size_t(qt0) * NP_IDX_H, d_idx_scores, k_vis, qpos0, idx_w_scale);
+                        pt1(prof_mqa_idx_comb);
+                    }
                     pt0();
                     np_exact_topk_radix<<<qc, 256, 0, ctx.compute_s>>>(d_idx_scores, d_idx_topk + size_t(qt0) * NP_IDX_TOPK, k_vis, qpos0, NP_IDX_TOPK);
                     pt1(prof_mqa_idx_topk);
@@ -1983,9 +2176,13 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
             if (end_pos > NP_IDX_TOPK) {
                 const double ta0 = np_now_ms();
                 pt0();
-                // Any tokens in [0..B) with pos < NP_IDX_TOPK use nullptr-safe causal branch inside kernel!
-                np_mqa_sparse_topk_16h<<<B, 256, 0, ctx.compute_s>>>(
-                    d_ffn_h, cur_kv_k, cur_kv_v, d_idx_topk, d_mix, pos0, NP_IDX_TOPK, cur_kv_f32, attn_scale);
+                if (mqa_st3 && cur_kv_f32 == 0) {
+                    np_mqa_sparse_topk_16h_st3<<<B, 256, 0, ctx.compute_s>>>(
+                        d_ffn_h, cur_kv_k, cur_kv_v, d_idx_topk, d_mix, pos0, NP_IDX_TOPK, attn_scale);
+                } else {
+                    np_mqa_sparse_topk_16h<<<B, 256, 0, ctx.compute_s>>>(
+                        d_ffn_h, cur_kv_k, cur_kv_v, d_idx_topk, d_mix, pos0, NP_IDX_TOPK, cur_kv_f32, attn_scale);
+                }
                 pt1(prof_mqa_attn);
                 st.mqa_attn_ms += np_now_ms() - ta0;
             }
@@ -2009,28 +2206,28 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
             desc->begin_layer(desc->slab_user, -1, h_active_mask.data(), st.n_chunks - 1);
         }
 
-        // Fast embedding load: if GPU-resident BF16 table available, copy compact BF16 (6x smaller!) and expand on GPU.
+        // Fast embedding load: stream compact BF16 in tile-sized chunks (6 MiB instead of 384 MiB peak RAM!).
         const int gpu_embd_cnt = std::min(C, gpu_stream_tokens);
         if (!desc->tok_embd_host && desc->tok_embd_bf16_table && gpu_embd_cnt > 0) {
-            std::vector<uint16_t> h_embd_bf16(size_t(gpu_embd_cnt) * D);
-            for (int t = 0; t < gpu_embd_cnt; ++t) {
-                std::memcpy(h_embd_bf16.data() + size_t(t) * D,
-                            desc->tok_embd_bf16_table + size_t(desc->tok_ids[chunk_p0 + t]) * D,
-                            size_t(D) * sizeof(uint16_t));
-            }
             const size_t tile_bf16_bytes = size_t(B_max) * D * sizeof(uint16_t);
             const size_t max_stage = std::min(tile_bf16_bytes, bf16_slab_bytes);
             const int step_t = std::max(1, int(max_stage / (size_t(D) * sizeof(uint16_t))));
+            std::vector<uint16_t> h_embd_bf16(size_t(step_t) * D);
             for (int t0 = 0; t0 < gpu_embd_cnt; ) {
                 int seg_end = (t0 < seg0_tokens) ? std::min(seg0_tokens, gpu_embd_cnt) : gpu_embd_cnt;
                 const int cnt = std::min(step_t, seg_end - t0);
-                NP_CUDA(cudaMemcpyAsync(d_bf16_slab, h_embd_bf16.data() + size_t(t0) * D,
+                for (int t = 0; t < cnt; ++t) {
+                    std::memcpy(h_embd_bf16.data() + size_t(t) * D,
+                                desc->tok_embd_bf16_table + size_t(desc->tok_ids[chunk_p0 + t0 + t]) * D,
+                                size_t(D) * sizeof(uint16_t));
+                }
+                NP_CUDA(cudaMemcpyAsync(d_bf16_slab, h_embd_bf16.data(),
                     size_t(cnt) * D * sizeof(uint16_t), cudaMemcpyHostToDevice, ctx.compute_s));
                 np_unpack_embd_bf16_to_streams3<<<(size_t(cnt) * D + 255) / 256, 256, 0, ctx.compute_s>>>(
                     d_bf16_slab, gpu_stream_row(t0), cnt, D);
+                NP_CUDA(cudaStreamSynchronize(ctx.compute_s));
                 t0 += cnt;
             }
-            NP_CUDA(cudaStreamSynchronize(ctx.compute_s));
         }
         // Load any host-side tail tokens (or all tokens if tok_embd_host provided)
         const int h_start = (!desc->tok_embd_host && desc->tok_embd_bf16_table && gpu_embd_cnt > 0) ? gpu_embd_cnt : 0;
@@ -2059,28 +2256,39 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
             ensure_pinned(h_streams_buf, size_t(h_stream_cap) * tok_s_bytes);
         }
 
-        // Helpers for direct BasinKV lossless F16 page load/flush per MQA layer
+        // Helpers for chunked direct BasinKV lossless F16 page load/flush (4 MiB host scratch vs 64-128 MiB!)
+        static constexpr int BKV_IO_STEP = 4096;
         auto bkv_load_prefix = [&](int il) -> int {
             if (!use_bkv || global_p0 <= 0) return 0;
             if (!desc->basinkv_read_layer) return -1;
-            const size_t n_el = size_t(global_p0) * NP_HEAD_DIM;
-            h_bkv_k.resize(n_el);
-            h_bkv_v.resize(n_el);
-            if (desc->basinkv_read_layer(desc->basinkv, il, 0, global_p0, h_bkv_k.data(), h_bkv_v.data()) != 0) return -1;
-            NP_CUDA(cudaMemcpyAsync(d_bkv_k, h_bkv_k.data(), n_el * sizeof(uint16_t), cudaMemcpyHostToDevice, ctx.compute_s));
-            NP_CUDA(cudaMemcpyAsync(d_bkv_v, h_bkv_v.data(), n_el * sizeof(uint16_t), cudaMemcpyHostToDevice, ctx.compute_s));
+            const int step_cap = std::min(BKV_IO_STEP, global_p0);
+            h_bkv_k.resize(size_t(step_cap) * NP_HEAD_DIM);
+            h_bkv_v.resize(size_t(step_cap) * NP_HEAD_DIM);
+            for (int rp = 0; rp < global_p0; rp += BKV_IO_STEP) {
+                const int rn = std::min(BKV_IO_STEP, global_p0 - rp);
+                const size_t n_el = size_t(rn) * NP_HEAD_DIM;
+                if (desc->basinkv_read_layer(desc->basinkv, il, rp, rn, h_bkv_k.data(), h_bkv_v.data()) != 0) return -1;
+                NP_CUDA(cudaMemcpyAsync(d_bkv_k + size_t(rp) * NP_HEAD_DIM, h_bkv_k.data(), n_el * sizeof(uint16_t), cudaMemcpyHostToDevice, ctx.compute_s));
+                NP_CUDA(cudaMemcpyAsync(d_bkv_v + size_t(rp) * NP_HEAD_DIM, h_bkv_v.data(), n_el * sizeof(uint16_t), cudaMemcpyHostToDevice, ctx.compute_s));
+                NP_CUDA(cudaStreamSynchronize(ctx.compute_s));
+            }
             return 0;
         };
         auto bkv_flush_chunk = [&](int il) -> int {
             if (!use_bkv) return 0;
             const double tb0 = np_now_ms();
-            const size_t n_el = size_t(C) * NP_HEAD_DIM;
-            h_bkv_k.resize(n_el);
-            h_bkv_v.resize(n_el);
-            NP_CUDA(cudaMemcpyAsync(h_bkv_k.data(), d_bkv_k + size_t(global_p0) * NP_HEAD_DIM, n_el * sizeof(uint16_t), cudaMemcpyDeviceToHost, ctx.compute_s));
-            NP_CUDA(cudaMemcpyAsync(h_bkv_v.data(), d_bkv_v + size_t(global_p0) * NP_HEAD_DIM, n_el * sizeof(uint16_t), cudaMemcpyDeviceToHost, ctx.compute_s));
-            NP_CUDA(cudaStreamSynchronize(ctx.compute_s));
-            if (desc->basinkv_write_layer(desc->basinkv, il, global_p0, C, h_bkv_k.data(), h_bkv_v.data()) != 0) return -1;
+            const int step_cap = std::min(BKV_IO_STEP, C);
+            h_bkv_k.resize(size_t(step_cap) * NP_HEAD_DIM);
+            h_bkv_v.resize(size_t(step_cap) * NP_HEAD_DIM);
+            for (int wp = 0; wp < C; wp += BKV_IO_STEP) {
+                const int wn = std::min(BKV_IO_STEP, C - wp);
+                const size_t n_el = size_t(wn) * NP_HEAD_DIM;
+                const size_t off = size_t(global_p0 + wp) * NP_HEAD_DIM;
+                NP_CUDA(cudaMemcpyAsync(h_bkv_k.data(), d_bkv_k + off, n_el * sizeof(uint16_t), cudaMemcpyDeviceToHost, ctx.compute_s));
+                NP_CUDA(cudaMemcpyAsync(h_bkv_v.data(), d_bkv_v + off, n_el * sizeof(uint16_t), cudaMemcpyDeviceToHost, ctx.compute_s));
+                NP_CUDA(cudaStreamSynchronize(ctx.compute_s));
+                if (desc->basinkv_write_layer(desc->basinkv, il, global_p0 + wp, wn, h_bkv_k.data(), h_bkv_v.data()) != 0) return -1;
+            }
             if (do_prof) prof_bkv += np_now_ms() - tb0;
             return 0;
         };
@@ -2378,17 +2586,45 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
             if (do_seed_layer) {
                 seed_dst_slot.assign(size_t(E), -1);
                 seed_score.assign(size_t(E), 0.0f);
-                for (int t = 0; t < C; ++t) {
-                    const int dist = C - 1 - t;
-                    const float w = (dist < 512) ? 8.0f : (dist < 2048) ? 4.0f : (dist < 8192) ? 2.0f : 0.5f;
-                    const size_t base = size_t(t) * K;
-                    for (int k = 0; k < K; ++k) {
-                        const int e = h_topk_ids[base + k];
-                        if (e >= 0 && e < E) seed_score[size_t(e)] += w;
+                if (seed_mode == 1) {
+                    // Smooth exponential recency + prompt-tail spike + 256-tok window reuse regularity.
+                    std::vector<uint32_t> win_mask(size_t(E), 0u);
+                    const int tail_start = std::max(0, C - 4096);
+                    for (int t = 0; t < C; ++t) {
+                        const int dist = C - 1 - t;
+                        const float fd = float(dist);
+                        const float w = (dist < 64 ? 24.0f : 0.0f)
+                                      + 12.0f * expf(-fd / 192.0f)
+                                      + 4.0f * expf(-fd / 2048.0f)
+                                      + 0.25f;
+                        const uint32_t wbit = (t >= tail_start) ? (1u << std::min(15, (t - tail_start) >> 8)) : 0u;
+                        const size_t base = size_t(t) * K;
+                        for (int k = 0; k < K; ++k) {
+                            const int e = h_topk_ids[base + k];
+                            if (e >= 0 && e < E) {
+                                seed_score[size_t(e)] += w;
+                                win_mask[size_t(e)] |= wbit;
+                            }
+                        }
                     }
-                }
-                for (int e = 0; e < E; ++e) {
-                    seed_score[size_t(e)] += 1e-4f * float(h_offsets[e + 1] - h_offsets[e]);
+                    for (int e = 0; e < E; ++e) {
+                        const int win_hits = __builtin_popcount(win_mask[size_t(e)]);
+                        const float freq_bonus = 0.5f * log1pf(float(h_offsets[e + 1] - h_offsets[e]));
+                        seed_score[size_t(e)] += 6.0f * float(win_hits) + freq_bonus;
+                    }
+                } else {
+                    for (int t = 0; t < C; ++t) {
+                        const int dist = C - 1 - t;
+                        const float w = (dist < 512) ? 8.0f : (dist < 2048) ? 4.0f : (dist < 8192) ? 2.0f : 0.5f;
+                        const size_t base = size_t(t) * K;
+                        for (int k = 0; k < K; ++k) {
+                            const int e = h_topk_ids[base + k];
+                            if (e >= 0 && e < E) seed_score[size_t(e)] += w;
+                        }
+                    }
+                    for (int e = 0; e < E; ++e) {
+                        seed_score[size_t(e)] += 1e-4f * float(h_offsets[e + 1] - h_offsets[e]);
+                    }
                 }
                 std::vector<int32_t> erank((size_t) E);
                 for (int e = 0; e < E; ++e) erank[size_t(e)] = e;
@@ -2396,9 +2632,22 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
                     if (seed_score[size_t(a)] != seed_score[size_t(b)]) return seed_score[size_t(a)] > seed_score[size_t(b)];
                     return a < b;
                 });
-                const int32_t quota = std::min<int32_t>(
-                    seed_base_quota + (l.moe_idx < seed_rem_quota ? 1 : 0),
-                    desc->seed_host_total_slots - seed_next_slot);
+                int32_t quota = seed_base_quota + (l.moe_idx < seed_rem_quota ? 1 : 0);
+                if (seed_mode == 1 && desc->n_moe == 28) {
+                    // Allocate ~35% more host seed slots to early MoE layers (blk.3..9) which have broader routing.
+                    const int32_t n_early = 6;
+                    const int32_t early_q = std::min(E, (seed_avail_slots * 135) / (desc->n_moe * 100));
+                    const int32_t rem_pool = std::max(0, seed_avail_slots - n_early * early_q);
+                    const int32_t late_n = desc->n_moe - n_early;
+                    const int32_t late_q = rem_pool / late_n;
+                    const int32_t late_r = rem_pool % late_n;
+                    if (l.moe_idx < n_early) {
+                        quota = early_q;
+                    } else {
+                        quota = late_q + ((l.moe_idx - n_early) < late_r ? 1 : 0);
+                    }
+                }
+                quota = std::min<int32_t>(quota, desc->seed_host_total_slots - seed_next_slot);
                 for (int i = 0; i < quota && i < E; ++i) {
                     seed_dst_slot[size_t(erank[size_t(i)])] = seed_next_slot++;
                 }
