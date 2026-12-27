@@ -507,7 +507,7 @@ def main() -> int:
     }
     (odir / "evaluation_report.json").write_text(json.dumps(report, indent=2))
 
-    # Human-readable diagnostic markdown
+    # Human-readable diagnostic markdown (emphasizes prediction utility, not just routing recall)
     md_lines = [
         "# N10-E Evaluation & Scaling Diagnostic Report",
         "",
@@ -515,19 +515,21 @@ def main() -> int:
         f"- Primary detailed split: `{primary_split}`",
         f"- {diag['extrapolation_note']}",
         "",
-        "## Latest Checkpoint Metrics",
+        "## Latest Checkpoint Metrics & Prediction Utility",
         "",
-        "| Model | n_train | split | top-1 | r@10 | r@16 | best tau | SSD rec | SSD prec | waste MB/t | net MB/t | ECE | Brier | trans r@10 | steady r@10 |",
-        "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Model | n_train | split | r@10 | best tau | nonres rec | SSD rec | dl SSD rec | SSD prec | eff saved MB/t | waste MB/t | est net ms/t | on-time (cont) | ECE | trans r@10 | steady r@10 |",
+        "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for k, d in detailed.items():
         bt = d["best_tau_net_mb"]
         bd = d["breakdown"]
+        dl = d["deadline_satisfaction"]
         md_lines.append(
-            f"| `{k}` | {d['n_train']} | `{d['eval_split']}` | {d['top1_acc']:.4f} | {d['recall_at_10']:.4f} | "
-            f"{d['recall_at_16']:.4f} | {bt['tau']} | {bt['useful_ssd_recall']:.3f} | {bt['ssd_precision']:.3f} | "
-            f"{bt['wasted_mb_tok']:.2f} | {bt['net_mb_tok']:+.2f} | {d['calibration']['ece']:.4f} | "
-            f"{d['calibration']['brier']:.4f} | {bd['transition_window']['r10']} | {bd['steady_state']['r10']} |"
+            f"| `{k}` | {d['n_train']} | `{d['eval_split']}` | {d['recall_at_10']:.4f} | "
+            f"{bt['tau']} | {bt['useful_nonres_recall']:.3f} | {bt['useful_ssd_recall']:.3f} | "
+            f"{bt['dl_weighted_ssd_recall']:.3f} | {bt['ssd_precision']:.3f} | {bt['eff_saved_mb_tok']:.2f} | "
+            f"{bt['wasted_mb_tok']:.2f} | {bt['est_net_ms_tok']:+.3f} | {dl['est_contended_ontime']:.3f} | "
+            f"{d['calibration']['ece']:.4f} | {bd['transition_window']['r10']} | {bd['steady_state']['r10']} |"
         )
     if diag.get("diagnostics"):
         md_lines.extend(["", "## Diagnostic Breakdown", ""])

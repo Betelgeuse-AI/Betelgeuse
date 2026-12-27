@@ -34,10 +34,13 @@ sys.path.insert(0, str(Path(__file__).parent))
 from n10e_prompts import (
     TEST_FIXED_SESSIONS,
     VAL_SESSIONS,
+    LongContextGroup,
     SessionSpec,
+    build_long_context_groups,
     build_train_pool,
     is_degenerate,
     verify_zero_leakage,
+    verify_zero_leakage_long,
 )
 
 NCH2_HDR = struct.Struct("<4sIIIIII4xQ2Q")
@@ -293,25 +296,28 @@ def recompute_totals(man: dict) -> None:
     }
 
 
-def collect_shard(
-    shard_id: str,
-    sessions: list[SessionSpec],
-    shards_dir: Path,
+def _validate_real_nvme_path(path: Path) -> None:
+    resolved = str(path.expanduser().resolve())
+    if resolved == "/tmp" or resolved.startswith("/tmp/") or resolved.startswith("/dev/shm"):
+        raise ValueError(f"BasinKV SSD backing must be on real NVMe, not tmpfs: {resolved}")
+
+
+def _build_server_env_and_cmd(
     server: str,
     model: str,
     nss: str | None,
     port: int,
     victim_mib: int,
-    compact: bool,
-    stop_file: Path | None,
-) -> dict:
-    shards_dir.mkdir(parents=True, exist_ok=True)
-    raw_nch2 = shards_dir / f"{shard_id}.raw.nch2"
-    nch2_p = shards_dir / f"{shard_id}.nch2"
-    nct1_p = shards_dir / f"{shard_id}.nct1"
-    log_p = shards_dir / f"{shard_id}.server.log"
-    man_p = shards_dir / f"{shard_id}.json"
-
+    ctx_size: int,
+    moe_cache_mib: int,
+    nct1_p: Path,
+    nch2_out_p: Path,
+    basinkv: bool,
+    basinkv_ram_mib: int,
+    basinkv_ssd: Path | None,
+    pf_flags: bool,
+    capture_events: bool,
+) -> tuple[dict[str, str], list[str]]:
     env = {k: v for k, v in os.environ.items() if not k.startswith(("BEL_NEMO_", "N09_", "LLAMA_MOE_CACHE_TRACE"))}
     env.update(
         BEL_NEMO_PRESSURE="2",
@@ -328,23 +334,83 @@ def collect_shard(
         BEL_NEMO_TRACE=str(nct1_p),
         BEL_NEMO_TRACE_SCORES="1",
         BEL_NEMO_TRACE_SESSION="1",
-        BEL_NEMO_HIDDEN=str(raw_nch2 if compact else nch2_p),
+        BEL_NEMO_HIDDEN=str(nch2_out_p),
     )
+    if capture_events:
+        env["BEL_NEMO_TRACE_EVENTS"] = "1"
     if nss and Path(nss).exists():
         env["BEL_NEMO_NSS"] = str(nss)
+    if basinkv:
+        env["BEL_NEMO_BASINKV"] = "1"
+        env["BEL_NEMO_BASINKV_SUBPAGE"] = "1"
+        env["BEL_NEMO_BASINKV_ZC"] = "1" if basinkv_ram_mib <= 0 else "0"
+        if basinkv_ram_mib > 0:
+            if not basinkv_ssd:
+                raise ValueError("--basinkv-ram-mib > 0 requires --basinkv-ssd on real NVMe")
+            _validate_real_nvme_path(basinkv_ssd)
+            basinkv_ssd.parent.mkdir(parents=True, exist_ok=True)
+            env["BEL_NEMO_BASINKV_RAM_MIB"] = str(basinkv_ram_mib)
+            env["BEL_NEMO_BASINKV_SSD"] = str(basinkv_ssd)
+    if pf_flags:
+        env["BEL_NEMO_PF_IDX_BF16"] = "1"
+        env["BEL_NEMO_PF_MQA_ST3"] = "1"
+        env["BEL_NEMO_PF_SEED_MODE"] = "1"
 
     cmd = [
         server, "-m", model, "-ngl", "99", "--cpu-moe",
         "-ot", "^blk[.][0-9]+[.]attn_(q|k|v|gate|output)[.]weight$=CPU",
-        "--moe-cache-mib", "5504",
-        "-c", "4096", "-b", "32", "-ub", "32", "-np", "1", "-t", "6",
+        "--moe-cache-mib", str(moe_cache_mib),
+        "-c", str(ctx_size), "-b", "32", "-ub", "32", "-np", "1", "-t", "6",
         "--no-webui", "--no-warmup", "--port", str(port), "-lv", "4",
     ]
+    return env, cmd
+
+
+def collect_shard(
+    shard_id: str,
+    sessions: list[SessionSpec],
+    shards_dir: Path,
+    server: str,
+    model: str,
+    nss: str | None,
+    port: int,
+    victim_mib: int,
+    compact: bool,
+    stop_file: Path | None,
+    ctx_size: int = 4096,
+    moe_cache_mib: int = 5504,
+    basinkv: bool = False,
+    basinkv_ram_mib: int = 0,
+    basinkv_ssd: Path | None = None,
+    pf_flags: bool = False,
+    capture_events: bool = False,
+) -> dict:
+    shards_dir.mkdir(parents=True, exist_ok=True)
+    raw_nch2 = shards_dir / f"{shard_id}.raw.nch2"
+    nch2_p = shards_dir / f"{shard_id}.nch2"
+    nct1_p = shards_dir / f"{shard_id}.nct1"
+    nce1_p = Path(f"{nct1_p}.events.bin")
+    log_p = shards_dir / f"{shard_id}.server.log"
+    man_p = shards_dir / f"{shard_id}.json"
+
+    env, cmd = _build_server_env_and_cmd(
+        server=server, model=model, nss=nss, port=port, victim_mib=victim_mib,
+        ctx_size=ctx_size, moe_cache_mib=moe_cache_mib,
+        nct1_p=nct1_p, nch2_out_p=(raw_nch2 if compact else nch2_p),
+        basinkv=basinkv, basinkv_ram_mib=basinkv_ram_mib, basinkv_ssd=basinkv_ssd,
+        pf_flags=pf_flags, capture_events=capture_events,
+    )
 
     shard_man = {
         "shard_id": shard_id,
         "status": "running",
+        "ctx_size": int(ctx_size),
+        "ctx_tier": "short" if ctx_size <= 8192 else ("64k" if ctx_size <= 73728 else "128k"),
+        "basinkv": bool(basinkv),
+        "basinkv_ram_mib": int(basinkv_ram_mib),
+        "capture_events": bool(capture_events),
         "nct1": str(nct1_p),
+        "nce1": str(nce1_p) if capture_events else None,
         "nch2": str(nch2_p),
         "manifest": str(man_p),
         "compacted_drop_mix": bool(compact),
@@ -433,6 +499,173 @@ def collect_shard(
         if not ok:
             raise RuntimeError(f"NCH2 failed verification: {vinfo}")
 
+    if capture_events and nce1_p.exists():
+        shard_man["nce1_mb"] = round(nce1_p.stat().st_size / 1e6, 2)
+    shard_man["verify_nch2"] = vinfo
+    shard_man["sha256_nch2"] = sha256_file(nch2_p)
+    shard_man["sha256_nct1"] = sha256_file(nct1_p)
+    shard_man["nch2_mb"] = round(nch2_p.stat().st_size / 1e6, 2)
+    shard_man["nct1_mb"] = round(nct1_p.stat().st_size / 1e6, 2)
+    shard_man["elapsed_s"] = round(time.time() - t0, 1)
+    shard_man["interrupted"] = interrupted
+    shard_man["status"] = "ok"
+    tmp_m = man_p.with_suffix(".tmp.json")
+    tmp_m.write_text(json.dumps(shard_man, indent=2))
+    tmp_m.replace(man_p)
+    return shard_man
+
+
+def collect_long_group_shard(
+    shard_id: str,
+    group: LongContextGroup,
+    shards_dir: Path,
+    server: str,
+    model: str,
+    nss: str | None,
+    port: int,
+    victim_mib: int,
+    moe_cache_mib: int,
+    compact: bool,
+    basinkv_ram_mib: int,
+    basinkv_ssd: Path | None,
+    pf_flags: bool,
+    capture_events: bool,
+    stop_file: Path | None,
+) -> dict:
+    """Collect a populated 64K/128K group using safe append-only prefix reuse.
+
+    All turns belong to exactly one split and strictly extend the running KV/GDN state
+    via cache_prompt=True so the long document is prefilled ONCE without unsafe GDN
+    rollback or missing BasinKV slot-snapshot serialization.
+    """
+    shards_dir.mkdir(parents=True, exist_ok=True)
+    raw_nch2 = shards_dir / f"{shard_id}.raw.nch2"
+    nch2_p = shards_dir / f"{shard_id}.nch2"
+    nct1_p = shards_dir / f"{shard_id}.nct1"
+    nce1_p = Path(f"{nct1_p}.events.bin")
+    log_p = shards_dir / f"{shard_id}.server.log"
+    man_p = shards_dir / f"{shard_id}.json"
+
+    # Cap victim_mib at N22-validated ceiling for 128K zero-copy under MemoryMax=14G.
+    safe_victim = min(victim_mib, 11776) if (group.ctx_tokens > 73728 and basinkv_ram_mib <= 0) else victim_mib
+    env, cmd = _build_server_env_and_cmd(
+        server=server, model=model, nss=nss, port=port, victim_mib=safe_victim,
+        ctx_size=group.ctx_tokens, moe_cache_mib=moe_cache_mib,
+        nct1_p=nct1_p, nch2_out_p=(raw_nch2 if compact else nch2_p),
+        basinkv=True, basinkv_ram_mib=basinkv_ram_mib, basinkv_ssd=basinkv_ssd,
+        pf_flags=pf_flags, capture_events=capture_events,
+    )
+
+    shard_man = {
+        "shard_id": shard_id,
+        "status": "running",
+        "ctx_size": int(group.ctx_tokens),
+        "ctx_tier": group.ctx_tier,
+        "basinkv": True,
+        "basinkv_mode": "sub4k_ssd" if basinkv_ram_mib > 0 else "zc_ram",
+        "basinkv_ram_mib": int(basinkv_ram_mib),
+        "prefix_id": group.prefix_id,
+        "prefix_hash": group.prefix_hash,
+        "prefix_reuse_mode": "append_only_same_split",
+        "capture_events": bool(capture_events),
+        "nct1": str(nct1_p),
+        "nce1": str(nce1_p) if capture_events else None,
+        "nch2": str(nch2_p),
+        "manifest": str(man_p),
+        "compacted_drop_mix": bool(compact),
+        "sessions": [],
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    t0 = time.time()
+    interrupted = False
+    running_prompt = group.prefix_prompt
+    with log_p.open("w") as lf:
+        proc = subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT)
+        try:
+            wait_health(port, proc, timeout=180)
+            print(f"[{shard_id}] bel-server ready ({group.ctx_tier} {group.prefix_id}, {len(group.turns)} append-only turns)", flush=True)
+            for idx, sp in enumerate(group.turns, start=1):
+                if stop_file and stop_file.exists():
+                    print(f"[{shard_id}] stop file detected; stopping cleanly after {idx - 1} turns", flush=True)
+                    interrupted = True
+                    break
+                running_prompt = running_prompt + sp.prompt
+                rt0 = time.time()
+                resp = requests.post(
+                    f"http://127.0.0.1:{port}/completion",
+                    json={
+                        "prompt": running_prompt,
+                        "n_predict": sp.n_predict,
+                        "temperature": 0.0,
+                        "seed": 42,
+                        "ignore_eos": True,
+                        "cache_prompt": True,
+                        "return_tokens": True,
+                    },
+                    timeout=900,
+                )
+                resp.raise_for_status()
+                j = resp.json()
+                running_prompt = running_prompt + j.get("content", "")
+                toks = j.get("tokens", [])
+                deg, rep_ratio = is_degenerate(toks)
+                tim = j.get("timings", {})
+                rec = {
+                    "request_id": idx,
+                    "name": sp.name,
+                    "split": sp.split,
+                    "domain": sp.domain,
+                    "prompt_hash": sp.prompt_hash,
+                    "prefix_id": group.prefix_id,
+                    "prefix_hash": group.prefix_hash,
+                    "prefix_reused": idx > 1,
+                    "turn_idx": idx - 1,
+                    "ctx_tier": group.ctx_tier,
+                    "transition_hint": sp.transition_hint,
+                    "is_prompt_tail": idx == 1,
+                    "n_predict": sp.n_predict,
+                    "tokens_predicted": int(j.get("tokens_predicted") or len(toks)),
+                    "prompt_n": int(tim.get("prompt_n") or 0),
+                    "cache_n": int(tim.get("cache_n") or 0),
+                    "prompt_per_second": round(float(tim.get("prompt_per_second") or 0.0), 2),
+                    "predicted_per_second": round(float(tim.get("predicted_per_second") or 0.0), 3),
+                    "wall_s": round(time.time() - rt0, 2),
+                    "degenerate": deg,
+                    "repeat_4gram": rep_ratio,
+                    "tokens": toks,
+                }
+                shard_man["sessions"].append(rec)
+                print(
+                    f"  [{shard_id} turn {idx}/{len(group.turns)}] {sp.name:24s} "
+                    f"pn={rec['prompt_n']:6d} cache={rec['cache_n']:6d} "
+                    f"tok={rec['tokens_predicted']:3d} tps={rec['predicted_per_second']:5.2f} "
+                    f"wall={rec['wall_s']:.1f}s{' DEG' if deg else ''}",
+                    flush=True,
+                )
+        finally:
+            stop_server(proc)
+
+    if not shard_man["sessions"]:
+        shard_man["status"] = "empty"
+        if raw_nch2.exists():
+            raw_nch2.unlink()
+        man_p.write_text(json.dumps(shard_man, indent=2))
+        return shard_man
+
+    if compact and raw_nch2.exists():
+        cinfo = compact_nch2_drop_mix(raw_nch2, nch2_p)
+        ok, vinfo = verify_nch2_file(nch2_p)
+        if not ok:
+            raise RuntimeError(f"Compacted long NCH2 failed verification: {vinfo}")
+        raw_nch2.unlink()
+        shard_man["compact_info"] = cinfo
+    else:
+        ok, vinfo = verify_nch2_file(nch2_p)
+        if not ok:
+            raise RuntimeError(f"Long NCH2 failed verification: {vinfo}")
+
+    if capture_events and nce1_p.exists():
+        shard_man["nce1_mb"] = round(nce1_p.stat().st_size / 1e6, 2)
     shard_man["verify_nch2"] = vinfo
     shard_man["sha256_nch2"] = sha256_file(nch2_p)
     shard_man["sha256_nct1"] = sha256_file(nct1_p)
@@ -470,11 +703,34 @@ def main() -> int:
     ap.add_argument("--model", default=str(Path.home() / "Models/NemoChonk-Nano-95B-A7B.gguf"))
     ap.add_argument("--nss", default=str(Path.home() / "bench/n10c/nemochonk_experts.nss"))
     ap.add_argument("--victim-mib", type=int, default=11776)
+    ap.add_argument("--moe-cache-mib", type=int, default=5504)
+    ap.add_argument("--ctx", type=int, default=4096, help="Context size (4096, 69632, or 135168)")
+    ap.add_argument("--basinkv", type=int, choices=(0, 1), default=0, help="Enable lossless F16 BasinKV")
+    ap.add_argument("--basinkv-ram-mib", type=int, default=0, help="0=zero-copy RAM, >0=sub4k SSD overflow")
+    ap.add_argument("--basinkv-ssd", type=Path, default=None, help="Real NVMe backing path for BasinKV overflow")
+    ap.add_argument("--pf-flags", action="store_true", help="Enable N22 opt-in IDX_BF16, MQA_ST3, SEED_MODE")
+    ap.add_argument("--capture-events", action="store_true", help="Capture NCE1 eviction/reuse/SSD timing sidecar")
+    ap.add_argument("--slot-snapshot", action="store_true", help="Unsupported with BasinKV until C++ serialization exists")
+    ap.add_argument("--long-ctx-tier", choices=("none", "64k", "128k"), default="none",
+                    help="Optional populated long-context supplement using append-only same-split prefix reuse")
+    ap.add_argument("--long-prefixes", type=int, default=1, help="Number of long-context prefixes per split")
+    ap.add_argument("--long-turns", type=int, default=4, help="Append-only turns per long-context prefix")
+    ap.add_argument("--long-turn-tokens", type=int, default=128, help="Decode tokens per long-context turn")
     ap.add_argument("--port", type=int, default=18320)
     ap.add_argument("--stop-file", type=Path, default=None)
     ap.add_argument("--limit-val", type=int, default=0, help="Optional cap on val sessions for smoke/pilot")
     ap.add_argument("--limit-test", type=int, default=0, help="Optional cap on test_fixed sessions for smoke/pilot")
     args = ap.parse_args()
+
+    if args.slot_snapshot and (args.basinkv or args.long_ctx_tier != "none"):
+        raise SystemExit(
+            "ERROR: --slot-snapshot is unsafe with BasinKV because state_seq_get_data/set_data "
+            "do not serialize llama_basinkv pages yet. Use append-only prefix reuse instead."
+        )
+    if args.basinkv and args.basinkv_ram_mib > 0:
+        if not args.basinkv_ssd:
+            raise SystemExit("ERROR: --basinkv-ram-mib > 0 requires --basinkv-ssd on real NVMe.")
+        _validate_real_nvme_path(args.basinkv_ssd)
 
     out_dir = args.out_dir.expanduser().resolve()
     shards_dir = out_dir / "shards"
@@ -512,7 +768,7 @@ def main() -> int:
             pending.extend(s for s in train_pool if s.prompt_hash not in done_hashes)
 
     # Filter out train if only val/test needed or target already reached
-    if not pending:
+    if not pending and args.long_ctx_tier == "none":
         print("[n10e_collect] nothing pending; dataset up to date.", flush=True)
         print(json.dumps(man["totals"], indent=2), flush=True)
         return 0
@@ -575,14 +831,23 @@ def main() -> int:
             victim_mib=args.victim_mib,
             compact=not args.no_compact,
             stop_file=stop_file,
+            ctx_size=args.ctx,
+            moe_cache_mib=args.moe_cache_mib,
+            basinkv=bool(args.basinkv),
+            basinkv_ram_mib=args.basinkv_ram_mib,
+            basinkv_ssd=args.basinkv_ssd.expanduser() if args.basinkv_ssd else None,
+            pf_flags=args.pf_flags,
+            capture_events=args.capture_events,
         )
         if sh["status"] == "ok":
             man["shards"].append({
                 "shard_id": sh["shard_id"],
                 "status": "ok",
                 "split": cur_split,
+                "ctx_tier": sh.get("ctx_tier", "short"),
                 "nch2": sh["nch2"],
                 "nct1": sh["nct1"],
+                "nce1": sh.get("nce1"),
                 "manifest": sh["manifest"],
                 "nch2_mb": sh["nch2_mb"],
                 "nct1_mb": sh["nct1_mb"],
@@ -598,6 +863,81 @@ def main() -> int:
             save_manifest(out_dir, man)
             if sh.get("interrupted"):
                 break
+
+    # Optional representative populated long-context supplement (64K / 128K with BasinKV).
+    # Prefills each split-isolated prefix once and appends multiple turns so prefill never dominates.
+    if args.long_ctx_tier != "none" and not stop_file.exists():
+        all_groups: list[LongContextGroup] = []
+        for sp_name in args.splits:
+            all_groups.extend(build_long_context_groups(
+                ctx_tier=args.long_ctx_tier,
+                split=sp_name,
+                n_prefixes=args.long_prefixes,
+                n_turns=args.long_turns,
+                turn_tokens=args.long_turn_tokens,
+            ))
+        verify_zero_leakage_long(all_groups)
+        done_names = set(man.get("collected_names", []))
+        long_moe_mib = 5376 if args.long_ctx_tier == "128k" else args.moe_cache_mib
+        for grp in all_groups:
+            if stop_file.exists():
+                break
+            if args.max_minutes > 0 and (time.time() - t_start) / 60.0 >= args.max_minutes:
+                print(f"[n10e_collect] time budget {args.max_minutes}m reached before {grp.prefix_id}.", flush=True)
+                break
+            if all(any(dn.endswith(f":{t.name}") for dn in done_names) for t in grp.turns):
+                continue
+            free_gb = disk_free_gb(out_dir)
+            used_gb = dir_size_gb(out_dir)
+            if free_gb < args.min_free_gb or used_gb >= args.max_disk_gb:
+                print(f"[n10e_collect] disk guard before long shard: free={free_gb:.2f} GiB used={used_gb:.2f} GiB", flush=True)
+                break
+            shard_id = f"shard_{shard_idx:04d}_{grp.ctx_tier}_{grp.split}_{grp.prefix_id}"
+            shard_idx += 1
+            sh = collect_long_group_shard(
+                shard_id=shard_id,
+                group=grp,
+                shards_dir=shards_dir,
+                server=args.server,
+                model=args.model,
+                nss=args.nss,
+                port=args.port,
+                victim_mib=args.victim_mib,
+                moe_cache_mib=long_moe_mib,
+                compact=not args.no_compact,
+                basinkv_ram_mib=args.basinkv_ram_mib,
+                basinkv_ssd=args.basinkv_ssd.expanduser() if args.basinkv_ssd else None,
+                pf_flags=args.pf_flags,
+                capture_events=args.capture_events,
+                stop_file=stop_file,
+            )
+            if sh["status"] == "ok":
+                man["shards"].append({
+                    "shard_id": sh["shard_id"],
+                    "status": "ok",
+                    "split": grp.split,
+                    "ctx_tier": grp.ctx_tier,
+                    "prefix_id": grp.prefix_id,
+                    "prefix_hash": grp.prefix_hash,
+                    "prefix_reuse_mode": sh["prefix_reuse_mode"],
+                    "nch2": sh["nch2"],
+                    "nct1": sh["nct1"],
+                    "nce1": sh.get("nce1"),
+                    "manifest": sh["manifest"],
+                    "nch2_mb": sh["nch2_mb"],
+                    "nct1_mb": sh["nct1_mb"],
+                    "sha256_nch2": sh["sha256_nch2"],
+                    "sha256_nct1": sh["sha256_nct1"],
+                    "n_sessions": len(sh["sessions"]),
+                })
+                for s in sh["sessions"]:
+                    man["collected_prompt_hashes"][s["prompt_hash"]] = s["split"]
+                    man["collected_names"].append(f"{sh['shard_id']}:{s['name']}")
+                    new_tok_collected += int(s["tokens_predicted"])
+                recompute_totals(man)
+                save_manifest(out_dir, man)
+                if sh.get("interrupted"):
+                    break
 
     print(f"[n10e_collect] finished new_tok={new_tok_collected} elapsed={time.time() - t_start:.1f}s", flush=True)
     print(json.dumps(man["totals"], indent=2), flush=True)

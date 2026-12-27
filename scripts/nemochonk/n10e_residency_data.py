@@ -185,6 +185,11 @@ def extract_sessions_from_nct1(nct1_path: Path, manifest_path: Path | None = Non
             "name": sm.get("name", f"req_{rid}"),
             "split": sm.get("split", "unknown"),
             "domain": sm.get("domain", "unknown"),
+            "ctx_tier": sm.get("ctx_tier", "short"),
+            "prefix_id": sm.get("prefix_id", ""),
+            "prefix_reused": bool(sm.get("prefix_reused", False)),
+            "turn_idx": int(sm.get("turn_idx", 0)),
+            "is_prompt_tail": bool(sm.get("is_prompt_tail", True)),
             "transition_hint": bool(sm.get("transition_hint", False)),
             "degenerate": bool(sm.get("degenerate", False)),
             "positions": np.array(positions, dtype=np.int32),
@@ -207,13 +212,15 @@ def build_dataset_residency(
         k: [] for k in (
             "ids", "scores", "residency", "past_gap", "past_freq", "dec_freq",
             "fwd_dist", "reuse_bits", "valid_h", "positions", "token_ids",
-            "session_idx", "tok_in_session", "is_transition_window",
+            "session_idx", "tok_in_session", "is_transition_window", "is_prompt_tail_window",
         )
     }
     session_table = []
     seen_session_keys = set()
     summary_rates = {str(h): {"hits": 0, "total": 0} for h in horizons}
     res_counts = [0, 0, 0]
+    prompt_tail_res = [0, 0, 0]
+    steady_res = [0, 0, 0]
 
     for src_tag, nct_p, man_p in sources:
         if not nct_p.exists():
@@ -240,6 +247,11 @@ def build_dataset_residency(
             else:
                 tw[: min(16, T)] = 1  # session start transition window
 
+            # Mark prompt-tail-to-decode burst (first 16 decode tokens after prefill)
+            ptw = np.zeros(T, dtype=np.uint8)
+            if s["is_prompt_tail"]:
+                ptw[: min(16, T)] = 1
+
             for k in ("ids", "scores", "residency", "past_gap", "past_freq", "dec_freq",
                       "fwd_dist", "reuse_bits", "valid_h"):
                 chunks[k].append(lbl[k])
@@ -248,10 +260,21 @@ def build_dataset_residency(
             chunks["session_idx"].append(np.full(T, sidx, dtype=np.int32))
             chunks["tok_in_session"].append(np.arange(T, dtype=np.int32))
             chunks["is_transition_window"].append(tw)
+            chunks["is_prompt_tail_window"].append(ptw)
 
             res_vals, cnts = np.unique(lbl["residency"], return_counts=True)
             for rv, c in zip(res_vals.tolist(), cnts.tolist()):
                 res_counts[rv] += c
+            pt_mask = ptw.astype(bool)
+            if pt_mask.any():
+                rv_p, c_p = np.unique(lbl["residency"][pt_mask], return_counts=True)
+                for rv, c in zip(rv_p.tolist(), c_p.tolist()):
+                    prompt_tail_res[rv] += c
+            st_mask = ~pt_mask
+            if st_mask.any():
+                rv_s, c_s = np.unique(lbl["residency"][st_mask], return_counts=True)
+                for rv, c in zip(rv_s.tolist(), c_s.tolist()):
+                    steady_res[rv] += c
             for hi, h in enumerate(horizons):
                 vh = lbl["valid_h"][:, hi]
                 if vh.any():
@@ -265,6 +288,11 @@ def build_dataset_residency(
                 "name": s["name"],
                 "split": s["split"],
                 "domain": s["domain"],
+                "ctx_tier": s["ctx_tier"],
+                "prefix_id": s["prefix_id"],
+                "prefix_reused": s["prefix_reused"],
+                "turn_idx": s["turn_idx"],
+                "is_prompt_tail": s["is_prompt_tail"],
                 "transition_hint": s["transition_hint"],
                 "n_tokens": int(T),
             })
@@ -284,6 +312,8 @@ def build_dataset_residency(
     tmp_p.replace(out_path)
 
     total_res = max(sum(res_counts), 1)
+    pt_tot = max(sum(prompt_tail_res), 1)
+    st_tot = max(sum(steady_res), 1)
     summary = {
         "out_path": str(out_path),
         "size_mb": round(out_path.stat().st_size / 1e6, 2),
@@ -297,8 +327,21 @@ def build_dataset_residency(
             "host_hit": round(res_counts[1] / total_res, 4),
             "gpu_hit": round(res_counts[2] / total_res, 4),
         },
+        "prompt_tail_16_residency_frac": {
+            "ssd_miss": round(prompt_tail_res[0] / pt_tot, 4),
+            "host_hit": round(prompt_tail_res[1] / pt_tot, 4),
+            "gpu_hit": round(prompt_tail_res[2] / pt_tot, 4),
+        },
+        "steady_residency_frac": {
+            "ssd_miss": round(steady_res[0] / st_tot, 4),
+            "host_hit": round(steady_res[1] / st_tot, 4),
+            "gpu_hit": round(steady_res[2] / st_tot, 4),
+        },
         "reuse_rate_by_horizon": {
             h: round(v["hits"] / max(v["total"], 1), 4) for h, v in summary_rates.items()
+        },
+        "deadline_slack_ms_ref": {
+            f"h{h}": round(h * 1.15 - 2.07, 3) for h in (1, 2, 3, 4, 5, 6)
         },
         "censored_horizons_note": "Use valid_h[:, hi] mask during training so session tails are never mislabeled.",
         "sessions": session_table,

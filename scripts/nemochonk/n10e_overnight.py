@@ -127,6 +127,14 @@ def main() -> int:
     ap.add_argument("--skip-residency", action="store_true")
     ap.add_argument("--disable-auto-stop", action="store_true")
     ap.add_argument("--prevmoe", action="store_true")
+    ap.add_argument("--capture-events", action="store_true", help="Record NCE1 eviction/reuse/deadline sidecars")
+    ap.add_argument("--long-ctx-tier", choices=("none", "64k", "128k"), default="none",
+                    help="Optional representative 64K/128K supplement appended after short-context collection")
+    ap.add_argument("--long-prefixes", type=int, default=1)
+    ap.add_argument("--long-turns", type=int, default=4)
+    ap.add_argument("--long-turn-tokens", type=int, default=128)
+    ap.add_argument("--basinkv-ram-mib", type=int, default=0)
+    ap.add_argument("--basinkv-ssd", type=Path, default=None)
     args = ap.parse_args()
 
     work = args.work_dir.expanduser().resolve()
@@ -191,6 +199,8 @@ def main() -> int:
         ]
         if args.mixed_lengths:
             cmd.append("--mixed-lengths")
+        if args.capture_events:
+            cmd.append("--capture-events")
         if args.limit_val > 0:
             cmd += ["--limit-val", str(args.limit_val)]
         if args.limit_test > 0:
@@ -239,6 +249,8 @@ def main() -> int:
             ]
             if args.mixed_lengths:
                 col_cmd.append("--mixed-lengths")
+            if args.capture_events:
+                col_cmd.append("--capture-events")
             rc = run_step(col_cmd, log_path, f"collect_to_{b}")
             if rc != 0:
                 raise RuntimeError(f"collect_to_{b} failed rc={rc}")
@@ -321,6 +333,40 @@ def main() -> int:
             write_status(work, status)
             print(f"[orchestrator] disk guard reached ({free_gb:.1f} GiB free); stopping cleanly.", flush=True)
             break
+
+    # Optional bounded long-context supplement (prefills each split-isolated prefix once).
+    if args.long_ctx_tier != "none" and not stop_file.exists() and (time.time() - t_start) < max_s:
+        free_gb = shutil.disk_usage(work).free / (1024 ** 3)
+        if free_gb >= args.min_free_gb:
+            rem_min = max(1.0, (max_s - (time.time() - t_start)) / 60.0)
+            status["stage"] = f"collect_long_{args.long_ctx_tier}"
+            write_status(work, status)
+            lc_cmd = [
+                py_sys, "-u", str(scripts / "n10e_collect.py"),
+                "--out-dir", str(data_dir),
+                "--full19-dir", str(args.full19_dir),
+                "--splits", "val", "test_fixed", "train",
+                "--target-train-tokens", "1",
+                "--long-ctx-tier", args.long_ctx_tier,
+                "--long-prefixes", str(args.long_prefixes),
+                "--long-turns", str(args.long_turns),
+                "--long-turn-tokens", str(args.long_turn_tokens),
+                "--pf-flags",
+                "--max-disk-gb", str(args.max_disk_gb),
+                "--min-free-gb", str(args.min_free_gb),
+                "--max-minutes", f"{rem_min:.1f}",
+                "--victim-mib", str(args.victim_mib),
+                "--port", str(args.port),
+                "--stop-file", str(stop_file),
+            ]
+            if args.capture_events:
+                lc_cmd.append("--capture-events")
+            if args.basinkv_ram_mib > 0 and args.basinkv_ssd:
+                lc_cmd += ["--basinkv-ram-mib", str(args.basinkv_ram_mib), "--basinkv-ssd", str(args.basinkv_ssd)]
+            rc = run_step(lc_cmd, log_path, f"collect_long_{args.long_ctx_tier}")
+            if rc != 0:
+                print(f"[orchestrator] WARNING: long-context supplement rc={rc}", flush=True)
+            ensure_no_bel_server()
 
     if status["stage"].startswith(("collect_", "train_", "eval_", "residency_")):
         status["stage"] = "complete"

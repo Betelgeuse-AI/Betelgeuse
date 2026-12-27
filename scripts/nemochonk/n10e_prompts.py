@@ -456,6 +456,148 @@ def verify_zero_leakage(train: list[SessionSpec], val: list[SessionSpec],
         )
 
 
+@dataclass(frozen=True)
+class LongContextGroup:
+    """Single populated long-context prefix shared across same-split append-only turns.
+
+    Enforces strict split isolation: a prefix_id and prefix_hash belong to exactly one
+    split (train, val, or test_fixed) so no long-context document leaks across splits.
+    """
+    prefix_id: str
+    split: str          # "train" | "val" | "test_fixed"
+    ctx_tier: str       # "64k" | "128k"
+    ctx_tokens: int     # target -c size (69632 or 135168)
+    prefix_domain: str
+    prefix_prompt: str
+    prefix_hash: str
+    turns: tuple[SessionSpec, ...]
+
+
+_LONG_CORPUS_BLOCKS: dict[str, list[str]] = {
+    "code": [
+        "def merge_intervals(spans):\n    spans = sorted(spans, key=lambda x: x[0])\n    out = []\n    for s, e in spans:\n        if not out or s > out[-1][1]:\n            out.append([s, e])\n        elif e > out[-1][1]:\n            out[-1][1] = e\n    return out\n",
+        "struct RingSlot { uint64_t seq; uint32_t len; uint32_t flags; uint8_t data[240]; };\nstatic_assert(sizeof(RingSlot) == 256);\n",
+        "func retryBackoff(attempt int, base time.Duration) time.Duration {\n    if attempt <= 0 { return base }\n    d := base << min(attempt, 6)\n    return d + time.Duration(attempt*17)*time.Millisecond\n}\n",
+    ],
+    "systems": [
+        "Postmortem note: queue depth saturation on the DRAM-less NVMe controller caused 4 KiB read latency spikes from 250 us to 2,300 us whenever background 3.2 MiB sequential reads overlapped with random page lookups.\n",
+        "Architecture log: separating immutable index keys from paged KV payload allows exact top-k selection with bounded VRAM while spilling cold value rows to 4 KiB aligned storage slots.\n",
+        "Release checklist: verify checksums, confirm memory ceiling under cgroup MemoryMax=14G, record peak RSS and swap, preserve zero-leakage train/val/test boundaries, and validate cold-request p50/p95 throughput.\n",
+    ],
+    "science": [
+        "Field summary: seismic P-waves propagate through both solid mantle and liquid outer core via longitudinal compression, whereas transverse S-waves attenuate completely at the core-mantle boundary.\n",
+        "Notes on optics: total internal reflection occurs when light moves from a higher refractive index core into a lower index cladding at an angle exceeding arcsin(n2 / n1).\n",
+        "Observation record: wild yeast ferments simple sugars into ethanol and carbon dioxide while lactobacilli lower pH via lactic and acetic acids, stabilizing crumb structure across repeated feeds.\n",
+    ],
+    "prose": [
+        "At dawn the harbour fog sat flush against the timber pilings, softening the clink of halyards until the ferry horn broke across the bay and sent thin ripples under the stone quay.\n",
+        "Inside the workshop each brass gauge hung on a labeled peg above jars of mineral oil, dried pitch, and neatly folded paper notes describing springs repaired three decades earlier.\n",
+        "When the late rain thinned over the limestone ridge, steam drifted up from the dark slate roofs and the valley train bell sounded clear from two miles east.\n",
+    ],
+}
+
+_LONG_TURN_PROMPTS: dict[str, list[tuple[str, str, bool]]] = {
+    "train": [
+        ("coding", "Write a compact Python helper that tracks sliding-window 4 KiB page reuse distance and flags cold evictions.", False),
+        ("reasoning", "Compute the expected queue wait time when 85 random 4 KiB reads compete with one 3.2 MiB sequential read on a single NVMe channel; show assumptions.", False),
+        ("structured", "Emit a valid JSON summary schema capturing prefix_id, ctx_tier, turn_idx, ssd_miss_rate, and deadline_slack_ms.", False),
+        ("transition", "First give a 2-sentence note on copy-on-write extent trees. Then switch topics abruptly and describe dawn inside a coastal lighthouse.", True),
+        ("tool_call", "Emit two JSON tool calls to inspect high p99 latency on an NVMe-backed inference node and verify disk headroom.", False),
+        ("prose", "Summarize the narrative arc and operational risks hinted at in the preceding logbook in one tight paragraph.", False),
+        ("general", "Explain why larger host RAM reduces both expert SSD misses and head-of-line blocking for paged KV reads.", False),
+        ("unseen", "Explain how Gray-coded pointers prevent metastability glitches in an asynchronous hardware FIFO.", False),
+    ],
+    "val": [
+        ("coding", "Write a concise C++ struct implementing a lock-free single-producer single-consumer ring index update with acquire/release ordering.", False),
+        ("reasoning", "If 97.3% of requested KV rows hit RAM and each missed 4 KiB sub-page fetches 8 rows, derive the upper bound on physical read amplification.", False),
+        ("transition", "Briefly explain Bloom filter false positive rates, then abruptly shift to describing rain on an autumn botanical conservatory roof.", True),
+        ("structured", "Emit valid YAML specifying safe rollout gates for a long-context inference campaign with disk and RAM guards.", False),
+    ],
+    "test_fixed": [
+        ("coding", "Write a minimal Python function that checks SHA-256 prefix isolation between train, val, and test splits and raises on overlap.", False),
+        ("reasoning", "Show why non-overlap between a 1.15 ms layer compute budget and a 2.07 ms expert SSD read limits h=1 prefetch on-time delivery.", False),
+        ("transition", "Write a crisp SQL query for 30-day rolling error rates, then switch topics completely to describe a quiet morning bakery in Lyon.", True),
+        ("unseen", "Explain bond duration and convexity intuition and state one limitation when yield curves twist non-parallelly.", False),
+    ],
+}
+
+
+def build_long_prefix(prefix_id: str, split: str, target_tokens: int,
+                      prefix_domain: str = "systems", idx: int = 0) -> tuple[str, str]:
+    """Deterministically synthesize a split-isolated populated context (~target_tokens)."""
+    blocks = _LONG_CORPUS_BLOCKS[prefix_domain]
+    alt_blocks = _LONG_CORPUS_BLOCKS["code" if prefix_domain != "code" else "systems"]
+    target_chars = int(target_tokens * 3.85)
+    parts = [f"<<< LONG_CTX split={split} prefix_id={prefix_id} domain={prefix_domain} shard={idx} >>>\n"]
+    cur_len = len(parts[0])
+    step = 0
+    while cur_len < target_chars:
+        src = blocks if (step % 4 != 3) else alt_blocks
+        body = src[(step + idx) % len(src)]
+        line = f"[{split}:{prefix_id}:sec{step:04d}] {body}"
+        parts.append(line)
+        cur_len += len(line)
+        step += 1
+    parts.append(f"<<< END_LONG_CTX split={split} prefix_id={prefix_id} sections={step} >>>\n")
+    text = "".join(parts)
+    return text, hash_prompt(text)
+
+
+def build_long_context_groups(ctx_tier: str, split: str, n_prefixes: int = 1,
+                              n_turns: int = 4, turn_tokens: int = 128) -> list[LongContextGroup]:
+    """Build split-isolated long-context prefix groups for append-only collection."""
+    tier = ctx_tier.lower()
+    if tier == "64k":
+        target_tok = 64000
+        ctx_cap = 69632
+    elif tier == "128k":
+        target_tok = 128000
+        ctx_cap = 135168
+    else:
+        raise ValueError(f"Unsupported long-context tier: {ctx_tier!r} (expected '64k' or '128k')")
+
+    dom_cycle = ["systems", "code", "science", "prose"]
+    turn_bank = _LONG_TURN_PROMPTS[split]
+    groups: list[LongContextGroup] = []
+    for p_idx in range(n_prefixes):
+        pdom = dom_cycle[p_idx % len(dom_cycle)]
+        pid = f"lc_{tier}_{split}_{p_idx:02d}_{pdom}"
+        p_text, p_hash = build_long_prefix(pid, split, target_tok, prefix_domain=pdom, idx=p_idx)
+        turns: list[SessionSpec] = []
+        for t_idx in range(n_turns):
+            dom, prompt_body, tr_hint = turn_bank[(p_idx * n_turns + t_idx) % len(turn_bank)]
+            turn_prompt = f"\n[Task turn {t_idx} for {pid} ({split}/{dom})]: {prompt_body}\nAnswer:"
+            turns.append(make_session(
+                f"{pid}_t{t_idx:02d}", split, dom, turn_prompt,
+                n_predict=turn_tokens, transition_hint=tr_hint,
+            ))
+        groups.append(LongContextGroup(
+            prefix_id=pid,
+            split=split,
+            ctx_tier=tier,
+            ctx_tokens=ctx_cap,
+            prefix_domain=pdom,
+            prefix_prompt=p_text,
+            prefix_hash=p_hash,
+            turns=tuple(turns),
+        ))
+    return groups
+
+
+def verify_zero_leakage_long(groups: list[LongContextGroup]) -> None:
+    """Assert zero prefix_hash or turn prompt_hash overlap across splits."""
+    prefix_owner: dict[str, str] = {}
+    turn_owner: dict[str, str] = {}
+    for g in groups:
+        if g.prefix_hash in prefix_owner and prefix_owner[g.prefix_hash] != g.split:
+            raise ValueError(f"Long-context prefix leakage: {g.prefix_id} hash={g.prefix_hash} across {prefix_owner[g.prefix_hash]} and {g.split}")
+        prefix_owner[g.prefix_hash] = g.split
+        for t in g.turns:
+            if t.prompt_hash in turn_owner and turn_owner[t.prompt_hash] != g.split:
+                raise ValueError(f"Long-context turn leakage: {t.name} hash={t.prompt_hash} across {turn_owner[t.prompt_hash]} and {g.split}")
+            turn_owner[t.prompt_hash] = g.split
+
+
 if __name__ == "__main__":
     tr = build_train_pool(max_sessions=700)
     verify_zero_leakage(tr, VAL_SESSIONS, TEST_FIXED_SESSIONS)
