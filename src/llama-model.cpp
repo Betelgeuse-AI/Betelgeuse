@@ -3710,6 +3710,14 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                         host_gpu_resident ? "gpu-resident" : "host", host_kv_format ? "nvfp4" : "q4_0");
                             }
                         }
+                        const bool nemo_basinkv_dummy = (arch == LLM_ARCH_NEMOCHONK && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+                            []() { const char * e = std::getenv("BEL_NEMO_BASINKV"); return e && std::atoi(e) != 0; }());
+                        if (nemo_basinkv_dummy) {
+                            if (params.type_k != GGML_TYPE_F16 || params.type_v != GGML_TYPE_F16) {
+                                throw std::runtime_error("BEL_NEMO_BASINKV=1 requires lossless F16 KV cache (-ctk f16 -ctv f16)");
+                            }
+                            LLAMA_LOG_INFO("%s: NemoChonk BasinKV lossless F16 enabled (dummy attn GPU placeholder, full GPU idx_k)\n", __func__);
+                        }
                         // sparse attention over a per-token indexer cache, in its own memory type
                         res = new llama_memory_hybrid_idx(
                             /* model             */ *this,
@@ -3737,7 +3745,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* host_write_rows   */ std::max<uint32_t>(cparams.n_ubatch, 8192),
                             /* host_kv_format    */ host_kv_format,
                             /* kv_hot_mib        */ params.kv_hot_mib,
-                            /* kv_gpu_resident   */ host_gpu_resident);
+                            /* kv_gpu_resident   */ host_gpu_resident,
+                            /* dummy_attn        */ nemo_basinkv_dummy);
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,

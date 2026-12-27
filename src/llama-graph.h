@@ -26,6 +26,7 @@ struct llama_hadamard;
 
 class llama_moe_cache;
 class llama_nemo_bf16win;
+class llama_basinkv;
 struct llama_weight_scales;
 
 struct llama_memory_context_i;
@@ -940,6 +941,8 @@ struct llm_graph_params {
     bool verify = false;
     // packed BF16 window copies of dense nemochonk weights (nullptr when disabled)
     const llama_nemo_bf16win * nemo_bf16win = nullptr;
+    // lossless F16 paged BasinKV store for nemochonk sparse MQA layers (nullptr when disabled)
+    llama_basinkv * nemo_basinkv = nullptr;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -1206,6 +1209,7 @@ struct llm_graph_context {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
     const llama_nemo_bf16win     * nemo_bf16win;
+    llama_basinkv                * nemo_basinkv;
     const std::unordered_map<const ggml_tensor *, ggml_tensor *> * prefill_stage_map;
 
     const llama_hadamard * hdmd;

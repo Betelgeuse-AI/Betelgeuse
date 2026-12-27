@@ -91,6 +91,7 @@ struct llama_nemo_pager {
     size_t shadow_count = 0;
     size_t shadow_limit = 0;
     int host_policy = 0; // 0=clock, 1=lru_fifo, 2=score_sample
+    std::atomic<bool> kv_io_busy{false};
     int pf_demand_gate = 0; // >0: skip prefetch if current layer issued > gate demand SSD reads
     bool pressure = false;
     bool probation = false;

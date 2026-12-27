@@ -47,7 +47,8 @@ llama_memory_hybrid::llama_memory_hybrid(
                  uint32_t   host_write_rows,
                  uint32_t   host_kv_format,
                  int32_t    kv_hot_mib,
-                 int32_t    kv_gpu_resident) :
+                 int32_t    kv_gpu_resident,
+                     bool   dummy_attn) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -60,7 +61,7 @@ llama_memory_hybrid::llama_memory_hybrid(
         offload && (!host_attn || [] {
             const char * v = std::getenv("BEL_QSA_ROTATIONS");
             return v && std::strcmp(v, "1") == 0;
-        }()),
+        }()) && !dummy_attn,
         unified,
         kv_size,
         n_seq_max,
@@ -74,7 +75,8 @@ llama_memory_hybrid::llama_memory_hybrid(
         nullptr,
         "",
         false,
-        host_attn
+        host_attn,
+        dummy_attn
     )),
     mem_recr(new llama_memory_recurrent(
         model,

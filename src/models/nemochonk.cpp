@@ -2,6 +2,7 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 #include "llama-nemo-bf16win.h"
+#include "llama-basinkv.h"
 
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
@@ -280,6 +281,60 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     auto * q = ggml_reshape_3d(ctx0, mm_bf16win(l.wq, x), n_embd_head_k, n_head, n_tokens);
     auto * k = ggml_reshape_3d(ctx0, mm_bf16win(l.wk, x), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
     auto * v = ggml_reshape_3d(ctx0, mm_bf16win(l.wv, x), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
+    const auto * hyb_ctx = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx);
+    if (hyb_ctx && hyb_ctx->has_dummy_attn() && (!nemo_basinkv || n_tokens != 1)) {
+        // Reserve/no_alloc graph path or multi-token fallback: do not view 1-cell dummy KV storage.
+        auto * out = ggml_reshape_2d(ctx0, ggml_cont(ctx0, q), n_embd_head_v * n_head, n_tokens);
+        return mm_bf16win(l.wo, out);
+    }
+    if (nemo_basinkv && n_tokens == 1 && nemo_basinkv->is_layer_managed(il)) {
+        const auto * idx_cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
+        const auto * attn = inp->get_attn();
+        const int64_t dim = hparams.indexer_head_size;
+        const int64_t heads = hparams.indexer_n_head;
+        auto * ik = build_lora_mm(l.indexer_attn_k, x);
+        ik = build_norm(ik, l.indexer_k_norm, l.indexer_k_norm_b, LLM_NORM, il);
+        ik = ggml_reshape_3d(ctx0, ik, dim, 1, n_tokens);
+        ggml_build_forward_expand(gf, idx_cache->cpy_k(ctx0, ik, attn->get_k_idxs(), il));
+
+        const int32_t n_kv = int32_t(idx_cache->get_n_kv());
+        const int32_t pos = n_kv - 1;
+        const int32_t topk = int32_t(hparams.indexer_top_k);
+        ggml_tensor * indices = nullptr;
+        if (n_kv > topk) {
+            auto * keys = idx_cache->get_k(ctx0, il);
+            const int64_t streams = keys->ne[3];
+            const int64_t tokens = n_tokens / streams;
+            auto * iq = build_norm(x, l.indexer_q_norm, l.indexer_q_norm_b, LLM_NORM, il);
+            iq = ggml_reshape_4d(ctx0, build_lora_mm(l.indexer_attn_q_b, iq), dim, heads, tokens, streams);
+            auto * weights = ggml_scale(ctx0, build_lora_mm(l.indexer_proj, x), 1.0f / sqrtf(float(dim * heads)));
+            weights = ggml_reshape_4d(ctx0, weights, heads, tokens, 1, streams);
+            auto * mask = attn->self_attn_mask.raw;
+            auto * scores = ggml_lightning_indexer(ctx0, iq, keys, weights,
+                    mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
+            cb(scores, "indexer_score", il);
+            indices = ggml_top_k(ctx0, scores, topk);
+            cb(indices, "indexer_top_k", il);
+        }
+        static char bkv_op_id[] = "nemo_basinkv_mqa";
+        ggml_tensor * qc = ggml_cont(ctx0, q);
+        ggml_tensor * kc = ggml_cont(ctx0, k);
+        ggml_tensor * vc = ggml_cont(ctx0, v);
+        ggml_tensor * args[4] = { qc, kc, vc, indices };
+        const int n_args = indices ? 4 : 3;
+        auto * out = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd_head_v, n_head, 1, 1, args, n_args, nullptr, 1, bkv_op_id);
+        int32_t * p = out->op_params + GGML_INTERNAL_OP_PARAMS;
+        uint64_t fn_u = reinterpret_cast<uint64_t>(&llama_basinkv::decode_append_gather_cb);
+        uint64_t ctx_u = reinterpret_cast<uint64_t>(nemo_basinkv);
+        std::memcpy(p + 0, &fn_u, sizeof(uint64_t));
+        std::memcpy(p + 2, &ctx_u, sizeof(uint64_t));
+        p[4] = il;
+        p[5] = pos;
+        p[6] = n_kv;
+        p[7] = topk;
+        out = ggml_reshape_2d(ctx0, out, n_embd_head_v * n_head, 1);
+        return mm_bf16win(l.wo, out);
+    }
     auto * mask = build_indexer_mask(inp, x, il);
     auto * out = build_attn(inp->get_attn(), nullptr, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, mask);
     return mm_bf16win(l.wo, out);

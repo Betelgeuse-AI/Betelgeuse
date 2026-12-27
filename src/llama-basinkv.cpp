@@ -1,0 +1,664 @@
+#include "llama-basinkv.h"
+#include "llama-impl.h"
+
+#if defined(__linux__)
+#include <fcntl.h>
+#include <liburing.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#if defined(GGML_USE_CUDA)
+#include <cuda_runtime_api.h>
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <unordered_map>
+
+namespace {
+
+static double bkv_now_ms() {
+    using clk = std::chrono::steady_clock;
+    return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count();
+}
+
+static bool bkv_write_all(int fd, const void * buf, size_t len, uint64_t off) {
+    const uint8_t * p = static_cast<const uint8_t *>(buf);
+    size_t done = 0;
+    while (done < len) {
+        ssize_t w = pwrite(fd, p + done, len - done, off_t(off + done));
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (w == 0) return false;
+        done += size_t(w);
+    }
+    return true;
+}
+
+static bool bkv_read_all(int fd, void * buf, size_t len, uint64_t off) {
+    uint8_t * p = static_cast<uint8_t *>(buf);
+    size_t done = 0;
+    while (done < len) {
+        ssize_t r = pread(fd, p + done, len - done, off_t(off + done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        done += size_t(r);
+    }
+    return true;
+}
+
+} // namespace
+
+llama_basinkv::~llama_basinkv() {
+    if (h_stage_k) {
+#if defined(GGML_USE_CUDA)
+        if (stage_pinned) {
+            cudaFreeHost(h_stage_k);
+        } else
+#endif
+        {
+            free(h_stage_k);
+        }
+        h_stage_k = nullptr;
+        h_stage_v = nullptr;
+    }
+#if defined(__linux__)
+    if (ring) {
+        io_uring_queue_exit(ring);
+        delete ring;
+        ring = nullptr;
+    }
+    if (ssd_fd >= 0) {
+        close(ssd_fd);
+        ssd_fd = -1;
+    }
+#endif
+    if (pool_base) {
+        free(pool_base);
+        pool_base = nullptr;
+    }
+}
+
+bool llama_basinkv::init(const std::vector<int32_t> & mqa_layers,
+                         int32_t n_ctx_in,
+                         int32_t top_k_in,
+                         size_t  ram_mib,
+                         const char * ssd_path,
+                         io_busy_cb_t io_cb_in,
+                         void * io_cb_user_in) {
+    std::lock_guard<std::mutex> lk(mu);
+    if (mqa_layers.empty() || n_ctx_in <= 0 || top_k_in <= 0) {
+        return false;
+    }
+    n_mqa = int32_t(mqa_layers.size());
+    ctx_cap = n_ctx_in;
+    n_pages = (n_ctx_in + PAGE_TOKENS - 1) / PAGE_TOKENS;
+    topk_cap = top_k_in;
+    io_cb = io_cb_in;
+    io_cb_user = io_cb_user_in;
+
+    int32_t max_il = 0;
+    for (int32_t il : mqa_layers) max_il = std::max(max_il, il);
+    il_to_mi.assign(size_t(max_il) + 1, -1);
+    for (int32_t mi = 0; mi < n_mqa; ++mi) {
+        il_to_mi[size_t(mqa_layers[mi])] = mi;
+    }
+
+    const int64_t total_pages = int64_t(n_mqa) * int64_t(n_pages);
+    const size_t total_bytes = size_t(total_pages) * PAGE_BYTES;
+
+    // Determine whether SSD backing is required.
+    const size_t ram_req_bytes = (ram_mib > 0) ? (ram_mib * 1024ULL * 1024ULL) : total_bytes;
+    int64_t want_slots = int64_t(ram_req_bytes / PAGE_BYTES);
+    // Always keep at least enough slots to hold one decode gather (top_k rows worst case) + active tail pages.
+    const int64_t min_slots = std::min<int64_t>(total_pages, int64_t(topk_cap) + int64_t(n_mqa) * 2);
+    if (want_slots < min_slots) want_slots = min_slots;
+    if (want_slots >= total_pages) {
+        want_slots = total_pages;
+        use_ssd = false;
+    } else {
+        use_ssd = (ssd_path && *ssd_path);
+        if (!use_ssd) {
+            LLAMA_LOG_ERROR("basinkv: context requires %.1f MiB > ram budget %.1f MiB and no SSD path given\n",
+                total_bytes / 1048576.0, ram_req_bytes / 1048576.0);
+            return false;
+        }
+    }
+
+    ram_slots = int32_t(want_slots);
+    pool_bytes = size_t(ram_slots) * PAGE_BYTES;
+    void * mem = nullptr;
+    if (posix_memalign(&mem, 4096, pool_bytes) != 0 || !mem) {
+        LLAMA_LOG_ERROR("basinkv: posix_memalign(%.1f MiB) failed\n", pool_bytes / 1048576.0);
+        return false;
+    }
+    pool_base = static_cast<uint8_t *>(mem);
+    dir.assign(size_t(total_pages), -1);
+    slots.assign(size_t(ram_slots), slot_meta{});
+    page_written.assign(size_t(total_pages), 0);
+    clock_hand = 0;
+
+    // Pinned host staging buffer for lossless F16 K+V gather -> H2D DMA.
+    const size_t stage_bytes = size_t(topk_cap) * ROW_BYTES * 2;
+#if defined(GGML_USE_CUDA)
+    void * stg = nullptr;
+    if (cudaHostAlloc(&stg, stage_bytes, cudaHostAllocDefault) == cudaSuccess) {
+        h_stage_k = static_cast<uint16_t *>(stg);
+        h_stage_v = h_stage_k + size_t(topk_cap) * HEAD_DIM;
+        stage_pinned = true;
+    } else {
+        cudaGetLastError();
+    }
+#endif
+    if (!h_stage_k) {
+        void * stg_fb = nullptr;
+        if (posix_memalign(&stg_fb, 4096, stage_bytes) != 0 || !stg_fb) {
+            LLAMA_LOG_ERROR("basinkv: stage alloc failed\n");
+            return false;
+        }
+        h_stage_k = static_cast<uint16_t *>(stg_fb);
+        h_stage_v = h_stage_k + size_t(topk_cap) * HEAD_DIM;
+    }
+
+#if defined(__linux__)
+    if (use_ssd) {
+        backing_path = ssd_path;
+        ssd_fd = open(ssd_path, O_RDWR | O_CREAT | O_DIRECT, 0644);
+        if (ssd_fd >= 0) {
+            direct_io = true;
+        } else {
+            ssd_fd = open(ssd_path, O_RDWR | O_CREAT, 0644);
+            direct_io = false;
+        }
+        if (ssd_fd < 0) {
+            LLAMA_LOG_ERROR("basinkv: failed to open backing file '%s' (errno=%d)\n", ssd_path, errno);
+            return false;
+        }
+        // Pre-allocate exact sparse/contiguous backing size.
+        if (fallocate(ssd_fd, 0, 0, off_t(total_bytes)) != 0) {
+            if (ftruncate(ssd_fd, off_t(total_bytes)) != 0) {
+                LLAMA_LOG_ERROR("basinkv: failed to size backing file to %.2f GiB (errno=%d)\n",
+                    total_bytes / (1024.0 * 1024.0 * 1024.0), errno);
+                return false;
+            }
+        }
+        ring = new io_uring{};
+        if (io_uring_queue_init(64, ring, 0) < 0) {
+            LLAMA_LOG_WARN("basinkv: io_uring init failed, falling back to pread/pwrite\n");
+            delete ring;
+            ring = nullptr;
+        }
+    }
+#endif
+
+    LLAMA_LOG_INFO("basinkv: init lossless F16 pages=%d/layer (%d tok/page, 256 KiB K+V), layers=%d, ctx=%d, total=%.2f GiB, ram=%.1f MiB (%d slots), ssd=%s (direct=%d, uring=%d)\n",
+        n_pages, PAGE_TOKENS, n_mqa, ctx_cap,
+        total_bytes / (1024.0 * 1024.0 * 1024.0),
+        pool_bytes / 1048576.0, ram_slots,
+        use_ssd ? backing_path.c_str() : "none",
+        (int) direct_io, (int) (ring != nullptr));
+    return true;
+}
+
+bool llama_basinkv::is_layer_managed(int32_t il) const {
+    return il >= 0 && size_t(il) < il_to_mi.size() && il_to_mi[size_t(il)] >= 0;
+}
+
+int32_t llama_basinkv::layer_index(int32_t il) const {
+    if (!is_layer_managed(il)) return -1;
+    return il_to_mi[size_t(il)];
+}
+
+void llama_basinkv::reset() {
+    std::lock_guard<std::mutex> lk(mu);
+    std::fill(dir.begin(), dir.end(), -1);
+    std::fill(page_written.begin(), page_written.end(), 0);
+    for (auto & s : slots) s = slot_meta{};
+    clock_hand = 0;
+    st = stats{};
+}
+
+bool llama_basinkv::flush_slot(int32_t slot) {
+    slot_meta & s = slots[size_t(slot)];
+    if (!s.dirty || s.mi < 0 || s.pi < 0 || !use_ssd || ssd_fd < 0) {
+        s.dirty = false;
+        return true;
+    }
+    const double t0 = bkv_now_ms();
+    if (io_cb) io_cb(io_cb_user, true);
+    const bool ok = bkv_write_all(ssd_fd, slot_ptr(slot), PAGE_BYTES, page_file_off(s.mi, s.pi));
+    if (io_cb) io_cb(io_cb_user, false);
+    if (!ok) {
+        LLAMA_LOG_ERROR("basinkv: flush_slot failed (mi=%d pi=%d errno=%d)\n", s.mi, s.pi, errno);
+        return false;
+    }
+    s.dirty = false;
+    st.ssd_write_bytes += PAGE_BYTES;
+    st.ssd_write_pages++;
+    st.flush_ms += bkv_now_ms() - t0;
+    return true;
+}
+
+bool llama_basinkv::load_slot_sync(int32_t slot, int32_t mi, int32_t pi) {
+    if (!use_ssd || ssd_fd < 0) return false;
+    if (io_cb) io_cb(io_cb_user, true);
+    const bool ok = bkv_read_all(ssd_fd, slot_ptr(slot), PAGE_BYTES, page_file_off(mi, pi));
+    if (io_cb) io_cb(io_cb_user, false);
+    if (!ok) {
+        LLAMA_LOG_ERROR("basinkv: load_slot failed (mi=%d pi=%d errno=%d)\n", mi, pi, errno);
+        return false;
+    }
+    st.ssd_read_bytes += PAGE_BYTES;
+    st.ssd_read_pages++;
+    return true;
+}
+
+bool llama_basinkv::load_slots_batch(const std::vector<int32_t> & sl_vec,
+                                     const std::vector<int32_t> & mi_vec,
+                                     const std::vector<int32_t> & pi_vec) {
+    const size_t n = sl_vec.size();
+    if (n == 0) return true;
+#if defined(__linux__)
+    if (!ring || n == 1) {
+        for (size_t i = 0; i < n; ++i) {
+            if (!load_slot_sync(sl_vec[i], mi_vec[i], pi_vec[i])) return false;
+        }
+        return true;
+    }
+    if (io_cb) io_cb(io_cb_user, true);
+    size_t issued = 0, done = 0;
+    int inflight = 0;
+    const int qd = 16;
+    bool ok = true;
+    while (done < n) {
+        while (inflight < qd && issued < n) {
+            io_uring_sqe * sqe = io_uring_get_sqe(ring);
+            if (!sqe) break;
+            io_uring_prep_read(sqe, ssd_fd, slot_ptr(sl_vec[issued]), PAGE_BYTES,
+                               off_t(page_file_off(mi_vec[issued], pi_vec[issued])));
+            sqe->user_data = issued;
+            issued++;
+            inflight++;
+        }
+        io_uring_submit_and_wait(ring, 1);
+        io_uring_cqe * cqe;
+        unsigned head;
+        int cnt = 0;
+        io_uring_for_each_cqe(ring, head, cqe) {
+            if (cqe->res != int(PAGE_BYTES)) {
+                LLAMA_LOG_ERROR("basinkv: uring short read %d vs %zu\n", cqe->res, PAGE_BYTES);
+                ok = false;
+            }
+            done++;
+            inflight--;
+            cnt++;
+        }
+        io_uring_cq_advance(ring, cnt);
+    }
+    if (io_cb) io_cb(io_cb_user, false);
+    st.ssd_read_bytes += uint64_t(n) * PAGE_BYTES;
+    st.ssd_read_pages += uint64_t(n);
+    return ok;
+#else
+    for (size_t i = 0; i < n; ++i) {
+        if (!load_slot_sync(sl_vec[i], mi_vec[i], pi_vec[i])) return false;
+    }
+    return true;
+#endif
+}
+
+int32_t llama_basinkv::alloc_slot(int32_t mi, int32_t pi) {
+    // Fast clock sweep: prefer unpinned clean pages; flush dirty if necessary.
+    const int32_t n = ram_slots;
+    for (int32_t pass = 0; pass < 3; ++pass) {
+        for (int32_t step = 0; step < n; ++step) {
+            const int32_t idx = clock_hand;
+            clock_hand = (clock_hand + 1) % n;
+            slot_meta & s = slots[size_t(idx)];
+            if (s.pinned) continue;
+            if (s.mi < 0) {
+                s.mi = mi;
+                s.pi = pi;
+                s.dirty = false;
+                s.ref = 1;
+                dir[size_t(mi) * n_pages + size_t(pi)] = idx;
+                return idx;
+            }
+            if (s.ref && pass == 0) {
+                s.ref = 0;
+                continue;
+            }
+            if (s.dirty && pass < 2) {
+                continue;
+            }
+            if (s.dirty && !flush_slot(idx)) {
+                return -1;
+            }
+            dir[size_t(s.mi) * n_pages + size_t(s.pi)] = -1;
+            st.evictions++;
+            s.mi = mi;
+            s.pi = pi;
+            s.dirty = false;
+            s.ref = 1;
+            dir[size_t(mi) * n_pages + size_t(pi)] = idx;
+            return idx;
+        }
+    }
+    return -1;
+}
+
+int32_t llama_basinkv::acquire_page(int32_t mi, int32_t pi, bool load_from_ssd) {
+    const size_t key = size_t(mi) * n_pages + size_t(pi);
+    int32_t slot = dir[key];
+    if (slot >= 0) {
+        slots[size_t(slot)].ref = 1;
+        st.ram_hits++;
+        return slot;
+    }
+    st.ram_misses++;
+    slot = alloc_slot(mi, pi);
+    if (slot < 0) return -1;
+    if (load_from_ssd && use_ssd && page_written[key]) {
+        if (!load_slot_sync(slot, mi, pi)) return -1;
+    } else if (!page_written[key]) {
+        std::memset(slot_ptr(slot), 0, PAGE_BYTES);
+    }
+    return slot;
+}
+
+void llama_basinkv::flush_all() {
+    std::lock_guard<std::mutex> lk(mu);
+    if (!use_ssd) return;
+    for (int32_t i = 0; i < ram_slots; ++i) {
+        if (slots[size_t(i)].dirty) {
+            flush_slot(i);
+        }
+    }
+}
+
+bool llama_basinkv::write_layer_kv_bulk(int32_t il, int32_t p0, int32_t n_tokens,
+                                        const uint16_t * k_f16, const uint16_t * v_f16) {
+    std::lock_guard<std::mutex> lk(mu);
+    const int32_t mi = layer_index(il);
+    if (mi < 0 || p0 < 0 || n_tokens <= 0 || p0 + n_tokens > ctx_cap) return false;
+    int32_t done = 0;
+    while (done < n_tokens) {
+        const int32_t pos = p0 + done;
+        const int32_t pi = pos / PAGE_TOKENS;
+        const int32_t off_in_page = pos % PAGE_TOKENS;
+        const int32_t cnt = std::min(PAGE_TOKENS - off_in_page, n_tokens - done);
+        const size_t key = size_t(mi) * n_pages + size_t(pi);
+        const bool full_page = (off_in_page == 0 && cnt == PAGE_TOKENS);
+        // When SSD-backed and writing a full page, stream directly to SSD if cache is full to avoid thrashing hot pages.
+        if (use_ssd && full_page && dir[key] < 0) {
+            // Stage K+V into one temporary slot or directly flush via a scratch slot
+            int32_t slot = alloc_slot(mi, pi);
+            if (slot < 0) return false;
+            uint8_t * base = slot_ptr(slot);
+            std::memcpy(base, k_f16 + size_t(done) * HEAD_DIM, size_t(cnt) * ROW_BYTES);
+            std::memcpy(base + PART_PAGE_BYTES, v_f16 + size_t(done) * HEAD_DIM, size_t(cnt) * ROW_BYTES);
+            slots[size_t(slot)].dirty = true;
+            page_written[key] = 1;
+            // Flush immediately so page is clean & evictable with zero decode stall.
+            if (!flush_slot(slot)) return false;
+        } else {
+            int32_t slot = acquire_page(mi, pi, !full_page);
+            if (slot < 0) return false;
+            uint8_t * base = slot_ptr(slot);
+            std::memcpy(base + size_t(off_in_page) * ROW_BYTES,
+                        k_f16 + size_t(done) * HEAD_DIM, size_t(cnt) * ROW_BYTES);
+            std::memcpy(base + PART_PAGE_BYTES + size_t(off_in_page) * ROW_BYTES,
+                        v_f16 + size_t(done) * HEAD_DIM, size_t(cnt) * ROW_BYTES);
+            slots[size_t(slot)].dirty = true;
+            page_written[key] = 1;
+        }
+        st.rows_appended += uint64_t(cnt);
+        done += cnt;
+    }
+    return true;
+}
+
+bool llama_basinkv::read_layer_kv_bulk(int32_t il, int32_t p0, int32_t n_tokens,
+                                       uint16_t * k_f16, uint16_t * v_f16) {
+    std::lock_guard<std::mutex> lk(mu);
+    const int32_t mi = layer_index(il);
+    if (mi < 0 || p0 < 0 || n_tokens <= 0 || p0 + n_tokens > ctx_cap) return false;
+    int32_t done = 0;
+    while (done < n_tokens) {
+        const int32_t pos = p0 + done;
+        const int32_t pi = pos / PAGE_TOKENS;
+        const int32_t off_in_page = pos % PAGE_TOKENS;
+        const int32_t cnt = std::min(PAGE_TOKENS - off_in_page, n_tokens - done);
+        int32_t slot = acquire_page(mi, pi, true);
+        if (slot < 0) return false;
+        const uint8_t * base = slot_ptr(slot);
+        std::memcpy(k_f16 + size_t(done) * HEAD_DIM,
+                    base + size_t(off_in_page) * ROW_BYTES, size_t(cnt) * ROW_BYTES);
+        std::memcpy(v_f16 + size_t(done) * HEAD_DIM,
+                    base + PART_PAGE_BYTES + size_t(off_in_page) * ROW_BYTES, size_t(cnt) * ROW_BYTES);
+        done += cnt;
+    }
+    return true;
+}
+
+bool llama_basinkv::append_row(int32_t il, int32_t pos, const uint16_t * k_row, const uint16_t * v_row) {
+    std::lock_guard<std::mutex> lk(mu);
+    const int32_t mi = layer_index(il);
+    if (mi < 0 || pos < 0 || pos >= ctx_cap) return false;
+    const int32_t pi = pos / PAGE_TOKENS;
+    const int32_t off_in_page = pos % PAGE_TOKENS;
+    const size_t key = size_t(mi) * n_pages + size_t(pi);
+    int32_t slot = acquire_page(mi, pi, off_in_page != 0);
+    if (slot < 0) return false;
+    uint8_t * base = slot_ptr(slot);
+    std::memcpy(base + size_t(off_in_page) * ROW_BYTES, k_row, ROW_BYTES);
+    std::memcpy(base + PART_PAGE_BYTES + size_t(off_in_page) * ROW_BYTES, v_row, ROW_BYTES);
+    slots[size_t(slot)].dirty = true;
+    page_written[key] = 1;
+    st.rows_appended++;
+    return true;
+}
+
+int32_t llama_basinkv::gather_rows(int32_t il, const int32_t * idxs, int32_t n_idxs, int32_t n_vis,
+                                   uint16_t * dst_k, uint16_t * dst_v) {
+    const double t0 = bkv_now_ms();
+    std::lock_guard<std::mutex> lk(mu);
+    const int32_t mi = layer_index(il);
+    if (mi < 0 || !dst_k || !dst_v || n_vis <= 0) return -1;
+    const int32_t count = idxs ? std::min(n_idxs, n_vis) : std::min(n_vis, topk_cap);
+    if (count > topk_cap) return -1;
+
+    // Fast path when 100% RAM-resident: zero pinning, zero heap alloc, direct page memcpy.
+    const size_t dir_base = size_t(mi) * size_t(n_pages);
+    if (!use_ssd) {
+        const int32_t * dir_row = dir.data() + dir_base;
+        for (int32_t i = 0; i < count; ++i) {
+            const int32_t pos = idxs ? idxs[i] : i;
+            if (pos < 0 || pos >= n_vis || pos >= ctx_cap) {
+                std::memset(dst_k + size_t(i) * HEAD_DIM, 0, ROW_BYTES);
+                std::memset(dst_v + size_t(i) * HEAD_DIM, 0, ROW_BYTES);
+                continue;
+            }
+            const int32_t pi = pos >> 8; // PAGE_TOKENS == 256
+            const int32_t off_in_page = pos & 255;
+            const int32_t slot = dir_row[pi];
+            if (slot < 0) {
+                std::memset(dst_k + size_t(i) * HEAD_DIM, 0, ROW_BYTES);
+                std::memset(dst_v + size_t(i) * HEAD_DIM, 0, ROW_BYTES);
+                continue;
+            }
+            const uint8_t * base = slot_ptr(slot);
+            std::memcpy(dst_k + size_t(i) * HEAD_DIM,
+                        base + size_t(off_in_page) * ROW_BYTES, ROW_BYTES);
+            std::memcpy(dst_v + size_t(i) * HEAD_DIM,
+                        base + PART_PAGE_BYTES + size_t(off_in_page) * ROW_BYTES, ROW_BYTES);
+        }
+        st.ram_hits += uint64_t(count);
+        st.rows_gathered += uint64_t(count);
+        st.gather_ms += bkv_now_ms() - t0;
+        return count;
+    }
+
+    // SSD-backed path: reuse scratch vectors, deduplicate & pin unique pages, batch-load via io_uring.
+    scratch_pinned.clear();
+    scratch_miss_slots.clear();
+    scratch_miss_mis.clear();
+    scratch_miss_pis.clear();
+    scratch_page_ids.resize(static_cast<size_t>(count));
+
+    for (int32_t i = 0; i < count; ++i) {
+        const int32_t pos = idxs ? idxs[i] : i;
+        if (pos < 0 || pos >= n_vis || pos >= ctx_cap) {
+            scratch_page_ids[size_t(i)] = -1;
+            continue;
+        }
+        const int32_t pi = pos / PAGE_TOKENS;
+        scratch_page_ids[size_t(i)] = pi;
+        const size_t key = dir_base + size_t(pi);
+        int32_t slot = dir[key];
+        if (slot >= 0) {
+            if (!slots[size_t(slot)].pinned) {
+                slots[size_t(slot)].pinned = true;
+                slots[size_t(slot)].ref = 1;
+                scratch_pinned.push_back(slot);
+            }
+            st.ram_hits++;
+        } else {
+            st.ram_misses++;
+            slot = alloc_slot(mi, pi);
+            if (slot < 0) {
+                for (int32_t ps : scratch_pinned) slots[size_t(ps)].pinned = false;
+                return -1;
+            }
+            slots[size_t(slot)].pinned = true;
+            scratch_pinned.push_back(slot);
+            if (page_written[key]) {
+                scratch_miss_slots.push_back(slot);
+                scratch_miss_mis.push_back(mi);
+                scratch_miss_pis.push_back(pi);
+            } else {
+                std::memset(slot_ptr(slot), 0, PAGE_BYTES);
+            }
+        }
+    }
+
+    if (!scratch_miss_slots.empty()) {
+        if (!load_slots_batch(scratch_miss_slots, scratch_miss_mis, scratch_miss_pis)) {
+            for (int32_t ps : scratch_pinned) slots[size_t(ps)].pinned = false;
+            return -1;
+        }
+    }
+
+    int32_t out_n = 0;
+    for (int32_t i = 0; i < count; ++i) {
+        const int32_t pos = idxs ? idxs[i] : i;
+        const int32_t pi = scratch_page_ids[size_t(i)];
+        if (pi < 0) {
+            std::memset(dst_k + size_t(out_n) * HEAD_DIM, 0, ROW_BYTES);
+            std::memset(dst_v + size_t(out_n) * HEAD_DIM, 0, ROW_BYTES);
+        } else {
+            const int32_t off_in_page = pos % PAGE_TOKENS;
+            const int32_t slot = dir[dir_base + size_t(pi)];
+            const uint8_t * base = slot_ptr(slot);
+            std::memcpy(dst_k + size_t(out_n) * HEAD_DIM,
+                        base + size_t(off_in_page) * ROW_BYTES, ROW_BYTES);
+            std::memcpy(dst_v + size_t(out_n) * HEAD_DIM,
+                        base + PART_PAGE_BYTES + size_t(off_in_page) * ROW_BYTES, ROW_BYTES);
+        }
+        out_n++;
+    }
+
+    for (int32_t ps : scratch_pinned) {
+        slots[size_t(ps)].pinned = false;
+    }
+    st.rows_gathered += uint64_t(out_n);
+    st.gather_ms += bkv_now_ms() - t0;
+    return out_n;
+}
+
+static uint16_t bkv_f32_to_f16(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t  exp  = int32_t((x >> 23) & 0xffu) - 127 + 15;
+    uint32_t mant = x & 0x007fffffu;
+    if (exp <= 0) {
+        if (exp < -10) return uint16_t(sign);
+        mant |= 0x00800000u;
+        uint32_t shift = uint32_t(14 - exp);
+        uint32_t half_m = mant >> shift;
+        uint32_t rem = mant & ((1u << shift) - 1u);
+        uint32_t mid = 1u << (shift - 1u);
+        if (rem > mid || (rem == mid && (half_m & 1u))) half_m++;
+        return uint16_t(sign | half_m);
+    }
+    if (exp >= 31) {
+        if (((x >> 23) & 0xffu) == 0xffu && mant != 0) return uint16_t(sign | 0x7e00u);
+        return uint16_t(sign | 0x7c00u);
+    }
+    uint32_t half_m = mant >> 13;
+    uint32_t rem = mant & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (half_m & 1u))) {
+        half_m++;
+        if (half_m == 0x400u) {
+            half_m = 0;
+            exp++;
+            if (exp >= 31) return uint16_t(sign | 0x7c00u);
+        }
+    }
+    return uint16_t(sign | (uint32_t(exp) << 10) | half_m);
+}
+
+int32_t llama_basinkv::decode_append_gather_cb(
+        void * self_void, int32_t il, int32_t pos, int32_t n_kv,
+        const float * k_cur_f32, const float * v_cur_f32,
+        const int32_t * idxs, int32_t n_idxs,
+        const uint16_t ** out_k, const uint16_t ** out_v) {
+    auto * self = static_cast<llama_basinkv *>(self_void);
+    if (!self || !k_cur_f32 || !v_cur_f32 || !out_k || !out_v) return -1;
+    uint16_t k16[HEAD_DIM];
+    uint16_t v16[HEAD_DIM];
+    for (int32_t d = 0; d < HEAD_DIM; ++d) {
+        k16[d] = bkv_f32_to_f16(k_cur_f32[d]);
+        v16[d] = bkv_f32_to_f16(v_cur_f32[d]);
+    }
+    if (!self->append_row(il, pos, k16, v16)) return -1;
+    const int32_t n_out = self->gather_rows(il, idxs, n_idxs, n_kv, self->h_stage_k, self->h_stage_v);
+    if (n_out < 0) return -1;
+    *out_k = self->h_stage_k;
+    *out_v = self->h_stage_v;
+    return n_out;
+}
+
+llama_basinkv::stats llama_basinkv::get_stats() const {
+    std::lock_guard<std::mutex> lk(mu);
+    return st;
+}
+
+void llama_basinkv::reset_stats() {
+    std::lock_guard<std::mutex> lk(mu);
+    st = stats{};
+}
+
+void llama_basinkv::log_summary(const char * tag) const {
+    std::lock_guard<std::mutex> lk(mu);
+    fprintf(stderr, "basinkv[%s]: ram=%.1f MiB ssd=%d | hits=%llu misses=%llu evict=%llu | ssd_r=%.2f MB (%llu pg) ssd_w=%.2f MB (%llu pg) | app=%llu gath=%llu gath_ms=%.1f flush_ms=%.1f\n",
+        tag ? tag : "summary",
+        pool_bytes / 1048576.0, (int) use_ssd,
+        (unsigned long long) st.ram_hits, (unsigned long long) st.ram_misses,
+        (unsigned long long) st.evictions,
+        st.ssd_read_bytes / 1e6, (unsigned long long) st.ssd_read_pages,
+        st.ssd_write_bytes / 1e6, (unsigned long long) st.ssd_write_pages,
+        (unsigned long long) st.rows_appended, (unsigned long long) st.rows_gathered,
+        st.gather_ms, st.flush_ms);
+    fflush(stderr);
+}

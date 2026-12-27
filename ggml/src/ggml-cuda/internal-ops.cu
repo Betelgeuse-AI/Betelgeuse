@@ -687,6 +687,155 @@ static void nemo_bf16win_mm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     }
 }
 
+
+using nemo_basinkv_cb_t = int32_t (*)(
+        void * self_void, int32_t il, int32_t pos, int32_t n_kv,
+        const float * k_cur_f32, const float * v_cur_f32,
+        const int32_t * idxs, int32_t n_idxs,
+        const uint16_t ** out_k, const uint16_t ** out_v);
+
+// Lossless F16 16-head sparse MQA kernel over compact BasinKV-gathered K/V rows [K, 256].
+// Grid: 16 blocks (1 block per head), 256 threads (8 warps splitting K across blocks' threads).
+__global__ void nemo_basinkv_mqa_f16_kernel(
+        const float * __restrict__ q,       // [16, 256]
+        const __half * __restrict__ k_rows, // [K, 256]
+        const __half * __restrict__ v_rows, // [K, 256]
+        float * __restrict__ out,           // [16, 256]
+        int K, float scale) {
+    constexpr int D = 256;
+    const int h = blockIdx.x; // 0..15
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5; // 0..7
+
+    const float * qh = q + h * D;
+    float qr[8];
+    float acc[8] = {0};
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        qr[i] = qh[lane * 8 + i] * scale;
+    }
+
+    float m = -1e30f, l = 0.0f;
+    for (int r = warp; r < K; r += 8) {
+        const uint4 k4 = reinterpret_cast<const uint4 *>(k_rows + size_t(r) * D)[lane];
+        const __half2 * kh2 = reinterpret_cast<const __half2 *>(&k4);
+        float d = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 kf = __half22float2(kh2[i]);
+            d = fmaf(qr[2 * i],     kf.x, d);
+            d = fmaf(qr[2 * i + 1], kf.y, d);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            d += __shfl_xor_sync(0xffffffff, d, off);
+        }
+        const float mn = fmaxf(m, d);
+        const float eo = expf(m - mn), en = expf(d - mn);
+        l = l * eo + en;
+        m = mn;
+
+        const uint4 v4 = reinterpret_cast<const uint4 *>(v_rows + size_t(r) * D)[lane];
+        const __half2 * vh2 = reinterpret_cast<const __half2 *>(&v4);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 vf = __half22float2(vh2[i]);
+            acc[2 * i]     = fmaf(vf.x, en, acc[2 * i]     * eo);
+            acc[2 * i + 1] = fmaf(vf.y, en, acc[2 * i + 1] * eo);
+        }
+    }
+
+    __shared__ float s_m[8];
+    __shared__ float s_l[8];
+    __shared__ float s_acc[8][D];
+    if (lane == 0) {
+        s_m[warp] = m;
+        s_l[warp] = l;
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        s_acc[warp][lane * 8 + i] = acc[i];
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float mg = -1e30f;
+        for (int w = 0; w < 8; ++w) if (s_l[w] > 0.0f) mg = fmaxf(mg, s_m[w]);
+        float lg = 0.0f;
+        float w_scale[8];
+        for (int w = 0; w < 8; ++w) {
+            w_scale[w] = (s_l[w] > 0.0f) ? expf(s_m[w] - mg) : 0.0f;
+            lg += s_l[w] * w_scale[w];
+        }
+        const float inv = 1.0f / fmaxf(lg, 1e-30f);
+        float * oh = out + h * D;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int d = lane * 8 + i;
+            float sum = 0.0f;
+            for (int w = 0; w < 8; ++w) sum = fmaf(s_acc[w][d], w_scale[w], sum);
+            oh[d] = sum * inv;
+        }
+    }
+}
+
+static bool nemo_basinkv_mqa_supported(const ggml_tensor * op) {
+    return op->src[0] && op->src[1] && op->src[2] &&
+        op->src[0]->type == GGML_TYPE_F32 &&
+        op->src[1]->type == GGML_TYPE_F32 &&
+        op->src[2]->type == GGML_TYPE_F32 &&
+        op->type == GGML_TYPE_F32 &&
+        op->ne[0] == 256 && op->ne[1] == 16 && op->ne[2] == 1;
+}
+
+static void nemo_basinkv_mqa_forward(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int32_t * p = dst->op_params + GGML_INTERNAL_OP_PARAMS;
+    uint64_t fn_u = 0, ctx_u = 0;
+    memcpy(&fn_u,  p + 0, sizeof(uint64_t));
+    memcpy(&ctx_u, p + 2, sizeof(uint64_t));
+    auto cb = reinterpret_cast<nemo_basinkv_cb_t>(fn_u);
+    void * bkv = reinterpret_cast<void *>(ctx_u);
+    const int32_t il   = p[4];
+    const int32_t pos  = p[5];
+    const int32_t n_kv = p[6];
+    const int32_t topk = p[7];
+
+    static __half * d_stage_k = nullptr;
+    static __half * d_stage_v = nullptr;
+    static int32_t  d_stage_cap = 0;
+    if (topk > d_stage_cap) {
+        if (d_stage_k) { cudaFree(d_stage_k); d_stage_k = nullptr; d_stage_v = nullptr; }
+        CUDA_CHECK(cudaMalloc(&d_stage_k, size_t(topk) * 256 * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&d_stage_v, size_t(topk) * 256 * sizeof(__half)));
+        d_stage_cap = topk;
+    }
+
+    cudaStream_t stream = ctx.stream();
+    float h_k_cur[256], h_v_cur[256];
+    CUDA_CHECK(cudaMemcpyAsync(h_k_cur, dst->src[1]->data, sizeof(h_k_cur), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(h_v_cur, dst->src[2]->data, sizeof(h_v_cur), cudaMemcpyDeviceToHost, stream));
+    const int32_t * h_idxs = nullptr;
+    std::vector<int32_t> idxs_buf;
+    if (dst->src[3] && n_kv > topk) {
+        const int32_t n_idx = std::min<int32_t>(topk, int32_t(dst->src[3]->ne[0]));
+        idxs_buf.resize(size_t(n_idx));
+        CUDA_CHECK(cudaMemcpyAsync(idxs_buf.data(), dst->src[3]->data, size_t(n_idx) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        h_idxs = idxs_buf.data();
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    const uint16_t * pk = nullptr, * pv = nullptr;
+    const int32_t n_rows = cb(bkv, il, pos, n_kv, h_k_cur, h_v_cur, h_idxs, int32_t(idxs_buf.size()), &pk, &pv);
+    GGML_ASSERT(n_rows > 0 && pk && pv);
+
+    const size_t copy_bytes = size_t(n_rows) * 256 * sizeof(__half);
+    CUDA_CHECK(cudaMemcpyAsync(d_stage_k, pk, copy_bytes, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_stage_v, pv, copy_bytes, cudaMemcpyHostToDevice, stream));
+    nemo_basinkv_mqa_f16_kernel<<<16, 256, 0, stream>>>(
+        (const float *) dst->src[0]->data, d_stage_k, d_stage_v, (float *) dst->data, n_rows, 0.0625f);
+}
+
 struct ggml_cuda_internal_op {
     const char * id;
     bool (*supported)(const ggml_tensor * op);
@@ -695,6 +844,7 @@ struct ggml_cuda_internal_op {
 
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy", ggml_cuda_internal_saxpy_supported, ggml_cuda_internal_saxpy },
+    { "nemo_basinkv_mqa", nemo_basinkv_mqa_supported, nemo_basinkv_mqa_forward },
     { "nemo_bf16win_native", nemo_bf16win_mm_supported, nemo_bf16win_mm },
     { "nemo_bf16win_mm", nemo_bf16win_mm_supported, nemo_bf16win_mm },
 };

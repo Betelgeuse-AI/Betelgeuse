@@ -31,6 +31,7 @@ set(LLAMA_CORE_SOURCES
     llama-memory-governor.cpp
     llama-moe-cache.cpp
     llama-nemo-bf16win.cpp
+    llama-basinkv.cpp
     llama-nemo-prefill.cpp
     llama-memory-hybrid.cpp
     llama-memory-hybrid-iswa.cpp

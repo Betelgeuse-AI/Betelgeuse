@@ -3881,6 +3881,8 @@ bool llama_moe_cache::nemo_pager_borrow(nemo_borrow_info & out) const {
     out.gpu_bank0_bytes = ggml_nbytes(g.banks[0]);
     out.gpu_bank1 = g.banks[1]->data;
     out.gpu_bank1_bytes = ggml_nbytes(g.banks[1]);
+    out.host_arena = pimpl->pager->memory;
+    out.host_arena_bytes = pimpl->pager->bytes;
     return true;
 #else
     (void) out;
@@ -3888,13 +3890,63 @@ bool llama_moe_cache::nemo_pager_borrow(nemo_borrow_info & out) const {
 #endif
 }
 
-void llama_moe_cache::nemo_pager_invalidate_gpu() {
+void llama_moe_cache::nemo_pager_invalidate_gpu(nemo_restore_stats * stats) {
 #if defined(__linux__) && defined(GGML_USE_CUDA)
     if (!pimpl->pager || pimpl->groups.empty()) return;
+    const int64_t t0 = ggml_time_us();
     auto & g = pimpl->groups.front();
+    auto & p = *pimpl->pager;
     g.lru.resize_dynamic(g.lru.n_slots);
-    if (pimpl->pager) {
-        pimpl->pager->notify_epoch();
+    // Reset host victim directory when prefill borrowed pager->memory (RING_SLOTS / h_streams_buf).
+    std::fill(p.directory.begin(), p.directory.end(), -1);
+    std::fill(p.keys.begin(), p.keys.end(), -1);
+    p.free_slots.clear();
+    p.free_slots.reserve(p.keys.size());
+    for (int i = int(p.keys.size()) - 1; i >= 0; --i) {
+        p.free_slots.push_back(i);
     }
+    std::fill(p.second_chance.begin(), p.second_chance.end(), 0);
+    std::fill(p.shadow.begin(), p.shadow.end(), 0);
+    p.shadow_count = 0;
+    p.shadow_hand = 0;
+    p.hand = 0;
+    p.notify_epoch();
+    if (stats) {
+        stats->gpu_slots = g.lru.n_slots;
+        stats->host_slots = int32_t(p.keys.size());
+        stats->gpu_bytes = ggml_nbytes(g.banks[0]) + ggml_nbytes(g.banks[1]);
+        stats->host_bytes = p.bytes;
+        stats->transition_ms = (ggml_time_us() - t0) * 1e-3;
+    }
+#else
+    (void) stats;
+#endif
+}
+
+void llama_moe_cache::nemo_pager_set_kv_io_busy(bool busy) {
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    if (!pimpl->pager) return;
+    pimpl->pager->kv_io_busy.store(busy, std::memory_order_relaxed);
+#else
+    (void) busy;
+#endif
+}
+
+void llama_moe_cache::nemo_pager_log_io_stats(const char * tag) const {
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    if (!pimpl->pager) return;
+    const auto & p = *pimpl->pager;
+    fprintf(stderr, "fluxaeros-expert[%s]: ssd_read=%.2f MB completed=%llu host_hits=%zu saves=%zu pf_sub=%llu pf_hit=%llu pf_ot=%llu pf_waste=%llu\n",
+        tag ? tag : "summary",
+        p.completed_bytes / 1e6,
+        (unsigned long long) p.completed_reads,
+        p.host_hits, p.saves,
+        (unsigned long long) p.pf_submitted,
+        (unsigned long long) p.pf_hits,
+        (unsigned long long) p.pf_ontime,
+        (unsigned long long) p.pf_wasted);
+    fflush(stderr);
+#else
+    (void) tag;
 #endif
 }

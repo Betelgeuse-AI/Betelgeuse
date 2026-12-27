@@ -50,7 +50,8 @@ public:
                  uint32_t   host_write_rows = 0,
                  uint32_t   host_kv_format = 0,
                  int32_t    kv_hot_mib = 0,
-                 int32_t    kv_gpu_resident = -1);
+                 int32_t    kv_gpu_resident = -1,
+                     bool   dummy_attn = false);
 
     ~llama_memory_hybrid();
 

@@ -382,15 +382,17 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                  uint32_t   host_write_rows,
                  uint32_t   host_kv_format,
                  int32_t    kv_hot_mib,
-                 int32_t    kv_gpu_resident) :
+                 int32_t    kv_gpu_resident,
+                     bool   dummy_attn) :
     llama_memory_hybrid(
         model,
         no_alloc,
         type_k, type_v, v_trans, kv_size, n_swa, swa_type,
         type_r, type_s, rs_size,
         n_seq_max, n_rs_seq, rs_replay, offload, unified,
-        filter_attn, filter_recr, host_attn, host_budget, host_uva, host_write_rows, host_kv_format, kv_hot_mib, kv_gpu_resident),
+        filter_attn, filter_recr, host_attn, host_budget, host_uva, host_write_rows, host_kv_format, kv_hot_mib, kv_gpu_resident, dummy_attn),
     host_attn(host_attn),
+    dummy_attn(dummy_attn),
     compact_idx(compact_idx_enabled(model, type_k, filter_idx)),
     hparams_idx(model.hparams),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {

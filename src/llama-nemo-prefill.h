@@ -81,8 +81,9 @@ struct nemo_prefill_layer {
     int32_t ffn_up_f32 = 0, ffn_down_f32 = 0;
     int32_t lat_down_f32 = 0, lat_up_f32 = 0;
     int32_t sh_up_f32 = 0, sh_down_f32 = 0;
-    // Bitmask for host-resident BF16 weights (BEL_NEMO_BF16_WINDOW/DENSE=1):
+    // Bitmask for host-resident BF16 weights (BEL_NEMO_BF16_WINDOW/DENSE/PROJECTIONS=1):
     // bit 0: ffn_up, 1: ffn_down, 2: sh_up, 3: sh_down, 4: lat_down, 5: lat_up
+    // bit 6: wq, 7: wk, 8: wv, 9: wg, 10: wo, 11: ffn_gate_inp
     uint32_t host_mask = 0;
 };
 
@@ -178,6 +179,17 @@ struct nemo_prefill_desc {
     size_t borrow_gpu0_bytes = 0;
     void * borrow_gpu1 = nullptr;
     size_t borrow_gpu1_bytes = 0;
+
+    // Optional borrowed pinned host arena (e.g. pager->memory) for RING_SLOTS & host stream tail.
+    void * borrow_host = nullptr;
+    size_t borrow_host_bytes = 0;
+
+    // Optional lossless F16 BasinKV store (direct page construction during prefill).
+    void * basinkv = nullptr;
+    int (*basinkv_write_layer)(void * bkv, int32_t il, int32_t p0, int32_t n_tokens,
+                               const uint16_t * k_f16, const uint16_t * v_f16) = nullptr;
+    int (*basinkv_read_layer)(void * bkv, int32_t il, int32_t p0, int32_t n_tokens,
+                              uint16_t * k_f16, uint16_t * v_f16) = nullptr;
 
     // SSD slab provider callbacks
     void * slab_user = nullptr;

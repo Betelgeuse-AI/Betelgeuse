@@ -142,9 +142,20 @@ public:
         size_t gpu_bank0_bytes = 0;
         void * gpu_bank1 = nullptr;
         size_t gpu_bank1_bytes = 0;
+        void * host_arena = nullptr;
+        size_t host_arena_bytes = 0;
+    };
+    struct nemo_restore_stats {
+        int32_t gpu_slots = 0;
+        int32_t host_slots = 0;
+        size_t  gpu_bytes = 0;
+        size_t  host_bytes = 0;
+        double  transition_ms = 0.0;
     };
     bool nemo_pager_borrow(nemo_borrow_info & out) const;
-    void nemo_pager_invalidate_gpu();
+    void nemo_pager_invalidate_gpu(nemo_restore_stats * stats = nullptr);
+    void nemo_pager_set_kv_io_busy(bool busy);
+    void nemo_pager_log_io_stats(const char * tag) const;
 
 private:
     struct impl;

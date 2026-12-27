@@ -16,6 +16,7 @@
 #include "llama-model.h"
 #include "llama-moe-cache.h"
 #include "llama-nemo-bf16win.h"
+#include "llama-basinkv.h"
 #include "llama-nemo-prefill.h"
 #include "llama-nemochonk-trace.h"
 #include "llama-ext.h"
@@ -1836,6 +1837,31 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
+        if (model.arch == LLM_ARCH_NEMOCHONK && !model.no_alloc()) {
+            const char * bkv_env = std::getenv("BEL_NEMO_BASINKV");
+            if (bkv_env && std::atoi(bkv_env) != 0) {
+                std::vector<int32_t> mqa_layers;
+                for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+                    if (!hparams.is_recr(il)) mqa_layers.push_back(int32_t(il));
+                }
+                size_t ram_mib = 0;
+                if (const char * rm = std::getenv("BEL_NEMO_BASINKV_RAM_MIB"); rm && std::atoi(rm) > 0) {
+                    ram_mib = size_t(std::atoi(rm));
+                }
+                const char * ssd_path = std::getenv("BEL_NEMO_BASINKV_SSD");
+                auto io_cb = [](void * user, bool busy) {
+                    auto * mc = static_cast<llama_moe_cache *>(user);
+                    if (mc) mc->nemo_pager_set_kv_io_busy(busy);
+                };
+                auto bkv = std::make_unique<llama_basinkv>();
+                if (!bkv->init(mqa_layers, int32_t(cparams.n_ctx_seq), int32_t(hparams.indexer_top_k),
+                               ram_mib, ssd_path, io_cb, moe_cache.get())) {
+                    throw std::runtime_error("failed to initialize NemoChonk BasinKV lossless F16 store");
+                }
+                nemo_basinkv = std::move(bkv);
+            }
+        }
+
         orig_n_batch  = cparams.n_batch;
         orig_n_ubatch = cparams.n_ubatch;
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -1946,6 +1972,12 @@ llama_context::~llama_context() {
     synchronize();
     if (bel_op_prof_level() > 0) {
         bel_op_prof_dump(this);
+    }
+    if (nemo_basinkv) {
+        nemo_basinkv->log_summary("teardown");
+    }
+    if (moe_cache) {
+        moe_cache->nemo_pager_log_io_stats("teardown");
     }
     if (bel_q4_trace_enabled() && model.arch == LLM_ARCH_QWEN4EXP) {
         bel_q4_trace_close();
@@ -3700,17 +3732,34 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify, llama_
         auto * recr    = hyb ? hyb->get_mem_recr() : nullptr;
         if (!kv_attn || !kv_idx || !recr || kv_attn->is_v_trans() ||
                 kv_attn->get_n_stream() != 1 || kv_idx->get_n_stream() != 1 ||
-                hyb->has_host_attn()) {
-            LLAMA_LOG_WARN("nemo-prefill: skip mem hyb=%d kv=%d idx=%d recr=%d vt=%d ns=%u/%u host=%d\n",
+                hyb->has_host_attn() || (hyb->has_dummy_attn() && !nemo_basinkv)) {
+            LLAMA_LOG_WARN("nemo-prefill: skip mem hyb=%d kv=%d idx=%d recr=%d vt=%d ns=%u/%u host=%d dummy=%d bkv=%d\n",
                 hyb != nullptr, kv_attn != nullptr, kv_idx != nullptr, recr != nullptr,
                 kv_attn ? (int) kv_attn->is_v_trans() : -1,
                 kv_attn ? kv_attn->get_n_stream() : 0, kv_idx ? kv_idx->get_n_stream() : 0,
-                hyb ? (int) hyb->has_host_attn() : -1);
+                hyb ? (int) hyb->has_host_attn() : -1,
+                hyb ? (int) hyb->has_dummy_attn() : -1,
+                nemo_basinkv != nullptr);
         } else if (kv_attn && kv_idx && recr && !kv_attn->is_v_trans() &&
                 kv_attn->get_n_stream() == 1 && kv_idx->get_n_stream() == 1 &&
-                !hyb->has_host_attn()) {
+                !hyb->has_host_attn() && (!hyb->has_dummy_attn() || nemo_basinkv)) {
+            bool kv_types_ok = true;
+            if (!nemo_basinkv) {
+                for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+                    if (hparams.is_recr(il)) continue;
+                    auto * tk = kv_attn->get_k_storage((int32_t) il);
+                    auto * tv = kv_attn->get_v_storage((int32_t) il);
+                    auto * ti = kv_idx->get_k_storage((int32_t) il);
+                    if (!tk || !tv || !ti || tk->type != tv->type ||
+                            (tk->type != GGML_TYPE_F16 && tk->type != GGML_TYPE_F32) ||
+                            (ti->type != GGML_TYPE_F16 && ti->type != GGML_TYPE_F32)) {
+                        kv_types_ok = false;
+                        break;
+                    }
+                }
+            }
             // Require single sequence 0 with contiguous positions [p0, p0 + T)
-            bool ok = (batch_inp.tokens.size() == n_tokens_all);
+            bool ok = kv_types_ok && (batch_inp.tokens.size() == n_tokens_all);
             const llama_pos p0 = ok ? batch_inp.tokens[0].pos[0] : 0;
             const llama_seq_id sid = (ok && !batch_inp.tokens[0].seq_ids.empty()) ? *batch_inp.tokens[0].seq_ids.begin() : -1;
             if (sid != 0 || p0 < 0 || uint64_t(p0) + n_tokens_all > kv_attn->get_size()) ok = false;
@@ -3796,6 +3845,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify, llama_
                         auto is_host_t = [](const ggml_tensor * t) {
                             return t && t->buffer && ggml_backend_buft_is_host(ggml_backend_buffer_get_type(t->buffer));
                         };
+                        if (is_host_t(ml.wq)) dst.host_mask |= (1u << 6);
+                        if (is_host_t(ml.wk)) dst.host_mask |= (1u << 7);
+                        if (is_host_t(ml.wv)) dst.host_mask |= (1u << 8);
+                        if (dst.is_recr && is_host_t(ml.wg)) dst.host_mask |= (1u << 9);
+                        if (is_host_t(ml.wo)) dst.host_mask |= (1u << 10);
                         if (dst.is_dense_ffn) {
                             dst.ffn_up = ml.ffn_up->data; dst.ffn_up_f32 = is_f32(ml.ffn_up);
                             dst.ffn_down = ml.ffn_down->data; dst.ffn_down_f32 = is_f32(ml.ffn_down);
@@ -3807,6 +3861,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify, llama_
                             dst.hc_moe_read = (const float *) ml.hc_moe_read->data;
                             dst.ffn_pre_exp_norm = (const float *) ml.ffn_pre_exp_norm->data;
                             dst.ffn_gate_inp = ml.ffn_gate_inp->data; dst.gate_inp_is_f32 = is_f32(ml.ffn_gate_inp);
+                            if (is_host_t(ml.ffn_gate_inp)) dst.host_mask |= (1u << 11);
                             dst.ffn_exp_probs_b = (const float *) ml.ffn_exp_probs_b->data;
                             dst.ffn_latent_down = ml.ffn_latent_down->data; dst.lat_down_f32 = is_f32(ml.ffn_latent_down);
                             dst.ffn_latent_up = ml.ffn_latent_up->data; dst.lat_up_f32 = is_f32(ml.ffn_latent_up);
@@ -3902,14 +3957,33 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify, llama_
                     if (borrowed) {
                         desc.borrow_gpu0 = bi.gpu_bank0; desc.borrow_gpu0_bytes = bi.gpu_bank0_bytes;
                         desc.borrow_gpu1 = bi.gpu_bank1; desc.borrow_gpu1_bytes = bi.gpu_bank1_bytes;
+                        desc.borrow_host = bi.host_arena; desc.borrow_host_bytes = bi.host_arena_bytes;
+                    }
+                    if (nemo_basinkv) {
+                        desc.basinkv = nemo_basinkv.get();
+                        desc.basinkv_write_layer = [](void * bkv, int32_t il, int32_t wp0, int32_t wn, const uint16_t * k, const uint16_t * v) -> int {
+                            return static_cast<llama_basinkv *>(bkv)->write_layer_kv_bulk(il, wp0, wn, k, v) ? 0 : -1;
+                        };
+                        desc.basinkv_read_layer = [](void * bkv, int32_t il, int32_t rp0, int32_t rn, uint16_t * k, uint16_t * v) -> int {
+                            return static_cast<llama_basinkv *>(bkv)->read_layer_kv_bulk(il, rp0, rn, k, v) ? 0 : -1;
+                        };
                     }
                     nemo_prefill_stats pstats{};
                     desc.stats = &pstats;
 
                     synchronize();
                     const int rc = llama_nemo_prefill_exec(fn, prefill_gpu_backend, desc, ext_nss_fd, nss_path, gguf_fd, gguf_offs);
+                    llama_moe_cache::nemo_restore_stats rstats{};
                     if (borrowed) {
-                        moe_cache->nemo_pager_invalidate_gpu();
+                        moe_cache->nemo_pager_invalidate_gpu(&rstats);
+                        fprintf(stderr, "nemo-transition: ms=%.3f gpu_slots=%d (%.1f MiB) host_slots=%d (%.1f MiB)\n",
+                            rstats.transition_ms, rstats.gpu_slots, rstats.gpu_bytes / 1048576.0,
+                            rstats.host_slots, rstats.host_bytes / 1048576.0);
+                        fflush(stderr);
+                    }
+                    if (nemo_basinkv && rc == 0) {
+                        nemo_basinkv->flush_all();
+                        nemo_basinkv->log_summary("post-prefill");
                     }
                     if (rc == 0) {
                         kv_attn->commit_contiguous(sid, p0, n_tokens_all);
@@ -4968,6 +5042,7 @@ llm_graph_params llama_context::graph_params(
         /*.prefill_stage_map =*/ prefill_phase_active && !prefill_stage_map.empty() ? &prefill_stage_map : nullptr,
         /*.verify =*/ verify,
         /*.nemo_bf16win =*/ nemo_bf16win.get(),
+        /*.nemo_basinkv =*/ nemo_basinkv.get(),
     };
 }
 

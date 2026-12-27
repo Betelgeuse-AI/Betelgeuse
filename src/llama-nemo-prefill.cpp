@@ -50,6 +50,7 @@ struct np_ssd_streamer {
         int error = 0;
     };
     slot_buf slots[RING_SLOTS];
+    bool borrowed_ring = false;
 
     std::mutex mu;
     std::condition_variable cv_prod;
@@ -69,15 +70,18 @@ struct np_ssd_streamer {
 
     ~np_ssd_streamer() {
         stop_worker();
-        for (int i = 0; i < RING_SLOTS; ++i) {
-            if (slots[i].ptr) free(slots[i].ptr);
+        if (!borrowed_ring) {
+            for (int i = 0; i < RING_SLOTS; ++i) {
+                if (slots[i].ptr) free(slots[i].ptr);
+            }
         }
         if (own_fd && nss_fd >= 0) close(nss_fd);
     }
 
     bool init(int ext_nss_fd, const char * nss_path, int ext_gguf_fd,
               const std::vector<std::array<size_t, 2>> & off,
-              int n_moe_, int n_exp_, int slab_exp_) {
+              int n_moe_, int n_exp_, int slab_exp_,
+              void * borrow_host = nullptr, size_t borrow_host_bytes = 0) {
         n_moe = n_moe_;
         n_expert = n_exp_;
         slab_experts = slab_exp_;
@@ -109,7 +113,18 @@ struct np_ssd_streamer {
             return false;
         }
 
-        const size_t max_slab = size_t(slab_experts) * NP_PAIR_BYTES + 2 * NP_PAGE;
+        const size_t max_slab = (size_t(slab_experts) * NP_PAIR_BYTES + 2 * NP_PAGE + NP_PAGE - 1) & ~(NP_PAGE - 1);
+        const size_t need_ring = max_slab * RING_SLOTS;
+        if (borrow_host && borrow_host_bytes >= need_ring && (reinterpret_cast<uintptr_t>(borrow_host) & (NP_PAGE - 1)) == 0) {
+            // Reuse already-pinned pager->memory for zero extra host RAM & zero cudaHostRegister.
+            char * base = static_cast<char *>(borrow_host);
+            borrowed_ring = true;
+            for (int i = 0; i < RING_SLOTS; ++i) {
+                slots[i].ptr = base + size_t(i) * max_slab;
+                slots[i].alloc_bytes = max_slab;
+            }
+            return true;
+        }
         for (int i = 0; i < RING_SLOTS; ++i) {
             void * p = nullptr;
             if (posix_memalign(&p, NP_PAGE, max_slab) != 0 || !p) {
@@ -398,14 +413,28 @@ int llama_nemo_prefill_exec(
         const std::vector<std::array<size_t, 2>> & gguf_offsets) {
 #if defined(__linux__)
     np_ssd_streamer streamer;
-    if (!streamer.init(ext_nss_fd, nss_path, ext_gguf_fd, gguf_offsets, desc.n_moe, desc.n_expert, desc.slab_experts)) {
+    if (!streamer.init(ext_nss_fd, nss_path, ext_gguf_fd, gguf_offsets, desc.n_moe, desc.n_expert, desc.slab_experts,
+                       desc.borrow_host, desc.borrow_host_bytes)) {
         return -1;
+    }
+    // If ring borrowed the head of desc.borrow_host, expose remaining tail for host stream staging.
+    const size_t ring_used = streamer.borrowed_ring ? (streamer.slots[0].alloc_bytes * np_ssd_streamer::RING_SLOTS) : 0;
+    void * orig_bh = desc.borrow_host;
+    size_t orig_bh_b = desc.borrow_host_bytes;
+    if (ring_used > 0 && desc.borrow_host_bytes > ring_used) {
+        desc.borrow_host = static_cast<char *>(desc.borrow_host) + ring_used;
+        desc.borrow_host_bytes -= ring_used;
+    } else if (ring_used > 0) {
+        desc.borrow_host = nullptr;
+        desc.borrow_host_bytes = 0;
     }
     desc.slab_user   = &streamer;
     desc.begin_layer = &np_ssd_streamer::cb_begin_layer;
     desc.get_slab    = &np_ssd_streamer::cb_get_slab;
     desc.rel_slab    = &np_ssd_streamer::cb_rel_slab;
     const int rc = cuda_fn(cuda_backend, &desc);
+    desc.borrow_host = orig_bh;
+    desc.borrow_host_bytes = orig_bh_b;
     streamer.stop_worker();
     if (desc.stats) desc.stats->ssd_bytes_read = streamer.total_bytes;
     if (streamer.worker_ms > 0.0) {
