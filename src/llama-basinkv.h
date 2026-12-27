@@ -46,10 +46,23 @@ public:
         double   gather_ms          = 0.0;
         double   flush_ms           = 0.0;
         double   io_wait_ms         = 0.0;
+        uint64_t io_bursts          = 0;
+        double   io_first_cqe_ms    = 0.0;
+        double   io_rest_ms         = 0.0;
+        double   io_max_burst_ms    = 0.0;
+        uint64_t io_readv_runs      = 0;
+        uint64_t io_max_runs_burst  = 0;
+        uint64_t io_max_clock_scan  = 0;
+        uint64_t io_sum_clock_scan  = 0;
+        uint64_t io_clock_allocs    = 0;
+        double   cpu_lookup_ms      = 0.0;
+        double   cpu_alloc_ms       = 0.0;
+        double   cpu_copy_ms        = 0.0;
     };
 
-    // Optional FluxAeros coordination callback (e.g. pause expert prefetch during KV SSD burst).
-    using io_busy_cb_t = void (*)(void * user, bool busy);
+    // Optional FluxAeros coordination callbacks.
+    using io_busy_cb_t  = void (*)(void * user, bool busy);
+    using kv_event_cb_t = void (*)(void * user, int32_t il, int kv_event);
 
     llama_basinkv() = default;
     ~llama_basinkv();
@@ -63,7 +76,8 @@ public:
               size_t  ram_mib,
               const char * ssd_path,
               io_busy_cb_t io_cb = nullptr,
-              void * io_cb_user = nullptr);
+              void * io_cb_user = nullptr,
+              kv_event_cb_t kv_ev_cb = nullptr);
 
     void reset();
     void flush_all();
@@ -80,6 +94,8 @@ public:
     bool    is_ssd_backed() const { return use_ssd; }
     bool    is_subpage_mode() const { return subpage_mode; }
     bool    is_zc_enabled() const { return zc_enabled; }
+    bool    is_sub_zc_enabled() const { return sub_zc_enabled; }
+    uint64_t sub_pool_dev_base() const { return reinterpret_cast<uint64_t>(pool_dev_base); }
     const std::string & ssd_file_path() const { return backing_path; }
 
     // Zero-copy GPU-mapped device pointer for layer il's contiguous RAM pages (0 if unavailable).
@@ -113,6 +129,19 @@ public:
             const float * k_cur_f32, const float * v_cur_f32,
             const int32_t * idxs, int32_t n_idxs,
             const uint16_t ** out_k, const uint16_t ** out_v);
+
+    // C-ABI callback for zero-copy sub4k GPU direct consumption (zero 2 MiB CPU memcpy / H2D).
+    // Writes packed uint32_t ((slot << 3) | off_in_sp) into *out_k_refs / *out_v_refs.
+    static int32_t decode_append_gather_sub_zc_cb(
+            void * self_void, int32_t il, int32_t pos, int32_t n_kv,
+            const float * k_cur_f32, const float * v_cur_f32,
+            const int32_t * idxs, int32_t n_idxs,
+            const uint32_t ** out_k_refs, const uint32_t ** out_v_refs,
+            uint64_t * out_pool_dev_base, void ** out_ev_slot);
+
+    // Wait for prior GPU sub4k-ZC kernel (if any) and unpin its referenced slots.
+    void release_deferred_pins();
+    void record_sub_zc_event(void * cuda_event_ptr);
 
     stats get_stats() const;
     void  reset_stats();
@@ -175,7 +204,7 @@ private:
     int32_t acquire_subpage(uint32_t key, bool load_from_ssd);
     bool    flush_sub_slot(int32_t slot);
     bool    load_sub_slot_sync(int32_t slot, uint32_t key);
-    bool    load_sub_slots_batch(std::vector<sub_miss_req> & reqs);
+    bool    load_sub_slots_batch(int32_t il, std::vector<sub_miss_req> & reqs);
 
     mutable std::mutex mu;
     int32_t n_mqa    = 0;
@@ -197,18 +226,29 @@ private:
     // 4 KiB sub-page overflow state (used when subpage_mode == true)
     bool                       subpage_mode = false;
     int32_t                    subpage_qd = 32;
+    int32_t                    subpage_wait_min = 1;
     int32_t                    subpage_coalesce_iov = 32;
+    bool                       subpage_sort_offs = true;
+    bool                       exact_log_miss = false;
+    int32_t                    max_clock_scan = 128;
     std::vector<int32_t>       sub_dir;      // [n_mqa * n_sub_parts * 2] -> slot or -1
     std::vector<sub_slot_meta> sub_slots;
+    std::vector<int32_t>       free_sub_slots;
     std::vector<uint8_t>       sub_written;  // [n_mqa * n_sub_parts * 2] -> 1 if ever written
     uint8_t *                  bulk_io_buf = nullptr;
     size_t                     bulk_io_bytes = 0;
 
-    bool        use_ssd = false;
-    bool        direct_io = false;
-    bool        zc_enabled = false;
-    void *      pool_dev_base = nullptr;
-    int         ssd_fd = -1;
+    bool    use_ssd = false;
+    bool    direct_io = false;
+    bool    zc_enabled = false;
+    bool    sub_zc_enabled = false;
+    void *  pool_dev_base = nullptr;
+    void *  sub_zc_ev = nullptr;
+    bool    sub_zc_ev_pending = false;
+    uint32_t * h_sub_refs_k = nullptr;
+    uint32_t * h_sub_refs_v = nullptr;
+    std::vector<int32_t> deferred_pinned;
+    int     ssd_fd = -1;
     std::string backing_path;
     io_uring *  ring = nullptr;
 
@@ -216,8 +256,14 @@ private:
     uint16_t * h_stage_v = nullptr;
     bool       stage_pinned = false;
 
-    io_busy_cb_t io_cb = nullptr;
-    void *       io_cb_user = nullptr;
+    io_busy_cb_t  io_cb = nullptr;
+    kv_event_cb_t kv_ev_cb = nullptr;
+    void *        io_cb_user = nullptr;
+
+    struct run_desc {
+        size_t beg;
+        int    cnt;
+    };
 
     // Reusable scratch vectors for gather_rows (avoids per-token heap allocation).
     std::vector<int32_t>      scratch_pinned;
@@ -226,6 +272,7 @@ private:
     std::vector<int32_t>      scratch_miss_pis;
     std::vector<int32_t>      scratch_page_ids;
     std::vector<sub_miss_req> scratch_sub_reqs;
+    std::vector<run_desc>     scratch_runs;
     std::vector<uint32_t>     scratch_k_seen;
     std::vector<uint32_t>     scratch_v_seen;
     std::vector<int32_t>      scratch_k_slots;

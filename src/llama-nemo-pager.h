@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llama-model.h"
+#include "llama-fluxaeros-io.h"
 #include "llama-nemo-reuse.h"
 #include "llama-moe-cache-lru.h"
 #include "llama-nemochonk-trace.h"
@@ -91,7 +92,7 @@ struct llama_nemo_pager {
     size_t shadow_count = 0;
     size_t shadow_limit = 0;
     int host_policy = 0; // 0=clock, 1=lru_fifo, 2=score_sample
-    std::atomic<bool> kv_io_busy{false};
+    std::unique_ptr<fluxaeros_io_sched> sched = std::make_unique<fluxaeros_io_sched>();
     int pf_demand_gate = 0; // >0: skip prefetch if current layer issued > gate demand SSD reads
     bool pressure = false;
     bool probation = false;
@@ -111,9 +112,24 @@ struct llama_nemo_pager {
         unsigned length;
         bool is_nss_pair = false;
         int slot = -1;
+        int parts_rem = 1;
+        size_t total_bytes = 0;
+    };
+    struct seg_sqe_item {
+        size_t offset = 0;
+        unsigned len = 0;
+        char * dst = nullptr;
+        int parent = -1;
     };
     std::array<transfer, depth> reads{};
+    std::vector<seg_sqe_item> seg_q;
+    int seg_inflight = 0;
     int pending = 0;
+    int held_reads_cnt = 0;
+    uint64_t exp_batch_t0_ns = 0;
+    uint64_t exp_batch_bytes = 0;
+    uint64_t exp_batch_ops = 0;
+    std::mutex hold_mu;
 
     // Dedicated async prefetch staging ring (never evicts GPU slots on mispredict).
     // pf_state: 0=free, 1=inflight_unbound, 2=ready_unbound, 3=copying_to_gpu, 4=inflight_bound_to_demand
@@ -210,6 +226,7 @@ struct llama_nemo_pager {
     int dem_inflight = 0;
     std::vector<pf_q_item> pf_q;
     std::vector<dem_q_item> dem_q;
+    std::vector<dem_q_item> held_dem_q;
     std::vector<dem_done_item> dem_done;
     std::array<dem_q_item, depth> dem_slots{};
     uint64_t dem_slot_busy = 0;
@@ -433,17 +450,21 @@ struct llama_nemo_pager {
         for (int i = slots - 1; i >= 0; --i) free_slots.push_back(i);
         const char * sqp_env = std::getenv("BEL_NEMO_SQPOLL");
         use_sqpoll = sqp_env && std::atoi(sqp_env) != 0;
+        const unsigned ring_entries = 256;
         if (use_sqpoll) {
             io_uring_params params{};
             params.flags = IORING_SETUP_SQPOLL;
             params.sq_thread_idle = 2000;
-            if (io_uring_queue_init_params(depth + pf_experts * 2 + 4, &ring, &params) < 0) {
+            if (io_uring_queue_init_params(ring_entries, &ring, &params) < 0) {
                 throw std::runtime_error("Nemo io_uring SQPOLL setup failed");
             }
-        } else if (io_uring_queue_init(depth + pf_experts * 2 + 4, &ring, 0) < 0) {
+        } else if (io_uring_queue_init(ring_entries, &ring, 0) < 0) {
             throw std::runtime_error("Nemo io_uring setup failed");
         }
         initialized = true;
+        sched->set_release_callback([](void * user, int32_t il, int ev) {
+            static_cast<llama_nemo_pager *>(user)->release_held_demand(il, ev);
+        }, this);
         void * base = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
         if (base == MAP_FAILED) throw std::runtime_error("Nemo victim allocation failed");
         memory = static_cast<char *>(base);
@@ -506,9 +527,10 @@ struct llama_nemo_pager {
             dem_done.reserve(depth);
             io_worker = std::thread([this]() { io_worker_loop(); });
         }
-        LLAMA_LOG_INFO("Nemo pager: GPU %d, host %d slots, stage=%d+%d (nss=%d dbuf=%d split2=%d sqpoll=%d aio=%d chain=%d gpool=%d slice=%d split_ev=%d slack=%d hsample=%d host_pol=%d pf_gate=%d)\n",
+        LLAMA_LOG_INFO("Nemo pager: GPU %d, host %d slots, stage=%d+%d (nss=%d dbuf=%d split2=%d sqpoll=%d aio=%d chain=%d gpool=%d slice=%d split_ev=%d slack=%d hsample=%d host_pol=%d pf_gate=%d sched=%d seg_kb=%zu exp_qd=%d)\n",
                 lru.n_slots, slots, nss_total, pf_cap, (int) use_nss, (int) use_dbuf, (int) use_split2, (int) use_sqpoll,
-                (int) async_io, (int) pf_chain, pf_gpu_pool, (int) pf_slice, (int) split_ev, pf_slack_us, host_sample, host_policy, pf_demand_gate);
+                (int) async_io, (int) pf_chain, pf_gpu_pool, (int) pf_slice, (int) split_ev, pf_slack_us, host_sample, host_policy, pf_demand_gate,
+                sched->mode, sched->exp_seg_bytes / 1024, sched->exp_qd);
     }
 
     char * host(int slot, int part) const {
@@ -673,8 +695,22 @@ struct llama_nemo_pager {
         }
         if (di > 0) dem_q.erase(dem_q.begin(), dem_q.begin() + di);
 
-        // Priority 2: speculative projections ONLY when zero demand is queued or in flight.
-        if (dem_q.empty() && dem_inflight == 0 && pf_inflight == 0) {
+        // Priority 2: speculative projections ONLY when zero demand (or held KV-first demand) is queued or in flight.
+        if (sched && sched->should_pause_prefetch(active_il_shared)) {
+            sched->stat_pf_paused_kv.fetch_add(1, std::memory_order_relaxed);
+            if (!efd_armed) {
+                arm_efd_locked();
+                need_submit = true;
+            }
+            if (need_submit || io_uring_sq_ready(&ring)) {
+                while (io_uring_sq_ready(&ring)) {
+                    const int n = io_uring_submit(&ring);
+                    if (n <= 0 && n != -EINTR) GGML_ABORT("Nemo async io_uring submit failed: %d", n);
+                }
+            }
+            return;
+        }
+        if (dem_q.empty() && held_dem_q.empty() && dem_inflight == 0 && pf_inflight == 0) {
             const uint64_t now = mono_ns();
             // First finish part 1 (DOWN) of any already-started valid pair (earliest target_il first).
             int best_s = -1;
@@ -921,9 +957,107 @@ struct llama_nemo_pager {
         }
     }
 
+    // ---- FluxAeros Q1 demand submission (supports whole-expert and segmented chunks) ----
+    static constexpr uint64_t SEG_TAG = 1ULL << 61;
+
+    void pump_seg_q() {
+        const int max_qd = sched ? sched->exp_qd : 32;
+        bool pushed = false;
+        while (seg_inflight < max_qd && !seg_q.empty()) {
+            auto * sqe = io_uring_get_sqe(&ring);
+            if (!sqe) break;
+            const seg_sqe_item si = seg_q.back();
+            seg_q.pop_back();
+            io_uring_prep_read(sqe, nss_fd, si.dst, si.len, off_t(si.offset));
+            io_uring_sqe_set_data64(sqe, SEG_TAG | uint64_t(si.parent));
+            if (sched) {
+                sched->record_io_size(si.len);
+                sched->stat_exp_seg_sqes.fetch_add(1, std::memory_order_relaxed);
+            }
+            ++seg_inflight;
+            pushed = true;
+        }
+        if (pushed) submit();
+    }
+
+    void enqueue_nss_sqe_sync(size_t off, unsigned len, char * stage, char * dev0, bool is_pair, int slot) {
+        const int parent = pending++;
+        const size_t seg_sz = (sched && sched->exp_seg_bytes >= 65536) ? sched->exp_seg_bytes : 0;
+        if (exp_batch_t0_ns == 0) {
+            exp_batch_t0_ns = mono_ns();
+            if (sched) sched->record_exp_batch_begin(exp_batch_t0_ns);
+        }
+        exp_batch_bytes += len;
+        exp_batch_ops++;
+        if (seg_sz > 0 && len > seg_sz) {
+            int n_segs = 0;
+            for (size_t pos = 0; pos < len; ) {
+                const unsigned take = unsigned(std::min<size_t>(seg_sz, len - pos));
+                n_segs++;
+                pos += take;
+            }
+            reads[parent] = { dev0, stage, len, is_pair, slot, n_segs, len };
+            // Push in reverse so pop_back issues offsets in ascending order.
+            size_t base_idx = seg_q.size();
+            seg_q.resize(base_idx + size_t(n_segs));
+            int si = n_segs - 1;
+            for (size_t pos = 0; pos < len; ) {
+                const unsigned take = unsigned(std::min<size_t>(seg_sz, len - pos));
+                seg_q[base_idx + size_t(si--)] = { off + pos, take, stage + pos, parent };
+                pos += take;
+            }
+            pump_seg_q();
+        } else {
+            auto * sqe = io_uring_get_sqe(&ring);
+            GGML_ASSERT(sqe);
+            io_uring_prep_read(sqe, nss_fd, stage, len, off_t(off));
+            io_uring_sqe_set_data64(sqe, uint64_t(parent));
+            reads[parent] = { dev0, stage, len, is_pair, slot, 1, len };
+            if (sched) sched->record_io_size(len);
+        }
+    }
+
+    void release_held_demand(int32_t il, int reason) {
+        std::vector<dem_q_item> to_go;
+        {
+            std::lock_guard<std::mutex> lk(hold_mu);
+            if (held_dem_q.empty()) {
+                if (sched) sched->note_hold_released(reason);
+                return;
+            }
+            to_go.swap(held_dem_q);
+            held_reads_cnt = 0;
+        }
+        (void) il;
+        if (async_io) {
+            {
+                std::lock_guard<std::mutex> lk(io_mu);
+                for (const auto & d : to_go) {
+                    dem_q.push_back(d);
+                    if (sched) sched->record_io_size(d.len);
+                }
+                if (exp_batch_t0_ns == 0) {
+                    exp_batch_t0_ns = mono_ns();
+                    if (sched) sched->record_exp_batch_begin(exp_batch_t0_ns);
+                }
+            }
+            if (sched) sched->note_hold_released(reason);
+            wake_io();
+            return;
+        }
+        for (const auto & d : to_go) {
+            enqueue_nss_sqe_sync(d.offset, d.len, d.stage, d.dev0, d.is_pair, d.slot);
+        }
+        submit();
+        if (sched) sched->note_hold_released(reason);
+    }
+
     void pump_pf_chain() {
         if (!pf_chain || async_io || !pf_slice || pending || pf_demand_wait || pf_inflight || last_active_il < 0) return;
-        if (kv_io_busy.load(std::memory_order_relaxed)) return;
+        if (sched && sched->should_pause_prefetch(last_active_il)) {
+            sched->stat_pf_paused_kv.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         // Reclaim stale unbound hints/slots before choosing the next projection.
         for (int s = 0; s < pf_cap; ++s) {
             if (pf_state[s] == 2 || pf_state[s] == 1 || pf_state[s] == 5) {
@@ -1023,7 +1157,10 @@ struct llama_nemo_pager {
             return;
         }
         if (!pf_slice || pending || pf_demand_wait) return;
-        if (kv_io_busy.load(std::memory_order_relaxed)) return;
+        if (sched && sched->should_pause_prefetch(layer)) {
+            sched->stat_pf_paused_kv.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         poll_pf_cqes();
         reclaim_stale_pf(layer, -1, lru);
         if (pf_inflight) return;
@@ -1126,7 +1263,10 @@ struct llama_nemo_pager {
 
     void prefetch_submit_pairs(int active_il, const moe_cache_lru & lru, const std::vector<std::pair<int32_t, int32_t>> & pairs, int budget) {
         if (pf_cap <= 0 || pairs.empty() || budget <= 0) return;
-        if (kv_io_busy.load(std::memory_order_relaxed)) return;
+        if (sched && sched->should_pause_prefetch(active_il)) {
+            sched->stat_pf_paused_kv.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         if (async_io) {
             int issued = 0;
             {
@@ -1329,6 +1469,17 @@ struct llama_nemo_pager {
     }
 
     void finish(void (*wait_event)(void *, void *) = nullptr, void * backend = nullptr) {
+        // Hard barrier: release any held Q1 demand reads if BasinKV did not already trigger release.
+        if (sched && sched->kv_hold_active.load(std::memory_order_relaxed)) {
+            release_held_demand(-1, 100);
+        } else {
+            bool has_held = false;
+            {
+                std::lock_guard<std::mutex> lk(hold_mu);
+                has_held = !held_dem_q.empty();
+            }
+            if (has_held) release_held_demand(-1, 100);
+        }
         if (async_io) {
             std::vector<dem_done_item> batch;
             for (;;) {
@@ -1363,6 +1514,10 @@ struct llama_nemo_pager {
                 }
                 batch.clear();
             }
+            if (exp_batch_t0_ns > 0 && exp_batch_ops > 0 && sched) {
+                sched->record_exp_batch_end(exp_batch_t0_ns, mono_ns(), exp_batch_ops, exp_batch_bytes);
+                exp_batch_t0_ns = 0; exp_batch_ops = 0; exp_batch_bytes = 0;
+            }
             if (async_event && wait_event != nullptr) {
                 check(cudaEventRecord(done_ev, stream));
                 wait_event(backend, done_ev);
@@ -1375,6 +1530,7 @@ struct llama_nemo_pager {
             return;
         }
         while (pending || pf_demand_wait) {
+            if (!seg_q.empty()) pump_seg_q();
             io_uring_cqe * cqe = nullptr;
             const int rc = io_uring_wait_cqe(&ring, &cqe);
             if (rc == -EINTR) continue;
@@ -1383,6 +1539,26 @@ struct llama_nemo_pager {
             if (tag & PF_TAG) {
                 handle_pf_cqe(tag, cqe->res);
                 io_uring_cqe_seen(&ring, cqe);
+                continue;
+            }
+            if (tag & SEG_TAG) {
+                const int parent = int(tag & ~SEG_TAG);
+                transfer & t = reads[parent];
+                if (cqe->res <= 0) GGML_ABORT("Nemo seg short read: %d", cqe->res);
+                ++completed_reads;
+                completed_bytes += cqe->res;
+                --seg_inflight;
+                io_uring_cqe_seen(&ring, cqe);
+                if (!seg_q.empty()) pump_seg_q();
+                if (--t.parts_rem == 0) {
+                    if (t.is_nss_pair) {
+                        check(cudaMemcpyAsync(banks[0] + size_t(t.slot) * projection, t.source, projection, cudaMemcpyHostToDevice, stream));
+                        check(cudaMemcpyAsync(banks[1] + size_t(t.slot) * projection, t.source + projection, projection, cudaMemcpyHostToDevice, stream));
+                    } else {
+                        check(cudaMemcpyAsync(t.device, t.source, projection, cudaMemcpyHostToDevice, stream));
+                    }
+                    --pending;
+                }
                 continue;
             }
             const transfer & t = reads[tag];
@@ -1397,6 +1573,10 @@ struct llama_nemo_pager {
             }
             io_uring_cqe_seen(&ring, cqe);
             --pending;
+        }
+        if (exp_batch_t0_ns > 0 && exp_batch_ops > 0 && sched) {
+            sched->record_exp_batch_end(exp_batch_t0_ns, mono_ns(), exp_batch_ops, exp_batch_bytes);
+            exp_batch_t0_ns = 0; exp_batch_ops = 0; exp_batch_bytes = 0;
         }
         if (pf_chain) pump_pf_chain();
         if (async_event && wait_event != nullptr) {
@@ -1450,7 +1630,8 @@ struct llama_nemo_pager {
             reuse->observe(lru, layer);
             reuse->recycle(lru, directory);
         }
-        // Pass 0: submit NNS1 O_DIRECT SSD reads immediately.
+        // Pass 0: submit NNS1 O_DIRECT SSD reads immediately (or hold in Q1 on SSD-overflow MQA layers).
+        const bool hold_q1 = sched && use_nss && decode && overlap && sched->should_hold_experts(layer) && fills.size() <= (size_t) nss_cap;
         int pre_submitted = 0;
         std::vector<uint8_t> is_pre_ssd(fills.size(), 0);
         if (submit_first && use_nss && fills.size() <= (size_t) nss_cap) {
@@ -1477,7 +1658,29 @@ struct llama_nemo_pager {
                     ++pre_submitted;
                 }
             }
-            if (use_split2 && pre_submitted == 1) {
+            if (hold_q1 && pre_submitted > 0) {
+                std::lock_guard<std::mutex> hlk(hold_mu);
+                for (size_t fi = 0; fi < fills.size(); ++fi) {
+                    if (!is_pre_ssd[fi]) continue;
+                    const auto & f = fills[fi];
+                    if (use_split2 && pre_submitted == 1) {
+                        char * stage = nss_stage(0);
+                        const size_t base_off = nss_offset(layer, f.expert);
+                        for (int part = 0; part < 2; ++part) {
+                            held_dem_q.push_back({ base_off + size_t(part) * projection, unsigned(projection),
+                                    stage + size_t(part) * projection, banks[part] + size_t(f.slot) * projection,
+                                    nullptr, false, f.slot, -1, part });
+                            read_bytes += projection;
+                        }
+                    } else {
+                        char * stage = nss_stage(held_reads_cnt++);
+                        const unsigned len = unsigned(BEL_NEMO_EXPERT_BYTES);
+                        held_dem_q.push_back({ nss_offset(layer, f.expert), len, stage, nullptr, nullptr, true, f.slot, -1, 0 });
+                        read_bytes += len;
+                    }
+                }
+                sched->note_hold_begin(layer);
+            } else if (use_split2 && pre_submitted == 1) {
                 const auto & f = fills[(size_t) first_fi];
                 char * stage = nss_stage(0);
                 const size_t base_off = nss_offset(layer, f.expert);
@@ -1493,11 +1696,8 @@ struct llama_nemo_pager {
                     wake_io();
                 } else {
                     for (int part = 0; part < 2; ++part) {
-                        auto * sqe = io_uring_get_sqe(&ring);
-                        GGML_ASSERT(sqe);
-                        io_uring_prep_read(sqe, nss_fd, stage + size_t(part) * projection, unsigned(projection), base_off + size_t(part) * projection);
-                        io_uring_sqe_set_data64(sqe, pending);
-                        reads[pending++] = { banks[part] + size_t(f.slot) * projection, stage + size_t(part) * projection, unsigned(projection), false, f.slot };
+                        enqueue_nss_sqe_sync(base_off + size_t(part) * projection, unsigned(projection),
+                                stage + size_t(part) * projection, banks[part] + size_t(f.slot) * projection, false, f.slot);
                         read_bytes += projection;
                     }
                     submit();
@@ -1521,11 +1721,7 @@ struct llama_nemo_pager {
                         const auto & f = fills[fi];
                         char * stage = nss_stage(pending);
                         const unsigned len = unsigned(BEL_NEMO_EXPERT_BYTES);
-                        auto * sqe = io_uring_get_sqe(&ring);
-                        if (!sqe) { is_pre_ssd[fi] = 0; break; }
-                        io_uring_prep_read(sqe, nss_fd, stage, len, nss_offset(layer, f.expert));
-                        io_uring_sqe_set_data64(sqe, pending);
-                        reads[pending++] = { nullptr, stage, len, true, f.slot };
+                        enqueue_nss_sqe_sync(nss_offset(layer, f.expert), len, stage, nullptr, true, f.slot);
                         read_bytes += len;
                     }
                     submit();
@@ -1714,11 +1910,7 @@ struct llama_nemo_pager {
                         finish();
                     }
                 } else {
-                    auto * sqe = io_uring_get_sqe(&ring);
-                    GGML_ASSERT(sqe);
-                    io_uring_prep_read(sqe, nss_fd, stage, len, nss_offset(layer, f.expert));
-                    io_uring_sqe_set_data64(sqe, pending);
-                    reads[pending++] = { nullptr, stage, len, true, f.slot };
+                    enqueue_nss_sqe_sync(nss_offset(layer, f.expert), len, stage, nullptr, true, f.slot);
                     read_bytes += len;
                     if (pending == nss_cap) {
                         submit();

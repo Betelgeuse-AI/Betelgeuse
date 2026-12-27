@@ -161,6 +161,8 @@ public:
     void nemo_pager_invalidate_gpu(nemo_restore_stats * stats = nullptr);
     void nemo_pager_restore_seeded(const void * seed_entries_vec, nemo_restore_stats * stats = nullptr);
     void nemo_pager_set_kv_io_busy(bool busy);
+    void nemo_pager_kv_event(int32_t il, int kv_event);
+    void nemo_pager_register_mqa_ssd_layer(int32_t il, bool enabled);
     void nemo_pager_log_io_stats(const char * tag) const;
 
 private:

@@ -694,6 +694,13 @@ using nemo_basinkv_cb_t = int32_t (*)(
         const int32_t * idxs, int32_t n_idxs,
         const uint16_t ** out_k, const uint16_t ** out_v);
 
+using nemo_basinkv_sub_zc_cb_t = int32_t (*)(
+        void * self_void, int32_t il, int32_t pos, int32_t n_kv,
+        const float * k_cur_f32, const float * v_cur_f32,
+        const int32_t * idxs, int32_t n_idxs,
+        const uint32_t ** out_k_refs, const uint32_t ** out_v_refs,
+        uint64_t * out_pool_dev_base, void ** out_ev_slot);
+
 // Lossless F16 16-head sparse MQA kernel over compact BasinKV-gathered K/V rows [K, 256].
 // Grid: 16 blocks (1 block per head), 256 threads (8 warps splitting K across blocks' threads).
 __global__ void nemo_basinkv_mqa_f16_kernel(
@@ -789,6 +796,117 @@ static bool nemo_basinkv_mqa_supported(const ggml_tensor * op) {
         op->ne[0] == 256 && op->ne[1] == 16 && op->ne[2] == 1;
 }
 
+template <int SPLIT_K>
+__global__ void nemo_basinkv_mqa_f16_splitk_kernel(
+        const float * __restrict__ q,       // [16, 256]
+        const __half * __restrict__ k_rows, // [K, 256]
+        const __half * __restrict__ v_rows, // [K, 256]
+        float * __restrict__ part_m,        // [SPLIT_K, 16]
+        float * __restrict__ part_l,        // [SPLIT_K, 16]
+        float * __restrict__ part_acc,      // [SPLIT_K, 16, 256]
+        int K, float scale) {
+    constexpr int D = 256;
+    constexpr float LOG2E = 1.4426950408889634f;
+    const int sk = blockIdx.x;
+    const int h  = blockIdx.y; // 0..15
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5; // 0..7
+
+    const int chunk = (K + SPLIT_K - 1) / SPLIT_K;
+    const int r_beg = sk * chunk;
+    const int r_end = min(K, r_beg + chunk);
+    if (r_beg >= r_end) {
+        if (tid == 0) {
+            part_m[sk * 16 + h] = -1e30f;
+            part_l[sk * 16 + h] = 0.0f;
+        }
+        return;
+    }
+
+    const float qscale = scale * LOG2E;
+    const float * qh = q + h * D;
+    float qr[8];
+    float acc[8] = {0};
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        qr[i] = qh[lane * 8 + i] * qscale;
+    }
+
+    float m = -1e30f, l = 0.0f;
+    for (int r = r_beg + warp; r < r_end; r += 8) {
+        const uint4 k4 = reinterpret_cast<const uint4 *>(k_rows + size_t(r) * D)[lane];
+        const __half2 * kh2 = reinterpret_cast<const __half2 *>(&k4);
+        float d = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 kf = __half22float2(kh2[i]);
+            d = fmaf(qr[2 * i],     kf.x, d);
+            d = fmaf(qr[2 * i + 1], kf.y, d);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            d += __shfl_xor_sync(0xffffffff, d, off);
+        }
+        const float mn = fmaxf(m, d);
+        const float eo = exp2f(m - mn), en = exp2f(d - mn);
+        l = l * eo + en;
+        m = mn;
+
+        const uint4 v4 = reinterpret_cast<const uint4 *>(v_rows + size_t(r) * D)[lane];
+        const __half2 * vh2 = reinterpret_cast<const __half2 *>(&v4);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 vf = __half22float2(vh2[i]);
+            acc[2 * i]     = fmaf(vf.x, en, acc[2 * i]     * eo);
+            acc[2 * i + 1] = fmaf(vf.y, en, acc[2 * i + 1] * eo);
+        }
+    }
+
+    __shared__ float s_m[8];
+    __shared__ float s_l[8];
+    __shared__ float s_acc[8][D];
+    if (lane == 0) {
+        s_m[warp] = m;
+        s_l[warp] = l;
+    }
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        s_acc[warp][lane * 8 + i] = acc[i];
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float mg = -1e30f;
+        for (int w = 0; w < 8; ++w) if (s_l[w] > 0.0f) mg = fmaxf(mg, s_m[w]);
+        float lg = 0.0f;
+        float w_scale[8];
+        for (int w = 0; w < 8; ++w) {
+            w_scale[w] = (s_l[w] > 0.0f) ? exp2f(s_m[w] - mg) : 0.0f;
+            lg += s_l[w] * w_scale[w];
+        }
+        if (lane == 0) {
+            part_m[sk * 16 + h] = mg;
+            part_l[sk * 16 + h] = lg;
+        }
+        float * oa = part_acc + (size_t(sk) * 16 + h) * D;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int d = lane * 8 + i;
+            float sum = 0.0f;
+            for (int w = 0; w < 8; ++w) sum = fmaf(s_acc[w][d], w_scale[w], sum);
+            oa[d] = sum;
+        }
+    }
+}
+
+template <int SPLIT_K>
+__global__ void nemo_basinkv_mqa_zc_reduce_kernel(
+        const float * __restrict__ part_m,
+        const float * __restrict__ part_l,
+        const float * __restrict__ part_acc,
+        float * __restrict__ out);
+
 static void nemo_basinkv_mqa_forward(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int32_t * p = dst->op_params + GGML_INTERNAL_OP_PARAMS;
     uint64_t fn_u = 0, ctx_u = 0;
@@ -803,37 +921,61 @@ static void nemo_basinkv_mqa_forward(ggml_backend_cuda_context & ctx, ggml_tenso
 
     static __half * d_stage_k = nullptr;
     static __half * d_stage_v = nullptr;
+    static float *  d_part_m = nullptr;
+    static float *  d_part_l = nullptr;
+    static float *  d_part_acc = nullptr;
+    static float *  h_kv_cur = nullptr;
+    static int32_t * h_idxs_pin = nullptr;
     static int32_t  d_stage_cap = 0;
+    constexpr int SPLIT_K = 8;
     if (topk > d_stage_cap) {
         if (d_stage_k) { cudaFree(d_stage_k); d_stage_k = nullptr; d_stage_v = nullptr; }
+        if (h_idxs_pin) { cudaFreeHost(h_idxs_pin); h_idxs_pin = nullptr; }
         CUDA_CHECK(cudaMalloc(&d_stage_k, size_t(topk) * 256 * sizeof(__half)));
         CUDA_CHECK(cudaMalloc(&d_stage_v, size_t(topk) * 256 * sizeof(__half)));
+        CUDA_CHECK(cudaHostAlloc(&h_idxs_pin, size_t(topk) * sizeof(int32_t), cudaHostAllocDefault));
         d_stage_cap = topk;
+    }
+    if (!h_kv_cur) {
+        CUDA_CHECK(cudaHostAlloc(&h_kv_cur, 512 * sizeof(float), cudaHostAllocDefault));
+    }
+    if (!d_part_m) {
+        CUDA_CHECK(cudaMalloc(&d_part_m, SPLIT_K * 16 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_part_l, SPLIT_K * 16 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_part_acc, SPLIT_K * 16 * 256 * sizeof(float)));
     }
 
     cudaStream_t stream = ctx.stream();
-    float h_k_cur[256], h_v_cur[256];
-    CUDA_CHECK(cudaMemcpyAsync(h_k_cur, dst->src[1]->data, sizeof(h_k_cur), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaMemcpyAsync(h_v_cur, dst->src[2]->data, sizeof(h_v_cur), cudaMemcpyDeviceToHost, stream));
+    float * h_k_cur = h_kv_cur;
+    float * h_v_cur = h_kv_cur + 256;
+    CUDA_CHECK(cudaMemcpyAsync(h_k_cur, dst->src[1]->data, 256 * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(h_v_cur, dst->src[2]->data, 256 * sizeof(float), cudaMemcpyDeviceToHost, stream));
     const int32_t * h_idxs = nullptr;
-    std::vector<int32_t> idxs_buf;
+    int32_t n_idx = 0;
     if (dst->src[3] && n_kv > topk) {
-        const int32_t n_idx = std::min<int32_t>(topk, int32_t(dst->src[3]->ne[0]));
-        idxs_buf.resize(size_t(n_idx));
-        CUDA_CHECK(cudaMemcpyAsync(idxs_buf.data(), dst->src[3]->data, size_t(n_idx) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-        h_idxs = idxs_buf.data();
+        n_idx = std::min<int32_t>(topk, int32_t(dst->src[3]->ne[0]));
+        CUDA_CHECK(cudaMemcpyAsync(h_idxs_pin, dst->src[3]->data, size_t(n_idx) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        h_idxs = h_idxs_pin;
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     const uint16_t * pk = nullptr, * pv = nullptr;
-    const int32_t n_rows = cb(bkv, il, pos, n_kv, h_k_cur, h_v_cur, h_idxs, int32_t(idxs_buf.size()), &pk, &pv);
+    const int32_t n_rows = cb(bkv, il, pos, n_kv, h_k_cur, h_v_cur, h_idxs, n_idx, &pk, &pv);
     GGML_ASSERT(n_rows > 0 && pk && pv);
 
     const size_t copy_bytes = size_t(n_rows) * 256 * sizeof(__half);
     CUDA_CHECK(cudaMemcpyAsync(d_stage_k, pk, copy_bytes, cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(d_stage_v, pv, copy_bytes, cudaMemcpyHostToDevice, stream));
-    nemo_basinkv_mqa_f16_kernel<<<16, 256, 0, stream>>>(
-        (const float *) dst->src[0]->data, d_stage_k, d_stage_v, (float *) dst->data, n_rows, 0.0625f);
+    if (n_rows >= 256) {
+        dim3 grid(SPLIT_K, 16);
+        nemo_basinkv_mqa_f16_splitk_kernel<SPLIT_K><<<grid, 256, 0, stream>>>(
+            (const float *) dst->src[0]->data, d_stage_k, d_stage_v, d_part_m, d_part_l, d_part_acc, n_rows, 0.0625f);
+        nemo_basinkv_mqa_zc_reduce_kernel<SPLIT_K><<<16, 256, 0, stream>>>(
+            d_part_m, d_part_l, d_part_acc, (float *) dst->data);
+    } else {
+        nemo_basinkv_mqa_f16_kernel<<<16, 256, 0, stream>>>(
+            (const float *) dst->src[0]->data, d_stage_k, d_stage_v, (float *) dst->data, n_rows, 0.0625f);
+    }
 }
 
 // Append single F16 K/V row directly into GPU-mapped BasinKV page over PCIe Gen4.
@@ -1074,6 +1216,233 @@ static void nemo_basinkv_mqa_zc_forward(ggml_backend_cuda_context & ctx, ggml_te
         q_ptr, k_ptr, v_ptr, layer_base, d_idxs, d_part_m, d_part_l, d_part_acc, pos, n_kv, K, n_pages, 0.0625f);
     nemo_basinkv_mqa_zc_reduce_kernel<SPLIT_K><<<16, 256, 0, stream>>>(
         d_part_m, d_part_l, d_part_acc, (float *) dst->data);
+}
+
+// Split-K 16-head cooperative sparse MQA reading lossless F16 rows directly from mapped sub4k slots.
+// Each row is fetched over PCIe Gen4 ONCE across all 16 heads (zero 2 MiB CPU memcpy, zero 2 MiB H2D).
+template <int SPLIT_K>
+__global__ __launch_bounds__(256, 2) void nemo_basinkv_mqa_sub_zc_splitk_kernel(
+        const float * __restrict__ q,          // [16, 256]
+        const uint8_t * __restrict__ pool_base,// mapped 4 KiB sub-page pool
+        const uint32_t * __restrict__ k_refs,  // [K] packed (slot << 3) | off_in_sp
+        const uint32_t * __restrict__ v_refs,  // [K] packed (slot << 3) | off_in_sp
+        float * __restrict__ part_m,           // [SPLIT_K, 16]
+        float * __restrict__ part_l,           // [SPLIT_K, 16]
+        float * __restrict__ part_acc,         // [SPLIT_K, 16, 256]
+        int K, float scale) {
+    constexpr int D = 256;
+    constexpr int TILE = 8;
+    constexpr float LOG2E = 1.4426950408889634f;
+    const int sk = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int h0 = warp * 2;
+    const int h1 = h0 + 1;
+
+    const int chunk = (K + SPLIT_K - 1) / SPLIT_K;
+    const int r_beg = sk * chunk;
+    const int r_end = min(K, r_beg + chunk);
+    if (r_beg >= r_end) {
+        if (lane == 0) {
+            part_m[sk * 16 + h0] = -1e30f;
+            part_m[sk * 16 + h1] = -1e30f;
+            part_l[sk * 16 + h0] = 0.0f;
+            part_l[sk * 16 + h1] = 0.0f;
+        }
+        return;
+    }
+
+    const float qscale = scale * LOG2E;
+    const float * qv0 = q + h0 * D;
+    const float * qv1 = q + h1 * D;
+    float qf0[8], qf1[8];
+    float acc0[8] = {0}, acc1[8] = {0};
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int d = lane * 8 + i;
+        qf0[i] = qv0[d] * qscale;
+        qf1[i] = qv1[d] * qscale;
+    }
+
+    float m0 = -1e30f, l0 = 0.0f;
+    float m1 = -1e30f, l1 = 0.0f;
+
+    __shared__ __align__(16) __half s_k[TILE][D];
+    __shared__ __align__(16) __half s_v[TILE][D];
+
+    for (int r0 = r_beg; r0 < r_end; r0 += TILE) {
+        const int cnt = min(TILE, r_end - r0);
+        if (warp < cnt) {
+            const uint32_t kr = __ldg(&k_refs[r0 + warp]);
+            const uint32_t vr = __ldg(&v_refs[r0 + warp]);
+            if (kr != 0xFFFFFFFFu && vr != 0xFFFFFFFFu) {
+                const uint4 * kp = reinterpret_cast<const uint4 *>(pool_base + size_t(kr) * 512ULL);
+                const uint4 * vp = reinterpret_cast<const uint4 *>(pool_base + size_t(vr) * 512ULL);
+                reinterpret_cast<uint4 *>(s_k[warp])[lane] = __ldg(&kp[lane]);
+                reinterpret_cast<uint4 *>(s_v[warp])[lane] = __ldg(&vp[lane]);
+            } else {
+                reinterpret_cast<uint4 *>(s_k[warp])[lane] = make_uint4(0, 0, 0, 0);
+                reinterpret_cast<uint4 *>(s_v[warp])[lane] = make_uint4(0, 0, 0, 0);
+            }
+        }
+        __syncthreads();
+
+        float d0_arr[TILE], d1_arr[TILE];
+        float mn0 = m0, mn1 = m1;
+        #pragma unroll
+        for (int r = 0; r < TILE; ++r) {
+            if (r >= cnt) break;
+            const uint4 k4 = reinterpret_cast<const uint4 *>(s_k[r])[lane];
+            const __half2 * kh2 = reinterpret_cast<const __half2 *>(&k4);
+            float d0 = 0.0f, d1 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 kf = __half22float2(kh2[i]);
+                d0 = fmaf(qf0[2 * i],     kf.x, d0);
+                d0 = fmaf(qf0[2 * i + 1], kf.y, d0);
+                d1 = fmaf(qf1[2 * i],     kf.x, d1);
+                d1 = fmaf(qf1[2 * i + 1], kf.y, d1);
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                d0 += __shfl_xor_sync(0xffffffff, d0, off);
+                d1 += __shfl_xor_sync(0xffffffff, d1, off);
+            }
+            d0_arr[r] = d0;
+            d1_arr[r] = d1;
+            mn0 = fmaxf(mn0, d0);
+            mn1 = fmaxf(mn1, d1);
+        }
+
+        const float eo0 = exp2f(m0 - mn0);
+        const float eo1 = exp2f(m1 - mn1);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc0[i] *= eo0;
+            acc1[i] *= eo1;
+        }
+        l0 *= eo0; m0 = mn0;
+        l1 *= eo1; m1 = mn1;
+
+        #pragma unroll
+        for (int r = 0; r < TILE; ++r) {
+            if (r >= cnt) break;
+            const float en0 = exp2f(d0_arr[r] - m0);
+            const float en1 = exp2f(d1_arr[r] - m1);
+            l0 += en0;
+            l1 += en1;
+            const uint4 v4 = reinterpret_cast<const uint4 *>(s_v[r])[lane];
+            const __half2 * vh2 = reinterpret_cast<const __half2 *>(&v4);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 vf = __half22float2(vh2[i]);
+                acc0[2 * i]     = fmaf(vf.x, en0, acc0[2 * i]);
+                acc0[2 * i + 1] = fmaf(vf.y, en0, acc0[2 * i + 1]);
+                acc1[2 * i]     = fmaf(vf.x, en1, acc1[2 * i]);
+                acc1[2 * i + 1] = fmaf(vf.y, en1, acc1[2 * i + 1]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (lane == 0) {
+        part_m[sk * 16 + h0] = m0;
+        part_m[sk * 16 + h1] = m1;
+        part_l[sk * 16 + h0] = l0;
+        part_l[sk * 16 + h1] = l1;
+    }
+    float * oa0 = part_acc + (size_t(sk) * 16 + h0) * D;
+    float * oa1 = part_acc + (size_t(sk) * 16 + h1) * D;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int d = lane * 8 + i;
+        oa0[d] = acc0[i];
+        oa1[d] = acc1[i];
+    }
+}
+
+static void nemo_basinkv_mqa_sub_zc_forward(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int32_t * p = dst->op_params + GGML_INTERNAL_OP_PARAMS;
+    uint64_t fn_u = 0, ctx_u = 0;
+    memcpy(&fn_u,  p + 0, sizeof(uint64_t));
+    memcpy(&ctx_u, p + 2, sizeof(uint64_t));
+    auto cb = reinterpret_cast<nemo_basinkv_sub_zc_cb_t>(fn_u);
+    void * bkv = reinterpret_cast<void *>(ctx_u);
+    const int32_t il   = p[4];
+    const int32_t pos  = p[5];
+    const int32_t n_kv = p[6];
+    const int32_t topk = p[7];
+
+    constexpr int SPLIT_K = 16;
+    static uint32_t * d_k_refs = nullptr;
+    static uint32_t * d_v_refs = nullptr;
+    static int32_t    d_refs_cap = 0;
+    static float *    d_part_m = nullptr;
+    static float *    d_part_l = nullptr;
+    static float *    d_part_acc = nullptr;
+    static float *    h_kv_cur = nullptr;
+    static int32_t *  h_idxs_pin = nullptr;
+    static int32_t    h_idxs_cap = 0;
+    static cudaEvent_t done_ev = nullptr;
+
+    if (topk > d_refs_cap) {
+        if (d_k_refs) { cudaFree(d_k_refs); d_k_refs = nullptr; d_v_refs = nullptr; }
+        CUDA_CHECK(cudaMalloc(&d_k_refs, size_t(topk) * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_v_refs, size_t(topk) * sizeof(uint32_t)));
+        d_refs_cap = topk;
+    }
+    if (topk > h_idxs_cap) {
+        if (h_idxs_pin) { cudaFreeHost(h_idxs_pin); h_idxs_pin = nullptr; }
+        CUDA_CHECK(cudaHostAlloc(&h_idxs_pin, size_t(topk) * sizeof(int32_t), cudaHostAllocDefault));
+        h_idxs_cap = topk;
+    }
+    if (!h_kv_cur) {
+        CUDA_CHECK(cudaHostAlloc(&h_kv_cur, 512 * sizeof(float), cudaHostAllocDefault));
+    }
+    if (!d_part_m) {
+        CUDA_CHECK(cudaMalloc(&d_part_m, SPLIT_K * 16 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_part_l, SPLIT_K * 16 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_part_acc, SPLIT_K * 16 * 256 * sizeof(float)));
+    }
+    if (!done_ev) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&done_ev, cudaEventDisableTiming));
+    }
+
+    cudaStream_t stream = ctx.stream();
+    float * h_k_cur = h_kv_cur;
+    float * h_v_cur = h_kv_cur + 256;
+    CUDA_CHECK(cudaMemcpyAsync(h_k_cur, dst->src[1]->data, 256 * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(h_v_cur, dst->src[2]->data, 256 * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    const int32_t * h_idxs = nullptr;
+    int32_t n_idx = 0;
+    if (dst->src[3] && n_kv > topk) {
+        n_idx = std::min<int32_t>(topk, int32_t(dst->src[3]->ne[0]));
+        CUDA_CHECK(cudaMemcpyAsync(h_idxs_pin, dst->src[3]->data, size_t(n_idx) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        h_idxs = h_idxs_pin;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    const uint32_t * pk = nullptr, * pv = nullptr;
+    uint64_t pool_dev_u = 0;
+    void * ev_slot = nullptr;
+    const int32_t n_rows = cb(bkv, il, pos, n_kv, h_k_cur, h_v_cur, h_idxs, n_idx, &pk, &pv, &pool_dev_u, &ev_slot);
+    GGML_ASSERT(n_rows > 0 && pk && pv && pool_dev_u != 0);
+
+    const size_t ref_bytes = size_t(n_rows) * sizeof(uint32_t);
+    CUDA_CHECK(cudaMemcpyAsync(d_k_refs, pk, ref_bytes, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_v_refs, pv, ref_bytes, cudaMemcpyHostToDevice, stream));
+    nemo_basinkv_mqa_sub_zc_splitk_kernel<SPLIT_K><<<SPLIT_K, 256, 0, stream>>>(
+        (const float *) dst->src[0]->data,
+        reinterpret_cast<const uint8_t *>(pool_dev_u),
+        d_k_refs, d_v_refs, d_part_m, d_part_l, d_part_acc, n_rows, 0.0625f);
+    nemo_basinkv_mqa_zc_reduce_kernel<SPLIT_K><<<16, 256, 0, stream>>>(
+        d_part_m, d_part_l, d_part_acc, (float *) dst->data);
+    // Record completion event so CPU unpins referenced sub-pages only after GPU kernel finishes.
+    CUDA_CHECK(cudaEventRecord(done_ev, stream));
+    if (ev_slot) {
+        *static_cast<void **>(ev_slot) = static_cast<void *>(done_ev);
+    }
 }
 
 struct ggml_cuda_internal_op {

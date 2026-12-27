@@ -1853,10 +1853,19 @@ llama_context::llama_context(
                     auto * mc = static_cast<llama_moe_cache *>(user);
                     if (mc) mc->nemo_pager_set_kv_io_busy(busy);
                 };
+                auto kv_ev_cb = [](void * user, int32_t il, int ev) {
+                    auto * mc = static_cast<llama_moe_cache *>(user);
+                    if (mc) mc->nemo_pager_kv_event(il, ev);
+                };
                 auto bkv = std::make_unique<llama_basinkv>();
                 if (!bkv->init(mqa_layers, int32_t(cparams.n_ctx_seq), int32_t(hparams.indexer_top_k),
-                               ram_mib, ssd_path, io_cb, moe_cache.get())) {
+                               ram_mib, ssd_path, io_cb, moe_cache.get(), kv_ev_cb)) {
                     throw std::runtime_error("failed to initialize NemoChonk BasinKV lossless F16 store");
+                }
+                if (moe_cache && bkv->is_ssd_backed()) {
+                    for (int32_t il : mqa_layers) {
+                        moe_cache->nemo_pager_register_mqa_ssd_layer(il, true);
+                    }
                 }
                 nemo_basinkv = std::move(bkv);
             }

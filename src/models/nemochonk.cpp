@@ -332,6 +332,18 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
             p[3] = n_kv;
             p[4] = topk;
             p[5] = nemo_basinkv->n_pages_per_layer();
+        } else if (nemo_basinkv->is_sub_zc_enabled()) {
+            static char bkv_sub_zc_op_id[] = "nemo_basinkv_mqa_sub_zc";
+            out = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd_head_v, n_head, 1, 1, args, n_args, nullptr, 1, bkv_sub_zc_op_id);
+            int32_t * p = out->op_params + GGML_INTERNAL_OP_PARAMS;
+            uint64_t fn_u = reinterpret_cast<uint64_t>(&llama_basinkv::decode_append_gather_sub_zc_cb);
+            uint64_t ctx_u = reinterpret_cast<uint64_t>(nemo_basinkv);
+            std::memcpy(p + 0, &fn_u, sizeof(uint64_t));
+            std::memcpy(p + 2, &ctx_u, sizeof(uint64_t));
+            p[4] = il;
+            p[5] = pos;
+            p[6] = n_kv;
+            p[7] = topk;
         } else {
             static char bkv_op_id[] = "nemo_basinkv_mqa";
             out = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd_head_v, n_head, 1, 1, args, n_args, nullptr, 1, bkv_op_id);

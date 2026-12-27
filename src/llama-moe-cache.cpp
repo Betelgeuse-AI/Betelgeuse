@@ -4070,10 +4070,30 @@ void llama_moe_cache::nemo_pager_restore_seeded(const void * seed_entries_vec, n
 
 void llama_moe_cache::nemo_pager_set_kv_io_busy(bool busy) {
 #if defined(__linux__) && defined(GGML_USE_CUDA)
-    if (!pimpl->pager) return;
-    pimpl->pager->kv_io_busy.store(busy, std::memory_order_relaxed);
+    if (!pimpl->pager || !pimpl->pager->sched) return;
+    pimpl->pager->sched->kv_io_busy.store(busy, std::memory_order_release);
 #else
     (void) busy;
+#endif
+}
+
+void llama_moe_cache::nemo_pager_kv_event(int32_t il, int kv_event) {
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    if (!pimpl->pager || !pimpl->pager->sched) return;
+    pimpl->pager->sched->notify_kv_event(il, kv_event);
+#else
+    (void) il;
+    (void) kv_event;
+#endif
+}
+
+void llama_moe_cache::nemo_pager_register_mqa_ssd_layer(int32_t il, bool enabled) {
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    if (!pimpl->pager || !pimpl->pager->sched) return;
+    pimpl->pager->sched->register_mqa_ssd_layer(il, enabled);
+#else
+    (void) il;
+    (void) enabled;
 #endif
 }
 
@@ -4090,6 +4110,7 @@ void llama_moe_cache::nemo_pager_log_io_stats(const char * tag) const {
         (unsigned long long) p.pf_hits,
         (unsigned long long) p.pf_ontime,
         (unsigned long long) p.pf_wasted);
+    if (p.sched) p.sched->log_summary(tag);
     fflush(stderr);
 #else
     (void) tag;
