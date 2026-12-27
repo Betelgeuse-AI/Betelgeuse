@@ -20,6 +20,7 @@
 #include <cuda_runtime_api.h>
 #ifdef __linux__
 #include "llama-nemo-pager.h"
+#include "llama-nemo-prefill.h"
 #include "llama-nemo-oracle.h"
 #include "llama-nemo-cpu-oracle.h"
 #include "llama-nemo-laplace.h"
@@ -3874,15 +3875,33 @@ bool llama_moe_cache::nemo_pager_borrow(nemo_borrow_info & out) const {
 #if defined(__linux__) && defined(GGML_USE_CUDA)
     if (!pimpl->pager || pimpl->groups.empty()) return false;
     const auto & g = pimpl->groups.front();
+    auto & p = *pimpl->pager;
     if (g.banks.size() != 2 || !g.banks[0] || !g.banks[1]) return false;
-    out.gguf_fd = pimpl->pager->fd;
-    out.nss_fd  = pimpl->pager->use_nss ? pimpl->pager->nss_fd : -1;
+    // Re-canonicalize swapped landing pointers so host(slot, 0) matches linear arena offsets.
+    if (p.reuse) {
+        const size_t stage_bytes = p.use_nss
+                ? (size_t(p.nss_total) + size_t(p.pf_cap)) * BEL_NEMO_EXPERT_BYTES
+                : (p.depth + p.pf_experts * 2) * p.stride;
+        for (int i = 0; i < p.nss_total; ++i) {
+            p.landing[i] = p.memory + size_t(i) * BEL_NEMO_EXPERT_BYTES;
+        }
+        for (int i = 0; i < (int) p.keys.size(); ++i) {
+            p.landing[p.nss_total + i] = p.memory + stage_bytes + size_t(i) * BEL_NEMO_EXPERT_BYTES;
+        }
+        p.reuse->loans.clear();
+        p.exchange.fill(-1);
+        p.exchanges = 0;
+    }
+    out.gguf_fd = p.fd;
+    out.nss_fd  = p.use_nss ? p.nss_fd : -1;
     out.gpu_bank0 = g.banks[0]->data;
     out.gpu_bank0_bytes = ggml_nbytes(g.banks[0]);
     out.gpu_bank1 = g.banks[1]->data;
     out.gpu_bank1_bytes = ggml_nbytes(g.banks[1]);
-    out.host_arena = pimpl->pager->memory;
-    out.host_arena_bytes = pimpl->pager->bytes;
+    out.host_arena = p.memory;
+    out.host_arena_bytes = p.bytes;
+    out.host_slot0 = p.keys.empty() ? nullptr : reinterpret_cast<uint8_t *>(p.host(0, 0));
+    out.host_slots = int32_t(p.keys.size());
     return true;
 #else
     (void) out;
@@ -3897,6 +3916,11 @@ void llama_moe_cache::nemo_pager_invalidate_gpu(nemo_restore_stats * stats) {
     auto & g = pimpl->groups.front();
     auto & p = *pimpl->pager;
     g.lru.resize_dynamic(g.lru.n_slots);
+    if (p.reuse) {
+        p.reuse->loans.clear();
+        p.exchange.fill(-1);
+        p.exchanges = 0;
+    }
     // Reset host victim directory when prefill borrowed pager->memory (RING_SLOTS / h_streams_buf).
     std::fill(p.directory.begin(), p.directory.end(), -1);
     std::fill(p.keys.begin(), p.keys.end(), -1);
@@ -3914,11 +3938,132 @@ void llama_moe_cache::nemo_pager_invalidate_gpu(nemo_restore_stats * stats) {
     if (stats) {
         stats->gpu_slots = g.lru.n_slots;
         stats->host_slots = int32_t(p.keys.size());
+        stats->free_host_slots = int32_t(p.free_slots.size());
         stats->gpu_bytes = ggml_nbytes(g.banks[0]) + ggml_nbytes(g.banks[1]);
         stats->host_bytes = p.bytes;
         stats->transition_ms = (ggml_time_us() - t0) * 1e-3;
     }
 #else
+    (void) stats;
+#endif
+}
+
+void llama_moe_cache::nemo_pager_restore_seeded(const void * seed_entries_vec, nemo_restore_stats * stats) {
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    if (!pimpl->pager || pimpl->groups.empty()) return;
+    const auto * seeded_ptr = static_cast<const std::vector<nemo_prefill_seed_entry> *>(seed_entries_vec);
+    if (!seeded_ptr || seeded_ptr->empty()) {
+        nemo_pager_invalidate_gpu(stats);
+        return;
+    }
+    const int64_t t0 = ggml_time_us();
+    auto & g = pimpl->groups.front();
+    auto & p = *pimpl->pager;
+    const auto & seeded = *seeded_ptr;
+
+    g.lru.resize_dynamic(g.lru.n_slots);
+    if (p.reuse) {
+        p.reuse->loans.clear();
+        p.exchange.fill(-1);
+        p.exchanges = 0;
+    }
+    std::fill(p.directory.begin(), p.directory.end(), -1);
+    std::fill(p.keys.begin(), p.keys.end(), -1);
+    std::fill(p.second_chance.begin(), p.second_chance.end(), 0);
+    std::fill(p.shadow.begin(), p.shadow.end(), 0);
+    p.shadow_count = 0;
+    p.shadow_hand = 0;
+    p.hand = 0;
+
+    // Pick GPU-promoted subset (opt-in via BEL_NEMO_PF_SEED_GPU=1; default 0 lets generation fill GPU cleanly while host stays warm!).
+    const char * sg_env = std::getenv("BEL_NEMO_PF_SEED_GPU");
+    const bool want_gpu_seed = (sg_env && std::atoi(sg_env) != 0);
+    const int32_t gpu_cap = want_gpu_seed ? (g.lru.n_slots - g.lru.fixed) : 0;
+    const int32_t n_host = int32_t(p.keys.size());
+    std::vector<int32_t> order(seeded.size());
+    for (size_t i = 0; i < seeded.size(); ++i) order[i] = int32_t(i);
+    std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+        if (seeded[a].score != seeded[b].score) return seeded[a].score > seeded[b].score;
+        return seeded[a].il < seeded[b].il;
+    });
+
+    const int32_t per_layer_gpu = gpu_cap / std::max<int32_t>(1, int32_t(g.layers.size()));
+    std::vector<int32_t> layer_gpu_cnt(g.lru.slot_map.size(), 0);
+    std::vector<uint8_t> promoted(seeded.size(), 0);
+    int32_t gpu_used = 0;
+
+    auto promote_one = [&](size_t idx) {
+        const auto & se = seeded[idx];
+        if (se.il < 0 || size_t(se.il) >= g.lru.slot_map.size() || !g.lru.slot_map[se.il]) return;
+        if (se.expert < 0 || se.expert >= g.lru.n_expert || se.host_slot < 0 || se.host_slot >= n_host) return;
+        const int32_t key = g.lru.make_key(se.il, se.expert);
+        if (g.lru.slot_map[se.il][se.expert] < g.lru.n_slots) return;
+        const int32_t gs = g.lru.fixed + gpu_used;
+        if (gs >= g.lru.n_slots) return;
+        g.lru.slot_map[se.il][se.expert] = gs;
+        g.lru.key_of[gs] = key;
+        g.lru.crf[key] = std::max(1.0f, std::min(64.0f, se.score));
+        g.lru.last_use[key] = g.lru.clock[se.il];
+        g.lru.move(gs, g.lru.class_of(key));
+        g.lru.n_filled++;
+        llama_nemo_pager::check(cudaMemcpyAsync(p.banks[0] + size_t(gs) * p.projection, p.host(se.host_slot, 0), p.projection, cudaMemcpyHostToDevice, p.stream));
+        llama_nemo_pager::check(cudaMemcpyAsync(p.banks[1] + size_t(gs) * p.projection, p.host(se.host_slot, 1), p.projection, cudaMemcpyHostToDevice, p.stream));
+        promoted[idx] = 1;
+        layer_gpu_cnt[se.il]++;
+        gpu_used++;
+    };
+
+    for (int32_t idx : order) {
+        if (gpu_used >= gpu_cap) break;
+        const auto & se = seeded[idx];
+        if (se.il >= 0 && size_t(se.il) < layer_gpu_cnt.size() && layer_gpu_cnt[se.il] < per_layer_gpu) {
+            promote_one(size_t(idx));
+        }
+    }
+    for (int32_t idx : order) {
+        if (gpu_used >= gpu_cap) break;
+        if (!promoted[size_t(idx)]) promote_one(size_t(idx));
+    }
+
+    // Disjoint host population: promoted experts free their host slots for new decode misses.
+    std::vector<uint8_t> slot_used(size_t(n_host), 0);
+    int32_t host_seeded = 0;
+    for (size_t i = 0; i < seeded.size(); ++i) {
+        if (promoted[i]) continue;
+        const auto & se = seeded[i];
+        if (se.il < 0 || size_t(se.il) >= g.lru.slot_map.size() || !g.lru.slot_map[se.il]) continue;
+        if (se.expert < 0 || se.expert >= g.lru.n_expert || se.host_slot < 0 || se.host_slot >= n_host) continue;
+        const int32_t key = g.lru.make_key(se.il, se.expert);
+        if (p.directory[key] >= 0 || slot_used[size_t(se.host_slot)]) continue;
+        p.directory[key] = se.host_slot;
+        p.keys[size_t(se.host_slot)] = key;
+        p.second_chance[size_t(se.host_slot)] = 1;
+        slot_used[size_t(se.host_slot)] = 1;
+        host_seeded++;
+    }
+    p.free_slots.clear();
+    p.free_slots.reserve(size_t(n_host));
+    for (int32_t i = n_host - 1; i >= 0; --i) {
+        if (!slot_used[size_t(i)]) p.free_slots.push_back(i);
+    }
+
+    if (gpu_used > 0) {
+        llama_nemo_pager::check(cudaStreamSynchronize(p.stream));
+    }
+    p.notify_epoch();
+
+    if (stats) {
+        stats->gpu_slots = g.lru.n_slots;
+        stats->host_slots = n_host;
+        stats->gpu_seeded = gpu_used;
+        stats->host_seeded = host_seeded;
+        stats->free_host_slots = int32_t(p.free_slots.size());
+        stats->gpu_bytes = ggml_nbytes(g.banks[0]) + ggml_nbytes(g.banks[1]);
+        stats->host_bytes = p.bytes;
+        stats->transition_ms = (ggml_time_us() - t0) * 1e-3;
+    }
+#else
+    (void) seed_entries_vec;
     (void) stats;
 #endif
 }

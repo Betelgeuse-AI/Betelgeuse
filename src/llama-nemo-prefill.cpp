@@ -38,8 +38,9 @@ struct np_ssd_streamer {
     size_t io_block = 2 * 1024 * 1024;
     int io_qd = 4;
 
-    // Pinned host ring (for io_uring O_DIRECT) - 16 x 32 experts = 1.67 GiB buffer
-    static constexpr int RING_SLOTS = 16;
+    // Pinned host ring (for io_uring O_DIRECT) - up to 16 slots (default 8 when seeding to keep ~92% of host arena free!)
+    static constexpr int MAX_RING_SLOTS = 16;
+    int ring_slots = 16;
     struct slot_buf {
         char * ptr = nullptr;
         size_t alloc_bytes = 0;
@@ -49,7 +50,7 @@ struct np_ssd_streamer {
         int ready = 0;    // 0=free, 1=reading, 2=ready, 3=in_use
         int error = 0;
     };
-    slot_buf slots[RING_SLOTS];
+    slot_buf slots[MAX_RING_SLOTS];
     bool borrowed_ring = false;
 
     std::mutex mu;
@@ -71,7 +72,7 @@ struct np_ssd_streamer {
     ~np_ssd_streamer() {
         stop_worker();
         if (!borrowed_ring) {
-            for (int i = 0; i < RING_SLOTS; ++i) {
+            for (int i = 0; i < MAX_RING_SLOTS; ++i) {
                 if (slots[i].ptr) free(slots[i].ptr);
             }
         }
@@ -81,10 +82,12 @@ struct np_ssd_streamer {
     bool init(int ext_nss_fd, const char * nss_path, int ext_gguf_fd,
               const std::vector<std::array<size_t, 2>> & off,
               int n_moe_, int n_exp_, int slab_exp_,
-              void * borrow_host = nullptr, size_t borrow_host_bytes = 0) {
+              void * borrow_host = nullptr, size_t borrow_host_bytes = 0,
+              int req_ring_slots = 16) {
         n_moe = n_moe_;
         n_expert = n_exp_;
         slab_experts = slab_exp_;
+        ring_slots = std::min(MAX_RING_SLOTS, std::max(4, req_ring_slots));
         gguf_offsets = off;
         gguf_fd = ext_gguf_fd;
 
@@ -114,18 +117,18 @@ struct np_ssd_streamer {
         }
 
         const size_t max_slab = (size_t(slab_experts) * NP_PAIR_BYTES + 2 * NP_PAGE + NP_PAGE - 1) & ~(NP_PAGE - 1);
-        const size_t need_ring = max_slab * RING_SLOTS;
+        const size_t need_ring = max_slab * size_t(ring_slots);
         if (borrow_host && borrow_host_bytes >= need_ring && (reinterpret_cast<uintptr_t>(borrow_host) & (NP_PAGE - 1)) == 0) {
             // Reuse already-pinned pager->memory for zero extra host RAM & zero cudaHostRegister.
             char * base = static_cast<char *>(borrow_host);
             borrowed_ring = true;
-            for (int i = 0; i < RING_SLOTS; ++i) {
+            for (int i = 0; i < ring_slots; ++i) {
                 slots[i].ptr = base + size_t(i) * max_slab;
                 slots[i].alloc_bytes = max_slab;
             }
             return true;
         }
-        for (int i = 0; i < RING_SLOTS; ++i) {
+        for (int i = 0; i < ring_slots; ++i) {
             void * p = nullptr;
             if (posix_memalign(&p, NP_PAGE, max_slab) != 0 || !p) {
                 LLAMA_LOG_ERROR("nemo-prefill: posix_memalign(%zu) failed\n", max_slab);
@@ -182,7 +185,7 @@ struct np_ssd_streamer {
         stream_all = true;
         stream_cur_moe = 0;
         stream_cur_exp = 0;
-        for (int i = 0; i < RING_SLOTS; ++i) slots[i].ready = 0;
+        for (int i = 0; i < ring_slots; ++i) slots[i].ready = 0;
         if (!use_nss) return;
         worker = std::thread([this]() {
             const double wt0 = now_ms();
@@ -192,9 +195,9 @@ struct np_ssd_streamer {
                 return;
             }
             // Keep io_qd SQEs in flight continuously across slab boundaries.
-            size_t slot_off[RING_SLOTS] = {};
-            size_t slot_tot[RING_SLOTS] = {};
-            size_t slot_done[RING_SLOTS] = {};
+            size_t slot_off[MAX_RING_SLOTS] = {};
+            size_t slot_tot[MAX_RING_SLOTS] = {};
+            size_t slot_done[MAX_RING_SLOTS] = {};
             int active_sidx = -1;
             int next_slot = 0;
             int inflight = 0;
@@ -211,7 +214,7 @@ struct np_ssd_streamer {
                     if (stop || stream_cur_moe >= n_moe) return false;
                 }
                 const int sidx = next_slot;
-                next_slot = (next_slot + 1) % RING_SLOTS;
+                next_slot = (next_slot + 1) % ring_slots;
                 const int m = stream_cur_moe;
                 const int e0 = stream_cur_exp;
                 const int ec = std::min(slab_experts, n_expert - e0);
@@ -324,7 +327,7 @@ struct np_ssd_streamer {
             std::unique_lock<std::mutex> lk(self->mu);
             int found = -1;
             self->cv_cons.wait(lk, [&]() {
-                for (int i = 0; i < RING_SLOTS; ++i) {
+                for (int i = 0; i < self->ring_slots; ++i) {
                     if (self->slots[i].ready == 2 &&
                         self->slots[i].moe_idx == moe_idx &&
                         self->slots[i].exp_start == exp_start &&
@@ -348,7 +351,7 @@ struct np_ssd_streamer {
         }
         // Synchronous fallback (short prompt or GGUF)
         const int sidx = self->sync_next_slot;
-        self->sync_next_slot = (self->sync_next_slot + 1) % RING_SLOTS;
+        self->sync_next_slot = (self->sync_next_slot + 1) % self->ring_slots;
         if (self->use_nss) {
             io_uring ring{};
             if (io_uring_queue_init(16, &ring, 0) < 0) return -1;
@@ -390,7 +393,7 @@ struct np_ssd_streamer {
 
     static void cb_rel_slab(void * user, int32_t ring_slot) {
         auto * self = static_cast<np_ssd_streamer *>(user);
-        if (ring_slot < 0 || ring_slot >= RING_SLOTS) return;
+        if (ring_slot < 0 || ring_slot >= self->ring_slots) return;
         {
             std::lock_guard<std::mutex> lk(self->mu);
             self->slots[ring_slot].ready = 0;
@@ -413,14 +416,19 @@ int llama_nemo_prefill_exec(
         const std::vector<std::array<size_t, 2>> & gguf_offsets) {
 #if defined(__linux__)
     np_ssd_streamer streamer;
+    int req_ring = (desc.seed_out != nullptr) ? 12 : 16;
+    if (const char * re = std::getenv("BEL_NEMO_PF_RING"); re && std::atoi(re) > 0) {
+        req_ring = std::atoi(re);
+    }
     if (!streamer.init(ext_nss_fd, nss_path, ext_gguf_fd, gguf_offsets, desc.n_moe, desc.n_expert, desc.slab_experts,
-                       desc.borrow_host, desc.borrow_host_bytes)) {
+                       desc.borrow_host, desc.borrow_host_bytes, req_ring)) {
         return -1;
     }
     // If ring borrowed the head of desc.borrow_host, expose remaining tail for host stream staging.
-    const size_t ring_used = streamer.borrowed_ring ? (streamer.slots[0].alloc_bytes * np_ssd_streamer::RING_SLOTS) : 0;
+    const size_t ring_used = streamer.borrowed_ring ? (streamer.slots[0].alloc_bytes * size_t(streamer.ring_slots)) : 0;
     void * orig_bh = desc.borrow_host;
     size_t orig_bh_b = desc.borrow_host_bytes;
+    desc.seed_protected_end = (ring_used > 0 && orig_bh) ? (reinterpret_cast<uintptr_t>(orig_bh) + ring_used) : 0;
     if (ring_used > 0 && desc.borrow_host_bytes > ring_used) {
         desc.borrow_host = static_cast<char *>(desc.borrow_host) + ring_used;
         desc.borrow_host_bytes -= ring_used;

@@ -66,7 +66,11 @@ public:
     size_t  ram_budget_bytes() const { return size_t(ram_slots) * PAGE_BYTES; }
     size_t  ssd_backing_bytes() const { return use_ssd ? size_t(n_mqa) * size_t(n_pages) * PAGE_BYTES : 0; }
     bool    is_ssd_backed() const { return use_ssd; }
+    bool    is_zc_enabled() const { return zc_enabled; }
     const std::string & ssd_file_path() const { return backing_path; }
+
+    // Zero-copy GPU-mapped device pointer for layer il's contiguous RAM pages (0 if unavailable).
+    uint64_t prepare_zc_layer(int32_t il, int32_t pos, int32_t n_kv);
 
     // Bulk write contiguous F16 K/V rows [p0, p0 + n_tokens) for layer il into BasinKV pages.
     bool write_layer_kv_bulk(int32_t il, int32_t p0, int32_t n_tokens,
@@ -140,6 +144,8 @@ private:
 
     bool        use_ssd = false;
     bool        direct_io = false;
+    bool        zc_enabled = false;
+    void *      pool_dev_base = nullptr;
     int         ssd_fd = -1;
     std::string backing_path;
     io_uring *  ring = nullptr;

@@ -15,6 +15,12 @@
 #include <cstring>
 #include <thread>
 #include <vector>
+
+extern void nemo_bf16win_unpack_to_bf16(
+        cudaStream_t stream,
+        const void * raw, const void * codes, const void * offsets, const void * escapes,
+        uint32_t base, int64_t rows, int64_t cols, int64_t padded, int32_t row_base_off, int32_t flags,
+        uint16_t * dst, int64_t first_row, int64_t row_count);
 #if defined(__x86_64__)
 #include <immintrin.h>
 __attribute__((target("avx2")))
@@ -1115,6 +1121,28 @@ __global__ __launch_bounds__(256, 4) void np_mqa_sparse_topk_16h(
     }
 }
 
+// 2D packed Lightning Indexer combine over single-GEMM output [qc, 4, k_stride] (no integer division).
+__global__ void np_idx_combine_scores_packed(
+        const float * __restrict__ dots, // [qc, 4, k_stride]
+        const float * __restrict__ iw,   // [qc, 4]
+        float * __restrict__ scores,     // [qc, k_stride]
+        int k_stride, int q_pos0, float w_scale) {
+    const int j  = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    const int qi = int(blockIdx.y);
+    if (j >= k_stride) return;
+    if (j > q_pos0 + qi) {
+        scores[int64_t(qi) * k_stride + j] = -INFINITY;
+        return;
+    }
+    const float * dr = dots + int64_t(qi) * 4 * k_stride + j;
+    const float * w  = iw + qi * NP_IDX_H;
+    float s = fmaxf(dr[0],                   0.0f) * (w[0] * w_scale)
+            + fmaxf(dr[k_stride],            0.0f) * (w[1] * w_scale)
+            + fmaxf(dr[int64_t(2)*k_stride], 0.0f) * (w[2] * w_scale)
+            + fmaxf(dr[int64_t(3)*k_stride], 0.0f) * (w[3] * w_scale);
+    scores[int64_t(qi) * k_stride + j] = s;
+}
+
 // Compute Lightning Indexer scores from 4 cuBLAS head dot matrices [Q_tile, K_vis]:
 // score[qi, j] = sum_{h=0..3} max(dot[h, qi, j], 0) * iw[qi, h]
 __global__ void np_idx_combine_scores(
@@ -1617,7 +1645,7 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
 
     // MQA indexer scratch (query-tiled & auto-sized for O(1) VRAM up to 1M context!)
     const int Q_TILE = (max_kv_cap > 262144) ? 16 : ((max_kv_cap > 131072) ? 32 : 64);
-    float * d_idx_scores = nullptr, * d_idx_dots[4] = {};
+    float * d_idx_scores = nullptr, * d_idx_dots_flat = nullptr;
     int32_t * d_idx_topk = nullptr;
     __nv_bfloat16 * d_idx_q_bf16 = nullptr, * d_idx_k_bf16 = nullptr;
     const size_t idx_score_cap = size_t(Q_TILE) * std::max(1, max_kv_cap);
@@ -1625,15 +1653,15 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
     d_idx_q_bf16 = (__nv_bfloat16 *) np_gpu_alloc(size_t(Q_TILE) * NP_IDX_H * NP_IDX_D * sizeof(__nv_bfloat16));
     const bool need_indexer = (max_kv_cap > NP_IDX_TOPK);
     if (need_indexer) {
-        d_idx_k_bf16 = (__nv_bfloat16 *) np_gpu_alloc(size_t(max_kv_cap) * NP_IDX_D * sizeof(__nv_bfloat16));
-        d_idx_scores = (float *) np_gpu_alloc(idx_score_cap * sizeof(float));
-        for (int h = 0; h < 4; ++h) d_idx_dots[h] = (float *) np_gpu_alloc(idx_score_cap * sizeof(float));
+        d_idx_k_bf16    = (__nv_bfloat16 *) np_gpu_alloc(size_t(max_kv_cap) * NP_IDX_D * sizeof(__nv_bfloat16));
+        d_idx_scores    = (float *) np_gpu_alloc(idx_score_cap * sizeof(float));
+        d_idx_dots_flat = (float *) np_gpu_alloc(idx_score_cap * 4 * sizeof(float));
     }
     if (!d_cur || !d_cur_bf16 || !d_short || !d_mix || !d_ffn_h || !d_ffn_h_bf16 || !d_out_tmp || !d_logits_t ||
         !d_gdp_q || !d_gdp_k || !d_gdp_v || !d_gdp_a || !d_gdp_b ||
         !d_latent_bf16 || !d_routed_out || !d_topk_ids_t || !d_topk_w_t || !d_tok_idx || !d_wt_sorted ||
         !d_xe || !d_he || !d_ye || !d_idx_topk || !d_idx_q_bf16 ||
-        (need_indexer && (!d_idx_k_bf16 || !d_idx_scores || !d_idx_dots[0] || !d_idx_dots[1] || !d_idx_dots[2] || !d_idx_dots[3]))) {
+        (need_indexer && (!d_idx_k_bf16 || !d_idx_scores || !d_idx_dots_flat))) {
         fprintf(stderr, "nemo-prefill: OOM allocating scratch buffers (T=%d max_kv=%d Q_TILE=%d)\n", T_total, max_kv_cap, Q_TILE);
         cleanup_owned();
         return -1;
@@ -1730,6 +1758,31 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
     auto h_stream_row = [&](int t) -> float * {
         return h_streams_buf + size_t(t - h_stream_offset) * S * D;
     };
+
+    // Compute safe host victim slot range for zero-extra-SSD layer-major seeding.
+    int32_t seed_start_slot = 0;
+    int32_t seed_avail_slots = 0;
+    int32_t seed_next_slot = 0;
+    if (desc->seed_host_base && desc->seed_host_total_slots > 0 && desc->seed_out) {
+        desc->seed_out->clear();
+        const uintptr_t base_addr = reinterpret_cast<uintptr_t>(desc->seed_host_base);
+        uintptr_t protect_end = desc->seed_protected_end;
+        if (h_stream_cap > 0 && h_streams_buf && !free_h_streams) {
+            const uintptr_t hs_end = reinterpret_cast<uintptr_t>(h_streams_buf) + size_t(h_stream_cap) * tok_s_bytes;
+            if (hs_end > protect_end) protect_end = hs_end;
+        }
+        if (protect_end > base_addr) {
+            seed_start_slot = int32_t((protect_end - base_addr + NP_EXP_PAIR_BYTES - 1) / NP_EXP_PAIR_BYTES);
+        }
+        if (seed_start_slot < desc->seed_host_total_slots) {
+            seed_avail_slots = desc->seed_host_total_slots - seed_start_slot;
+            seed_next_slot = seed_start_slot;
+        }
+    }
+    const int32_t seed_base_quota = (seed_avail_slots > 0 && desc->n_moe > 0) ? (seed_avail_slots / desc->n_moe) : 0;
+    const int32_t seed_rem_quota  = (seed_avail_slots > 0 && desc->n_moe > 0) ? (seed_avail_slots % desc->n_moe) : 0;
+    std::vector<int32_t> seed_dst_slot(size_t(E), -1);
+    std::vector<float>   seed_score(size_t(E), 0.0f);
 
     // Borrowed region offset for extra GPU buffers? If borrow_gpu1 has room, we already allocated small buffers cleanly.
     cudaEvent_t ev_h2d[2];
@@ -1904,26 +1957,21 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
                 } else {
                     const double ti0 = np_now_ms();
                     pt0();
-                    // Transpose qc indexer Q rows -> [4, qc, 128] BF16
+                    // Single-GEMM Lightning Indexer: K^T [128, k_vis] @ Q [128, 4*qc] -> dots [k_vis, 4*qc] (row-major [qc, 4, k_vis]).
                     int64_t nq = int64_t(qc) * NP_IDX_H * NP_IDX_D;
-                    np_idx_q_transpose<<<(nq + 255) / 256, 256, 0, ctx.compute_s>>>(
-                        d_iq + size_t(qt0) * NP_IDX_H * NP_IDX_D, d_idx_q_bf16, qc);
+                    np_f32_to_bf16<<<(nq + 255) / 256, 256, 0, ctx.compute_s>>>(
+                        d_iq + size_t(qt0) * NP_IDX_H * NP_IDX_D, d_idx_q_bf16, nq);
                     const float alpha = 1.0f, beta = 0.0f;
-                    for (int ih = 0; ih < NP_IDX_H; ++ih) {
-                        // dot[ih] [qc, k_vis] = Q_h [qc, 128] @ K^T [128, k_vis]
-                        // In col-major: K is [128, k_vis], Q_h is [128, qc] -> C is [k_vis, qc] = row-major [qc, k_vis]!
-                        NP_CUBLAS(cublasGemmEx(ctx.blas, CUBLAS_OP_T, CUBLAS_OP_N, k_vis, qc, NP_IDX_D, &alpha,
-                            d_idx_k_bf16, CUDA_R_16BF, NP_IDX_D,
-                            d_idx_q_bf16 + size_t(ih) * qc * NP_IDX_D, CUDA_R_16BF, NP_IDX_D,
-                            &beta, d_idx_dots[ih], CUDA_R_32F, k_vis,
-                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-                    }
+                    NP_CUBLAS(cublasGemmEx(ctx.blas, CUBLAS_OP_T, CUBLAS_OP_N, k_vis, qc * NP_IDX_H, NP_IDX_D, &alpha,
+                        d_idx_k_bf16, CUDA_R_16BF, NP_IDX_D,
+                        d_idx_q_bf16, CUDA_R_16BF, NP_IDX_D,
+                        &beta, d_idx_dots_flat, CUDA_R_32F, k_vis,
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
                     pt1(prof_mqa_idx_mm);
                     pt0();
-                    const int64_t ns = int64_t(qc) * k_vis;
-                    np_idx_combine_scores<<<(ns + 255) / 256, 256, 0, ctx.compute_s>>>(
-                        d_idx_dots[0], d_idx_dots[1], d_idx_dots[2], d_idx_dots[3],
-                        d_iw + size_t(qt0) * NP_IDX_H, d_idx_scores, qc, k_vis, qpos0, idx_w_scale);
+                    dim3 grid_comb((k_vis + 255) / 256, qc);
+                    np_idx_combine_scores_packed<<<grid_comb, 256, 0, ctx.compute_s>>>(
+                        d_idx_dots_flat, d_iw + size_t(qt0) * NP_IDX_H, d_idx_scores, k_vis, qpos0, idx_w_scale);
                     pt1(prof_mqa_idx_comb);
                     pt0();
                     np_exact_topk_radix<<<qc, 256, 0, ctx.compute_s>>>(d_idx_scores, d_idx_topk + size_t(qt0) * NP_IDX_TOPK, k_vis, qpos0, NP_IDX_TOPK);
@@ -2047,8 +2095,22 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
                 // Hoist host-staged mixer projections ONCE per layer (keeps BF16_PROJECTIONS=1 + 5.5 GiB moe_cache fast!).
                 nemo_prefill_layer ll = l;
                 size_t mix_stg_off = 0;
-                auto stage_mix = [&](const void * src, bool is_host, size_t bytes, const void * & dst) {
+                auto stage_mix = [&](const void * src, int win_bit, bool is_host, size_t bytes, const void * & dst, int32_t & is_f32_flag) {
                     if (!is_host) { dst = src; return; }
+                    const auto & wd = l.win[win_bit];
+                    if (wd.raw && wd.rows > 0 && wd.cols > 0) {
+                        const size_t bf16_b = size_t(wd.rows) * size_t(wd.cols) * sizeof(uint16_t);
+                        const size_t aligned = align_up(bf16_b);
+                        if (mix_stg_off + aligned <= bf16_slab_bytes) {
+                            uint16_t * target = reinterpret_cast<uint16_t *>(reinterpret_cast<uint8_t *>(d_bf16_slab) + mix_stg_off);
+                            nemo_bf16win_unpack_to_bf16(ctx.compute_s, wd.raw, wd.codes, wd.offsets, wd.escapes,
+                                wd.base, wd.rows, wd.cols, wd.padded, wd.row_base_off, wd.flags, target, 0, wd.rows);
+                            dst = target;
+                            is_f32_flag = 0;
+                            mix_stg_off += aligned;
+                            return;
+                        }
+                    }
                     size_t aligned = align_up(bytes);
                     if (mix_stg_off + aligned <= bf16_slab_bytes) {
                         cudaMemcpyAsync(reinterpret_cast<uint8_t *>(d_bf16_slab) + mix_stg_off, src, bytes, cudaMemcpyHostToDevice, ctx.compute_s);
@@ -2058,18 +2120,18 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
                 };
                 if (l.is_recr) {
                     pt0();
-                    stage_mix(l.wq, (l.host_mask & (1u << 6)) != 0, size_t(D) * NP_SSM_H * NP_SSM_D * (l.wq_f32 ? 4 : 2), ll.wq);
-                    stage_mix(l.wk, (l.host_mask & (1u << 7)) != 0, size_t(D) * NP_SSM_H * NP_SSM_D * NP_SSM_R * (l.wk_f32 ? 4 : 2), ll.wk);
-                    stage_mix(l.wv, (l.host_mask & (1u << 8)) != 0, size_t(D) * NP_SSM_H * NP_SSM_V * NP_SSM_R * (l.wv_f32 ? 4 : 2), ll.wv);
-                    stage_mix(l.wg, (l.host_mask & (1u << 9)) != 0, size_t(D) * NP_SSM_H * NP_SSM_V * NP_SSM_R * (l.wg_f32 ? 4 : 2), ll.wg);
-                    stage_mix(l.wo, (l.host_mask & (1u << 10)) != 0, size_t(NP_SSM_H * NP_SSM_V) * D * (l.wo_f32 ? 4 : 2), ll.wo);
+                    stage_mix(l.wq, 6, (l.host_mask & (1u << 6)) != 0, size_t(D) * NP_SSM_H * NP_SSM_D * (l.wq_f32 ? 4 : 2), ll.wq, ll.wq_f32);
+                    stage_mix(l.wk, 7, (l.host_mask & (1u << 7)) != 0, size_t(D) * NP_SSM_H * NP_SSM_D * NP_SSM_R * (l.wk_f32 ? 4 : 2), ll.wk, ll.wk_f32);
+                    stage_mix(l.wv, 8, (l.host_mask & (1u << 8)) != 0, size_t(D) * NP_SSM_H * NP_SSM_V * NP_SSM_R * (l.wv_f32 ? 4 : 2), ll.wv, ll.wv_f32);
+                    stage_mix(l.wg, 9, (l.host_mask & (1u << 9)) != 0, size_t(D) * NP_SSM_H * NP_SSM_V * NP_SSM_R * (l.wg_f32 ? 4 : 2), ll.wg, ll.wg_f32);
+                    stage_mix(l.wo, 10, (l.host_mask & (1u << 10)) != 0, size_t(NP_SSM_H * NP_SSM_V) * D * (l.wo_f32 ? 4 : 2), ll.wo, ll.wo_f32);
                     pt1(prof_stage);
                 } else {
                     pt0();
-                    stage_mix(l.wq, (l.host_mask & (1u << 6)) != 0, size_t(D) * NP_HEAD * NP_HEAD_DIM * (l.wq_f32 ? 4 : 2), ll.wq);
-                    stage_mix(l.wk, (l.host_mask & (1u << 7)) != 0, size_t(D) * NP_HEAD_DIM * (l.wk_f32 ? 4 : 2), ll.wk);
-                    stage_mix(l.wv, (l.host_mask & (1u << 8)) != 0, size_t(D) * NP_HEAD_DIM * (l.wv_f32 ? 4 : 2), ll.wv);
-                    stage_mix(l.wo, (l.host_mask & (1u << 10)) != 0, size_t(NP_HEAD * NP_HEAD_DIM) * D * (l.wo_f32 ? 4 : 2), ll.wo);
+                    stage_mix(l.wq, 6, (l.host_mask & (1u << 6)) != 0, size_t(D) * NP_HEAD * NP_HEAD_DIM * (l.wq_f32 ? 4 : 2), ll.wq, ll.wq_f32);
+                    stage_mix(l.wk, 7, (l.host_mask & (1u << 7)) != 0, size_t(D) * NP_HEAD_DIM * (l.wk_f32 ? 4 : 2), ll.wk, ll.wk_f32);
+                    stage_mix(l.wv, 8, (l.host_mask & (1u << 8)) != 0, size_t(D) * NP_HEAD_DIM * (l.wv_f32 ? 4 : 2), ll.wv, ll.wv_f32);
+                    stage_mix(l.wo, 10, (l.host_mask & (1u << 10)) != 0, size_t(NP_HEAD * NP_HEAD_DIM) * D * (l.wo_f32 ? 4 : 2), ll.wo, ll.wo_f32);
                     pt1(prof_stage);
                 }
                 // Hoist host-staged dense FFN weights (after mixer if they fit together, else after mixer loop).
@@ -2135,18 +2197,27 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
                 if (l.is_dense_ffn && ffn_after_mixer) {
                     nemo_prefill_layer lffn = l;
                     bool split_f = false;
+                    auto stage_ffn_one = [&](int wbit, const void * src_host, size_t bytes_host, size_t dst_off, const void * & dst_ptr, int32_t & is_f32_flag) {
+                        const auto & wd = l.win[wbit];
+                        uint16_t * target = reinterpret_cast<uint16_t *>(reinterpret_cast<uint8_t *>(d_bf16_slab) + dst_off);
+                        if (wd.raw && wd.rows > 0 && wd.cols > 0) {
+                            nemo_bf16win_unpack_to_bf16(ctx.compute_s, wd.raw, wd.codes, wd.offsets, wd.escapes,
+                                wd.base, wd.rows, wd.cols, wd.padded, wd.row_base_off, wd.flags, target, 0, wd.rows);
+                            dst_ptr = target;
+                            is_f32_flag = 0;
+                        } else {
+                            cudaMemcpyAsync(target, src_host, bytes_host, cudaMemcpyHostToDevice, ctx.compute_s);
+                            dst_ptr = target;
+                        }
+                    };
                     if (l.host_mask & (1u << 0)) {
-                        NP_CUDA(cudaMemcpyAsync(d_bf16_slab, l.ffn_up, ffn_bytes, cudaMemcpyHostToDevice, ctx.compute_s));
-                        lffn.ffn_up = d_bf16_slab;
+                        stage_ffn_one(0, l.ffn_up, ffn_bytes, 0, lffn.ffn_up, lffn.ffn_up_f32);
                     }
                     if (l.host_mask & (1u << 1)) {
-                        if ((l.host_mask & (1u << 0)) && align_up(ffn_bytes) + ffn_dn_bytes <= bf16_slab_bytes) {
-                            __nv_bfloat16 * dst_dn = d_bf16_slab + align_up(ffn_bytes) / 2;
-                            NP_CUDA(cudaMemcpyAsync(dst_dn, l.ffn_down, ffn_dn_bytes, cudaMemcpyHostToDevice, ctx.compute_s));
-                            lffn.ffn_down = dst_dn;
-                        } else if (!(l.host_mask & (1u << 0)) && ffn_dn_bytes <= bf16_slab_bytes) {
-                            NP_CUDA(cudaMemcpyAsync(d_bf16_slab, l.ffn_down, ffn_dn_bytes, cudaMemcpyHostToDevice, ctx.compute_s));
-                            lffn.ffn_down = d_bf16_slab;
+                        const size_t up_used = (l.host_mask & (1u << 0)) ? align_up(size_t(D) * desc->n_ff_dense * (lffn.ffn_up_f32 ? 4 : 2)) : 0;
+                        const size_t dn_need = l.win[1].raw ? (size_t(D) * desc->n_ff_dense * 2) : ffn_dn_bytes;
+                        if (up_used + dn_need <= bf16_slab_bytes) {
+                            stage_ffn_one(1, l.ffn_down, ffn_dn_bytes, up_used, lffn.ffn_down, lffn.ffn_down_f32);
                         } else {
                             split_f = true;
                         }
@@ -2193,8 +2264,22 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
             const void * d_gate_inp_ptr = l.ffn_gate_inp;
             {
                 size_t mst = 0;
-                auto stage_m = [&](const void * src, bool is_host, size_t bytes, const void * & dst) {
+                auto stage_m = [&](const void * src, int win_bit, bool is_host, size_t bytes, const void * & dst, int32_t & is_f32_flag) {
                     if (!is_host) { dst = src; return; }
+                    const auto & wd = l.win[win_bit];
+                    if (wd.raw && wd.rows > 0 && wd.cols > 0) {
+                        const size_t bf16_b = size_t(wd.rows) * size_t(wd.cols) * sizeof(uint16_t);
+                        const size_t aligned = align_up(bf16_b);
+                        if (mst + aligned <= bf16_slab_bytes) {
+                            uint16_t * target = reinterpret_cast<uint16_t *>(reinterpret_cast<uint8_t *>(d_bf16_slab) + mst);
+                            nemo_bf16win_unpack_to_bf16(ctx.compute_s, wd.raw, wd.codes, wd.offsets, wd.escapes,
+                                wd.base, wd.rows, wd.cols, wd.padded, wd.row_base_off, wd.flags, target, 0, wd.rows);
+                            dst = target;
+                            is_f32_flag = 0;
+                            mst += aligned;
+                            return;
+                        }
+                    }
                     size_t aligned = align_up(bytes);
                     if (mst + aligned <= bf16_slab_bytes) {
                         cudaMemcpyAsync(reinterpret_cast<uint8_t *>(d_bf16_slab) + mst, src, bytes, cudaMemcpyHostToDevice, ctx.compute_s);
@@ -2202,19 +2287,19 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
                         mst += aligned;
                     }
                 };
-                stage_m(l.ffn_latent_down, (l.host_mask & (1u << 4)) != 0, size_t(D) * L * (l.lat_down_f32 ? 4 : 2), d_lat_down_ptr);
-                stage_m(l.ffn_gate_inp,    (l.host_mask & (1u << 11)) != 0, size_t(D) * E * (l.gate_inp_is_f32 ? 4 : 2), d_gate_inp_ptr);
+                stage_m(l.ffn_latent_down, 4, (l.host_mask & (1u << 4)) != 0, size_t(D) * L * (l.lat_down_f32 ? 4 : 2), d_lat_down_ptr, ll_moe.lat_down_f32);
+                stage_m(l.ffn_gate_inp,   11, (l.host_mask & (1u << 11)) != 0, size_t(D) * E * (l.gate_inp_is_f32 ? 4 : 2), d_gate_inp_ptr, ll_moe.gate_inp_is_f32);
                 if (l.is_recr) {
-                    stage_m(l.wq, (l.host_mask & (1u << 6)) != 0, size_t(D) * NP_SSM_H * NP_SSM_D * (l.wq_f32 ? 4 : 2), ll_moe.wq);
-                    stage_m(l.wk, (l.host_mask & (1u << 7)) != 0, size_t(D) * NP_SSM_H * NP_SSM_D * NP_SSM_R * (l.wk_f32 ? 4 : 2), ll_moe.wk);
-                    stage_m(l.wv, (l.host_mask & (1u << 8)) != 0, size_t(D) * NP_SSM_H * NP_SSM_V * NP_SSM_R * (l.wv_f32 ? 4 : 2), ll_moe.wv);
-                    stage_m(l.wg, (l.host_mask & (1u << 9)) != 0, size_t(D) * NP_SSM_H * NP_SSM_V * (l.wg_f32 ? 4 : 2), ll_moe.wg);
-                    stage_m(l.wo, (l.host_mask & (1u << 10)) != 0, size_t(NP_SSM_H * NP_SSM_V) * D * (l.wo_f32 ? 4 : 2), ll_moe.wo);
+                    stage_m(l.wq, 6, (l.host_mask & (1u << 6)) != 0, size_t(D) * NP_SSM_H * NP_SSM_D * (l.wq_f32 ? 4 : 2), ll_moe.wq, ll_moe.wq_f32);
+                    stage_m(l.wk, 7, (l.host_mask & (1u << 7)) != 0, size_t(D) * NP_SSM_H * NP_SSM_D * NP_SSM_R * (l.wk_f32 ? 4 : 2), ll_moe.wk, ll_moe.wk_f32);
+                    stage_m(l.wv, 8, (l.host_mask & (1u << 8)) != 0, size_t(D) * NP_SSM_H * NP_SSM_V * NP_SSM_R * (l.wv_f32 ? 4 : 2), ll_moe.wv, ll_moe.wv_f32);
+                    stage_m(l.wg, 9, (l.host_mask & (1u << 9)) != 0, size_t(D) * NP_SSM_H * NP_SSM_V * NP_SSM_R * (l.wg_f32 ? 4 : 2), ll_moe.wg, ll_moe.wg_f32);
+                    stage_m(l.wo, 10, (l.host_mask & (1u << 10)) != 0, size_t(NP_SSM_H * NP_SSM_V) * D * (l.wo_f32 ? 4 : 2), ll_moe.wo, ll_moe.wo_f32);
                 } else {
-                    stage_m(l.wq, (l.host_mask & (1u << 6)) != 0, size_t(D) * NP_HEAD * NP_HEAD_DIM * (l.wq_f32 ? 4 : 2), ll_moe.wq);
-                    stage_m(l.wk, (l.host_mask & (1u << 7)) != 0, size_t(D) * NP_HEAD_DIM * (l.wk_f32 ? 4 : 2), ll_moe.wk);
-                    stage_m(l.wv, (l.host_mask & (1u << 8)) != 0, size_t(D) * NP_HEAD_DIM * (l.wv_f32 ? 4 : 2), ll_moe.wv);
-                    stage_m(l.wo, (l.host_mask & (1u << 10)) != 0, size_t(NP_HEAD * NP_HEAD_DIM) * D * (l.wo_f32 ? 4 : 2), ll_moe.wo);
+                    stage_m(l.wq, 6, (l.host_mask & (1u << 6)) != 0, size_t(D) * NP_HEAD * NP_HEAD_DIM * (l.wq_f32 ? 4 : 2), ll_moe.wq, ll_moe.wq_f32);
+                    stage_m(l.wk, 7, (l.host_mask & (1u << 7)) != 0, size_t(D) * NP_HEAD_DIM * (l.wk_f32 ? 4 : 2), ll_moe.wk, ll_moe.wk_f32);
+                    stage_m(l.wv, 8, (l.host_mask & (1u << 8)) != 0, size_t(D) * NP_HEAD_DIM * (l.wv_f32 ? 4 : 2), ll_moe.wv, ll_moe.wv_f32);
+                    stage_m(l.wo, 10, (l.host_mask & (1u << 10)) != 0, size_t(NP_HEAD * NP_HEAD_DIM) * D * (l.wo_f32 ? 4 : 2), ll_moe.wo, ll_moe.wo_f32);
                 }
             }
             for (int t0 = 0; t0 < C; t0 += B_max) {
@@ -2233,14 +2318,14 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
 
                 // Router & latent_down from shortcut (convert d_short to BF16 ONCE when possible)
                 pt0();
-                if (!force_f32_all && !l.gate_inp_is_f32 && !l.lat_down_f32) {
+                if (!force_f32_all && !ll_moe.gate_inp_is_f32 && !ll_moe.lat_down_f32) {
                     const size_t se = size_t(B) * D;
                     np_f32_to_bf16<<<(se + 255) / 256, 256, 0, ctx.compute_s>>>(d_short, d_cur_bf16, se);
                     if (ctx.mm_bf16_out_f32(d_gate_inp_ptr, 0, d_cur_bf16, d_logits_t, B, D, E) != 0) return -1;
                     if (ctx.mm_bf16_out_f32(d_lat_down_ptr, 0, d_cur_bf16, d_mix, B, D, L) != 0) return -1;
                 } else {
-                    if (ctx.mm_f32(d_gate_inp_ptr, l.gate_inp_is_f32, d_short, d_logits_t, B, D, E) != 0) return -1;
-                    if (ctx.mm_f32(d_lat_down_ptr, l.lat_down_f32, d_short, d_mix, B, D, L) != 0) return -1;
+                    if (ctx.mm_f32(d_gate_inp_ptr, ll_moe.gate_inp_is_f32, d_short, d_logits_t, B, D, E) != 0) return -1;
+                    if (ctx.mm_f32(d_lat_down_ptr, ll_moe.lat_down_f32, d_short, d_mix, B, D, L) != 0) return -1;
                 }
                 np_router_topk10<<<B, 32, 0, ctx.compute_s>>>(d_logits_t, l.ffn_exp_probs_b, d_topk_ids_t, d_topk_w_t, B, E, K, desc->expert_weights_norm, desc->expert_weights_scale);
                 NP_CUDA(cudaMemcpyAsync(h_topk_ids.data() + size_t(t0) * K, d_topk_ids_t, size_t(B) * K * sizeof(int32_t), cudaMemcpyDeviceToHost, ctx.compute_s));
@@ -2286,6 +2371,37 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
 
             if (desc->begin_layer && C < 4096) {
                 desc->begin_layer(desc->slab_user, l.moe_idx, h_active_mask.data(), st.n_chunks - 1);
+            }
+
+            // Rank experts for zero-extra-SSD layer-major seeding on the final chunk.
+            const bool do_seed_layer = (seed_avail_slots > 0 && (chunk_p0 + C >= T_total));
+            if (do_seed_layer) {
+                seed_dst_slot.assign(size_t(E), -1);
+                seed_score.assign(size_t(E), 0.0f);
+                for (int t = 0; t < C; ++t) {
+                    const int dist = C - 1 - t;
+                    const float w = (dist < 512) ? 8.0f : (dist < 2048) ? 4.0f : (dist < 8192) ? 2.0f : 0.5f;
+                    const size_t base = size_t(t) * K;
+                    for (int k = 0; k < K; ++k) {
+                        const int e = h_topk_ids[base + k];
+                        if (e >= 0 && e < E) seed_score[size_t(e)] += w;
+                    }
+                }
+                for (int e = 0; e < E; ++e) {
+                    seed_score[size_t(e)] += 1e-4f * float(h_offsets[e + 1] - h_offsets[e]);
+                }
+                std::vector<int32_t> erank((size_t) E);
+                for (int e = 0; e < E; ++e) erank[size_t(e)] = e;
+                std::sort(erank.begin(), erank.end(), [&](int32_t a, int32_t b) {
+                    if (seed_score[size_t(a)] != seed_score[size_t(b)]) return seed_score[size_t(a)] > seed_score[size_t(b)];
+                    return a < b;
+                });
+                const int32_t quota = std::min<int32_t>(
+                    seed_base_quota + (l.moe_idx < seed_rem_quota ? 1 : 0),
+                    desc->seed_host_total_slots - seed_next_slot);
+                for (int i = 0; i < quota && i < E; ++i) {
+                    seed_dst_slot[size_t(erank[size_t(i)])] = seed_next_slot++;
+                }
             }
 
             // Double-buffered SSD -> H2D -> Dequant -> Expert-major cuBLAS GEMM
@@ -2393,6 +2509,19 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
                             np_scatter_add_f32<<<((size_t(mt) * (L >> 2)) + 255) / 256, 256, 0, ctx.compute_s>>>(d_ye, ids_p, ws_p, d_routed_out, mt, L);
                         }
                     }
+                    // Seed selected hot experts directly from in-RAM slab into unborrowed host arena (overlaps GPU GEMMs!).
+                    if (do_seed_layer && reqs[buf].interleaved) {
+                        const uint8_t * src_slab = reinterpret_cast<const uint8_t *>(reqs[buf].up_host);
+                        for (int ei = 0; ei < ec; ++ei) {
+                            const int e = e0 + ei;
+                            const int32_t hs = seed_dst_slot[size_t(e)];
+                            if (hs < 0) continue;
+                            std::memcpy(desc->seed_host_base + size_t(hs) * NP_EXP_PAIR_BYTES,
+                                        src_slab + size_t(ei) * NP_EXP_PAIR_BYTES,
+                                        NP_EXP_PAIR_BYTES);
+                            desc->seed_out->push_back({ l.il, e, hs, seed_score[size_t(e)] });
+                        }
+                    }
                     NP_CUDA(cudaEventRecord(ev_comp[buf], ctx.compute_s));
                     NP_CUDA(cudaEventSynchronize(ev_h2d[buf]));
                     desc->rel_slab(desc->slab_user, reqs[buf].ring_slot);
@@ -2409,20 +2538,34 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
             const void * d_sh_up_ptr = l.ffn_up_shexp;
             const void * d_sh_dn_ptr = l.ffn_down_shexp;
             const void * d_lat_up_ptr = l.ffn_latent_up;
+            int32_t sh_up_f32_local = l.sh_up_f32, sh_dn_f32_local = l.sh_down_f32, lat_up_f32_local = l.lat_up_f32;
             {
                 uint8_t * stg = reinterpret_cast<uint8_t *>(d_bf16_slab);
                 size_t stg_off = 0;
-                auto stage_w = [&](const void * src, bool is_host, size_t bytes, const void * & dst) {
+                auto stage_w = [&](const void * src, int win_bit, bool is_host, size_t bytes, const void * & dst, int32_t & is_f32_flag) {
                     if (!is_host) { dst = src; return; }
+                    const auto & wd = l.win[win_bit];
+                    if (wd.raw && wd.rows > 0 && wd.cols > 0) {
+                        const size_t bf16_b = size_t(wd.rows) * size_t(wd.cols) * sizeof(uint16_t);
+                        if (stg_off + align_up(bf16_b) <= bf16_slab_bytes) {
+                            uint16_t * target = reinterpret_cast<uint16_t *>(stg + stg_off);
+                            nemo_bf16win_unpack_to_bf16(ctx.compute_s, wd.raw, wd.codes, wd.offsets, wd.escapes,
+                                wd.base, wd.rows, wd.cols, wd.padded, wd.row_base_off, wd.flags, target, 0, wd.rows);
+                            dst = target;
+                            is_f32_flag = 0;
+                            stg_off += align_up(bf16_b);
+                            return;
+                        }
+                    }
                     if (stg_off + bytes <= bf16_slab_bytes) {
                         cudaMemcpyAsync(stg + stg_off, src, bytes, cudaMemcpyHostToDevice, ctx.compute_s);
                         dst = stg + stg_off;
-                        stg_off += bytes;
+                        stg_off += align_up(bytes);
                     }
                 };
-                stage_w(l.ffn_up_shexp,    (l.host_mask & (1u << 2)) != 0, size_t(D) * F * (l.sh_up_f32 ? 4 : 2),   d_sh_up_ptr);
-                stage_w(l.ffn_down_shexp,  (l.host_mask & (1u << 3)) != 0, size_t(D) * F * (l.sh_down_f32 ? 4 : 2), d_sh_dn_ptr);
-                stage_w(l.ffn_latent_up,   (l.host_mask & (1u << 5)) != 0, size_t(D) * L * (l.lat_up_f32 ? 4 : 2),  d_lat_up_ptr);
+                stage_w(l.ffn_up_shexp,   2, (l.host_mask & (1u << 2)) != 0, size_t(D) * F * (l.sh_up_f32 ? 4 : 2),   d_sh_up_ptr, sh_up_f32_local);
+                stage_w(l.ffn_down_shexp, 3, (l.host_mask & (1u << 3)) != 0, size_t(D) * F * (l.sh_down_f32 ? 4 : 2), d_sh_dn_ptr, sh_dn_f32_local);
+                stage_w(l.ffn_latent_up,  5, (l.host_mask & (1u << 5)) != 0, size_t(D) * L * (l.lat_up_f32 ? 4 : 2),  d_lat_up_ptr, lat_up_f32_local);
             }
             np_rmsnorm_inplace<<<C, 256, 0, ctx.compute_s>>>(d_routed_out, l.ffn_routed_norm, L, desc->rms_eps);
             for (int t0 = 0; t0 < C; t0 += B_max) {
@@ -2437,9 +2580,9 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
                 pt0();
                 np_hc_read_rmsnorm<<<B, 256, 0, ctx.compute_s>>>(dst_s, l.hc_ffn_read, l.ffn_norm, d_cur, D, desc->rms_eps);
                 // shared = shexp(d_cur)
-                if (ctx.mm_f32(d_sh_up_ptr, l.sh_up_f32, d_cur, d_ffn_h, B, D, F) != 0) return -1;
+                if (ctx.mm_f32(d_sh_up_ptr, sh_up_f32_local, d_cur, d_ffn_h, B, D, F) != 0) return -1;
                 int64_t nh = int64_t(B) * F;
-                if (l.sh_down_f32) {
+                if (sh_dn_f32_local) {
                     np_relu_sqr_clamp_f32<<<(nh + 255) / 256, 256, 0, ctx.compute_s>>>(d_ffn_h, nh, desc->relu_clamp);
                     if (ctx.mm_f32(d_sh_dn_ptr, 1, d_ffn_h, d_out_tmp, B, F, D) != 0) return -1;
                 } else {
@@ -2447,7 +2590,7 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
                     if (ctx.mm_bf16_out_f32(d_sh_dn_ptr, 0, d_ffn_h_bf16, d_out_tmp, B, F, D) != 0) return -1;
                 }
                 // d_mix = latent_up(routed_out)
-                if (ctx.mm_f32(d_lat_up_ptr, l.lat_up_f32, d_routed_out + size_t(t0) * L, d_mix, B, L, D) != 0) return -1;
+                if (ctx.mm_f32(d_lat_up_ptr, lat_up_f32_local, d_routed_out + size_t(t0) * L, d_mix, B, L, D) != 0) return -1;
                 np_add_f32<<<(size_t(B) * D + 255) / 256, 256, 0, ctx.compute_s>>>(d_out_tmp, d_mix, size_t(B) * D);
                 np_hc_write<<<(size_t(B) * (D >> 2) + 255) / 256, 256, 0, ctx.compute_s>>>(dst_s, l.hc_ffn_mix, l.hc_ffn_write, d_out_tmp, B, D);
                 pt1(prof_moe_dense);
@@ -2482,6 +2625,24 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
                     NP_CUDA(cudaMemcpyAsync(d_streams_t, hs, size_t(S) * D * sizeof(float), cudaMemcpyHostToDevice, ctx.compute_s));
                 }
                 np_hc_read_rmsnorm<<<1, 256, 0, ctx.compute_s>>>(src_s, desc->hc_head_read, desc->output_norm, d_cur, D, desc->rms_eps);
+                if (desc->output_win.raw && desc->output_win.rows > 0 && desc->output_win.cols > 0) {
+                    const auto & ow = desc->output_win;
+                    const size_t row_b = size_t(D) * sizeof(uint16_t);
+                    const int chunk_rows = std::max(1, int(bf16_slab_bytes / row_b));
+                    for (int r0 = 0; r0 < desc->n_vocab; r0 += chunk_rows) {
+                        const int rc = std::min(chunk_rows, desc->n_vocab - r0);
+                        nemo_bf16win_unpack_to_bf16(ctx.compute_s, ow.raw, ow.codes, ow.offsets, ow.escapes,
+                            ow.base, ow.rows, ow.cols, ow.padded, ow.row_base_off, ow.flags,
+                            reinterpret_cast<uint16_t *>(d_bf16_slab), r0, rc);
+                        if (ctx.mm_f32(d_bf16_slab, 0, d_cur, d_logits_out + r0, 1, D, rc) != 0) {
+                            cudaFree(d_logits_out);
+                            return -1;
+                        }
+                    }
+                    NP_CUDA(cudaMemcpyAsync(desc->logits_out + size_t(oi) * desc->n_vocab, d_logits_out, size_t(desc->n_vocab) * sizeof(float), cudaMemcpyDeviceToHost, ctx.compute_s));
+                    NP_CUDA(cudaStreamSynchronize(ctx.compute_s));
+                    continue;
+                }
                 if (desc->output_host && !desc->output_f32) {
                     // 6-thread AVX2 CPU BF16 GEMV directly on host output.weight (~40 ms vs ~900 ms!).
                     std::vector<float> h_cur(D);

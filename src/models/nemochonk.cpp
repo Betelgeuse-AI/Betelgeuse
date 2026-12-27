@@ -316,22 +316,35 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
             indices = ggml_top_k(ctx0, scores, topk);
             cb(indices, "indexer_top_k", il);
         }
-        static char bkv_op_id[] = "nemo_basinkv_mqa";
         ggml_tensor * qc = ggml_cont(ctx0, q);
         ggml_tensor * kc = ggml_cont(ctx0, k);
         ggml_tensor * vc = ggml_cont(ctx0, v);
         ggml_tensor * args[4] = { qc, kc, vc, indices };
         const int n_args = indices ? 4 : 3;
-        auto * out = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd_head_v, n_head, 1, 1, args, n_args, nullptr, 1, bkv_op_id);
-        int32_t * p = out->op_params + GGML_INTERNAL_OP_PARAMS;
-        uint64_t fn_u = reinterpret_cast<uint64_t>(&llama_basinkv::decode_append_gather_cb);
-        uint64_t ctx_u = reinterpret_cast<uint64_t>(nemo_basinkv);
-        std::memcpy(p + 0, &fn_u, sizeof(uint64_t));
-        std::memcpy(p + 2, &ctx_u, sizeof(uint64_t));
-        p[4] = il;
-        p[5] = pos;
-        p[6] = n_kv;
-        p[7] = topk;
+        const uint64_t zc_layer_ptr = nemo_basinkv->prepare_zc_layer(il, pos, n_kv);
+        ggml_tensor * out = nullptr;
+        if (zc_layer_ptr != 0) {
+            static char bkv_zc_op_id[] = "nemo_basinkv_mqa_zc";
+            out = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd_head_v, n_head, 1, 1, args, n_args, nullptr, 1, bkv_zc_op_id);
+            int32_t * p = out->op_params + GGML_INTERNAL_OP_PARAMS;
+            std::memcpy(p + 0, &zc_layer_ptr, sizeof(uint64_t));
+            p[2] = pos;
+            p[3] = n_kv;
+            p[4] = topk;
+            p[5] = nemo_basinkv->n_pages_per_layer();
+        } else {
+            static char bkv_op_id[] = "nemo_basinkv_mqa";
+            out = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd_head_v, n_head, 1, 1, args, n_args, nullptr, 1, bkv_op_id);
+            int32_t * p = out->op_params + GGML_INTERNAL_OP_PARAMS;
+            uint64_t fn_u = reinterpret_cast<uint64_t>(&llama_basinkv::decode_append_gather_cb);
+            uint64_t ctx_u = reinterpret_cast<uint64_t>(nemo_basinkv);
+            std::memcpy(p + 0, &fn_u, sizeof(uint64_t));
+            std::memcpy(p + 2, &ctx_u, sizeof(uint64_t));
+            p[4] = il;
+            p[5] = pos;
+            p[6] = n_kv;
+            p[7] = topk;
+        }
         out = ggml_reshape_2d(ctx0, out, n_embd_head_v * n_head, 1);
         return mm_bf16win(l.wo, out);
     }

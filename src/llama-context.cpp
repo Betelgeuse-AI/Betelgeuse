@@ -3845,33 +3845,49 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify, llama_
                         auto is_host_t = [](const ggml_tensor * t) {
                             return t && t->buffer && ggml_backend_buft_is_host(ggml_backend_buffer_get_type(t->buffer));
                         };
-                        if (is_host_t(ml.wq)) dst.host_mask |= (1u << 6);
-                        if (is_host_t(ml.wk)) dst.host_mask |= (1u << 7);
-                        if (is_host_t(ml.wv)) dst.host_mask |= (1u << 8);
-                        if (dst.is_recr && is_host_t(ml.wg)) dst.host_mask |= (1u << 9);
-                        if (is_host_t(ml.wo)) dst.host_mask |= (1u << 10);
+                        auto fill_win = [&](int bit, const ggml_tensor * w) {
+                            if (!nemo_bf16win || !w || bit < 0 || bit >= 12) return;
+                            const auto * e = nemo_bf16win->get(w);
+                            if (!e || !e->raw || !e->codes || !e->offsets || !e->escapes || e->group != 0) return;
+                            auto & wd = dst.win[bit];
+                            wd.raw = e->raw->data;
+                            wd.codes = e->codes->data;
+                            wd.offsets = e->offsets->data;
+                            wd.escapes = e->escapes->data;
+                            wd.base = e->base;
+                            wd.rows = w->ne[1];
+                            wd.cols = w->ne[0];
+                            wd.padded = e->padded;
+                            wd.row_base_off = e->row_base_off;
+                            wd.flags = (e->paired ? 1 : 0) | (e->c42 ? 2 : 0) | (e->row_off ? 4 : 0);
+                        };
+                        if (is_host_t(ml.wq)) { dst.host_mask |= (1u << 6); fill_win(6, ml.wq); }
+                        if (is_host_t(ml.wk)) { dst.host_mask |= (1u << 7); fill_win(7, ml.wk); }
+                        if (is_host_t(ml.wv)) { dst.host_mask |= (1u << 8); fill_win(8, ml.wv); }
+                        if (dst.is_recr && is_host_t(ml.wg)) { dst.host_mask |= (1u << 9); fill_win(9, ml.wg); }
+                        if (is_host_t(ml.wo)) { dst.host_mask |= (1u << 10); fill_win(10, ml.wo); }
                         if (dst.is_dense_ffn) {
                             dst.ffn_up = ml.ffn_up->data; dst.ffn_up_f32 = is_f32(ml.ffn_up);
                             dst.ffn_down = ml.ffn_down->data; dst.ffn_down_f32 = is_f32(ml.ffn_down);
-                            if (is_host_t(ml.ffn_up))   dst.host_mask |= (1u << 0);
-                            if (is_host_t(ml.ffn_down)) dst.host_mask |= (1u << 1);
+                            if (is_host_t(ml.ffn_up))   { dst.host_mask |= (1u << 0); fill_win(0, ml.ffn_up); }
+                            if (is_host_t(ml.ffn_down)) { dst.host_mask |= (1u << 1); fill_win(1, ml.ffn_down); }
                         }
                         if (dst.is_moe) {
                             dst.moe_idx = moe_i++;
                             dst.hc_moe_read = (const float *) ml.hc_moe_read->data;
                             dst.ffn_pre_exp_norm = (const float *) ml.ffn_pre_exp_norm->data;
                             dst.ffn_gate_inp = ml.ffn_gate_inp->data; dst.gate_inp_is_f32 = is_f32(ml.ffn_gate_inp);
-                            if (is_host_t(ml.ffn_gate_inp)) dst.host_mask |= (1u << 11);
+                            if (is_host_t(ml.ffn_gate_inp)) { dst.host_mask |= (1u << 11); fill_win(11, ml.ffn_gate_inp); }
                             dst.ffn_exp_probs_b = (const float *) ml.ffn_exp_probs_b->data;
                             dst.ffn_latent_down = ml.ffn_latent_down->data; dst.lat_down_f32 = is_f32(ml.ffn_latent_down);
                             dst.ffn_latent_up = ml.ffn_latent_up->data; dst.lat_up_f32 = is_f32(ml.ffn_latent_up);
                             dst.ffn_routed_norm = (const float *) ml.ffn_routed_norm->data;
                             dst.ffn_up_shexp = ml.ffn_up_shexp->data; dst.sh_up_f32 = is_f32(ml.ffn_up_shexp);
                             dst.ffn_down_shexp = ml.ffn_down_shexp->data; dst.sh_down_f32 = is_f32(ml.ffn_down_shexp);
-                            if (is_host_t(ml.ffn_up_shexp))    dst.host_mask |= (1u << 2);
-                            if (is_host_t(ml.ffn_down_shexp))  dst.host_mask |= (1u << 3);
-                            if (is_host_t(ml.ffn_latent_down)) dst.host_mask |= (1u << 4);
-                            if (is_host_t(ml.ffn_latent_up))   dst.host_mask |= (1u << 5);
+                            if (is_host_t(ml.ffn_up_shexp))    { dst.host_mask |= (1u << 2); fill_win(2, ml.ffn_up_shexp); }
+                            if (is_host_t(ml.ffn_down_shexp))  { dst.host_mask |= (1u << 3); fill_win(3, ml.ffn_down_shexp); }
+                            if (is_host_t(ml.ffn_latent_down)) { dst.host_mask |= (1u << 4); fill_win(4, ml.ffn_latent_down); }
+                            if (is_host_t(ml.ffn_latent_up))   { dst.host_mask |= (1u << 5); fill_win(5, ml.ffn_latent_up); }
                             size_t off_u = 0, off_d = 0;
                             int fu = model.nemo_expert_file(ml.ffn_up_exps, off_u);
                             int fd = model.nemo_expert_file(ml.ffn_down_exps, off_d);
@@ -3943,6 +3959,20 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify, llama_
                     desc.output_weight = model.output->data;
                     desc.output_f32 = is_f32(model.output);
                     desc.output_host = (model.output->buffer && ggml_backend_buft_is_host(ggml_backend_buffer_get_type(model.output->buffer))) ? 1 : 0;
+                    if (nemo_bf16win && model.output) {
+                        if (const auto * oe = nemo_bf16win->get(model.output); oe && oe->raw && oe->codes && oe->offsets && oe->escapes && oe->group == 0) {
+                            desc.output_win.raw = oe->raw->data;
+                            desc.output_win.codes = oe->codes->data;
+                            desc.output_win.offsets = oe->offsets->data;
+                            desc.output_win.escapes = oe->escapes->data;
+                            desc.output_win.base = oe->base;
+                            desc.output_win.rows = model.output->ne[1];
+                            desc.output_win.cols = model.output->ne[0];
+                            desc.output_win.padded = oe->padded;
+                            desc.output_win.row_base_off = oe->row_base_off;
+                            desc.output_win.flags = (oe->paired ? 1 : 0) | (oe->c42 ? 2 : 0) | (oe->row_off ? 4 : 0);
+                        }
+                    }
                     desc.tok_embd_host = tok_embd_host.empty() ? nullptr : tok_embd_host.data();
                     desc.tok_embd_bf16_table = tok_embd_host.empty() ? (const uint16_t *) model.tok_embd->data : nullptr;
                     desc.tok_ids = tok_ids.data();
@@ -3954,10 +3984,19 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify, llama_
                     desc.out_tok_idxs = out_idxs.data();
                     desc.n_out = n_out;
                     desc.logits_out = logits.data;
+                    std::vector<nemo_prefill_seed_entry> seed_entries;
+                    const char * seed_env = std::getenv("BEL_NEMO_PF_SEED");
+                    const bool want_seed = borrowed && bi.host_slot0 && bi.host_slots > 0 &&
+                        (!seed_env || std::atoi(seed_env) != 0);
                     if (borrowed) {
                         desc.borrow_gpu0 = bi.gpu_bank0; desc.borrow_gpu0_bytes = bi.gpu_bank0_bytes;
                         desc.borrow_gpu1 = bi.gpu_bank1; desc.borrow_gpu1_bytes = bi.gpu_bank1_bytes;
                         desc.borrow_host = bi.host_arena; desc.borrow_host_bytes = bi.host_arena_bytes;
+                        if (want_seed) {
+                            desc.seed_host_base = bi.host_slot0;
+                            desc.seed_host_total_slots = bi.host_slots;
+                            desc.seed_out = &seed_entries;
+                        }
                     }
                     if (nemo_basinkv) {
                         desc.basinkv = nemo_basinkv.get();
@@ -3975,15 +4014,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify, llama_
                     const int rc = llama_nemo_prefill_exec(fn, prefill_gpu_backend, desc, ext_nss_fd, nss_path, gguf_fd, gguf_offs);
                     llama_moe_cache::nemo_restore_stats rstats{};
                     if (borrowed) {
-                        moe_cache->nemo_pager_invalidate_gpu(&rstats);
-                        fprintf(stderr, "nemo-transition: ms=%.3f gpu_slots=%d (%.1f MiB) host_slots=%d (%.1f MiB)\n",
+                        if (rc == 0 && !seed_entries.empty()) {
+                            moe_cache->nemo_pager_restore_seeded(&seed_entries, &rstats);
+                        } else {
+                            moe_cache->nemo_pager_invalidate_gpu(&rstats);
+                        }
+                        fprintf(stderr, "nemo-transition: ms=%.3f gpu_slots=%d (%.1f MiB) host_slots=%d (%.1f MiB) gpu_seeded=%d host_seeded=%d free_host=%d\n",
                             rstats.transition_ms, rstats.gpu_slots, rstats.gpu_bytes / 1048576.0,
-                            rstats.host_slots, rstats.host_bytes / 1048576.0);
+                            rstats.host_slots, rstats.host_bytes / 1048576.0,
+                            rstats.gpu_seeded, rstats.host_seeded, rstats.free_host_slots);
                         fflush(stderr);
                     }
                     if (nemo_basinkv && rc == 0) {
                         nemo_basinkv->flush_all();
                         nemo_basinkv->log_summary("post-prefill");
+                        nemo_basinkv->reset_stats();
                     }
                     if (rc == 0) {
                         kv_attn->commit_contiguous(sid, p0, n_tokens_all);

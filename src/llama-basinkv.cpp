@@ -83,6 +83,13 @@ llama_basinkv::~llama_basinkv() {
     }
 #endif
     if (pool_base) {
+#if defined(GGML_USE_CUDA)
+        if (zc_enabled) {
+            cudaHostUnregister(pool_base);
+            zc_enabled = false;
+            pool_dev_base = nullptr;
+        }
+#endif
         free(pool_base);
         pool_base = nullptr;
     }
@@ -147,6 +154,40 @@ bool llama_basinkv::init(const std::vector<int32_t> & mqa_layers,
     page_written.assign(size_t(total_pages), 0);
     clock_hand = 0;
 
+    // In RAM-only mode, pre-assign deterministic static slots so each layer is contiguous in VA.
+    // Register with CUDA mapped zero-copy so decode kernels read pages directly over PCIe Gen4.
+    if (!use_ssd) {
+        for (int32_t mi = 0; mi < n_mqa; ++mi) {
+            for (int32_t pi = 0; pi < n_pages; ++pi) {
+                const int32_t idx = mi * n_pages + pi;
+                dir[size_t(idx)] = idx;
+                slots[size_t(idx)].mi = mi;
+                slots[size_t(idx)].pi = pi;
+                slots[size_t(idx)].ref = 1;
+            }
+        }
+#if defined(GGML_USE_CUDA)
+        const char * zc_env = std::getenv("BEL_NEMO_BASINKV_ZC");
+        const bool want_zc = (!zc_env || std::atoi(zc_env) != 0);
+        if (want_zc) {
+            if (cudaHostRegister(pool_base, pool_bytes, cudaHostRegisterMapped) == cudaSuccess) {
+                void * dev_p = nullptr;
+                if (cudaHostGetDevicePointer(&dev_p, pool_base, 0) == cudaSuccess && dev_p) {
+                    pool_dev_base = dev_p;
+                    zc_enabled = true;
+                } else {
+                    cudaGetLastError();
+                    cudaHostUnregister(pool_base);
+                }
+            } else {
+                cudaGetLastError();
+                LLAMA_LOG_WARN("basinkv: cudaHostRegisterMapped(%.1f MiB) failed; using CPU gather\n",
+                    pool_bytes / 1048576.0);
+            }
+        }
+#endif
+    }
+
     // Pinned host staging buffer for lossless F16 K+V gather -> H2D DMA.
     const size_t stage_bytes = size_t(topk_cap) * ROW_BYTES * 2;
 #if defined(GGML_USE_CUDA)
@@ -200,10 +241,10 @@ bool llama_basinkv::init(const std::vector<int32_t> & mqa_layers,
     }
 #endif
 
-    LLAMA_LOG_INFO("basinkv: init lossless F16 pages=%d/layer (%d tok/page, 256 KiB K+V), layers=%d, ctx=%d, total=%.2f GiB, ram=%.1f MiB (%d slots), ssd=%s (direct=%d, uring=%d)\n",
+    LLAMA_LOG_INFO("basinkv: init lossless F16 pages=%d/layer (%d tok/page, 256 KiB K+V), layers=%d, ctx=%d, total=%.2f GiB, ram=%.1f MiB (%d slots), zc=%d, ssd=%s (direct=%d, uring=%d)\n",
         n_pages, PAGE_TOKENS, n_mqa, ctx_cap,
         total_bytes / (1024.0 * 1024.0 * 1024.0),
-        pool_bytes / 1048576.0, ram_slots,
+        pool_bytes / 1048576.0, ram_slots, (int) zc_enabled,
         use_ssd ? backing_path.c_str() : "none",
         (int) direct_io, (int) (ring != nullptr));
     return true;
@@ -220,11 +261,35 @@ int32_t llama_basinkv::layer_index(int32_t il) const {
 
 void llama_basinkv::reset() {
     std::lock_guard<std::mutex> lk(mu);
-    std::fill(dir.begin(), dir.end(), -1);
     std::fill(page_written.begin(), page_written.end(), 0);
-    for (auto & s : slots) s = slot_meta{};
+    if (!use_ssd) {
+        for (int32_t mi = 0; mi < n_mqa; ++mi) {
+            for (int32_t pi = 0; pi < n_pages; ++pi) {
+                const int32_t idx = mi * n_pages + pi;
+                dir[size_t(idx)] = idx;
+                slots[size_t(idx)] = slot_meta{ mi, pi, false, false, 1 };
+            }
+        }
+    } else {
+        std::fill(dir.begin(), dir.end(), -1);
+        for (auto & s : slots) s = slot_meta{};
+    }
     clock_hand = 0;
     st = stats{};
+}
+
+uint64_t llama_basinkv::prepare_zc_layer(int32_t il, int32_t pos, int32_t n_kv) {
+    if (!zc_enabled || !pool_dev_base) return 0;
+    const int32_t mi = layer_index(il);
+    if (mi < 0 || pos < 0 || pos >= ctx_cap) return 0;
+    const int32_t pi = pos / PAGE_TOKENS;
+    const size_t key = size_t(mi) * size_t(n_pages) + size_t(pi);
+    page_written[key] = 1;
+    const int32_t n_vis = std::min(n_kv, topk_cap);
+    st.rows_appended++;
+    st.rows_gathered += uint64_t(n_vis);
+    st.ram_hits += uint64_t(n_vis);
+    return reinterpret_cast<uint64_t>(static_cast<uint8_t *>(pool_dev_base) + size_t(mi) * size_t(n_pages) * PAGE_BYTES);
 }
 
 bool llama_basinkv::flush_slot(int32_t slot) {
@@ -482,6 +547,18 @@ int32_t llama_basinkv::gather_rows(int32_t il, const int32_t * idxs, int32_t n_i
     if (!use_ssd) {
         const int32_t * dir_row = dir.data() + dir_base;
         for (int32_t i = 0; i < count; ++i) {
+            if (i + 4 < count) {
+                const int32_t ppos = idxs ? idxs[i + 4] : (i + 4);
+                if (ppos >= 0 && ppos < n_vis && ppos < ctx_cap) {
+                    const int32_t pslot = dir_row[ppos >> 8];
+                    if (pslot >= 0) {
+                        const uint8_t * pb = slot_ptr(pslot);
+                        const size_t poff = size_t(ppos & 255) * ROW_BYTES;
+                        __builtin_prefetch(pb + poff, 0, 1);
+                        __builtin_prefetch(pb + PART_PAGE_BYTES + poff, 0, 1);
+                    }
+                }
+            }
             const int32_t pos = idxs ? idxs[i] : i;
             if (pos < 0 || pos >= n_vis || pos >= ctx_cap) {
                 std::memset(dst_k + size_t(i) * HEAD_DIM, 0, ROW_BYTES);
@@ -651,9 +728,9 @@ void llama_basinkv::reset_stats() {
 
 void llama_basinkv::log_summary(const char * tag) const {
     std::lock_guard<std::mutex> lk(mu);
-    fprintf(stderr, "basinkv[%s]: ram=%.1f MiB ssd=%d | hits=%llu misses=%llu evict=%llu | ssd_r=%.2f MB (%llu pg) ssd_w=%.2f MB (%llu pg) | app=%llu gath=%llu gath_ms=%.1f flush_ms=%.1f\n",
+    fprintf(stderr, "basinkv[%s]: ram=%.1f MiB ssd=%d zc=%d | hits=%llu misses=%llu evict=%llu | ssd_r=%.2f MB (%llu pg) ssd_w=%.2f MB (%llu pg) | app=%llu gath=%llu gath_ms=%.1f flush_ms=%.1f\n",
         tag ? tag : "summary",
-        pool_bytes / 1048576.0, (int) use_ssd,
+        pool_bytes / 1048576.0, (int) use_ssd, (int) zc_enabled,
         (unsigned long long) st.ram_hits, (unsigned long long) st.ram_misses,
         (unsigned long long) st.evictions,
         st.ssd_read_bytes / 1e6, (unsigned long long) st.ssd_read_pages,

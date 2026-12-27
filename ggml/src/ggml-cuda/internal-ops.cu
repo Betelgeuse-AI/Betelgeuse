@@ -836,15 +836,304 @@ static void nemo_basinkv_mqa_forward(ggml_backend_cuda_context & ctx, ggml_tenso
         (const float *) dst->src[0]->data, d_stage_k, d_stage_v, (float *) dst->data, n_rows, 0.0625f);
 }
 
+// Append single F16 K/V row directly into GPU-mapped BasinKV page over PCIe Gen4.
+__global__ void nemo_basinkv_append_zc_f16_kernel(
+        const float * __restrict__ k_cur,
+        const float * __restrict__ v_cur,
+        uint8_t * __restrict__ layer_base,
+        int pos) {
+    const int d = threadIdx.x;
+    if (d >= 256) return;
+    const size_t page_off = size_t(pos >> 8) * 262144ULL;
+    const size_t row_off  = size_t(pos & 255) * 512ULL;
+    __half * dst_k = reinterpret_cast<__half *>(layer_base + page_off + row_off);
+    __half * dst_v = reinterpret_cast<__half *>(layer_base + page_off + 131072ULL + row_off);
+    dst_k[d] = __float2half_rn(k_cur[d]);
+    dst_v[d] = __float2half_rn(v_cur[d]);
+    if (d == 0) {
+        __threadfence_system();
+    }
+}
+
+// Split-K 16-head cooperative sparse MQA reading lossless F16 rows directly from mapped RAM.
+// Each row is read over PCIe Gen4 once across all 16 heads (2.0 MiB/layer vs 32 MiB/layer).
+template <int SPLIT_K>
+__global__ __launch_bounds__(256, 2) void nemo_basinkv_mqa_zc_splitk_kernel(
+        const float * __restrict__ q,          // [16, 256]
+        const float * __restrict__ k_cur,      // [256] (used directly when j == pos)
+        const float * __restrict__ v_cur,      // [256]
+        const uint8_t * __restrict__ layer_base,
+        const int32_t * __restrict__ idxs,     // [K] or nullptr if n_kv <= topk
+        float * __restrict__ part_m,           // [SPLIT_K, 16]
+        float * __restrict__ part_l,           // [SPLIT_K, 16]
+        float * __restrict__ part_acc,         // [SPLIT_K, 16, 256]
+        int pos, int n_kv, int K, int n_pages, float scale) {
+    constexpr int D = 256;
+    constexpr int TILE = 8;
+    constexpr float LOG2E = 1.4426950408889634f;
+    const int sk = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5; // 0..7; warp owns heads h0=2*w, h1=2*w+1
+    const int h0 = warp * 2;
+    const int h1 = h0 + 1;
+
+    const int chunk = (K + SPLIT_K - 1) / SPLIT_K;
+    const int r_beg = sk * chunk;
+    const int r_end = min(K, r_beg + chunk);
+    if (r_beg >= r_end) {
+        if (lane == 0) {
+            part_m[sk * 16 + h0] = -1e30f;
+            part_m[sk * 16 + h1] = -1e30f;
+            part_l[sk * 16 + h0] = 0.0f;
+            part_l[sk * 16 + h1] = 0.0f;
+        }
+        return;
+    }
+
+    const float qscale = scale * LOG2E;
+    const float * qv0 = q + h0 * D;
+    const float * qv1 = q + h1 * D;
+    float qf0[8], qf1[8];
+    float acc0[8] = {0}, acc1[8] = {0};
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int d = lane * 8 + i;
+        qf0[i] = qv0[d] * qscale;
+        qf1[i] = qv1[d] * qscale;
+    }
+
+    float m0 = -1e30f, l0 = 0.0f;
+    float m1 = -1e30f, l1 = 0.0f;
+
+    __shared__ __align__(16) __half s_k[TILE][D];
+    __shared__ __align__(16) __half s_v[TILE][D];
+
+    for (int r0 = r_beg; r0 < r_end; r0 += TILE) {
+        const int cnt = min(TILE, r_end - r0);
+        // Each warp cooperatively loads one full 512B K row and 512B V row (128B-coalesced PCIe read).
+        if (warp < cnt) {
+            const int j = idxs ? __ldg(&idxs[r0 + warp]) : (r0 + warp);
+            if (j == pos) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int d = lane * 8 + i;
+                    s_k[warp][d] = __float2half_rn(k_cur[d]);
+                    s_v[warp][d] = __float2half_rn(v_cur[d]);
+                }
+            } else if (j >= 0 && j < n_kv && (j >> 8) < n_pages) {
+                const uint8_t * pg = layer_base + size_t(j >> 8) * 262144ULL;
+                const size_t ro = size_t(j & 255) * 512ULL;
+                const uint4 * kp = reinterpret_cast<const uint4 *>(pg + ro);
+                const uint4 * vp = reinterpret_cast<const uint4 *>(pg + 131072ULL + ro);
+                reinterpret_cast<uint4 *>(s_k[warp])[lane] = __ldg(&kp[lane]);
+                reinterpret_cast<uint4 *>(s_v[warp])[lane] = __ldg(&vp[lane]);
+            } else {
+                reinterpret_cast<uint4 *>(s_k[warp])[lane] = make_uint4(0, 0, 0, 0);
+                reinterpret_cast<uint4 *>(s_v[warp])[lane] = make_uint4(0, 0, 0, 0);
+            }
+        }
+        __syncthreads();
+
+        float d0_arr[TILE], d1_arr[TILE];
+        float mn0 = m0, mn1 = m1;
+        #pragma unroll
+        for (int r = 0; r < TILE; ++r) {
+            if (r >= cnt) break;
+            const uint4 k4 = reinterpret_cast<const uint4 *>(s_k[r])[lane];
+            const __half2 * kh2 = reinterpret_cast<const __half2 *>(&k4);
+            float d0 = 0.0f, d1 = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 kf = __half22float2(kh2[i]);
+                d0 = fmaf(qf0[2 * i],     kf.x, d0);
+                d0 = fmaf(qf0[2 * i + 1], kf.y, d0);
+                d1 = fmaf(qf1[2 * i],     kf.x, d1);
+                d1 = fmaf(qf1[2 * i + 1], kf.y, d1);
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                d0 += __shfl_xor_sync(0xffffffff, d0, off);
+                d1 += __shfl_xor_sync(0xffffffff, d1, off);
+            }
+            d0_arr[r] = d0;
+            d1_arr[r] = d1;
+            mn0 = fmaxf(mn0, d0);
+            mn1 = fmaxf(mn1, d1);
+        }
+
+        const float eo0 = exp2f(m0 - mn0);
+        const float eo1 = exp2f(m1 - mn1);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc0[i] *= eo0;
+            acc1[i] *= eo1;
+        }
+        l0 *= eo0; m0 = mn0;
+        l1 *= eo1; m1 = mn1;
+
+        #pragma unroll
+        for (int r = 0; r < TILE; ++r) {
+            if (r >= cnt) break;
+            const float en0 = exp2f(d0_arr[r] - m0);
+            const float en1 = exp2f(d1_arr[r] - m1);
+            l0 += en0;
+            l1 += en1;
+            const uint4 v4 = reinterpret_cast<const uint4 *>(s_v[r])[lane];
+            const __half2 * vh2 = reinterpret_cast<const __half2 *>(&v4);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 vf = __half22float2(vh2[i]);
+                acc0[2 * i]     = fmaf(vf.x, en0, acc0[2 * i]);
+                acc0[2 * i + 1] = fmaf(vf.y, en0, acc0[2 * i + 1]);
+                acc1[2 * i]     = fmaf(vf.x, en1, acc1[2 * i]);
+                acc1[2 * i + 1] = fmaf(vf.y, en1, acc1[2 * i + 1]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (lane == 0) {
+        part_m[sk * 16 + h0] = m0;
+        part_m[sk * 16 + h1] = m1;
+        part_l[sk * 16 + h0] = l0;
+        part_l[sk * 16 + h1] = l1;
+    }
+    float * oa0 = part_acc + (size_t(sk) * 16 + h0) * D;
+    float * oa1 = part_acc + (size_t(sk) * 16 + h1) * D;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int d = lane * 8 + i;
+        oa0[d] = acc0[i];
+        oa1[d] = acc1[i];
+    }
+}
+
+template <int SPLIT_K>
+__global__ void nemo_basinkv_mqa_zc_reduce_kernel(
+        const float * __restrict__ part_m,
+        const float * __restrict__ part_l,
+        const float * __restrict__ part_acc,
+        float * __restrict__ out) {
+    constexpr int D = 256;
+    const int h = blockIdx.x;
+    const int d = threadIdx.x;
+    __shared__ float s_w[SPLIT_K];
+    __shared__ float s_inv;
+    if (d == 0) {
+        float mg = -1e30f;
+        for (int s = 0; s < SPLIT_K; ++s) {
+            if (part_l[s * 16 + h] > 0.0f) mg = fmaxf(mg, part_m[s * 16 + h]);
+        }
+        float lg = 0.0f;
+        for (int s = 0; s < SPLIT_K; ++s) {
+            const float ls = part_l[s * 16 + h];
+            const float ws = (ls > 0.0f) ? exp2f(part_m[s * 16 + h] - mg) : 0.0f;
+            s_w[s] = ws;
+            lg += ls * ws;
+        }
+        s_inv = 1.0f / fmaxf(lg, 1e-30f);
+    }
+    __syncthreads();
+    float sum = 0.0f;
+    for (int s = 0; s < SPLIT_K; ++s) {
+        sum = fmaf(part_acc[(size_t(s) * 16 + h) * D + d], s_w[s], sum);
+    }
+    out[h * D + d] = sum * s_inv;
+}
+
+static void nemo_basinkv_mqa_zc_forward(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int32_t * p = dst->op_params + GGML_INTERNAL_OP_PARAMS;
+    uint64_t layer_ptr_u = 0;
+    memcpy(&layer_ptr_u, p + 0, sizeof(uint64_t));
+    uint8_t * layer_base = reinterpret_cast<uint8_t *>(layer_ptr_u);
+    const int32_t pos     = p[2];
+    const int32_t n_kv    = p[3];
+    const int32_t topk    = p[4];
+    const int32_t n_pages = p[5];
+    const int32_t K = (dst->src[3] && n_kv > topk) ? std::min<int32_t>(topk, int32_t(dst->src[3]->ne[0])) : std::min<int32_t>(n_kv, topk);
+    const int32_t * d_idxs = (dst->src[3] && n_kv > topk) ? (const int32_t *) dst->src[3]->data : nullptr;
+
+    constexpr int SPLIT_K = 16;
+    static float * d_part_m = nullptr;
+    static float * d_part_l = nullptr;
+    static float * d_part_acc = nullptr;
+    if (!d_part_m) {
+        CUDA_CHECK(cudaMalloc(&d_part_m, SPLIT_K * 16 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_part_l, SPLIT_K * 16 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_part_acc, SPLIT_K * 16 * 256 * sizeof(float)));
+    }
+
+    cudaStream_t stream = ctx.stream();
+    const float * q_ptr = (const float *) dst->src[0]->data;
+    const float * k_ptr = (const float *) dst->src[1]->data;
+    const float * v_ptr = (const float *) dst->src[2]->data;
+
+    nemo_basinkv_append_zc_f16_kernel<<<1, 256, 0, stream>>>(k_ptr, v_ptr, layer_base, pos);
+    nemo_basinkv_mqa_zc_splitk_kernel<SPLIT_K><<<SPLIT_K, 256, 0, stream>>>(
+        q_ptr, k_ptr, v_ptr, layer_base, d_idxs, d_part_m, d_part_l, d_part_acc, pos, n_kv, K, n_pages, 0.0625f);
+    nemo_basinkv_mqa_zc_reduce_kernel<SPLIT_K><<<16, 256, 0, stream>>>(
+        d_part_m, d_part_l, d_part_acc, (float *) dst->data);
+}
+
 struct ggml_cuda_internal_op {
     const char * id;
     bool (*supported)(const ggml_tensor * op);
     void (*forward)(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 };
 
+extern void nemo_bf16win_unpack_to_bf16(
+        cudaStream_t stream,
+        const void * raw, const void * codes, const void * offsets, const void * escapes,
+        uint32_t base, int64_t rows, int64_t cols, int64_t padded, int32_t row_base_off, int32_t flags,
+        uint16_t * dst, int64_t first_row, int64_t row_count);
+
+void nemo_bf16win_unpack_to_bf16(
+        cudaStream_t stream,
+        const void * raw, const void * codes, const void * offsets, const void * escapes,
+        uint32_t base, int64_t rows, int64_t cols, int64_t padded, int32_t row_base_off, int32_t flags,
+        uint16_t * dst, int64_t first_row, int64_t row_count) {
+    if (!raw || !codes || !offsets || !escapes || !dst || row_count <= 0) return;
+    const uint8_t * raw_p   = (const uint8_t *) raw;
+    const uint8_t * codes_p = (const uint8_t *) codes;
+    const uint32_t * offs_p = (const uint32_t *) offsets;
+    const uint8_t * escs_p  = (const uint8_t *) escapes;
+    const bool is_c42    = (flags & 2) != 0;
+    const bool is_rowoff = (flags & 4) != 0;
+    const int threads = 128;
+    const int64_t total_pairs = rows * (cols / 512);
+    if (is_c42 && padded == cols && cols == 768) {
+        const uint32_t * c4a = (const uint32_t *) codes_p;
+        const uint32_t * c4b = (const uint32_t *) (codes_p + (size_t) rows * 32 * sizeof(uint32_t));
+        const uint8_t  * c1c = codes_p + (size_t) rows * 32 * 2 * sizeof(uint32_t);
+        nemo_window_unpack_c42_768<<<(int) ((row_count + 3) / 4), threads, 0, stream>>>(
+            (const uint2 *) raw_p, c4a, c4b, c1c, offs_p, escs_p, base, row_base_off, is_rowoff,
+            dst, (int) first_row, (int) row_count);
+    } else if (is_c42 && padded == cols && cols % 512 == 0) {
+        const uint32_t * c4 = (const uint32_t *) codes_p;
+        const uint16_t * c2 = (const uint16_t *) (codes_p + total_pairs * 32 * sizeof(uint32_t));
+        if (is_rowoff) {
+            nemo_window_unpack_c42_rowoff<<<(int) ((row_count + 3) / 4), threads, 0, stream>>>(
+                (const uint4 *) raw_p, c4, c2, offs_p, escs_p, base, row_base_off, dst,
+                (int) first_row, (int) row_count, (int) cols);
+        } else {
+            const int pair_count = (int) (row_count * (cols / 512));
+            nemo_window_unpack_c42<<<(pair_count + 3) / 4, threads, 0, stream>>>(
+                (const uint4 *) raw_p, c4, c2, (const uint2 *) offs_p, escs_p, base, row_base_off, dst,
+                (int) (first_row * (cols / 512)), pair_count, (int) cols);
+        }
+    } else {
+        const int count = (int) (row_count * (padded / 256));
+        nemo_window_unpack<<<(count + 3) / 4, threads, 0, stream>>>(
+            raw_p, codes_p, offs_p, escs_p, base, dst, (int) (first_row * (padded / 256)), count, (int) padded, (int) cols);
+    }
+}
+
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy", ggml_cuda_internal_saxpy_supported, ggml_cuda_internal_saxpy },
+    { "nemo_i8_mm", nemo_i8_supported, nemo_i8_mm },
     { "nemo_basinkv_mqa", nemo_basinkv_mqa_supported, nemo_basinkv_mqa_forward },
+    { "nemo_basinkv_mqa_zc", nemo_basinkv_mqa_supported, nemo_basinkv_mqa_zc_forward },
     { "nemo_bf16win_native", nemo_bf16win_mm_supported, nemo_bf16win_mm },
     { "nemo_bf16win_mm", nemo_bf16win_mm_supported, nemo_bf16win_mm },
 };

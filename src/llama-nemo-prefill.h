@@ -3,6 +3,19 @@
 #include <cstddef>
 #include <cstdint>
 
+struct nemo_bf16win_desc {
+    const void * raw = nullptr;
+    const void * codes = nullptr;
+    const void * offsets = nullptr;
+    const void * escapes = nullptr;
+    uint32_t base = 0;
+    int64_t  rows = 0;
+    int64_t  cols = 0;
+    int64_t  padded = 0;
+    int32_t  row_base_off = -1;
+    int32_t  flags = 0; // bit 0: paired, bit 1: c42, bit 2: row_off
+};
+
 struct nemo_prefill_layer {
     int32_t il = -1;
     int32_t is_recr = 0;
@@ -85,6 +98,8 @@ struct nemo_prefill_layer {
     // bit 0: ffn_up, 1: ffn_down, 2: sh_up, 3: sh_down, 4: lat_down, 5: lat_up
     // bit 6: wq, 7: wk, 8: wv, 9: wg, 10: wo, 11: ffn_gate_inp
     uint32_t host_mask = 0;
+    // Optional GPU-resident lossless packed BF16 copies matching host_mask bits 0..11.
+    nemo_bf16win_desc win[12];
 };
 
 struct nemo_prefill_slab_req {
@@ -122,6 +137,16 @@ struct nemo_prefill_stats {
     int32_t n_chunks = 0;
 };
 
+#include <array>
+#include <vector>
+
+struct nemo_prefill_seed_entry {
+    int32_t il = -1;
+    int32_t expert = -1;
+    int32_t host_slot = -1;
+    float   score = 0.0f;
+};
+
 struct nemo_prefill_desc {
     int32_t n_layer = 40;
     int32_t n_moe = 28;
@@ -157,6 +182,7 @@ struct nemo_prefill_desc {
     const void  * output_weight = nullptr;
     int32_t       output_f32 = 0;
     int32_t       output_host = 0;
+    nemo_bf16win_desc output_win;
 
     // Input tokens & positions
     const float * tok_embd_host = nullptr; // [n_tokens, n_embd] F32 (or nullptr if caller provides tok_ids + bf16 table)
@@ -184,6 +210,12 @@ struct nemo_prefill_desc {
     void * borrow_host = nullptr;
     size_t borrow_host_bytes = 0;
 
+    // Optional layer-major seeding into unborrowed host victim slots (zero extra SSD reads).
+    uint8_t * seed_host_base = nullptr;      // pointer to pager->host(0, 0)
+    int32_t   seed_host_total_slots = 0;     // total slots in host victim arena
+    size_t    seed_protected_end = 0;        // updated internally with end of ring + h_streams_buf
+    std::vector<nemo_prefill_seed_entry> * seed_out = nullptr;
+
     // Optional lossless F16 BasinKV store (direct page construction during prefill).
     void * basinkv = nullptr;
     int (*basinkv_write_layer)(void * bkv, int32_t il, int32_t p0, int32_t n_tokens,
@@ -201,9 +233,6 @@ struct nemo_prefill_desc {
 };
 
 using ggml_backend_cuda_nemo_prefill_fn = int (*)(void * backend, const nemo_prefill_desc * desc);
-
-#include <array>
-#include <vector>
 
 int llama_nemo_prefill_exec(
         ggml_backend_cuda_nemo_prefill_fn cuda_fn,
