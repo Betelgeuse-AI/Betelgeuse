@@ -1,11 +1,13 @@
 #pragma once
 
 #include "llama-moe-cache-lru.h"
+#include "llama-nemo-horizon.h"
 
 #include <array>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 
 // N11R stores a prior group per pair and conditional reuse probabilities from n11_profile.py.
@@ -32,6 +34,7 @@ struct llama_nemo_reuse {
         int64_t bridge_last = -1;
     };
 
+    std::optional<llama_nemo_horizon> horizon;
     bool bridge = false;
     float slow_hl = 128.0f;
     float slow_pwr = 0.0f;
@@ -91,6 +94,9 @@ struct llama_nemo_reuse {
         if (const char * e = std::getenv("BEL_NEMO_REUSE_SLOW_HL"); e && *e) {
             slow_hl = std::max(16.0f, std::strtof(e, nullptr));
         }
+        if (const char * e = std::getenv("BEL_NEMO_REUSE_HORIZON"); e && std::atoi(e) == 1) {
+            horizon.emplace(prior.size());
+        }
         if (const char * e = std::getenv("BEL_NEMO_REUSE_NM_ALPHA"); e && *e) {
             nm_alpha = std::max(0.0f, std::strtof(e, nullptr));
             if (nm_alpha > 0.0f) {
@@ -122,6 +128,9 @@ struct llama_nemo_reuse {
         for (int r = 0; r < k; ++r) {
             const int key = base + ord[r];
             const int64_t dt = (nm_last[key] > -5000) ? std::max<int64_t>(0, clock_val - nm_last[key]) : 10000;
+            if (horizon) {
+                horizon->rank(key, r);
+            }
             nm_last[key] = clock_val;
             nm_ema[key] = nm_ema[key] * std::exp2(-float(dt) / nm_hl) + (1.0f / float(1 + r));
         }
@@ -133,6 +142,9 @@ struct llama_nemo_reuse {
 
     // Seed epoch boundary and reuse metadata after layer-major prefill bypasses observe().
     void seed_epoch(int layer, int64_t clock_val) {
+        if (horizon) {
+            horizon->prompt();
+        }
         if (!epochs.empty() && layer >= 0 && size_t(layer) < epochs.size()) {
             epochs[layer].prompt_end = clock_val;
         }
@@ -146,7 +158,14 @@ struct llama_nemo_reuse {
         h.feature = prior[key] * bursts + burst_bin(recent_val);
     }
 
-    void observe(const moe_cache_lru & lru, int layer, bool decode) {
+    void observe(const moe_cache_lru & lru, int layer, bool decode, int fills = 0) {
+        if (horizon) {
+            if (decode) {
+                horizon->observe(lru, layer, prior, fills);
+            } else {
+                horizon->prompt();
+            }
+        }
         if (!epochs.empty()) {
             epoch & ep = epochs[layer];
             if (decode) {
@@ -209,6 +228,9 @@ struct llama_nemo_reuse {
             const int64_t dt = std::max<int64_t>(0, lru.clock[layer] - nm_last[key]);
             const float nm = nm_ema[key] * std::exp2(-float(dt) / nm_hl);
             score /= (1.0 + double(nm_alpha) * double(nm));
+        }
+        if (horizon && horizon->decoding) {
+            return horizon->score(key, prior[key], score);
         }
         return score;
     }

@@ -1387,7 +1387,9 @@ struct llama_nemo_pager {
         } else if (reuse || shadow_limit || host_policy == 2) {
             double oldest = -1;
             slot = -1;
-            const int probes = host_sample == 0 ? (int) keys.size() : std::min<int>(host_sample, (int) keys.size());
+            const bool horizon = reuse && reuse->horizon && reuse->horizon->decoding;
+            const int sample = horizon ? llama_nemo_horizon::probes : host_sample;
+            const int probes = sample == 0 ? (int) keys.size() : std::min<int>(sample, (int) keys.size());
             for (int i = 0; i < probes || slot < 0; ++i) {
                 const int candidate = hand;
                 hand = (hand + 1) % keys.size();
@@ -1403,6 +1405,9 @@ struct llama_nemo_pager {
             }
             if (!keep_evicted && pressure && eviction_score(lru, key) >= oldest) {
                 return -1;
+            }
+            if (horizon) {
+                reuse->horizon->evict(keys[slot]);
             }
             directory[keys[slot]] = -1;
         } else if (host_policy == 1) {
@@ -1669,7 +1674,7 @@ struct llama_nemo_pager {
         }
         if (reuse) {
             if (n29 && !decode) n29->restore(landing, nss_total);
-            reuse->observe(lru, layer, decode);
+            reuse->observe(lru, layer, decode, int(fills.size()));
             reuse->recycle(lru, directory);
         }
         // Pass 0: submit NNS1 O_DIRECT SSD reads immediately (or hold in Q1 on SSD-overflow MQA layers).

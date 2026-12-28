@@ -47,9 +47,10 @@ def profile(root):
     return counts(np.concatenate(train))
 
 
-def measured(root, holdout=False):
+def measured(root, holdout=False, folders=None):
     seen = set()
-    folders = ['n11/validB'] if holdout else ['n24', 'n25']
+    if folders is None:
+        folders = ['n11/validB'] if holdout else ['n24', 'n25']
     for path in sorted(p for folder in folders for p in (root / folder).rglob('*.mct')):
         name = str(path.relative_to(root).with_suffix(''))
         if name in ('n24/truncated', 'n24/base/reasoning'):

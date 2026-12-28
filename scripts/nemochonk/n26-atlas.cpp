@@ -2,6 +2,7 @@
 #include "n24-replay.h"
 #include "n26-atlas.h"
 
+#include <chrono>
 #include <iostream>
 #include <list>
 #include <memory>
@@ -111,6 +112,8 @@ struct cache : n24_cache {
     std::vector<float> values = std::vector<float>(n_keys);
     std::vector<double> scores = std::vector<double>(n_keys);
     ids scored = ids(n_keys, -1);
+    ids evicted = ids(n_keys);
+    int step = 0;
     int hand = 0;
     int rejected = 0;
     enum rule { ANCHOR, LEASE, RECENT, STABLE, RULES };
@@ -154,9 +157,9 @@ struct cache : n24_cache {
         if (active == STABLE) {
             return (0.25 + reuse.slow_ema[key] * std::exp2(-age / 128.0)) / std::sqrt(16 + age);
         }
-        // The native score is constant until this layer's next observation.
+        // Horizon weights can change at other layers. Only cache legacy scores.
         const int t = int(lru.clock[lru.key_layer(key)]);
-        if (scored[key] != t) {
+        if (reuse.horizon || scored[key] != t) {
             scored[key] = t;
             scores[key] = -reuse.host_eviction_score(lru, key);
         }
@@ -170,7 +173,7 @@ struct cache : n24_cache {
         }
         const int size = int(keys.size());
         const bool rotate = sampled || active != ANCHOR;
-        const int probes = rotate ? std::min(size, 128) : size;
+        const int probes = rotate ? std::min(size, reuse.horizon ? llama_nemo_horizon::probes : 128) : size;
         int dst = -1;
         double worst = 0;
         for (int i = 0; i < probes; ++i) {
@@ -193,7 +196,14 @@ struct cache : n24_cache {
             ++rejected;
             return;
         }
-        directory[keys[dst]] = -1;
+        const int old = keys[dst];
+        if (reuse.horizon) {
+            reuse.horizon->evict(old);
+        }
+        if (slots[old] == gpu_slots) {
+            evicted[old] = step;
+        }
+        directory[old] = -1;
         directory[key] = dst;
         keys[dst] = key;
     }
@@ -279,8 +289,8 @@ struct delivery {
     }
 };
 
-static void run(const char * fit, const std::string & mode) {
-    const std::set<std::string> modes = { "atlas", "delivery", "lease", "static", "solo", "always", "sample", "n11", "n24", "n25" };
+static void run(const char * fit, const std::string & mode, bool detail, bool ranked) {
+    const std::set<std::string> modes = { "atlas", "delivery", "lease", "static", "solo", "always", "sample", "n11", "n24", "n25", "horizon" };
     if (!modes.count(mode)) {
         throw std::runtime_error("Unknown replay policy");
     }
@@ -349,17 +359,33 @@ static void run(const char * fit, const std::string & mode) {
         c.active = cache::LEASE;
     }
     c.admission = mode != "always";
-    c.sampled = mode == "sample";
+    c.sampled = mode == "sample" || mode == "horizon";
+    if (mode == "horizon") {
+        c.reuse.horizon.emplace(n_keys);
+    }
+    ids requested(n_keys), fetched(n_keys);
+    int compulsory = 0, reread = 0, first16 = 0, first128 = 0;
+    std::array<int, 7> gaps{};
+    std::array<float, width> logits{};
+    std::chrono::nanoseconds elapsed{};
     atlas policy(prior, mode != "solo", mode != "static");
     int first = 0;
     int cold_hits = 0;
     int cold_occupancy = 0;
     ids occupancy(layers), misses(layers);
     for (int t = 1; t <= steps; ++t) {
+        c.step = t;
         ++match.usage[c.active];
         for (int l = 0; l < layers; ++l) {
             const int layer = blocks[l];
             auto row = read_ids(top, width);
+            if (ranked && !std::cin.read(reinterpret_cast<char *>(logits.data()), sizeof(logits))) {
+                throw std::runtime_error("Truncated rank record");
+            }
+            const auto start = std::chrono::steady_clock::now();
+            if (ranked) {
+                c.reuse.observe_logits(layer, c.lru.clock[layer] + 1, logits.data(), width);
+            }
             if (compete || c.active == cache::LEASE) {
                 policy.observe(t, l, row.data(), &c.values[layer * width]);
             }
@@ -372,6 +398,18 @@ static void run(const char * fit, const std::string & mode) {
             ids missing;
             for (int e : row) {
                 const int k = layer * width + e;
+                if (detail) {
+                    if (c.slots[k] == gpu_slots && c.directory[k] < 0) {
+                        compulsory += !requested[k];
+                        reread += fetched[k]++ > 0;
+                        if (c.evicted[k]) {
+                            const auto & windows = llama_nemo_horizon::windows;
+                            ++gaps[std::lower_bound(windows.begin(), windows.end(), t - c.evicted[k]) - windows.begin()];
+                        }
+                    }
+                    requested[k] = 1;
+                    c.evicted[k] = 0;
+                }
                 if (c.slots[k] < gpu_slots) {
                     continue;
                 }
@@ -383,6 +421,7 @@ static void run(const char * fit, const std::string & mode) {
             }
             const int before = c.reads;
             c.access(layer, row.data(), 1);
+            elapsed += std::chrono::steady_clock::now() - start;
             misses[l] += c.reads - before;
             if (delivery_test) {
                 if (c.reads - before != int(missing.size())) {
@@ -395,6 +434,12 @@ static void run(const char * fit, const std::string & mode) {
         }
         if (compete && t % 32 == 0) {
             match.select(c, capacity);
+        }
+        if (t <= 16) {
+            first16 = c.reads;
+        }
+        if (t <= 128) {
+            first128 = c.reads;
         }
         if (t <= 127) {
             first = c.reads;
@@ -425,6 +470,20 @@ static void run(const char * fit, const std::string & mode) {
         std::cout << ' ' << x;
     }
     std::cout << '\n';
+    if (detail) {
+        int occupied = c.lru.n_filled;
+        for (int k : c.keys) {
+            occupied += k >= 0 && c.slots[k] == gpu_slots;
+        }
+        if (occupied > capacity || std::accumulate(gaps.begin(), gaps.end(), 0) > c.reads || c.reads > c.uploads) {
+            throw std::runtime_error("Inconsistent tier counters");
+        }
+        std::cout << first16 << ' ' << first128 << ' ' << compulsory << ' ' << reread << ' ' << occupied << ' ' << elapsed.count();
+        for (int n : gaps) {
+            std::cout << ' ' << n;
+        }
+        std::cout << '\n';
+    }
     if (delivery_test) {
         for (auto * d : { &cross, &repeat }) {
             std::cout << d->issued << ' ' << d->useful << ' ' << d->blocked << ' ' << d->baseline / steps << ' ' << std::max(d->busy, d->now) / steps << '\n';
@@ -450,7 +509,7 @@ static void run(const char * fit, const std::string & mode) {
         std::cout << count << ' ' << ref.minimum(capacity, {}, 0, true) << ' ' << ref.minimum(capacity, ref.oracle, capacity, true)
                   << ' ' << ref.minimum(capacity, {}, 0) << ' ' << ref.minimum(capacity, ref.oracle, capacity)
                   << ' ' << ref.minimum(capacity, ref.oracle, count) << ' ' << fixed << ' ' << gpu << ' ' << unseen << ' ' << cold << ' ' << ref.lru(capacity, initial);
-        if (steps == 1023 && capacity == 5369) {
+        if (!detail && steps == 1023 && capacity == 5369) {
             for (double mb : {35.0, 25.0, 1.742 * 19, 1.742 * 9}) {
                 std::cout << ' ' << ref.first_capacity(mb, layers * width) << ' ' << ref.first_capacity(mb, count);
             }
@@ -460,6 +519,31 @@ static void run(const char * fit, const std::string & mode) {
 }
 
 static void self_test() {
+    moe_cache_lru lru;
+    lru.init(1, width, gpu_slots);
+    llama_nemo_horizon learner(width);
+    const std::vector<uint8_t> prior(width);
+    const auto initial = learner.heads[0].weight;
+    lru.uniq = { 4, 8 };
+    for (int t = 1; t <= 4; ++t) {
+        learner.rank(4, 10);
+        learner.observe(lru, 0, prior, 2);
+    }
+    if (learner.heads[0].weight != initial) {
+        throw std::runtime_error("Incomplete reuse window changed weights");
+    }
+    learner.evict(4);
+    learner.observe(lru, 0, prior, 1);
+    if (learner.heads[0].weight == initial || learner.keys[4].rescue != 1 || !std::isfinite(learner.score(4, 0, 1))) {
+        throw std::runtime_error("Missing Horizon feedback");
+    }
+    const auto learned = learner.heads[0].weight;
+    learner.prompt();
+    learner.observe(lru, 0, prior, 2);
+    if (learner.heads[0].weight != learned || learner.keys[4].rescue || learner.keys[4].ranked) {
+        throw std::runtime_error("Reuse snapshot crossed prompt boundary");
+    }
+
     atlas policy(ids(layers * width), true, true);
     std::array<float, width> values;
     std::array<int, top> row;
@@ -492,11 +576,12 @@ int main(int argc, char ** argv) try {
         self_test();
         return 0;
     }
-    if (argc != 3) {
+    const bool ranked = argc == 4 && std::string(argv[3]) == "--ranked";
+    if (argc != 3 && !ranked && !(argc == 4 && std::string(argv[3]) == "--detail")) {
         throw std::runtime_error("Expected N11R file and policy name (use n26_atlas.py)");
     }
     std::ios::sync_with_stdio(false);
-    run(argv[1], argv[2]);
+    run(argv[1], argv[2], argc == 4, ranked);
     return 0;
 } catch (const std::exception & e) {
     std::cerr << e.what() << '\n';

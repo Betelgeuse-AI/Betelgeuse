@@ -75,7 +75,7 @@ struct n24_cache {
             seen[key] = true;
             seq.push_back(key);
         }
-        reuse.observe(lru, layer, tokens == 1);
+        reuse.observe(lru, layer, tokens == 1, int(fills.size()));
         reuse.recycle(lru, directory);
         uploads += int(fills.size());
         for (auto f : fills) {
