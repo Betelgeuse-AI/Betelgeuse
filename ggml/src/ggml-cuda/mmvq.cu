@@ -3,6 +3,9 @@
 #include "unary.cuh"
 #include "vecdotq.cuh"
 #include "n28-sparse.cuh"
+#if defined(__linux__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include "n29.cuh"
+#endif
 
 #include <atomic>
 #include <cstdint>
@@ -2080,6 +2083,12 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#if defined(__linux__)
+    if (src0->data == n29_bank.load() && ids && ncols_dst == 1) {
+        GGML_ASSERT(ne00 == 4096 && ne01 == 768 && nchannels_y == 10 && nchannels_dst == 10 && ne3 == 1 && s11 == 128 && src0->type == GGML_TYPE_MXFP4);
+        n29_down<true><<<dim3(32, 3, 10), 256, 0, stream>>>((block_mxfp4 *) src0->data, nullptr, n29_slots, ids_d, (const block_q8_1 *) src1_q8_1.get());
+    }
+#endif
     static const bool hc_up = getenv("BEL_CUDA_HC_UP") && atoi(getenv("BEL_CUDA_HC_UP")) != 0;
     if (hc_up && !ids && !fusion && src0->type == GGML_TYPE_Q6_K && ne00 == 256 && ne01 == 8192 &&
             s01 == 1 && ne02 == 1 && ne03 == 1 && ne1 == 1 && ne2 == 1 && ne3 == 1 &&

@@ -1408,6 +1408,12 @@ struct llama_moe_cache::impl {
                     }
                 }
                 pager->init(std::atoi(budget), g.lru, g.banks);
+                if (pager->n29) {
+                    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices.front().backend));
+                    auto get = reinterpret_cast<const ggml_cuda_n29 * (*)()>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_n29_get"));
+                    pager->n29->init(get ? get() : nullptr, pager->stream, pager->banks[0], pager->banks[1], g.lru.n_slots,
+                            pager->keys.size(), pager->host(0, 0) - pager->memory, pager->d_memory);
+                }
                 if (llama_nemo_n28::requested()) {
                     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices.front().backend));
                     auto sd = (llama_nemo_n28::set_descs_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_n28_set_descs");
@@ -1487,6 +1493,9 @@ struct llama_moe_cache::impl {
                 }
                 const char * single = std::getenv("BEL_NEMO_SINGLE_PASS");
                 nemo_single_pass = single && std::atoi(single) != 0;
+                if (pager->n29 && (!nemo_single_pass || !overlap_enabled)) {
+                    throw std::runtime_error("N29 requires single-pass overlap");
+                }
                 const char * batch = std::getenv("BEL_NEMO_BATCH");
                 nemo_batch = batch && std::atoi(batch) != 0;
                 buf_host_size += pager->bytes;

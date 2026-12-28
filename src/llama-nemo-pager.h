@@ -3,6 +3,7 @@
 #include "llama-model.h"
 #include "llama-fluxaeros-io.h"
 #include "llama-nemo-reuse.h"
+#include "llama-nemo-n29.h"
 #include "llama-moe-cache-lru.h"
 #include "llama-nemochonk-trace.h"
 
@@ -48,6 +49,8 @@ struct llama_nemo_pager {
     int efd = -1;
     bool use_nss = false;
     std::unique_ptr<llama_nemo_reuse> reuse;
+    std::unique_ptr<llama_nemo_n29> n29;
+    size_t host_stride = BEL_NEMO_EXPERT_BYTES;
     std::vector<char *> landing;
     std::array<char *, pf_experts> pf_ptrs{};
     std::array<std::array<char *, 2>, pf_experts> pf_gpu_ptrs{};
@@ -264,6 +267,7 @@ struct llama_nemo_pager {
             if (done_ev) cudaEventDestroy(done_ev);
             cudaStreamDestroy(stream);
         }
+        n29.reset();
         if (registered) cudaHostUnregister(memory);
         if (memory) munmap(memory, bytes);
         if (nss_fd >= 0) close(nss_fd);
@@ -392,7 +396,14 @@ struct llama_nemo_pager {
         const size_t stage_bytes = use_nss
                 ? (size_t(nss_total) + size_t(pf_cap)) * BEL_NEMO_EXPERT_BYTES
                 : (depth + pf_experts * 2) * stride;
-        const int slots = (bytes - stage_bytes) / BEL_NEMO_EXPERT_BYTES;
+        if (const char * e = std::getenv("BEL_NEMO_N29"); e && std::atoi(e)) {
+            if (const char * lp = std::getenv("BEL_NEMO_LAYER_PREFILL"); lp && std::atoi(lp)) {
+                throw std::runtime_error("N29 does not support layer-major prefill; disable BEL_NEMO_LAYER_PREFILL or use N25");
+            }
+            n29 = std::make_unique<llama_nemo_n29>();
+            host_stride = ggml_cuda_n29::pair;
+        }
+        const int slots = (bytes - stage_bytes) / host_stride;
         directory.assign(lru.crf.size(), -1);
         pf_dir.assign(lru.crf.size(), -1);
         pf_key.fill(-1);
@@ -488,11 +499,14 @@ struct llama_nemo_pager {
                 pf_ptrs[i] = memory + (size_t(nss_total) + size_t(i)) * BEL_NEMO_EXPERT_BYTES;
             }
             for (int i = 0; i < slots; ++i) {
-                landing.push_back(memory + stage_bytes + size_t(i) * BEL_NEMO_EXPERT_BYTES);
+                landing.push_back(memory + stage_bytes + size_t(i) * host_stride);
             }
         }
         const char * n28_env = std::getenv("BEL_NEMO_N28_MODE");
-        const bool n28_map = n28_env && std::atoi(n28_env) != 0;
+        if (n29 && (!reuse || pf_cap || use_dbuf || h2d_first || !submit_first || !use_split2 || split_ev || (n28_env && std::atoi(n28_env)))) {
+            throw std::runtime_error("N29 requires N25 reuse, submit-first, split2, no split event, no prefetch reserve, no double buffer and N28 off");
+        }
+        const bool n28_map = n29 || (n28_env && std::atoi(n28_env) != 0);
         const unsigned int reg_flags = n28_map ? (cudaHostRegisterDefault | cudaHostRegisterMapped) : cudaHostRegisterDefault;
         if (cudaHostRegister(memory, bytes, reg_flags) != cudaSuccess) {
             throw std::runtime_error("Nemo victim registration failed");
@@ -1378,7 +1392,7 @@ struct llama_nemo_pager {
                 const int candidate = hand;
                 hand = (hand + 1) % keys.size();
                 const int cached = keys[candidate];
-                if (lru.is_selected(layer, cached) || (shadow_limit && shadow[candidate]) || n28_is_pinned(candidate)) {
+                if (lru.is_selected(layer, cached) || (shadow_limit && shadow[candidate]) || n28_is_pinned(candidate) || (n29 && n29->pinned[candidate])) {
                     continue;
                 }
                 const double age = eviction_score(lru, cached);
@@ -1598,6 +1612,13 @@ struct llama_nemo_pager {
             sched->record_exp_batch_end(exp_batch_t0_ns, mono_ns(), exp_batch_ops, exp_batch_bytes);
             exp_batch_t0_ns = 0; exp_batch_ops = 0; exp_batch_bytes = 0;
         }
+        if (n29) {
+            for (auto [g, h] : n29->arrivals) {
+                n29->save(g, host(h, 0));
+            }
+            n29->ssd_loans += n29->arrivals.size();
+            n29->arrivals.clear();
+        }
         if (pf_chain) pump_pf_chain();
         if (async_event && wait_event != nullptr) {
             check(cudaEventRecord(done_ev, stream));
@@ -1647,6 +1668,7 @@ struct llama_nemo_pager {
             retire_pending();
         }
         if (reuse) {
+            if (n29 && !decode) n29->restore(landing, nss_total);
             reuse->observe(lru, layer, decode);
             reuse->recycle(lru, directory);
         }
@@ -1783,7 +1805,13 @@ struct llama_nemo_pager {
                 }
             }
             if (src >= 0) ++host_hits;
-            if (dst >= 0) {
+            if (n29) {
+                GGML_ASSERT(n29->backing[f.slot] < 0 || (victim >= 0 && directory[victim] == n29->backing[f.slot]));
+                n29->release(f.slot);
+            }
+            if (dst >= 0 && n29) {
+                n29->save(f.slot, host(dst, 0));
+            } else if (dst >= 0) {
                 for (int part = 0; part < 2; ++part) {
                     char * gpu = banks[part] + f.slot * projection;
                     if (h2d_first) {
@@ -1793,7 +1821,9 @@ struct llama_nemo_pager {
                     }
                 }
             }
-            if (src >= 0) {
+            if (src >= 0 && n29) {
+                n29->load(f.slot, src, host(src, 0), borrow);
+            } else if (src >= 0) {
                 if (!n28_gpu_is_col.empty() && !n28_host_is_col.empty()) {
                     n28_gpu_is_col[f.slot] = n28_host_is_col[src];
                 }
@@ -1912,12 +1942,18 @@ struct llama_nemo_pager {
                 }
             } else if (is_pre_ssd[fi]) {
                 if (borrow) {
-                    exchange[pre_idx] = reserve(lru, layer, key, false);
-                    exchanges = std::max(exchanges, pre_idx + 1);
+                    const int h = reserve(lru, layer, key, false);
+                    if (n29) {
+                        n29->arrivals.emplace_back(f.slot, h);
+                    } else {
+                        exchange[pre_idx] = h;
+                        exchanges = std::max(exchanges, pre_idx + 1);
+                    }
                     reuse->loans.emplace_back(f.slot, key);
                 }
                 ++pre_idx;
             } else if (use_nss) {
+                GGML_ASSERT(!n29 || !borrow);
                 if (borrow) {
                     exchange[pending] = reserve(lru, layer, key, false);
                     exchanges = std::max(exchanges, pending + 1);
@@ -1984,6 +2020,9 @@ struct llama_nemo_pager {
         disk_history = (disk_history << 1) | (read_bytes != 0);
         if (reuse) {
             reuse->recycle(lru, directory);
+            if (n29 && decode) {
+                n29->observe(lru.n_filled, keys.size() - free_slots.size(), reuse->loans.size());
+            }
         } else {
             lru.recyclable.clear();
         }

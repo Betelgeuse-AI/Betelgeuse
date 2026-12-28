@@ -3362,6 +3362,10 @@ void ggml_backend_cuda_set_prefill_stream_plan(ggml_backend_t backend, struct gg
 }
 
 extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * desc);
+#if defined(__linux__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+struct ggml_cuda_n29;
+extern "C" const ggml_cuda_n29 * ggml_cuda_n29_get();
+#endif
 extern "C" void ggml_cuda_n28_set_descs(const void * d_descs, uint32_t flags);
 extern "C" void ggml_cuda_n28_raw_to_col(const void * raw_src, void * col_dst, void * stream_void);
 extern "C" void ggml_cuda_n28_col_to_raw(const void * col_src, void * raw_dst, void * stream_void);
@@ -6169,6 +6173,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cuda_nemo_prefill") == 0) {
         return (void *)ggml_backend_cuda_nemo_prefill;
     }
+#if defined(__linux__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (strcmp(name, "ggml_cuda_n29_get") == 0) {
+        return (void *) ggml_cuda_n29_get;
+    }
+#endif
     if (strcmp(name, "ggml_cuda_n28_set_descs") == 0) {
         return (void *)ggml_cuda_n28_set_descs;
     }
