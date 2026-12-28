@@ -2,9 +2,35 @@
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
+#include "n28-sparse.cuh"
 
+#include <atomic>
 #include <cstdint>
 #include <type_traits>
+
+static std::atomic<const n28_exp_desc *> g_n28_descs{nullptr};
+static std::atomic<uint32_t> g_n28_flags{0};
+
+extern "C" void ggml_cuda_n28_set_descs(const void * d_descs, uint32_t flags);
+extern "C" void ggml_cuda_n28_raw_to_col(const void * raw_src, void * col_dst, void * stream_void);
+extern "C" void ggml_cuda_n28_col_to_raw(const void * col_src, void * raw_dst, void * stream_void);
+
+extern "C" void ggml_cuda_n28_set_descs(const void * d_descs, uint32_t flags) {
+    g_n28_descs.store((const n28_exp_desc *) d_descs, std::memory_order_release);
+    g_n28_flags.store(flags, std::memory_order_release);
+}
+
+extern "C" void ggml_cuda_n28_raw_to_col(const void * raw_src, void * col_dst, void * stream_void) {
+    cudaStream_t stream = (cudaStream_t) stream_void;
+    n28_k_raw_to_col<<<dim3(N28_N_BLK, N28_D_DIM / 32), 32, 0, stream>>>(
+        (const block_mxfp4 *) raw_src, (uint8_t *) col_dst);
+}
+
+extern "C" void ggml_cuda_n28_col_to_raw(const void * col_src, void * raw_dst, void * stream_void) {
+    cudaStream_t stream = (cudaStream_t) stream_void;
+    n28_k_col_to_raw<<<dim3(N28_N_BLK, N28_D_DIM / 32), 32, 0, stream>>>(
+        (const uint8_t *) col_src, (block_mxfp4 *) raw_dst);
+}
 
 // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
 // has little exposed latency left to hide and the extra requests cost more than they save.
@@ -2081,6 +2107,25 @@ void ggml_cuda_mul_mat_vec_q(
                 s01 == 2 && nchannels_y == 8 && !fusion) {
             mul_mat_vec_q_short_expert<false><<<dim3(ne01/8, 8), block, 0, stream>>>(
                 src0->data, nullptr, y, ids_d, dst_d, s02, stride_channel_y, stride_channel_dst, 0.0f, false);
+            return;
+        }
+    }
+
+    if (const n28_exp_desc * n28_d = g_n28_descs.load(std::memory_order_acquire);
+            n28_d != nullptr && ids && ncols_dst == 1 && ne03 == 1 && ne13 == 1 && ne3 == 1 &&
+            nchannels_dst == N28_TOPK && src0->type == GGML_TYPE_MXFP4 && !fusion) {
+        const auto * y = reinterpret_cast<const block_q8_1 *>(src1_q8_1.get());
+        // Always launch all tier kernels when CUDA graphs may capture this call;
+        // each kernel reads d_desc dynamically and exits immediately for non-matching experts.
+        if (ne00 == N28_D_DIM && ne01 == N28_F_DIM && nchannels_y == 1 && stride_channel_dst == N28_F_DIM) {
+            n28_k_wup_gpu_ptrs<<<dim3(N28_F_DIM / 4, N28_TOPK), dim3(32, 4), 0, stream>>>(n28_d, y, dst_d);
+            n28_k_wup_map_ptrs<<<dim3(N28_F_DIM / 16, N28_TOPK), dim3(32, 4), 0, stream>>>(n28_d, y, dst_d);
+            return;
+        }
+        if (ne00 == N28_F_DIM && ne01 == N28_D_DIM && nchannels_y == N28_TOPK && stride_channel_dst == N28_D_DIM) {
+            n28_k_wdown_col_exact_ptrs<8, 8, true><<<dim3(N28_D_DIM / 64, N28_TOPK), dim3(32, 8), 0, stream>>>(n28_d, y, dst_d);
+            n28_k_wdown_col_exact_ptrs<16, 32, false><<<dim3(N28_D_DIM / 256, N28_TOPK), dim3(32, 16), 0, stream>>>(n28_d, y, dst_d);
+            n28_k_wdown_raw_ptrs<<<dim3(N28_D_DIM / 4, N28_TOPK), dim3(32, 4), 0, stream>>>(n28_d, y, dst_d);
             return;
         }
     }

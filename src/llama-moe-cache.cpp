@@ -20,6 +20,7 @@
 #include <cuda_runtime_api.h>
 #ifdef __linux__
 #include "llama-nemo-pager.h"
+#include "llama-nemo-n28.h"
 #include "llama-nemo-prefill.h"
 #include "llama-nemo-oracle.h"
 #include "llama-nemo-cpu-oracle.h"
@@ -720,6 +721,7 @@ struct llama_moe_cache::impl {
     std::unique_ptr<llama_nemo_oracle_gpu> nemo_oracle;
     std::unique_ptr<llama_nemo_cpu_oracle> nemo_cpu_oracle;
     std::unique_ptr<llama_nemo_laplace> nemo_laplace;
+    std::unique_ptr<llama_nemo_n28> n28_mgr;
     std::vector<std::pair<int32_t, int32_t>> nemo_laplace_pairs;
     llama_nemo_tokpf nemo_tokpf;
     std::vector<llama_nemo_tokpf::cand> nemo_tokpf_cands;
@@ -1406,6 +1408,14 @@ struct llama_moe_cache::impl {
                     }
                 }
                 pager->init(std::atoi(budget), g.lru, g.banks);
+                if (llama_nemo_n28::requested()) {
+                    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices.front().backend));
+                    auto sd = (llama_nemo_n28::set_descs_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_n28_set_descs");
+                    auto r2c = (llama_nemo_n28::raw_to_col_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_n28_raw_to_col");
+                    auto c2r = (llama_nemo_n28::raw_to_col_fn) ggml_backend_reg_get_proc_address(reg, "ggml_cuda_n28_col_to_raw");
+                    n28_mgr = std::make_unique<llama_nemo_n28>();
+                    n28_mgr->init(pager.get(), g.lru, sd, r2c, c2r);
+                }
                 nemo_tokpf.init(g.layers);
                 if (nemo_tokpf.enabled) {
                     LLAMA_LOG_INFO("Nemo tokpf: enabled (tau=%.2f alpha=%.2f min=%d layers=%d budget=%d pf_cap=%d)\n",
@@ -2628,6 +2638,123 @@ struct llama_moe_cache::impl {
             write_trace(il, n_used);
         }
 
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+        if (n28_mgr && n28_mgr->mode > 0) {
+            if (n28_mgr->mode == 2 && n_tokens == 1 && n_used == 10 && overlap_enabled && nemo_single_pass) {
+                const size_t n_exp = (size_t) l.slot_map->ne[1];
+                int32_t * fill_ptr = (int32_t *) l.slot_map_fill->data;
+                std::fill(fill_ptr, fill_ptr + n_exp, -1);
+                for (int ch = 0; ch < 10; ++ch) {
+                    fill_ptr[ids_ptr[ch]] = ch;
+                }
+                const size_t ssd_b = n28_mgr->step(il, g.lru, ids_ptr, (int) n_used);
+                l.has_fills = false;
+                l.fill_dirty = true;
+                if (pager->async_event && pager->done_ev && d.wait_event) {
+                    d.wait_event(backend, pager->done_ev);
+                }
+                nemo_read_bytes = ssd_b;
+                ggml_backend_tensor_set_async(backend, dst, l.slot_map_fill->data, 0, ggml_nbytes(l.slot_map_fill));
+                return true;
+            }
+            if (n28_mgr->mode == 2) {
+                if (n28_mgr->set_descs) {
+                    n28_mgr->set_descs(nullptr, 0);
+                }
+                if (n28_mgr->adopted) {
+                    GGML_ABORT("N28 mode=2 does not yet support n_tokens > 1 after decode adoption");
+                }
+            }
+        }
+        // N28 mode=1: keep 100% of B_slow (reuse, loans, async SSD overlap),
+        // bypass cold RAM hits directly via mapped pinned host + K15 sparse W_down,
+        // and run K11v2 exact sparse W_down on GPU hits.
+        bool n28_m1_active = false;
+        int32_t n28_m1_orig[10]{};
+        int32_t n28_m1_plan[10]{};
+        int32_t n28_m1_hslot[10]{};
+        uint8_t n28_m1_byp[10]{};
+        if (n28_mgr && n28_mgr->mode == 1) {
+            pager->n28_pin_n = 0;
+            if (n_tokens == 1 && n_used == 10 && overlap_enabled && nemo_single_pass && pager && g.lru.n_filled == g.lru.n_slots) {
+                n28_m1_active = true;
+                int32_t pad_e = -1;
+                int n_keep = 0;
+                for (int ch = 0; ch < 10; ++ch) {
+                    const int32_t e = ids_ptr[ch];
+                    n28_m1_orig[ch] = e;
+                    const int32_t s = g.lru.slot_map[il][e];
+                    const int32_t key = g.lru.make_key(il, e);
+                    const int32_t hsrc = pager->directory[key];
+                    if (s < g.lru.n_slots) {
+                        n28_m1_byp[ch] = 0;
+                        n28_m1_hslot[ch] = -1;
+                        n28_m1_plan[n_keep++] = e;
+                        pad_e = e;
+                        ++n28_mgr->cnt_m1_gpu;
+                    } else if (hsrc >= 0) {
+                        const uint32_t rh = ++n28_mgr->m1_ram_hits[key];
+                        const bool do_byp = n28_mgr->bypass_all || (rh < uint32_t(n28_mgr->promote_hits));
+                        if (do_byp) {
+                            n28_m1_byp[ch] = 1;
+                            n28_m1_hslot[ch] = hsrc;
+                            pager->n28_pin_hslot[pager->n28_pin_n++] = hsrc;
+                            ++n28_mgr->cnt_m1_byp;
+                        } else {
+                            n28_m1_byp[ch] = 0;
+                            n28_m1_hslot[ch] = -1;
+                            n28_m1_plan[n_keep++] = e;
+                            pad_e = e;
+                            ++n28_mgr->cnt_m1_prom;
+                        }
+                    } else {
+                        n28_m1_byp[ch] = 0;
+                        n28_m1_hslot[ch] = -1;
+                        n28_m1_plan[n_keep++] = e;
+                        pad_e = e;
+                        ++n28_mgr->cnt_m1_ssd;
+                    }
+                }
+                if (n_keep == 0) {
+                    // All 10 experts bypassed directly from mapped host RAM (0 SSD, 0 H2D, 0 D2H!)
+                    for (int ch = 0; ch < 10; ++ch) {
+                        const int32_t hsrc = n28_m1_hslot[ch];
+                        char * h_up = pager->host(hsrc, 0);
+                        char * h_dn = pager->host(hsrc, 1);
+                        n28_exp_desc nd{};
+                        nd.up_ptr = static_cast<char *>(pager->d_memory) + size_t(h_up - pager->memory);
+                        nd.dn_ptr = static_cast<char *>(pager->d_memory) + size_t(h_dn - pager->memory);
+                        nd.up_is_gpu = 0;
+                        nd.dn_is_gpu = 0;
+                        nd.dn_is_col = n28_mgr->raw_only ? 0u : uint32_t(pager->n28_host_is_col[hsrc]);
+                        n28_mgr->h_desc_pin[ch] = nd;
+                    }
+                    cudaMemcpyAsync(n28_mgr->d_desc, n28_mgr->h_desc_pin, 10 * sizeof(n28_exp_desc), cudaMemcpyHostToDevice, pager->stream);
+                    n28_mgr->set_descs(n28_mgr->d_desc, 0xffu);
+                    if (pager->async_event && pager->done_ev && d.wait_event) {
+                        cudaEventRecord(pager->done_ev, pager->stream);
+                        d.wait_event(backend, pager->done_ev);
+                    }
+                    const size_t n_exp = (size_t) l.slot_map->ne[1];
+                    int32_t * fill_ptr = (int32_t *) l.slot_map_fill->data;
+                    std::fill(fill_ptr, fill_ptr + n_exp, -1);
+                    for (int ch = 0; ch < 10; ++ch) fill_ptr[n28_m1_orig[ch]] = ch;
+                    l.has_fills = false;
+                    l.fill_dirty = true;
+                    ggml_backend_tensor_set_async(backend, dst, l.slot_map_fill->data, 0, ggml_nbytes(l.slot_map_fill));
+                    return true;
+                }
+                while (n_keep < 10) {
+                    n28_m1_plan[n_keep++] = pad_e;
+                }
+                ids_ptr = n28_m1_plan;
+            } else {
+                if (n28_mgr->set_descs) n28_mgr->set_descs(nullptr, 0);
+                n28_mgr->revert_mode1_to_raw();
+            }
+        }
+#endif
+
         // reconcile any speculative prefetches queued during the previous layer
         bool pf_done = true;
         pf_still_copying.clear();
@@ -2835,9 +2962,63 @@ struct llama_moe_cache::impl {
 
         const size_t n_exp = (size_t) l.slot_map->ne[1];
         if (overlap && nemo_single_pass && n_tokens == 1) {
-            std::memcpy(l.slot_map_fill->data, g.lru.slot_map[il], ggml_nbytes(l.slot_map_fill));
-            l.fill_dirty = true;
-            ggml_backend_tensor_set_async(backend, dst, l.slot_map_fill->data, 0, ggml_nbytes(l.slot_map_fill));
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+            if (n28_m1_active) {
+                for (const auto & f : fills) {
+                    const int key = g.lru.make_key(il, f.expert);
+                    n28_mgr->m1_ram_hits[key] = 0;
+                }
+                // Populate n28_exp_desc[0..9] for the original 10 experts!
+                int32_t * fill_ptr = (int32_t *) l.slot_map_fill->data;
+                std::fill(fill_ptr, fill_ptr + n_exp, -1);
+                for (int ch = 0; ch < 10; ++ch) {
+                    const int32_t e = n28_m1_orig[ch];
+                    fill_ptr[e] = ch;
+                    n28_exp_desc nd{};
+                    if (n28_m1_byp[ch]) {
+                        const int32_t hsrc = n28_m1_hslot[ch];
+                        char * h_up = pager->host(hsrc, 0);
+                        char * h_dn = pager->host(hsrc, 1);
+                        nd.up_ptr = static_cast<char *>(pager->d_memory) + size_t(h_up - pager->memory);
+                        nd.dn_ptr = static_cast<char *>(pager->d_memory) + size_t(h_dn - pager->memory);
+                        nd.up_is_gpu = 0;
+                        nd.dn_is_gpu = 0;
+                        nd.dn_is_col = n28_mgr->raw_only ? 0u : uint32_t(pager->n28_host_is_col[hsrc]);
+                    } else {
+                        const int32_t s = g.lru.slot_map[il][e];
+                        // In-VRAM raw->col conversion on GPU hits (0 extra PCIe bytes, amortized once per expert!)
+                        const bool is_fill = std::any_of(fills.begin(), fills.end(), [&](const auto & f) { return f.expert == e; });
+                        if (!is_fill && !n28_mgr->raw_only && !pager->n28_gpu_is_col[s]) {
+                            char * g_dn = pager->banks[1] + size_t(s) * pager->projection;
+                            n28_mgr->raw_to_col(g_dn, n28_mgr->d_tmp_col, pager->stream);
+                            cudaMemcpyAsync(g_dn, n28_mgr->d_tmp_col, pager->projection, cudaMemcpyDeviceToDevice, pager->stream);
+                            pager->n28_gpu_is_col[s] = 1;
+                            ++n28_mgr->cnt_r2c;
+                        }
+                        nd.up_ptr = pager->banks[0] + size_t(s) * pager->projection;
+                        nd.dn_ptr = pager->banks[1] + size_t(s) * pager->projection;
+                        nd.up_is_gpu = 1;
+                        nd.dn_is_gpu = 1;
+                        nd.dn_is_col = n28_mgr->raw_only ? 0u : uint32_t(pager->n28_gpu_is_col[s]);
+                    }
+                    n28_mgr->h_desc_pin[ch] = nd;
+                }
+                cudaMemcpyAsync(n28_mgr->d_desc, n28_mgr->h_desc_pin, 10 * sizeof(n28_exp_desc), cudaMemcpyHostToDevice, pager->stream);
+                n28_mgr->set_descs(n28_mgr->d_desc, 0xffu);
+                if (!l.has_fills && pager->async_event && pager->done_ev && d.wait_event) {
+                    cudaEventRecord(pager->done_ev, pager->stream);
+                    d.wait_event(backend, pager->done_ev);
+                }
+                pager->n28_pin_n = 0;
+                l.fill_dirty = true;
+                ggml_backend_tensor_set_async(backend, dst, l.slot_map_fill->data, 0, ggml_nbytes(l.slot_map_fill));
+            } else
+#endif
+            {
+                std::memcpy(l.slot_map_fill->data, g.lru.slot_map[il], ggml_nbytes(l.slot_map_fill));
+                l.fill_dirty = true;
+                ggml_backend_tensor_set_async(backend, dst, l.slot_map_fill->data, 0, ggml_nbytes(l.slot_map_fill));
+            }
         } else if (overlap) {
             int32_t * hit_ptr  = (int32_t *) l.slot_map->data;
             int32_t * fill_ptr = (int32_t *) l.slot_map_fill->data;
@@ -3006,6 +3187,9 @@ struct llama_moe_cache::impl {
                 (unsigned long long) nemo_laplace->eval_hints_wasted,
                 hprec,
                 avg_lead);
+        }
+        if (n28_mgr) {
+            n28_mgr->log_stats();
         }
         if (pager && (pager->async_io || pager->pf_slice || pager->pf_submitted > 0)) {
             LLAMA_LOG_INFO("Nemo pager PF: aio=%d gpool=%d sub=%llu hit=%llu ssd_ot=%llu h2d_ot=%llu p0_ot=%llu late=%llu prom=%llu ws=%llu ws_mb=%.2f q_drop=%llu q_stale=%llu slk_skip=%llu avg_age_us=%.0f avg_sub_us=%.0f avg_ssd_us=%.0f avg_stage_us=%.0f\n",

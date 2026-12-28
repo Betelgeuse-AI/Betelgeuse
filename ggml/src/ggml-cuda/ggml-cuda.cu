@@ -3362,6 +3362,9 @@ void ggml_backend_cuda_set_prefill_stream_plan(ggml_backend_t backend, struct gg
 }
 
 extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * desc);
+extern "C" void ggml_cuda_n28_set_descs(const void * d_descs, uint32_t flags);
+extern "C" void ggml_cuda_n28_raw_to_col(const void * raw_src, void * col_dst, void * stream_void);
+extern "C" void ggml_cuda_n28_col_to_raw(const void * col_src, void * raw_dst, void * stream_void);
 
 static int ggml_backend_cuda_moe_cache_overlap_max_batch(ggml_backend_t backend, enum ggml_type type) {
     if (!ggml_is_quantized(type)) {
@@ -6165,6 +6168,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_nemo_prefill") == 0) {
         return (void *)ggml_backend_cuda_nemo_prefill;
+    }
+    if (strcmp(name, "ggml_cuda_n28_set_descs") == 0) {
+        return (void *)ggml_cuda_n28_set_descs;
+    }
+    if (strcmp(name, "ggml_cuda_n28_raw_to_col") == 0) {
+        return (void *)ggml_cuda_n28_raw_to_col;
+    }
+    if (strcmp(name, "ggml_cuda_n28_col_to_raw") == 0) {
+        return (void *)ggml_cuda_n28_col_to_raw;
     }
 #if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP)
     if (strcmp(name, "ggml_backend_cuda_vmm_page") == 0) {

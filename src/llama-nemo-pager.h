@@ -101,7 +101,18 @@ struct llama_nemo_pager {
     size_t hand = 0;
     size_t bytes = 0;
     char * memory = nullptr;
+    void * d_memory = nullptr;
     bool registered = false;
+    std::array<int32_t, 10> n28_pin_hslot{};
+    int n28_pin_n = 0;
+    std::vector<uint8_t> n28_gpu_is_col;
+    std::vector<uint8_t> n28_host_is_col;
+    bool n28_is_pinned(int slot) const {
+        for (int i = 0; i < n28_pin_n; ++i) {
+            if (n28_pin_hslot[i] == slot) return true;
+        }
+        return false;
+    }
     cudaStream_t stream = nullptr;
     io_uring ring{};
     bool initialized = false;
@@ -480,10 +491,16 @@ struct llama_nemo_pager {
                 landing.push_back(memory + stage_bytes + size_t(i) * BEL_NEMO_EXPERT_BYTES);
             }
         }
-        if (cudaHostRegister(memory, bytes, cudaHostRegisterDefault) != cudaSuccess) {
+        const char * n28_env = std::getenv("BEL_NEMO_N28_MODE");
+        const bool n28_map = n28_env && std::atoi(n28_env) != 0;
+        const unsigned int reg_flags = n28_map ? (cudaHostRegisterDefault | cudaHostRegisterMapped) : cudaHostRegisterDefault;
+        if (cudaHostRegister(memory, bytes, reg_flags) != cudaSuccess) {
             throw std::runtime_error("Nemo victim registration failed");
         }
         registered = true;
+        if (n28_map) {
+            check(cudaHostGetDevicePointer(&d_memory, memory, 0));
+        }
         if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
             throw std::runtime_error("Nemo DMA stream creation failed");
         }
@@ -1361,7 +1378,7 @@ struct llama_nemo_pager {
                 const int candidate = hand;
                 hand = (hand + 1) % keys.size();
                 const int cached = keys[candidate];
-                if (lru.is_selected(layer, cached) || (shadow_limit && shadow[candidate])) {
+                if (lru.is_selected(layer, cached) || (shadow_limit && shadow[candidate]) || n28_is_pinned(candidate)) {
                     continue;
                 }
                 const double age = eviction_score(lru, cached);
@@ -1399,6 +1416,9 @@ struct llama_nemo_pager {
         directory[key] = slot;
         keys[slot] = key;
         second_chance[slot] = lru.crf[key] >= 1.5f;
+        if (!n28_host_is_col.empty()) {
+            n28_host_is_col[slot] = 0;
+        }
         return slot;
     }
 
@@ -1756,7 +1776,12 @@ struct llama_nemo_pager {
             } else if (victim >= 0) {
                 dst = reserve(lru, layer, victim, src >= 0);
             }
-            if (dst >= 0) ++saves;
+            if (dst >= 0) {
+                ++saves;
+                if (!n28_host_is_col.empty() && !n28_gpu_is_col.empty()) {
+                    n28_host_is_col[dst] = n28_gpu_is_col[f.slot];
+                }
+            }
             if (src >= 0) ++host_hits;
             if (dst >= 0) {
                 for (int part = 0; part < 2; ++part) {
@@ -1769,11 +1794,15 @@ struct llama_nemo_pager {
                 }
             }
             if (src >= 0) {
+                if (!n28_gpu_is_col.empty() && !n28_host_is_col.empty()) {
+                    n28_gpu_is_col[f.slot] = n28_host_is_col[src];
+                }
                 for (int part = 0; part < 2; ++part) {
                     char * gpu = banks[part] + f.slot * projection;
                     check(cudaMemcpyAsync(gpu, host(src, part), projection, cudaMemcpyHostToDevice, stream));
                 }
             } else if (const int ps = [&]() {
+                    if (!n28_gpu_is_col.empty()) n28_gpu_is_col[f.slot] = 0;
                     if (!async_io) return pf_dir[key];
                     std::lock_guard<std::mutex> lk(io_mu);
                     return pf_dir[key];
