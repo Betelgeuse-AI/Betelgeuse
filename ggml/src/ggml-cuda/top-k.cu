@@ -335,6 +335,20 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     const int device = ggml_cuda_get_device();
 
+#ifdef GGML_CUDA_USE_CUB
+    // BasinKV reduces in index order. Atomic gather does not guarantee that order.
+    if (src0->op == GGML_OP_LIGHTNING_INDEXER && nrows == 1) {
+        static const bool stable = [] {
+            const char * flag = std::getenv("BEL_NEMO_STABLE_INDEXER");
+            return flag && std::atoi(flag) != 0;
+        }();
+        if (stable) {
+            top_k_argsort_cuda(pool, src0_d, dst_d, ncols, nrows, k, true, stream);
+            return;
+        }
+    }
+#endif
+
 #ifdef CUB_TOP_K_AVAILABLE
     // a single row always uses DeviceTopK if available
     const bool bitonic_short    = nrows > 1 && ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC;

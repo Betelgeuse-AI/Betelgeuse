@@ -4653,8 +4653,20 @@ bool llama_moe_cache::nemo_pager_import_manifest(
     };
 
     // Always clear GPU and host directories first for deterministic residency initialization.
+    p.retire_pending();
+    if (p.n29) {
+        p.n29->reset();
+    }
     nemo_pager_invalidate_gpu(nullptr);
     reset_reuse();
+    auto & lru = g.lru;
+    lru.victim_hand = 0;
+    lru.recyclable.clear();
+    std::fill(lru.clock.begin(), lru.clock.end(), 0);
+    std::fill(lru.crf.begin(), lru.crf.end(), 0.0f);
+    std::fill(lru.last_use.begin(), lru.last_use.end(), -1);
+    std::fill(lru.seed_until.begin(), lru.seed_until.end(), -1);
+    std::fill(lru.pf_count.begin(), lru.pf_count.end(), 0);
 
     // Mode 0 = EMPTY: context-only restore with empty expert residency.
     if (mode == 0) {
@@ -4773,11 +4785,15 @@ bool llama_moe_cache::nemo_pager_import_manifest(
         h2d_bytes += p.projection * 2;
         g.lru.slot_map[size_t(e.il)][e.expert] = gs;
         g.lru.key_of[size_t(gs)] = key;
-        g.lru.crf[size_t(key)] = e.crf;
-        g.lru.last_use[size_t(key)] = e.last_use;
-        g.lru.seed_until[size_t(key)] = e.seed_until;
-        g.lru.pf_count[size_t(key)] = e.pf_count;
-        g.lru.move(gs, e.list_of < 8 ? int(e.list_of) : g.lru.class_of(key));
+        if (restore_reuse_policy) {
+            lru.crf[size_t(key)] = e.crf;
+            lru.last_use[size_t(key)] = e.last_use;
+            lru.seed_until[size_t(key)] = e.seed_until;
+            lru.pf_count[size_t(key)] = e.pf_count;
+            lru.move(gs, e.list_of < 8 ? int(e.list_of) : lru.class_of(key));
+        } else {
+            lru.move(gs, 0);
+        }
         g.lru.n_filled++;
         gpu_used[size_t(gs)] = 1;
         gpu_loaded++;
@@ -4794,15 +4810,25 @@ bool llama_moe_cache::nemo_pager_import_manifest(
             if (size_t(next_hs) >= p.keys.size()) continue;
             hs = next_hs++;
         }
-        if (!read_expert_pair(e.il, e.expert, p.host(hs, 0), p.host(hs, 1), ssd_bytes)) {
+        // N29 slots are smaller than the raw pair. Pack from the mapped NSS landing buffer.
+        char * dst = p.n29 ? stage_buf : p.host(hs, 0);
+        if (!read_expert_pair(e.il, e.expert, dst, dst + p.projection, ssd_bytes)) {
             free_align();
             nemo_pager_invalidate_gpu(nullptr);
             out_err = "failed reading host expert pair from backing store";
             return false;
         }
+        if (p.n29) {
+            auto & codec = *p.n29;
+            char * mapped = static_cast<char *>(p.d_memory) + (stage_buf - p.memory);
+            codec.api->pack(mapped, mapped + p.projection, codec.tmp, p.stream);
+            codec.check(cudaMemcpyAsync(p.host(hs, 0), codec.tmp, ggml_cuda_n29::pair, cudaMemcpyDeviceToHost, p.stream));
+            codec.check(cudaStreamSynchronize(p.stream));
+            h2d_bytes += p.projection * 2;
+        }
         p.directory[size_t(key)] = hs;
         p.keys[size_t(hs)] = key;
-        p.second_chance[size_t(hs)] = e.second_chance;
+        p.second_chance[size_t(hs)] = restore_reuse_policy && e.second_chance;
         host_used[size_t(hs)] = 1;
         host_loaded++;
     }
@@ -4815,8 +4841,10 @@ bool llama_moe_cache::nemo_pager_import_manifest(
         if (!host_used[size_t(s)]) p.free_slots.push_back(s);
     }
 
+    if (restore_reuse_policy) {
+        lru.clock = saved_clock;
+    }
     if (restore_reuse_policy && hdr.has_reuse && p.reuse) {
-        g.lru.clock = saved_clock;
         if (hdr.n_reuse_keys == p.reuse->state.size()) {
             for (size_t k = 0; k < p.reuse->state.size(); ++k) {
                 exp1_reuse_state rs{};

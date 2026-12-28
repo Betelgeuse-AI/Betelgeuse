@@ -1617,17 +1617,22 @@ struct llama_nemo_pager {
             sched->record_exp_batch_end(exp_batch_t0_ns, mono_ns(), exp_batch_ops, exp_batch_bytes);
             exp_batch_t0_ns = 0; exp_batch_ops = 0; exp_batch_bytes = 0;
         }
-        if (n29) {
+        if (pf_chain) pump_pf_chain();
+        const bool event = async_event && wait_event != nullptr;
+        if (event) {
+            check(cudaEventRecord(done_ev, stream));
+            wait_event(backend, done_ev);
+        }
+        if (n29 && !n29->arrivals.empty()) {
+            // Compute and packing only read the arrived weights. Retire the host copies before reusing slots.
             for (auto [g, h] : n29->arrivals) {
                 n29->save(g, host(h, 0));
             }
             n29->ssd_loans += n29->arrivals.size();
             n29->arrivals.clear();
+            if (event) check(cudaEventRecord(done_ev, stream));
         }
-        if (pf_chain) pump_pf_chain();
-        if (async_event && wait_event != nullptr) {
-            check(cudaEventRecord(done_ev, stream));
-            wait_event(backend, done_ev);
+        if (event) {
             ev_pending = true;
             return;
         }
