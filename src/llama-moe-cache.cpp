@@ -1418,7 +1418,7 @@ struct llama_moe_cache::impl {
                     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices.front().backend));
                     auto get = reinterpret_cast<const ggml_cuda_n29 * (*)()>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_n29_get"));
                     pager->n29->init(get ? get() : nullptr, pager->stream, pager->banks[0], pager->banks[1], g.lru.n_slots,
-                            pager->keys.size(), pager->host(0, 0) - pager->memory, pager->d_memory);
+                            pager->keys.size(), pager->host(0, 0) - pager->memory, pager->host_stride, pager->d_memory);
                 }
                 if (llama_nemo_n28::requested()) {
                     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices.front().backend));
@@ -4713,6 +4713,11 @@ bool llama_moe_cache::nemo_pager_import_manifest(
     }
 
     auto read_expert_pair = [&](int il, int expert, char * dst0, char * dst1, uint64_t & charged_ssd) -> bool {
+        if (p.packed_nss) {
+            if (!pager_pread_exact(p.nss_fd, dst0, p.nss_stride, p.nss_offset(il, expert))) return false;
+            charged_ssd += p.nss_stride;
+            return true;
+        }
         if (p.use_nss) {
             const size_t foff = p.nss_offset(il, expert);
             if (!pager_pread_exact(p.nss_fd, dst0, p.projection, foff) ||
@@ -4780,9 +4785,15 @@ bool llama_moe_cache::nemo_pager_import_manifest(
             out_err = "failed reading GPU expert pair from backing store";
             return false;
         }
-        llama_nemo_pager::check(cudaMemcpy(p.banks[0] + size_t(gs) * p.projection, stage_buf, p.projection, cudaMemcpyHostToDevice));
-        llama_nemo_pager::check(cudaMemcpy(p.banks[1] + size_t(gs) * p.projection, stage_buf + p.projection, p.projection, cudaMemcpyHostToDevice));
-        h2d_bytes += p.projection * 2;
+        if (p.packed_nss) {
+            p.n29->load(gs, -1, stage_buf, false);
+            p.n29->check(cudaStreamSynchronize(p.stream));
+            h2d_bytes += ggml_cuda_n29::pair;
+        } else {
+            llama_nemo_pager::check(cudaMemcpy(p.banks[0] + size_t(gs) * p.projection, stage_buf, p.projection, cudaMemcpyHostToDevice));
+            llama_nemo_pager::check(cudaMemcpy(p.banks[1] + size_t(gs) * p.projection, stage_buf + p.projection, p.projection, cudaMemcpyHostToDevice));
+            h2d_bytes += p.projection * 2;
+        }
         g.lru.slot_map[size_t(e.il)][e.expert] = gs;
         g.lru.key_of[size_t(gs)] = key;
         if (restore_reuse_policy) {
@@ -4811,14 +4822,14 @@ bool llama_moe_cache::nemo_pager_import_manifest(
             hs = next_hs++;
         }
         // N29 slots are smaller than the raw pair. Pack from the mapped NSS landing buffer.
-        char * dst = p.n29 ? stage_buf : p.host(hs, 0);
+        char * dst = p.n29 && !p.packed_nss ? stage_buf : p.host(hs, 0);
         if (!read_expert_pair(e.il, e.expert, dst, dst + p.projection, ssd_bytes)) {
             free_align();
             nemo_pager_invalidate_gpu(nullptr);
             out_err = "failed reading host expert pair from backing store";
             return false;
         }
-        if (p.n29) {
+        if (p.n29 && !p.packed_nss) {
             auto & codec = *p.n29;
             char * mapped = static_cast<char *>(p.d_memory) + (stage_buf - p.memory);
             codec.api->pack(mapped, mapped + p.projection, codec.tmp, p.stream);

@@ -28,7 +28,7 @@ struct llama_nemo_n29 {
         if (rc != cudaSuccess) GGML_ABORT("N29: %s", cudaGetErrorString(rc));
     }
 
-    void init(const ggml_cuda_n29 * codec, cudaStream_t st, char * up, char * down, int g, int h, size_t offset, void * dev) {
+    void init(const ggml_cuda_n29 * codec, cudaStream_t st, char * up, char * down, int g, int h, size_t offset, size_t stride, void * dev) {
         if (!codec) throw std::runtime_error("N29 requires CUDA codec support");
         api = codec;
         stream = st;
@@ -36,7 +36,7 @@ struct llama_nemo_n29 {
         gpu[1] = down;
         check(cudaMallocHost(reinterpret_cast<void **>(&addresses), h * sizeof(*addresses)));
         for (int i = 0; i < h; ++i) {
-            addresses[i] = static_cast<const uint8_t *>(dev) + offset + i * ggml_cuda_n29::pair + ggml_cuda_n29::up;
+            addresses[i] = static_cast<const uint8_t *>(dev) + offset + i * stride + ggml_cuda_n29::up;
         }
         backing.assign(g, -1);
         pinned.resize(h);

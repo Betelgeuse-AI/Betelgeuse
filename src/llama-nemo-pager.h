@@ -48,6 +48,8 @@ struct llama_nemo_pager {
     int nss_fd = -1;
     int efd = -1;
     bool use_nss = false;
+    bool packed_nss = false;
+    size_t nss_stride = BEL_NEMO_EXPERT_BYTES;
     std::unique_ptr<llama_nemo_reuse> reuse;
     std::unique_ptr<llama_nemo_n29> n29;
     size_t host_stride = BEL_NEMO_EXPERT_BYTES;
@@ -127,7 +129,7 @@ struct llama_nemo_pager {
         bool is_nss_pair = false;
         int slot = -1;
         int parts_rem = 1;
-        size_t total_bytes = 0;
+        size_t remaining = 0;
     };
     struct seg_sqe_item {
         size_t offset = 0;
@@ -330,24 +332,35 @@ struct llama_nemo_pager {
         nns1_hdr h{};
         std::memcpy(&h, hdr_buf, sizeof(h));
         struct stat st{};
-        if (std::memcmp(h.magic, "NNS1", 4) != 0 || h.version != 1 ||
+        const char * opt = std::getenv("BEL_NEMO_NB33");
+        packed_nss = opt && std::atoi(opt) != 0;
+        if (packed_nss) {
+            nss_stride = (ggml_cuda_n29::pair + page - 1) & ~(page - 1);
+        }
+        if (std::memcmp(h.magic, packed_nss ? "NB33" : "NNS1", 4) != 0 || h.version != 1 ||
             h.n_moe != 28 || h.n_expert != (uint32_t) lru.n_expert ||
             h.proj_bytes != projection || h.expert_bytes != BEL_NEMO_EXPERT_BYTES ||
             h.data_offset != nss_data_off || fstat(nfd, &st) != 0 ||
-            (uint64_t) st.st_size < nss_data_off + uint64_t(h.n_moe) * h.n_expert * h.expert_bytes) {
+            (uint64_t) st.st_size < nss_data_off + uint64_t(h.n_moe) * h.n_expert * nss_stride ||
+            (packed_nss && (uint64_t) st.st_size != nss_data_off + uint64_t(h.n_moe) * h.n_expert * nss_stride)) {
             close(nfd);
-            LLAMA_LOG_WARN("Nemo NSS: invalid NNS1 header/size in %s\n", path);
+            LLAMA_LOG_WARN("Nemo NSS: invalid header/size in %s\n", path);
             return false;
         }
         nss_moe_idx.fill(-1);
         for (int32_t m = 0; m < 28; ++m) {
+            if (packed_nss && (h.moe_blocks[m] < 0 || h.moe_blocks[m] >= int(lru.clock.size()) ||
+                    h.moe_blocks[m] >= int(nss_moe_idx.size()) || !lru.slot_map[h.moe_blocks[m]] || nss_moe_idx[h.moe_blocks[m]] != -1)) {
+                close(nfd);
+                return false;
+            }
             if (h.moe_blocks[m] >= 0 && h.moe_blocks[m] < (int32_t) nss_moe_idx.size()) {
                 nss_moe_idx[h.moe_blocks[m]] = m;
             }
         }
         nss_fd = nfd;
         use_nss = true;
-        LLAMA_LOG_INFO("Nemo NSS: enabled 4K-aligned 1-SQE sidecar %s (checksum=0x%016llx)\n",
+        LLAMA_LOG_INFO("Nemo NSS: enabled 4K-aligned sidecar %s (checksum=0x%016llx)\n",
                 path, (unsigned long long) h.checksum);
         return true;
     }
@@ -355,7 +368,7 @@ struct llama_nemo_pager {
     size_t nss_offset(int il, int expert) const {
         const int32_t m = nss_moe_idx[il];
         GGML_ASSERT(m >= 0);
-        return nss_data_off + (size_t(m) * 512 + size_t(expert)) * BEL_NEMO_EXPERT_BYTES;
+        return nss_data_off + (size_t(m) * 512 + size_t(expert)) * nss_stride;
     }
 
     static int key_layer_static(int key) { return key / 512; }
@@ -402,6 +415,12 @@ struct llama_nemo_pager {
             }
             n29 = std::make_unique<llama_nemo_n29>();
             host_stride = ggml_cuda_n29::pair;
+        }
+        if (packed_nss) {
+            if (!n29) {
+                throw std::runtime_error("NB33 needs N29");
+            }
+            host_stride = nss_stride;
         }
         const int slots = (bytes - stage_bytes) / host_stride;
         directory.assign(lru.crf.size(), -1);
@@ -1466,6 +1485,11 @@ struct llama_nemo_pager {
         for (int i = 0; i < exchanges; ++i) {
             if (exchange[i] >= 0) {
                 std::swap(landing[ex_base + i], landing[nss_total + exchange[i]]);
+                if (packed_nss) {
+                    // The logical slot now owns a different mapped allocation.
+                    const int h = exchange[i];
+                    n29->addresses[h] = static_cast<const uint8_t *>(d_memory) + (host(h, 0) - memory) + ggml_cuda_n29::up;
+                }
                 exchange[i] = -1;
             }
         }
@@ -1504,6 +1528,17 @@ struct llama_nemo_pager {
                 pf_key[s] = -1;
                 pf_state[s] = 0;
             }
+        }
+    }
+
+    void upload_demand(const transfer & t) {
+        if (packed_nss) {
+            n29->load(t.slot, -1, t.source, false);
+        } else if (t.is_nss_pair) {
+            check(cudaMemcpyAsync(banks[0] + size_t(t.slot) * projection, t.source, projection, cudaMemcpyHostToDevice, stream));
+            check(cudaMemcpyAsync(banks[1] + size_t(t.slot) * projection, t.source + projection, projection, cudaMemcpyHostToDevice, stream));
+        } else {
+            check(cudaMemcpyAsync(t.device, t.source, projection, cudaMemcpyHostToDevice, stream));
         }
     }
 
@@ -1583,19 +1618,20 @@ struct llama_nemo_pager {
             if (tag & SEG_TAG) {
                 const int parent = int(tag & ~SEG_TAG);
                 transfer & t = reads[parent];
-                if (cqe->res <= 0) GGML_ABORT("Nemo seg short read: %d", cqe->res);
+                if (cqe->res <= 0 || size_t(cqe->res) > t.remaining) {
+                    GGML_ABORT("Nemo invalid segment size: %d", cqe->res);
+                }
+                t.remaining -= cqe->res;
                 ++completed_reads;
                 completed_bytes += cqe->res;
                 --seg_inflight;
                 io_uring_cqe_seen(&ring, cqe);
                 if (!seg_q.empty()) pump_seg_q();
                 if (--t.parts_rem == 0) {
-                    if (t.is_nss_pair) {
-                        check(cudaMemcpyAsync(banks[0] + size_t(t.slot) * projection, t.source, projection, cudaMemcpyHostToDevice, stream));
-                        check(cudaMemcpyAsync(banks[1] + size_t(t.slot) * projection, t.source + projection, projection, cudaMemcpyHostToDevice, stream));
-                    } else {
-                        check(cudaMemcpyAsync(t.device, t.source, projection, cudaMemcpyHostToDevice, stream));
+                    if (t.remaining != 0) {
+                        GGML_ABORT("Nemo incomplete expert read: %zu bytes missing", t.remaining);
                     }
+                    upload_demand(t);
                     --pending;
                 }
                 continue;
@@ -1604,12 +1640,7 @@ struct llama_nemo_pager {
             if (cqe->res != int(t.length)) GGML_ABORT("Nemo short read: %d / %u", cqe->res, t.length);
             ++completed_reads;
             completed_bytes += cqe->res;
-            if (t.is_nss_pair) {
-                check(cudaMemcpyAsync(banks[0] + size_t(t.slot) * projection, t.source, projection, cudaMemcpyHostToDevice, stream));
-                check(cudaMemcpyAsync(banks[1] + size_t(t.slot) * projection, t.source + projection, projection, cudaMemcpyHostToDevice, stream));
-            } else {
-                check(cudaMemcpyAsync(t.device, t.source, projection, cudaMemcpyHostToDevice, stream));
-            }
+            upload_demand(t);
             io_uring_cqe_seen(&ring, cqe);
             --pending;
         }
@@ -1715,7 +1746,7 @@ struct llama_nemo_pager {
                 for (size_t fi = 0; fi < fills.size(); ++fi) {
                     if (!is_pre_ssd[fi]) continue;
                     const auto & f = fills[fi];
-                    if (use_split2 && pre_submitted == 1) {
+                    if (!packed_nss && use_split2 && pre_submitted == 1) {
                         char * stage = nss_stage(0);
                         const size_t base_off = nss_offset(layer, f.expert);
                         for (int part = 0; part < 2; ++part) {
@@ -1726,13 +1757,13 @@ struct llama_nemo_pager {
                         }
                     } else {
                         char * stage = nss_stage(held_reads_cnt++);
-                        const unsigned len = unsigned(BEL_NEMO_EXPERT_BYTES);
+                        const unsigned len = unsigned(nss_stride);
                         held_dem_q.push_back({ nss_offset(layer, f.expert), len, stage, nullptr, nullptr, true, f.slot, -1, 0 });
                         read_bytes += len;
                     }
                 }
                 sched->note_hold_begin(layer);
-            } else if (use_split2 && pre_submitted == 1) {
+            } else if (!packed_nss && use_split2 && pre_submitted == 1) {
                 const auto & f = fills[(size_t) first_fi];
                 char * stage = nss_stage(0);
                 const size_t base_off = nss_offset(layer, f.expert);
@@ -1761,7 +1792,7 @@ struct llama_nemo_pager {
                         if (!is_pre_ssd[fi]) continue;
                         const auto & f = fills[fi];
                         char * stage = nss_stage(pending);
-                        const unsigned len = unsigned(BEL_NEMO_EXPERT_BYTES);
+                        const unsigned len = unsigned(nss_stride);
                         dem_q.push_back({ nss_offset(layer, f.expert), len, stage, nullptr, nullptr, true, f.slot, -1, 0 });
                         ++pending;
                         read_bytes += len;
@@ -1772,7 +1803,7 @@ struct llama_nemo_pager {
                         if (!is_pre_ssd[fi]) continue;
                         const auto & f = fills[fi];
                         char * stage = nss_stage(pending);
-                        const unsigned len = unsigned(BEL_NEMO_EXPERT_BYTES);
+                        const unsigned len = unsigned(nss_stride);
                         enqueue_nss_sqe_sync(nss_offset(layer, f.expert), len, stage, nullptr, true, f.slot);
                         read_bytes += len;
                     }
@@ -1860,7 +1891,7 @@ struct llama_nemo_pager {
                                 reuse->loans.emplace_back(f.slot, key);
                             }
                             char * stage = nss_stage(pending);
-                            const unsigned len = unsigned(BEL_NEMO_EXPERT_BYTES);
+                            const unsigned len = unsigned(nss_stride);
                             dem_q.push_back({ nss_offset(layer, f.expert), len, stage, nullptr, nullptr, true, f.slot, -1, 0 });
                             ++pending;
                             read_bytes += len;
@@ -1953,7 +1984,7 @@ struct llama_nemo_pager {
             } else if (is_pre_ssd[fi]) {
                 if (borrow) {
                     const int h = reserve(lru, layer, key, false);
-                    if (n29) {
+                    if (n29 && !packed_nss) {
                         n29->arrivals.emplace_back(f.slot, h);
                     } else {
                         exchange[pre_idx] = h;
@@ -1970,7 +2001,7 @@ struct llama_nemo_pager {
                     reuse->loans.emplace_back(f.slot, key);
                 }
                 char * stage = nss_stage(pending);
-                const unsigned len = unsigned(BEL_NEMO_EXPERT_BYTES);
+                const unsigned len = unsigned(nss_stride);
                 if (async_io) {
                     {
                         std::lock_guard<std::mutex> lk(io_mu);
