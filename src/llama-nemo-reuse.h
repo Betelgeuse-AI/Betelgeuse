@@ -3,6 +3,7 @@
 #include "llama-moe-cache-lru.h"
 
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <stdexcept>
@@ -34,10 +35,15 @@ struct llama_nemo_reuse {
     bool bridge = false;
     float slow_hl = 128.0f;
     float slow_pwr = 0.0f;
+    float nm_alpha = 0.0f;
+    float nm_hl = 16.0f;
+    int   nm_k = 64;
     std::vector<epoch> epochs;
     std::vector<history> state;
     std::vector<float> slow_ema;
     std::vector<int64_t> slow_last;
+    std::vector<float> nm_ema;
+    std::vector<int64_t> nm_last;
     std::vector<uint8_t> prior;
     std::array<uint8_t, ages * groups * bursts> rates{};
     std::array<double, 256> inv_w4{};
@@ -84,6 +90,40 @@ struct llama_nemo_reuse {
         }
         if (const char * e = std::getenv("BEL_NEMO_REUSE_SLOW_HL"); e && *e) {
             slow_hl = std::max(16.0f, std::strtof(e, nullptr));
+        }
+        if (const char * e = std::getenv("BEL_NEMO_REUSE_NM_ALPHA"); e && *e) {
+            nm_alpha = std::max(0.0f, std::strtof(e, nullptr));
+            if (nm_alpha > 0.0f) {
+                nm_ema.assign(prior.size(), 0.0f);
+                nm_last.assign(prior.size(), -10000);
+            }
+        }
+        if (const char * e = std::getenv("BEL_NEMO_REUSE_NM_HL"); e && *e) {
+            nm_hl = std::max(2.0f, std::strtof(e, nullptr));
+        }
+        if (const char * e = std::getenv("BEL_NEMO_REUSE_NM_K"); e && *e) {
+            nm_k = std::max(10, std::min(512, std::atoi(e)));
+        }
+    }
+
+    // Update zero-I/O near-miss rank EMA from already-computed router logits.
+    void observe_logits(int layer, int64_t clock_val, const float * logits, int n_expert) {
+        if (nm_alpha <= 0.0f || !logits || n_expert != 512) return;
+        std::array<int, 512> ord;
+        for (int i = 0; i < 512; ++i) ord[i] = i;
+        const int k = std::min(nm_k, 512);
+        auto cmp = [&](int a, int b) {
+            const float va = std::isfinite(logits[a]) ? logits[a] : -1e30f;
+            const float vb = std::isfinite(logits[b]) ? logits[b] : -1e30f;
+            return va > vb;
+        };
+        std::partial_sort(ord.begin(), ord.begin() + k, ord.end(), cmp);
+        const int base = layer * 512;
+        for (int r = 0; r < k; ++r) {
+            const int key = base + ord[r];
+            const int64_t dt = (nm_last[key] > -5000) ? std::max<int64_t>(0, clock_val - nm_last[key]) : 10000;
+            nm_last[key] = clock_val;
+            nm_ema[key] = nm_ema[key] * std::exp2(-float(dt) / nm_hl) + (1.0f / float(1 + r));
         }
     }
 
@@ -164,6 +204,11 @@ struct llama_nemo_reuse {
             const int64_t dt = std::max<int64_t>(0, lru.clock[layer] - slow_last[key]);
             const float e = slow_ema[key] * std::exp2(-float(dt) / slow_hl);
             score /= std::pow(1.0 + e, double(slow_pwr));
+        }
+        if (nm_alpha > 0.0f && nm_last[key] > -5000) {
+            const int64_t dt = std::max<int64_t>(0, lru.clock[layer] - nm_last[key]);
+            const float nm = nm_ema[key] * std::exp2(-float(dt) / nm_hl);
+            score /= (1.0 + double(nm_alpha) * double(nm));
         }
         return score;
     }

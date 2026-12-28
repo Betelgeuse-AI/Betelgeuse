@@ -134,6 +134,8 @@ public:
     void nemo_cpu_oracle_set_cur(int32_t src_blk, ggml_tensor * cur) const;
     bool nemo_laplace_enabled() const;
     void nemo_laplace_set_tensors(int32_t blk, ggml_tensor * shortcut, ggml_tensor * logits) const;
+    bool nemo_nearmiss_enabled() const;
+    void nemo_nearmiss_set_logits(int32_t blk, ggml_tensor * logits) const;
     void nemo_begin_ubatch(const int32_t * tokens, int32_t n_tokens);
     struct nemo_borrow_info {
         int gguf_fd = -1;

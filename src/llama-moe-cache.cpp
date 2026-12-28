@@ -711,6 +711,8 @@ struct llama_moe_cache::impl {
     ggml_backend_buffer_ptr buf_ids_pin;
     int32_t * ids_pin = nullptr;
     size_t ids_pin_cap = 0;
+    ggml_backend_buffer_ptr buf_nm_pin;
+    float * nm_pin = nullptr;
     ggml_backend_buffer_ptr buf_cur_pin;
     float * cur_pin = nullptr;
     std::vector<moe_cache_lru::fill> fills;
@@ -1381,6 +1383,10 @@ struct llama_moe_cache::impl {
                     buf_ids_pin.reset(b);
                     ids_pin = (int32_t *) ggml_backend_buffer_get_base(b);
                     ids_pin_cap = cap;
+                }
+                if (auto * b = ggml_backend_buft_alloc_buffer(hbuft, 4096)) {
+                    buf_nm_pin.reset(b);
+                    nm_pin = (float *) ggml_backend_buffer_get_base(b);
                 }
             }
             if (fixed_layout) {
@@ -2628,11 +2634,26 @@ struct llama_moe_cache::impl {
                 cur_copied = true;
             }
         }
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+        bool nemo_nm_copied = false;
+        if (pager && pager->reuse && pager->reuse->nm_alpha > 0.0f && n_tokens == 1 &&
+            nm_pin && l.nemo_laplace_lg && l.nemo_laplace_lg->buffer &&
+            l.nemo_laplace_lg->type == GGML_TYPE_F32 && l.nemo_laplace_lg->ne[0] == 512 &&
+            ggml_is_contiguous(l.nemo_laplace_lg)) {
+            ggml_backend_tensor_get_async(backend, l.nemo_laplace_lg, nm_pin, 0, 512 * sizeof(float));
+            nemo_nm_copied = true;
+        }
+#endif
         const bool nemo_obs = (nemo_prof_fp != nullptr) || bel_nemo_events_enabled();
         const uint64_t nemo_t0 = nemo_obs ? now_ns() : 0;
         const uint64_t nemo_between = (nemo_obs && nemo_last_copy_end_ns > 0 && nemo_t0 > nemo_last_copy_end_ns) ? (nemo_t0 - nemo_last_copy_end_ns) : 0;
         ggml_backend_synchronize(backend);
         const uint64_t nemo_t_sync = nemo_obs ? now_ns() : 0;
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+        if (nemo_nm_copied) {
+            pager->reuse->observe_logits(il, g.lru.clock[il] + 1, nm_pin, 512);
+        }
+#endif
 #if defined(__linux__) && defined(GGML_USE_CUDA)
         const auto taken = nemo_cpu_oracle && n_tokens == 1 && d.wait_event ?
                 nemo_cpu_oracle->capture(il, l.nemo_cpu_cur) : nullptr;
@@ -4032,6 +4053,23 @@ void llama_moe_cache::nemo_laplace_set_tensors(int32_t blk, ggml_tensor * shortc
     pimpl->layers[blk].nemo_laplace_lg = logits;
 #else
     (void) blk; (void) shortcut; (void) logits;
+#endif
+}
+
+bool llama_moe_cache::nemo_nearmiss_enabled() const {
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    return pimpl->pager && pimpl->pager->reuse && pimpl->pager->reuse->nm_alpha > 0.0f;
+#else
+    return false;
+#endif
+}
+
+void llama_moe_cache::nemo_nearmiss_set_logits(int32_t blk, ggml_tensor * logits) const {
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    if (blk < 0 || blk >= (int32_t) pimpl->layers.size()) return;
+    pimpl->layers[blk].nemo_laplace_lg = logits;
+#else
+    (void) blk; (void) logits;
 #endif
 }
 

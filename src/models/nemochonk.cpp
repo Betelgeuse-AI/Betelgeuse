@@ -224,6 +224,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
                 if (moe_cache->nemo_laplace_enabled()) {
                     ggml_build_forward_expand(gf, shortcut);
                     moe_cache->nemo_laplace_set_tensors(il, shortcut, shortcut_logits);
+                } else if (moe_cache->nemo_nearmiss_enabled()) {
+                    moe_cache->nemo_nearmiss_set_logits(il, shortcut_logits);
                 }
                 int32_t tgt_blk = -1;
                 ggml_tensor * o_scale = nullptr, * o_bias = nullptr, * o_down = nullptr, * o_up = nullptr;
