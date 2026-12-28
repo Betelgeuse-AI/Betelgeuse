@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+class continuum_store;
 struct io_uring;
 
 // Lossless F16 paged KV store for NemoChonk sparse MQA layers.
@@ -81,6 +82,25 @@ public:
 
     void reset();
     void flush_all();
+
+    // Continuum content-addressed export/import (no full-context RAM copy).
+    bool continuum_export(uint32_t n_tokens,
+                          continuum_store & store,
+                          std::string & out_meta_sha,
+                          uint64_t & out_meta_bytes,
+                          uint64_t & out_logical_bytes,
+                          uint64_t & out_written_bytes,
+                          uint64_t & out_dedup_bytes,
+                          std::string & out_err);
+
+    bool continuum_import(continuum_store & store,
+                          const std::string & meta_sha,
+                          uint64_t meta_bytes,
+                          bool verify_checksums,
+                          uint64_t & out_ssd_read_bytes,
+                          uint64_t & out_h2d_bytes,
+                          uint32_t & out_n_tokens,
+                          std::string & out_err);
 
     bool is_layer_managed(int32_t il) const;
     int32_t layer_index(int32_t il) const;

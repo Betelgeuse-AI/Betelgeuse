@@ -248,6 +248,17 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     // Save & load slots
     ctx_http.get ("/slots",                    ex_wrapper(routes.get_slots));
     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
+    // Betelgeuse Continuum persistent content-addressed checkpoints
+    ctx_http.get ("/continuum",                ex_wrapper(routes.get_continuum));
+    ctx_http.post("/continuum/save",           ex_wrapper(routes.post_continuum_save));
+    ctx_http.post("/continuum/restore",        ex_wrapper(routes.post_continuum_restore));
+    ctx_http.post("/continuum/inspect",        ex_wrapper(routes.post_continuum_inspect));
+    ctx_http.post("/continuum/delete",         ex_wrapper(routes.post_continuum_delete));
+    ctx_http.post("/continuum/gc",             ex_wrapper(routes.post_continuum_gc));
+    ctx_http.post("/continuum/clear",          ex_wrapper(routes.post_continuum_clear));
+    ctx_http.post("/continuum/prefix-lookup",  ex_wrapper(routes.post_continuum_prefix_lookup));
+    ctx_http.get ("/continuum/:ckpt_id",       ex_wrapper(routes.get_continuum_one));
+    ctx_http.del ("/continuum/:ckpt_id",       ex_wrapper(routes.del_continuum_one));
 
     // Google Cloud Platform (Vertex AI) compat
     ctx_http.register_gcp_compat();

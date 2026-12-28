@@ -198,6 +198,10 @@ public:
     // undo a state_read() of seq_id (-1 for the whole cache) that another memory module failed to complete
     void state_clear(llama_seq_id seq_id);
 
+    bool is_dummy_storage() const { return dummy_storage; }
+    void state_write_meta_only(llama_io_write_i & io, llama_seq_id seq_id) const;
+    void state_read_meta_only (llama_io_read_i  & io, llama_seq_id seq_id, slot_info_vec_t * sinfos_out = nullptr);
+
     //
     // graph_build API
     //
@@ -316,6 +320,7 @@ private:
 
     const bool is_indexer = false;
     const bool host_backed = false;
+    const bool dummy_storage = false;
     qsa_host::store * host_store = nullptr;
 
     // env: LLAMA_ATTN_ROT_DISABLE

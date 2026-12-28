@@ -4402,3 +4402,473 @@ void llama_moe_cache::nemo_pager_log_io_stats(const char * tag) const {
     (void) tag;
 #endif
 }
+
+namespace {
+
+static constexpr uint32_t BEL_EXP1_MAGIC   = 0x31505845u; // "EXP1"
+static constexpr uint32_t BEL_EXP1_VERSION = 1;
+
+struct exp1_header {
+    uint32_t magic;
+    uint32_t version;
+    char     model_fp[64];
+    int32_t  n_layer;
+    int32_t  n_expert;
+    int32_t  gpu_slots;
+    int32_t  host_slots;
+    int32_t  n_gpu_entries;
+    int32_t  n_host_entries;
+    uint32_t has_reuse;
+    uint32_t n_reuse_keys;
+    uint32_t n_reuse_layers;
+    uint32_t has_slow;
+    uint32_t has_nm;
+    uint32_t reserved;
+};
+
+struct exp1_gpu_entry {
+    int32_t slot;
+    int32_t il;
+    int32_t expert;
+    float   crf;
+    int64_t last_use;
+    int64_t seed_until;
+    int32_t pf_count;
+    uint8_t list_of;
+    uint8_t pad[3];
+};
+
+struct exp1_host_entry {
+    int32_t slot;
+    int32_t il;
+    int32_t expert;
+    uint8_t second_chance;
+    uint8_t pad[3];
+};
+
+struct exp1_reuse_state {
+    int64_t last;
+    float   recent;
+    int32_t feature;
+    int32_t pad;
+};
+
+struct exp1_reuse_epoch {
+    int64_t prompt_end;
+    int64_t decode_end;
+    int64_t bridge_first;
+    int64_t bridge_last;
+};
+
+static void append_raw(std::vector<uint8_t> & dst, const void * src, size_t n) {
+    if (n == 0) return;
+    const uint8_t * p = static_cast<const uint8_t *>(src);
+    dst.insert(dst.end(), p, p + n);
+}
+
+static bool read_raw(const uint8_t * base, size_t total, size_t & off, void * dst, size_t n) {
+    if (n > total - off) return false;
+    if (n > 0) std::memcpy(dst, base + off, n);
+    off += n;
+    return true;
+}
+
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+static bool pager_pread_exact(int fd, void * buf, size_t len, uint64_t off) {
+    uint8_t * p = static_cast<uint8_t *>(buf);
+    size_t done = 0;
+    while (done < len) {
+        ssize_t r = pread(fd, p + done, len - done, off_t(off + done));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (r == 0) return false;
+        done += size_t(r);
+    }
+    return true;
+}
+#endif
+
+} // namespace
+
+bool llama_moe_cache::nemo_pager_export_manifest(
+        const std::string & model_fingerprint,
+        std::vector<uint8_t> & out_bytes,
+        std::string & out_err) const {
+    out_bytes.clear();
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    if (!pimpl->pager || pimpl->groups.empty()) {
+        out_err = "nemo pager is not active";
+        return false;
+    }
+    const auto & g = pimpl->groups.front();
+    const auto & p = *pimpl->pager;
+    const int32_t n_layer = int32_t(g.lru.clock.size());
+    const int32_t n_expert = g.lru.n_expert;
+
+    std::vector<exp1_gpu_entry> g_entries;
+    g_entries.reserve(size_t(g.lru.n_slots));
+    for (int32_t s = g.lru.fixed; s < g.lru.n_slots; ++s) {
+        const int32_t key = g.lru.key_of[size_t(s)];
+        if (key < 0) continue;
+        const int32_t il = g.lru.key_layer(key);
+        const int32_t ex = g.lru.key_expert(key);
+        if (il < 0 || il >= n_layer || ex < 0 || ex >= n_expert) continue;
+        exp1_gpu_entry e{};
+        e.slot       = s;
+        e.il         = il;
+        e.expert     = ex;
+        e.crf        = g.lru.crf[size_t(key)];
+        e.last_use   = g.lru.last_use[size_t(key)];
+        e.seed_until = g.lru.seed_until[size_t(key)];
+        e.pf_count   = g.lru.pf_count[size_t(key)];
+        e.list_of    = uint8_t(g.lru.list_of[size_t(s)]);
+        g_entries.push_back(e);
+    }
+
+    std::vector<exp1_host_entry> h_entries;
+    h_entries.reserve(p.keys.size());
+    for (size_t s = 0; s < p.keys.size(); ++s) {
+        const int32_t key = p.keys[s];
+        if (key < 0) continue;
+        const int32_t il = g.lru.key_layer(key);
+        const int32_t ex = g.lru.key_expert(key);
+        if (il < 0 || il >= n_layer || ex < 0 || ex >= n_expert) continue;
+        exp1_host_entry e{};
+        e.slot          = int32_t(s);
+        e.il            = il;
+        e.expert        = ex;
+        e.second_chance = p.second_chance[s];
+        h_entries.push_back(e);
+    }
+
+    exp1_header hdr{};
+    hdr.magic          = BEL_EXP1_MAGIC;
+    hdr.version        = BEL_EXP1_VERSION;
+    std::memcpy(hdr.model_fp, model_fingerprint.data(), std::min<size_t>(64, model_fingerprint.size()));
+    hdr.n_layer        = n_layer;
+    hdr.n_expert       = n_expert;
+    hdr.gpu_slots      = g.lru.n_slots;
+    hdr.host_slots     = int32_t(p.keys.size());
+    hdr.n_gpu_entries  = int32_t(g_entries.size());
+    hdr.n_host_entries = int32_t(h_entries.size());
+    if (p.reuse) {
+        hdr.has_reuse      = 1;
+        hdr.n_reuse_keys   = uint32_t(p.reuse->state.size());
+        hdr.n_reuse_layers = uint32_t(p.reuse->epochs.size());
+        hdr.has_slow       = !p.reuse->slow_ema.empty() ? 1u : 0u;
+        hdr.has_nm         = !p.reuse->nm_ema.empty() ? 1u : 0u;
+    }
+
+    append_raw(out_bytes, &hdr, sizeof(hdr));
+    append_raw(out_bytes, g.lru.clock.data(), size_t(n_layer) * sizeof(int64_t));
+    append_raw(out_bytes, g_entries.data(), g_entries.size() * sizeof(exp1_gpu_entry));
+    append_raw(out_bytes, h_entries.data(), h_entries.size() * sizeof(exp1_host_entry));
+    if (p.reuse) {
+        for (const auto & rs : p.reuse->state) {
+            exp1_reuse_state o{ rs.last, rs.recent, rs.feature, 0 };
+            append_raw(out_bytes, &o, sizeof(o));
+        }
+        for (const auto & ep : p.reuse->epochs) {
+            exp1_reuse_epoch o{ ep.prompt_end, ep.decode_end, ep.bridge_first, ep.bridge_last };
+            append_raw(out_bytes, &o, sizeof(o));
+        }
+        if (hdr.has_slow) {
+            append_raw(out_bytes, p.reuse->slow_ema.data(), p.reuse->slow_ema.size() * sizeof(float));
+            append_raw(out_bytes, p.reuse->slow_last.data(), p.reuse->slow_last.size() * sizeof(int64_t));
+        }
+        if (hdr.has_nm) {
+            append_raw(out_bytes, p.reuse->nm_ema.data(), p.reuse->nm_ema.size() * sizeof(float));
+            append_raw(out_bytes, p.reuse->nm_last.data(), p.reuse->nm_last.size() * sizeof(int64_t));
+        }
+    }
+    return true;
+#else
+    (void) model_fingerprint;
+    out_err = "nemo pager export requires Linux CUDA build";
+    return false;
+#endif
+}
+
+bool llama_moe_cache::nemo_pager_import_manifest(
+        const std::string & model_fingerprint,
+        const uint8_t * data,
+        size_t size,
+        int mode,
+        bool restore_reuse_policy,
+        uint64_t * out_ssd_read_bytes,
+        uint64_t * out_h2d_bytes,
+        int32_t * out_gpu_loaded,
+        int32_t * out_host_loaded,
+        int32_t * out_gpu_slots,
+        int32_t * out_host_slots,
+        double * out_restore_ms,
+        std::string & out_err) {
+    if (out_ssd_read_bytes) *out_ssd_read_bytes = 0;
+    if (out_h2d_bytes)      *out_h2d_bytes      = 0;
+    if (out_gpu_loaded)     *out_gpu_loaded     = 0;
+    if (out_host_loaded)    *out_host_loaded    = 0;
+    if (out_gpu_slots)      *out_gpu_slots      = 0;
+    if (out_host_slots)     *out_host_slots     = 0;
+    if (out_restore_ms)     *out_restore_ms     = 0.0;
+
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    if (!pimpl->pager || pimpl->groups.empty()) {
+        out_err = "nemo pager is not active";
+        return false;
+    }
+    const int64_t t0 = ggml_time_us();
+    auto & g = pimpl->groups.front();
+    auto & p = *pimpl->pager;
+    if (out_gpu_slots)  *out_gpu_slots  = g.lru.n_slots;
+    if (out_host_slots) *out_host_slots = int32_t(p.keys.size());
+
+    // Mode 3 = PRESERVE: keep live expert cache untouched.
+    if (mode == 3) {
+        if (out_restore_ms) *out_restore_ms = (ggml_time_us() - t0) * 1e-3;
+        return true;
+    }
+
+    auto reset_reuse = [&]() {
+        if (!p.reuse) return;
+        for (auto & rs : p.reuse->state) {
+            rs.last = -10000;
+            rs.recent = 0.0f;
+            rs.feature = 0;
+        }
+        for (auto & ep : p.reuse->epochs) {
+            ep.prompt_end = -1;
+            ep.decode_end = -1;
+            ep.bridge_first = 0;
+            ep.bridge_last = -1;
+        }
+        std::fill(p.reuse->slow_ema.begin(), p.reuse->slow_ema.end(), 0.0f);
+        std::fill(p.reuse->slow_last.begin(), p.reuse->slow_last.end(), -10000);
+        std::fill(p.reuse->nm_ema.begin(), p.reuse->nm_ema.end(), 0.0f);
+        std::fill(p.reuse->nm_last.begin(), p.reuse->nm_last.end(), -10000);
+        if (p.reuse->horizon) {
+            p.reuse->horizon->prompt();
+        }
+    };
+
+    // Always clear GPU and host directories first for deterministic residency initialization.
+    nemo_pager_invalidate_gpu(nullptr);
+    reset_reuse();
+
+    // Mode 0 = EMPTY: context-only restore with empty expert residency.
+    if (mode == 0) {
+        if (out_restore_ms) *out_restore_ms = (ggml_time_us() - t0) * 1e-3;
+        return true;
+    }
+
+    // Modes 1 (SEED) and 2 (SAVED): validate and load listed expert identities from NSS/GGUF.
+    if (!data || size < sizeof(exp1_header)) {
+        out_err = "expert manifest truncated or missing";
+        return false;
+    }
+    size_t off = 0;
+    exp1_header hdr{};
+    if (!read_raw(data, size, off, &hdr, sizeof(hdr))) {
+        out_err = "expert manifest header read failed";
+        return false;
+    }
+    if (hdr.magic != BEL_EXP1_MAGIC || hdr.version != BEL_EXP1_VERSION) {
+        out_err = "expert manifest magic or version mismatch";
+        return false;
+    }
+    char expected_fp[64]{};
+    std::memcpy(expected_fp, model_fingerprint.data(), std::min<size_t>(64, model_fingerprint.size()));
+    if (std::memcmp(hdr.model_fp, expected_fp, 64) != 0) {
+        out_err = "expert manifest model fingerprint mismatch";
+        return false;
+    }
+    const int32_t n_layer  = int32_t(g.lru.clock.size());
+    const int32_t n_expert = g.lru.n_expert;
+    if (hdr.n_layer != n_layer || hdr.n_expert != n_expert || hdr.n_gpu_entries < 0 || hdr.n_host_entries < 0) {
+        out_err = "expert manifest geometry mismatch";
+        return false;
+    }
+
+    std::vector<int64_t> saved_clock(size_t(n_layer), 0);
+    std::vector<exp1_gpu_entry> g_entries(size_t(hdr.n_gpu_entries));
+    std::vector<exp1_host_entry> h_entries(size_t(hdr.n_host_entries));
+    if (!read_raw(data, size, off, saved_clock.data(), saved_clock.size() * sizeof(int64_t)) ||
+        !read_raw(data, size, off, g_entries.data(), g_entries.size() * sizeof(exp1_gpu_entry)) ||
+        !read_raw(data, size, off, h_entries.data(), h_entries.size() * sizeof(exp1_host_entry))) {
+        out_err = "expert manifest entries truncated";
+        return false;
+    }
+
+    auto read_expert_pair = [&](int il, int expert, char * dst0, char * dst1, uint64_t & charged_ssd) -> bool {
+        if (p.use_nss) {
+            const size_t foff = p.nss_offset(il, expert);
+            if (!pager_pread_exact(p.nss_fd, dst0, p.projection, foff) ||
+                !pager_pread_exact(p.nss_fd, dst1, p.projection, foff + p.projection)) {
+                return false;
+            }
+            charged_ssd += p.projection * 2;
+            return true;
+        }
+        const int key = g.lru.make_key(il, expert);
+        const size_t off0 = p.offsets[size_t(key)][0];
+        const size_t off1 = p.offsets[size_t(key)][1];
+        const size_t a0 = off0 & ~(size_t(4095));
+        const size_t a1 = off1 & ~(size_t(4095));
+        const size_t pad0 = off0 - a0;
+        const size_t pad1 = off1 - a1;
+        const size_t r0 = (pad0 + p.projection + 4095) & ~(size_t(4095));
+        const size_t r1 = (pad1 + p.projection + 4095) & ~(size_t(4095));
+        char * stg = p.nss_stage(0);
+        if (!pager_pread_exact(p.fd, stg, r0, a0)) return false;
+        std::memcpy(dst0, stg + pad0, p.projection);
+        if (!pager_pread_exact(p.fd, stg, r1, a1)) return false;
+        std::memcpy(dst1, stg + pad1, p.projection);
+        charged_ssd += r0 + r1;
+        return true;
+    };
+
+    uint64_t ssd_bytes = 0;
+    uint64_t h2d_bytes = 0;
+    int32_t gpu_loaded = 0;
+    int32_t host_loaded = 0;
+
+    std::vector<uint8_t> gpu_used(size_t(g.lru.n_slots), 0);
+    std::vector<uint8_t> host_used(p.keys.size(), 0);
+    int32_t next_gs = g.lru.fixed;
+    int32_t next_hs = 0;
+    char * stage_buf = p.nss_stage(0);
+    void * stage_aligned = nullptr;
+    if (!stage_buf) {
+        if (posix_memalign(&stage_aligned, 4096, BEL_NEMO_EXPERT_BYTES) != 0 || !stage_aligned) {
+            out_err = "expert manifest staging alloc failed";
+            return false;
+        }
+        stage_buf = static_cast<char *>(stage_aligned);
+    }
+
+    auto free_align = [&]() {
+        if (stage_aligned) { free(stage_aligned); stage_aligned = nullptr; }
+    };
+
+    for (const auto & e : g_entries) {
+        if (e.il < 0 || e.il >= n_layer || e.expert < 0 || e.expert >= n_expert) continue;
+        if (!g.lru.slot_map[size_t(e.il)]) continue;
+        const int32_t key = g.lru.make_key(e.il, e.expert);
+        if (g.lru.slot_map[size_t(e.il)][e.expert] < g.lru.n_slots) continue;
+        int32_t gs = (e.slot >= g.lru.fixed && e.slot < g.lru.n_slots && !gpu_used[size_t(e.slot)]) ? e.slot : -1;
+        if (gs < 0) {
+            while (next_gs < g.lru.n_slots && gpu_used[size_t(next_gs)]) next_gs++;
+            if (next_gs >= g.lru.n_slots) continue;
+            gs = next_gs++;
+        }
+        if (!read_expert_pair(e.il, e.expert, stage_buf, stage_buf + p.projection, ssd_bytes)) {
+            free_align();
+            nemo_pager_invalidate_gpu(nullptr);
+            out_err = "failed reading GPU expert pair from backing store";
+            return false;
+        }
+        llama_nemo_pager::check(cudaMemcpy(p.banks[0] + size_t(gs) * p.projection, stage_buf, p.projection, cudaMemcpyHostToDevice));
+        llama_nemo_pager::check(cudaMemcpy(p.banks[1] + size_t(gs) * p.projection, stage_buf + p.projection, p.projection, cudaMemcpyHostToDevice));
+        h2d_bytes += p.projection * 2;
+        g.lru.slot_map[size_t(e.il)][e.expert] = gs;
+        g.lru.key_of[size_t(gs)] = key;
+        g.lru.crf[size_t(key)] = e.crf;
+        g.lru.last_use[size_t(key)] = e.last_use;
+        g.lru.seed_until[size_t(key)] = e.seed_until;
+        g.lru.pf_count[size_t(key)] = e.pf_count;
+        g.lru.move(gs, e.list_of < 8 ? int(e.list_of) : g.lru.class_of(key));
+        g.lru.n_filled++;
+        gpu_used[size_t(gs)] = 1;
+        gpu_loaded++;
+    }
+
+    for (const auto & e : h_entries) {
+        if (e.il < 0 || e.il >= n_layer || e.expert < 0 || e.expert >= n_expert) continue;
+        if (!g.lru.slot_map[size_t(e.il)]) continue;
+        const int32_t key = g.lru.make_key(e.il, e.expert);
+        if (g.lru.slot_map[size_t(e.il)][e.expert] < g.lru.n_slots || p.directory[size_t(key)] >= 0) continue;
+        int32_t hs = (e.slot >= 0 && size_t(e.slot) < p.keys.size() && !host_used[size_t(e.slot)]) ? e.slot : -1;
+        if (hs < 0) {
+            while (size_t(next_hs) < p.keys.size() && host_used[size_t(next_hs)]) next_hs++;
+            if (size_t(next_hs) >= p.keys.size()) continue;
+            hs = next_hs++;
+        }
+        if (!read_expert_pair(e.il, e.expert, p.host(hs, 0), p.host(hs, 1), ssd_bytes)) {
+            free_align();
+            nemo_pager_invalidate_gpu(nullptr);
+            out_err = "failed reading host expert pair from backing store";
+            return false;
+        }
+        p.directory[size_t(key)] = hs;
+        p.keys[size_t(hs)] = key;
+        p.second_chance[size_t(hs)] = e.second_chance;
+        host_used[size_t(hs)] = 1;
+        host_loaded++;
+    }
+
+    free_align();
+
+    p.free_slots.clear();
+    p.free_slots.reserve(p.keys.size());
+    for (int32_t s = int32_t(p.keys.size()) - 1; s >= 0; --s) {
+        if (!host_used[size_t(s)]) p.free_slots.push_back(s);
+    }
+
+    if (restore_reuse_policy && hdr.has_reuse && p.reuse) {
+        g.lru.clock = saved_clock;
+        if (hdr.n_reuse_keys == p.reuse->state.size()) {
+            for (size_t k = 0; k < p.reuse->state.size(); ++k) {
+                exp1_reuse_state rs{};
+                if (!read_raw(data, size, off, &rs, sizeof(rs))) {
+                    out_err = "expert manifest reuse state truncated";
+                    return false;
+                }
+                p.reuse->state[k].last    = rs.last;
+                p.reuse->state[k].recent  = rs.recent;
+                p.reuse->state[k].feature = rs.feature;
+            }
+            for (size_t l = 0; l < hdr.n_reuse_layers; ++l) {
+                exp1_reuse_epoch ep{};
+                if (!read_raw(data, size, off, &ep, sizeof(ep))) {
+                    out_err = "expert manifest reuse epochs truncated";
+                    return false;
+                }
+                if (l < p.reuse->epochs.size()) {
+                    p.reuse->epochs[l].prompt_end   = ep.prompt_end;
+                    p.reuse->epochs[l].decode_end   = ep.decode_end;
+                    p.reuse->epochs[l].bridge_first = ep.bridge_first;
+                    p.reuse->epochs[l].bridge_last  = ep.bridge_last;
+                }
+            }
+            if (hdr.has_slow && !p.reuse->slow_ema.empty()) {
+                if (!read_raw(data, size, off, p.reuse->slow_ema.data(), p.reuse->slow_ema.size() * sizeof(float)) ||
+                    !read_raw(data, size, off, p.reuse->slow_last.data(), p.reuse->slow_last.size() * sizeof(int64_t))) {
+                    out_err = "expert manifest slow EMA truncated";
+                    return false;
+                }
+            }
+            if (hdr.has_nm && !p.reuse->nm_ema.empty()) {
+                if (!read_raw(data, size, off, p.reuse->nm_ema.data(), p.reuse->nm_ema.size() * sizeof(float)) ||
+                    !read_raw(data, size, off, p.reuse->nm_last.data(), p.reuse->nm_last.size() * sizeof(int64_t))) {
+                    out_err = "expert manifest NM EMA truncated";
+                    return false;
+                }
+            }
+        }
+    }
+
+    p.notify_epoch();
+
+    if (out_ssd_read_bytes) *out_ssd_read_bytes = ssd_bytes;
+    if (out_h2d_bytes)      *out_h2d_bytes      = h2d_bytes;
+    if (out_gpu_loaded)     *out_gpu_loaded     = gpu_loaded;
+    if (out_host_loaded)    *out_host_loaded    = host_loaded;
+    if (out_restore_ms)     *out_restore_ms     = (ggml_time_us() - t0) * 1e-3;
+    return true;
+#else
+    (void) model_fingerprint; (void) data; (void) size; (void) mode; (void) restore_reuse_policy;
+    out_err = "nemo pager import requires Linux CUDA build";
+    return false;
+#endif
+}

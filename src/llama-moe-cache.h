@@ -5,6 +5,7 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 struct llama_model;
@@ -166,6 +167,24 @@ public:
     void nemo_pager_kv_event(int32_t il, int kv_event);
     void nemo_pager_register_mqa_ssd_layer(int32_t il, bool enabled);
     void nemo_pager_log_io_stats(const char * tag) const;
+
+    // Continuum independent expert residency manifest export/import (no weights embedded).
+    bool nemo_pager_export_manifest(const std::string & model_fingerprint,
+                                    std::vector<uint8_t> & out_bytes,
+                                    std::string & out_err) const;
+    bool nemo_pager_import_manifest(const std::string & model_fingerprint,
+                                    const uint8_t * data,
+                                    size_t size,
+                                    int mode,
+                                    bool restore_reuse_policy,
+                                    uint64_t * out_ssd_read_bytes,
+                                    uint64_t * out_h2d_bytes,
+                                    int32_t * out_gpu_loaded,
+                                    int32_t * out_host_loaded,
+                                    int32_t * out_gpu_slots,
+                                    int32_t * out_host_slots,
+                                    double * out_restore_ms,
+                                    std::string & out_err);
 
 private:
     struct impl;

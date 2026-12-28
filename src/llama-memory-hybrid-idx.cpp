@@ -675,6 +675,58 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
     }
 }
 
+void llama_memory_hybrid_idx::state_write_attn_meta(llama_io_write_i & io, llama_seq_id seq_id) const {
+    get_mem_attn()->state_write_meta_only(io, seq_id);
+}
+
+void llama_memory_hybrid_idx::state_write_attn_full(llama_io_write_i & io, llama_seq_id seq_id) const {
+    if (host_attn) {
+        throw std::logic_error("QSA host-backed KV state save is not implemented");
+    }
+    get_mem_attn()->state_write(io, seq_id, 0);
+}
+
+void llama_memory_hybrid_idx::state_write_recr(llama_io_write_i & io, llama_seq_id seq_id) const {
+    get_mem_recr()->state_write(io, seq_id, 0);
+}
+
+void llama_memory_hybrid_idx::state_write_idx(llama_io_write_i & io, llama_seq_id seq_id) const {
+    if (mem_idx) {
+        mem_idx->state_write(io, seq_id, 0);
+    }
+}
+
+void llama_memory_hybrid_idx::state_read_components(
+        llama_io_read_i * attn_io, bool attn_meta_only,
+        llama_io_read_i * recr_io, llama_io_read_i * idx_io,
+        llama_seq_id seq_id) {
+    if (host_attn) {
+        throw std::logic_error("QSA host-backed KV state restore is not implemented");
+    }
+    llama_kv_cache::slot_info_vec_t sinfos_attn;
+    try {
+        if (attn_io) {
+            if (attn_meta_only) {
+                get_mem_attn()->state_read_meta_only(*attn_io, seq_id, mem_idx ? &sinfos_attn : nullptr);
+            } else {
+                get_mem_attn()->state_read_sinfo(*attn_io, seq_id, 0, mem_idx ? &sinfos_attn : nullptr, nullptr);
+            }
+        }
+        if (recr_io) {
+            get_mem_recr()->state_read(*recr_io, seq_id, 0);
+        }
+        if (idx_io && mem_idx) {
+            mem_idx->state_read_sinfo(*idx_io, seq_id, 0, nullptr, attn_io ? &sinfos_attn : nullptr);
+            if (!sinfos_attn.empty()) {
+                mem_idx_stale_set(seq_id, 0);
+            }
+        }
+    } catch (...) {
+        state_drop(seq_id);
+        throw;
+    }
+}
+
 void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
     // dropped directly, not via seq_rm: the recurrent cache may refuse it and then only the other two get cleared
     if (seq_id < 0) {

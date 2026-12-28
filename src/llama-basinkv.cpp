@@ -1,5 +1,8 @@
 #include "llama-basinkv.h"
+#include "llama-continuum.h"
 #include "llama-impl.h"
+
+#include <nlohmann/json.hpp>
 
 #if defined(__linux__)
 #include <fcntl.h>
@@ -1678,4 +1681,328 @@ void llama_basinkv::log_summary(const char * tag) const {
         st.io_clock_allocs ? double(st.io_sum_clock_scan) / double(st.io_clock_allocs) : 0.0,
         (unsigned long long) st.io_max_clock_scan);
     fflush(stderr);
+}
+
+bool llama_basinkv::continuum_export(
+        uint32_t n_tokens,
+        continuum_store & store,
+        std::string & out_meta_sha,
+        uint64_t & out_meta_bytes,
+        uint64_t & out_logical_bytes,
+        uint64_t & out_written_bytes,
+        uint64_t & out_dedup_bytes,
+        std::string & out_err) {
+    using json = nlohmann::json;
+    std::lock_guard<std::mutex> lk(mu);
+    release_deferred_pins();
+    out_logical_bytes = 0;
+    out_written_bytes = 0;
+    out_dedup_bytes   = 0;
+
+    if (n_mqa <= 0 || n_pages <= 0 || int32_t(n_tokens) > ctx_cap) {
+        out_err = "basinkv export: invalid token count or uninitialized store";
+        return false;
+    }
+
+    // Flush dirty RAM slots so SSD backing holds exact state before streaming export.
+    if (use_ssd) {
+        if (subpage_mode) {
+            for (int32_t i = 0; i < ram_sub_slots; ++i) {
+                if (sub_slots[size_t(i)].dirty() && !flush_sub_slot(i)) {
+                    out_err = "basinkv export: failed flushing dirty sub-page";
+                    return false;
+                }
+            }
+        } else {
+            for (int32_t i = 0; i < ram_slots; ++i) {
+                if (slots[size_t(i)].dirty && !flush_slot(i)) {
+                    out_err = "basinkv export: failed flushing dirty page";
+                    return false;
+                }
+            }
+        }
+    }
+
+    const int32_t valid_pages = (int32_t(n_tokens) + PAGE_TOKENS - 1) / PAGE_TOKENS;
+    constexpr int32_t CHUNK_PAGES = 32; // 8 MiB K+V per chunk (8192 tokens)
+    json chunks = json::array();
+
+    std::vector<uint8_t> aligned_page;
+    uint8_t * page_buf = nullptr;
+    if (use_ssd) {
+        if (bulk_io_buf && bulk_io_bytes >= PART_PAGE_BYTES) {
+            page_buf = bulk_io_buf;
+        } else {
+            void * tmp = nullptr;
+            if (posix_memalign(&tmp, 4096, PART_PAGE_BYTES) != 0 || !tmp) {
+                out_err = "basinkv export: aligned buffer alloc failed";
+                return false;
+            }
+            page_buf = static_cast<uint8_t *>(tmp);
+        }
+    }
+    struct buf_guard {
+        uint8_t * p;
+        bool own;
+        ~buf_guard() { if (own && p) free(p); }
+    } guard{ page_buf, use_ssd && page_buf && page_buf != bulk_io_buf };
+
+    for (int32_t mi = 0; mi < n_mqa; ++mi) {
+        for (int32_t p0 = 0; p0 < valid_pages; p0 += CHUNK_PAGES) {
+            const int32_t pcnt = std::min(CHUNK_PAGES, valid_pages - p0);
+            std::string sha;
+            uint64_t cbytes = 0, wbytes = 0, dbytes = 0;
+            const bool ok = store.put_blob_stream(
+                [&](continuum_blob_sink & sink, std::string & e) -> bool {
+                    for (int32_t pi = p0; pi < p0 + pcnt; ++pi) {
+                        if (!use_ssd) {
+                            const int32_t idx = mi * n_pages + pi;
+                            const uint8_t * ptr = slot_ptr(idx);
+                            if (!sink.write(ptr, PAGE_BYTES)) {
+                                e = "short write exporting BasinKV RAM page";
+                                return false;
+                            }
+                        } else {
+                            // Read K then V half (each 128 KiB aligned for O_DIRECT).
+                            const uint64_t off_k = page_file_off(mi, pi);
+                            const uint64_t off_v = off_k + PART_PAGE_BYTES;
+                            if (!bkv_read_all(ssd_fd, page_buf, PART_PAGE_BYTES, off_k) ||
+                                !sink.write(page_buf, PART_PAGE_BYTES) ||
+                                !bkv_read_all(ssd_fd, page_buf, PART_PAGE_BYTES, off_v) ||
+                                !sink.write(page_buf, PART_PAGE_BYTES)) {
+                                e = "failed reading/exporting BasinKV SSD page";
+                                return false;
+                            }
+                        }
+                    }
+                    return true;
+                },
+                sha, cbytes, wbytes, dbytes, out_err);
+            if (!ok) return false;
+            out_logical_bytes += cbytes;
+            out_written_bytes += wbytes;
+            out_dedup_bytes   += dbytes;
+            chunks.push_back({
+                {"mi", mi},
+                {"p_start", p0},
+                {"p_count", pcnt},
+                {"blob", sha},
+                {"bytes", cbytes},
+            });
+        }
+    }
+
+    json meta = {
+        {"version", 1},
+        {"n_mqa", n_mqa},
+        {"n_pages", n_pages},
+        {"n_tokens", n_tokens},
+        {"page_tokens", PAGE_TOKENS},
+        {"head_dim", HEAD_DIM},
+        {"chunk_pages", CHUNK_PAGES},
+        {"chunks", std::move(chunks)},
+    };
+    const std::string meta_str = meta.dump();
+    uint64_t mw = 0, md = 0;
+    if (!store.put_blob_mem(meta_str.data(), meta_str.size(), out_meta_sha, mw, md, out_err)) {
+        return false;
+    }
+    out_meta_bytes = meta_str.size();
+    out_logical_bytes += out_meta_bytes;
+    out_written_bytes += mw;
+    out_dedup_bytes   += md;
+    return true;
+}
+
+bool llama_basinkv::continuum_import(
+        continuum_store & store,
+        const std::string & meta_sha,
+        uint64_t meta_bytes,
+        bool verify_checksums,
+        uint64_t & out_ssd_read_bytes,
+        uint64_t & out_h2d_bytes,
+        uint32_t & out_n_tokens,
+        std::string & out_err) {
+    using json = nlohmann::json;
+    out_ssd_read_bytes = 0;
+    out_h2d_bytes      = 0;
+    out_n_tokens       = 0;
+
+    std::vector<uint8_t> meta_raw;
+    if (!store.read_blob_mem(meta_sha, meta_bytes, verify_checksums, meta_raw, out_err)) {
+        return false;
+    }
+    out_ssd_read_bytes += meta_raw.size();
+    json meta = json::parse(meta_raw.begin(), meta_raw.end(), nullptr, false);
+    if (meta.is_discarded() || !meta.is_object()) {
+        out_err = "basinkv import: invalid metadata JSON";
+        return false;
+    }
+
+    int32_t m_ver = 0, m_mqa = 0, m_pt = 0, m_hd = 0;
+    uint32_t m_tokens = 0;
+    try {
+        m_ver    = meta.at("version").get<int32_t>();
+        m_mqa    = meta.at("n_mqa").get<int32_t>();
+        m_tokens = meta.at("n_tokens").get<uint32_t>();
+        m_pt     = meta.at("page_tokens").get<int32_t>();
+        m_hd     = meta.at("head_dim").get<int32_t>();
+    } catch (const std::exception & e) {
+        out_err = std::string("basinkv import: malformed metadata: ") + e.what();
+        return false;
+    }
+    if (m_ver != 1 || m_mqa != n_mqa || m_pt != PAGE_TOKENS || m_hd != HEAD_DIM) {
+        out_err = "basinkv import: geometry mismatch";
+        return false;
+    }
+    if (int32_t(m_tokens) > ctx_cap) {
+        out_err = "basinkv import: n_tokens exceeds context capacity";
+        return false;
+    }
+    if (!meta.contains("chunks") || !meta["chunks"].is_array()) {
+        out_err = "basinkv import: missing chunks array";
+        return false;
+    }
+
+    const int32_t valid_pages = (int32_t(m_tokens) + PAGE_TOKENS - 1) / PAGE_TOKENS;
+    std::vector<uint8_t> covered(size_t(n_mqa) * size_t(std::max(1, valid_pages)), 0);
+
+    // Reset before streaming so stale pages cannot survive; reset again on any error.
+    reset();
+
+    std::lock_guard<std::mutex> lk(mu);
+    release_deferred_pins();
+
+    uint8_t * page_buf = nullptr;
+    if (use_ssd) {
+        if (bulk_io_buf && bulk_io_bytes >= PART_PAGE_BYTES) {
+            page_buf = bulk_io_buf;
+        } else {
+            void * tmp = nullptr;
+            if (posix_memalign(&tmp, 4096, PART_PAGE_BYTES) != 0 || !tmp) {
+                out_err = "basinkv import: aligned buffer alloc failed";
+                return false;
+            }
+            page_buf = static_cast<uint8_t *>(tmp);
+        }
+    }
+    struct buf_guard {
+        uint8_t * p;
+        bool own;
+        ~buf_guard() { if (own && p) free(p); }
+    } guard{ page_buf, use_ssd && page_buf && page_buf != bulk_io_buf };
+
+    auto fail_closed = [&](const std::string & msg) -> bool {
+        out_err = msg;
+        if (subpage_mode) {
+            std::fill(sub_written.begin(), sub_written.end(), 0);
+            std::fill(sub_dir.begin(), sub_dir.end(), -1);
+            for (auto & s : sub_slots) s = sub_slot_meta{};
+            free_sub_slots.resize(size_t(ram_sub_slots));
+            for (int32_t i = 0; i < ram_sub_slots; ++i) free_sub_slots[size_t(i)] = ram_sub_slots - 1 - i;
+        } else {
+            std::fill(page_written.begin(), page_written.end(), 0);
+            if (use_ssd) {
+                std::fill(dir.begin(), dir.end(), -1);
+                for (auto & s : slots) s = slot_meta{};
+            }
+        }
+        return false;
+    };
+
+    for (const auto & jc : meta["chunks"]) {
+        int32_t mi = -1, p_start = -1, p_count = 0;
+        std::string blob;
+        uint64_t bytes = 0;
+        try {
+            mi      = jc.at("mi").get<int32_t>();
+            p_start = jc.at("p_start").get<int32_t>();
+            p_count = jc.at("p_count").get<int32_t>();
+            blob    = jc.at("blob").get<std::string>();
+            bytes   = jc.at("bytes").get<uint64_t>();
+        } catch (const std::exception & e) {
+            return fail_closed(std::string("basinkv import: malformed chunk entry: ") + e.what());
+        }
+        if (mi < 0 || mi >= n_mqa || p_start < 0 || p_count <= 0 || p_start + p_count > valid_pages) {
+            return fail_closed("basinkv import: chunk range out of bounds");
+        }
+        if (bytes != uint64_t(p_count) * PAGE_BYTES) {
+            return fail_closed("basinkv import: chunk byte size mismatch");
+        }
+        for (int32_t pi = p_start; pi < p_start + p_count; ++pi) {
+            size_t ci = size_t(mi) * size_t(std::max(1, valid_pages)) + size_t(pi);
+            if (covered[ci]) {
+                return fail_closed("basinkv import: overlapping chunk page");
+            }
+            covered[ci] = 1;
+        }
+
+        // Stream chunk directly into final mapped RAM pool or aligned O_DIRECT SSD backing.
+        uint64_t chunk_off = 0;
+        uint64_t rb = 0;
+        const bool ok = store.read_blob_stream(
+            blob, bytes, verify_checksums,
+            [&](const void * data, size_t len, std::string & e) -> bool {
+                const uint8_t * src = static_cast<const uint8_t *>(data);
+                size_t rem = len;
+                while (rem > 0) {
+                    const uint64_t rel_page = chunk_off / PAGE_BYTES;
+                    const uint64_t off_in_page = chunk_off % PAGE_BYTES;
+                    const int32_t pi = p_start + int32_t(rel_page);
+                    if (!use_ssd) {
+                        const size_t take = std::min(rem, size_t(PAGE_BYTES - off_in_page));
+                        const int32_t idx = mi * n_pages + pi;
+                        std::memcpy(slot_ptr(idx) + off_in_page, src, take);
+                        src += take;
+                        rem -= take;
+                        chunk_off += take;
+                    } else {
+                        const bool is_v = off_in_page >= PART_PAGE_BYTES;
+                        const uint64_t off_in_half = is_v ? (off_in_page - PART_PAGE_BYTES) : off_in_page;
+                        const size_t take = std::min(rem, size_t(PART_PAGE_BYTES - off_in_half));
+                        std::memcpy(page_buf + off_in_half, src, take);
+                        src += take;
+                        rem -= take;
+                        chunk_off += take;
+                        if (off_in_half + take == PART_PAGE_BYTES) {
+                            const uint64_t dst_off = page_file_off(mi, pi) + (is_v ? PART_PAGE_BYTES : 0);
+                            if (!bkv_write_all(ssd_fd, page_buf, PART_PAGE_BYTES, dst_off)) {
+                                e = "failed writing BasinKV SSD backing page";
+                                return false;
+                            }
+                        }
+                    }
+                }
+                return true;
+            },
+            rb, out_err);
+        if (!ok) {
+            return fail_closed("basinkv import: " + out_err);
+        }
+        out_ssd_read_bytes += rb;
+    }
+
+    // Ensure every logical page covering [0, n_tokens) was restored.
+    for (int32_t mi = 0; mi < n_mqa; ++mi) {
+        for (int32_t pi = 0; pi < valid_pages; ++pi) {
+            if (!covered[size_t(mi) * size_t(std::max(1, valid_pages)) + size_t(pi)]) {
+                return fail_closed("basinkv import: missing page in checkpoint");
+            }
+            if (subpage_mode) {
+                const int32_t tok_start = pi * PAGE_TOKENS;
+                const int32_t valid_rows = std::min(PAGE_TOKENS, int32_t(m_tokens) - tok_start);
+                const int32_t valid_sps = (valid_rows + SUBPAGE_ROWS - 1) / SUBPAGE_ROWS;
+                for (int32_t sp = 0; sp < valid_sps; ++sp) {
+                    const int32_t row_sp = pi * SUBPAGES_PER_PART + sp;
+                    sub_written[size_t(make_sub_key(mi, row_sp, 0))] = 1;
+                    sub_written[size_t(make_sub_key(mi, row_sp, 1))] = 1;
+                }
+            } else {
+                page_written[size_t(mi) * size_t(n_pages) + size_t(pi)] = 1;
+            }
+        }
+    }
+
+    out_n_tokens = m_tokens;
+    return true;
 }

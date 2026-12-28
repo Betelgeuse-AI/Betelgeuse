@@ -989,6 +989,72 @@ uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl) {
     return llama_sampler_get_seed(gsmpl->chain);
 }
 
+bool common_sampler_export_state(const struct common_sampler * gsmpl, std::vector<uint8_t> & out_blob, std::string & out_meta_json) {
+    out_blob.clear();
+    if (!gsmpl) return false;
+    std::ostringstream rng_ss;
+    rng_ss << gsmpl->rng;
+    const std::string rng_str = rng_ss.str();
+
+    const uint32_t magic   = 0x31504d53u; // "SMP1"
+    const uint32_t version = 1;
+    const uint32_t seed    = common_sampler_get_seed(gsmpl);
+    const uint32_t n_prev  = uint32_t(gsmpl->prev.size());
+    const uint32_t rng_len = uint32_t(rng_str.size());
+
+    auto push = [&](const void * p, size_t n) {
+        const uint8_t * b = static_cast<const uint8_t *>(p);
+        out_blob.insert(out_blob.end(), b, b + n);
+    };
+    push(&magic, sizeof(magic));
+    push(&version, sizeof(version));
+    push(&seed, sizeof(seed));
+    push(&n_prev, sizeof(n_prev));
+    push(&rng_len, sizeof(rng_len));
+    for (uint32_t i = 0; i < n_prev; ++i) {
+        const llama_token tok = gsmpl->prev.rat(i);
+        push(&tok, sizeof(tok));
+    }
+    push(rng_str.data(), rng_str.size());
+    out_meta_json = "{\"version\":1,\"seed\":" + std::to_string(seed) + ",\"n_prev\":" + std::to_string(n_prev) + "}";
+    return true;
+}
+
+bool common_sampler_import_state(struct common_sampler * gsmpl, const uint8_t * data, size_t size) {
+    if (!gsmpl || !data || size < 20) return false;
+    size_t off = 0;
+    auto pull = [&](void * p, size_t n) -> bool {
+        if (n > size - off) return false;
+        if (n > 0) std::memcpy(p, data + off, n);
+        off += n;
+        return true;
+    };
+    uint32_t magic = 0, version = 0, seed = 0, n_prev = 0, rng_len = 0;
+    if (!pull(&magic, sizeof(magic)) || !pull(&version, sizeof(version)) ||
+        !pull(&seed, sizeof(seed)) || !pull(&n_prev, sizeof(n_prev)) || !pull(&rng_len, sizeof(rng_len))) {
+        return false;
+    }
+    if (magic != 0x31504d53u || version != 1) return false;
+    std::vector<llama_token> prev_toks(n_prev);
+    if (!pull(prev_toks.data(), size_t(n_prev) * sizeof(llama_token))) return false;
+    std::string rng_str(rng_len, '\0');
+    if (rng_len > 0 && !pull(&rng_str[0], rng_len)) return false;
+
+    gsmpl->prev.clear();
+    // prev.rat(0) is newest; push in oldest-to-newest order.
+    for (int64_t i = int64_t(n_prev) - 1; i >= 0; --i) {
+        const llama_token tok = prev_toks[size_t(i)];
+        gsmpl->prev.push_back(tok);
+        llama_sampler_accept(gsmpl->chain, tok);
+    }
+    if (!rng_str.empty()) {
+        std::istringstream rng_ss(rng_str);
+        rng_ss >> gsmpl->rng;
+    }
+    (void) seed;
+    return true;
+}
+
 bool common_sampler_reasoning_budget_force(struct common_sampler * gsmpl) {
     if (!gsmpl) {
         return false;

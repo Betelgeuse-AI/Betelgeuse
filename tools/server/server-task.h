@@ -33,6 +33,9 @@ enum server_task_type {
     SERVER_TASK_TYPE_SLOT_SAVE,
     SERVER_TASK_TYPE_SLOT_RESTORE,
     SERVER_TASK_TYPE_SLOT_ERASE,
+    SERVER_TASK_TYPE_CONTINUUM_SAVE,
+    SERVER_TASK_TYPE_CONTINUUM_RESTORE,
+    SERVER_TASK_TYPE_CONTINUUM_PREFIX,
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_TTS,
@@ -218,6 +221,25 @@ struct server_task {
         std::string filepath;
     };
     slot_action slot_action;
+
+    // used by SERVER_TASK_TYPE_CONTINUUM_SAVE / RESTORE / PREFIX
+    struct continuum_action {
+        int id_slot = 0;
+        std::string ckpt_id_or_name;
+        std::string name;
+        bool pin = false;
+        bool save_experts = true;
+        bool include_logits = true;
+        bool include_sampler = true;
+        bool restore_reuse_policy = true;
+        bool verify_checksums = true;
+        bool restore_logits = true;
+        bool return_logits_sha256 = false;
+        std::string expert_mode = "empty";
+        std::string expert_manifest;
+        std::vector<llama_token> prefix_tokens;
+    };
+    continuum_action continuum_action;
 
     // used by SERVER_TASK_TYPE_METRICS
     bool metrics_reset_bucket = false;

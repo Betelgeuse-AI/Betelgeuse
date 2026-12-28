@@ -120,6 +120,16 @@ struct server_routes {
     server_http_context::handler_t get_betelgeuse_dashboard;
     server_http_context::handler_t get_slots;
     server_http_context::handler_t post_slots;
+    server_http_context::handler_t get_continuum;
+    server_http_context::handler_t get_continuum_one;
+    server_http_context::handler_t post_continuum_save;
+    server_http_context::handler_t post_continuum_restore;
+    server_http_context::handler_t post_continuum_inspect;
+    server_http_context::handler_t post_continuum_delete;
+    server_http_context::handler_t del_continuum_one;
+    server_http_context::handler_t post_continuum_gc;
+    server_http_context::handler_t post_continuum_clear;
+    server_http_context::handler_t post_continuum_prefix_lookup;
     server_http_context::handler_t get_props;
     server_http_context::handler_t post_props;
     server_http_context::handler_t post_infill;

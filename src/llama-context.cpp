@@ -17,6 +17,7 @@
 #include "llama-moe-cache.h"
 #include "llama-nemo-bf16win.h"
 #include "llama-basinkv.h"
+#include "llama-continuum.h"
 #include "llama-nemo-prefill.h"
 #include "llama-nemochonk-trace.h"
 #include "llama-ext.h"
@@ -7294,6 +7295,776 @@ llama_memory_t llama_get_memory(const struct llama_context * ctx) {
 
 bool llama_state_seq_io_supported(const struct llama_context * ctx) {
     return ctx && ctx->get_memory() && ctx->get_memory()->supports_state_io();
+}
+
+namespace {
+
+class continuum_io_write_stream : public llama_io_write_i {
+public:
+    explicit continuum_io_write_stream(continuum_blob_sink & s) : sink(s) {}
+
+    void write(const void * src, size_t size) override {
+        if (size == 0) return;
+        if (!sink.write(src, size)) {
+            throw std::runtime_error("continuum blob sink write failed");
+        }
+        size_written += size;
+    }
+
+    void write_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        constexpr size_t CHUNK = 4 * 1024 * 1024;
+        temp_buffer.resize(std::min(size, CHUNK));
+        size_t done = 0;
+        while (done < size) {
+            const size_t take = std::min(size - done, temp_buffer.size());
+            ggml_backend_tensor_get(tensor, temp_buffer.data(), offset + done, take);
+            write(temp_buffer.data(), take);
+            done += take;
+        }
+    }
+
+    size_t n_bytes() override { return size_written; }
+
+private:
+    continuum_blob_sink & sink;
+    size_t size_written = 0;
+    std::vector<uint8_t> temp_buffer;
+};
+
+class continuum_io_read_stream : public llama_io_read_i {
+public:
+    continuum_io_read_stream(const std::string & path, const std::string & expected_sha, uint64_t expected_bytes, bool verify_sha) :
+        expected_sha(expected_sha), expected_bytes(expected_bytes), verify_sha(verify_sha) {
+        fp = std::fopen(path.c_str(), "rb");
+        if (!fp) {
+            throw std::runtime_error("continuum blob missing: " + expected_sha);
+        }
+    }
+
+    ~continuum_io_read_stream() override {
+        if (fp) {
+            std::fclose(fp);
+            fp = nullptr;
+        }
+    }
+
+    void read(void * dst, size_t size) override {
+        if (size == 0) return;
+        uint8_t * out = static_cast<uint8_t *>(dst);
+        size_t done = 0;
+        while (done < size) {
+            const size_t n = std::fread(out + done, 1, size - done, fp);
+            if (n == 0) {
+                throw std::runtime_error("continuum blob truncated: " + expected_sha);
+            }
+            if (verify_sha) {
+                sha.update(out + done, n);
+            }
+            done += n;
+        }
+        size_read += size;
+    }
+
+    void read_tensor(ggml_tensor * tensor, size_t offset, size_t size) override {
+        constexpr size_t CHUNK = 4 * 1024 * 1024;
+        temp_buffer.resize(std::min(size, CHUNK));
+        size_t done = 0;
+        while (done < size) {
+            const size_t take = std::min(size - done, temp_buffer.size());
+            read(temp_buffer.data(), take);
+            ggml_backend_tensor_set(tensor, temp_buffer.data(), offset + done, take);
+            done += take;
+            h2d_bytes += take;
+        }
+    }
+
+    void finalize() {
+        if (size_read != expected_bytes) {
+            throw std::runtime_error("continuum blob size mismatch: " + expected_sha);
+        }
+        if (verify_sha) {
+            const std::string got = sha.final_hex();
+            if (got != expected_sha) {
+                throw std::runtime_error("continuum blob SHA-256 mismatch: " + expected_sha);
+            }
+        }
+    }
+
+    size_t n_bytes() override { return size_read; }
+    uint64_t get_h2d_bytes() const { return h2d_bytes; }
+
+private:
+    FILE * fp = nullptr;
+    std::string expected_sha;
+    uint64_t expected_bytes = 0;
+    bool verify_sha = true;
+    continuum_sha256_ctx sha;
+    size_t size_read = 0;
+    uint64_t h2d_bytes = 0;
+    std::vector<uint8_t> temp_buffer;
+};
+
+static void hash_tensor_sig(continuum_sha256_ctx & h, const ggml_tensor * t) {
+    if (!t) {
+        const uint8_t z = 0;
+        h.update(&z, 1);
+        return;
+    }
+    const uint8_t one = 1;
+    h.update(&one, 1);
+    const char * nm = ggml_get_name(t);
+    if (nm) h.update(nm, std::strlen(nm));
+    const int32_t ty = int32_t(t->type);
+    h.update(&ty, sizeof(ty));
+    h.update(t->ne, sizeof(t->ne));
+}
+
+} // namespace
+
+std::string llama_context::continuum_model_fingerprint() const {
+    continuum_sha256_ctx h;
+    const std::string arch = llm_arch_name(model.arch);
+    h.update(arch.data(), arch.size());
+    h.update(&model.type, sizeof(model.type));
+    h.update(model.name.data(), model.name.size());
+
+    const auto & hp = model.hparams;
+    const uint32_t n_layer = hp.n_layer_all;
+    const uint32_t n_vocab = model.vocab.n_tokens();
+    h.update(&n_layer, sizeof(n_layer));
+    h.update(&n_vocab, sizeof(n_vocab));
+    h.update(&hp.n_embd, sizeof(hp.n_embd));
+    h.update(&hp.n_ctx_train, sizeof(hp.n_ctx_train));
+    h.update(&hp.n_expert, sizeof(hp.n_expert));
+    h.update(&hp.moe_latent_size, sizeof(hp.moe_latent_size));
+    h.update(&hp.rope_type, sizeof(hp.rope_type));
+    h.update(&hp.rope_freq_base_train, sizeof(hp.rope_freq_base_train));
+    h.update(&hp.rope_freq_scale_train, sizeof(hp.rope_freq_scale_train));
+    h.update(&hp.rope_yarn_log_mul, sizeof(hp.rope_yarn_log_mul));
+    h.update(&hp.f_norm_eps, sizeof(hp.f_norm_eps));
+    h.update(&hp.f_norm_rms_eps, sizeof(hp.f_norm_rms_eps));
+    h.update(&hp.ssm_d_conv, sizeof(hp.ssm_d_conv));
+    h.update(&hp.ssm_d_inner, sizeof(hp.ssm_d_inner));
+    h.update(&hp.ssm_d_state, sizeof(hp.ssm_d_state));
+    h.update(&hp.ssm_dt_rank, sizeof(hp.ssm_dt_rank));
+    h.update(&hp.ssm_n_group, sizeof(hp.ssm_n_group));
+    h.update(&hp.ssm_decay_min, sizeof(hp.ssm_decay_min));
+    h.update(&hp.indexer_n_head, sizeof(hp.indexer_n_head));
+    h.update(&hp.indexer_head_size, sizeof(hp.indexer_head_size));
+    h.update(&hp.indexer_top_k, sizeof(hp.indexer_top_k));
+    h.update(&hp.dsv4_hc_mult, sizeof(hp.dsv4_hc_mult));
+    h.update(&hp.router_bias_on_logits, sizeof(hp.router_bias_on_logits));
+    h.update(&hp.expert_weights_scale, sizeof(hp.expert_weights_scale));
+    h.update(&hp.expert_weights_norm, sizeof(hp.expert_weights_norm));
+    h.update(&hp.expert_gating_func, sizeof(hp.expert_gating_func));
+
+    // Include BOS/EOS and sampled vocab entries to distinguish tokenizer revisions.
+    const llama_token bos = model.vocab.token_bos();
+    const llama_token eos = model.vocab.token_eos();
+    h.update(&bos, sizeof(bos));
+    h.update(&eos, sizeof(eos));
+    const uint32_t stride = std::max<uint32_t>(1, n_vocab / 256);
+    for (uint32_t i = 0; i < n_vocab; i += stride) {
+        const std::string & piece = model.vocab.token_to_piece(llama_token(i));
+        const uint32_t len = uint32_t(piece.size());
+        h.update(&i, sizeof(i));
+        h.update(&len, sizeof(len));
+        h.update(piece.data(), piece.size());
+    }
+
+    hash_tensor_sig(h, model.tok_embd);
+    hash_tensor_sig(h, model.output);
+    hash_tensor_sig(h, model.output_norm);
+    for (uint32_t il = 0; il < model.layers.size(); ++il) {
+        const auto & l = model.layers[il];
+        h.update(&il, sizeof(il));
+        hash_tensor_sig(h, l.attn_norm);
+        hash_tensor_sig(h, l.wq);
+        hash_tensor_sig(h, l.wk);
+        hash_tensor_sig(h, l.wv);
+        hash_tensor_sig(h, l.wo);
+        hash_tensor_sig(h, l.ffn_up);
+        hash_tensor_sig(h, l.ffn_down);
+        hash_tensor_sig(h, l.ffn_up_exps);
+        hash_tensor_sig(h, l.ffn_down_exps);
+        hash_tensor_sig(h, l.indexer_attn_k);
+        hash_tensor_sig(h, l.ssm_conv1d);
+    }
+    return h.final_hex();
+}
+
+void llama_context::continuum_fill_identity(continuum_identity & id, const llama_token * tokens, size_t n_tokens, llama_seq_id seq_id) const {
+    const auto & hparams = model.hparams;
+    id = continuum_identity{};
+    id.arch                 = llm_arch_name(model.arch);
+    id.model_name           = model.name;
+    id.model_fingerprint    = continuum_model_fingerprint();
+    id.state_format_version = CONTINUUM_STATE_VERSION;
+    id.n_layer              = hparams.n_layer();
+    id.n_vocab              = model.vocab.n_tokens();
+    id.n_embd               = hparams.n_embd;
+    id.n_ctx_train          = hparams.n_ctx_train;
+    id.n_ctx_seq            = cparams.n_ctx_seq;
+    id.rope_type            = int32_t(hparams.rope_type);
+    id.rope_freq_base       = cparams.rope_freq_base;
+    id.rope_freq_scale      = cparams.rope_freq_scale;
+    id.v_trans              = !cparams.flash_attn;
+    id.flash_attn           = cparams.flash_attn;
+    id.basinkv_enabled      = (nemo_basinkv != nullptr);
+    id.basinkv_page_tokens  = nemo_basinkv ? llama_basinkv::PAGE_TOKENS : 0;
+    id.basinkv_head_dim     = nemo_basinkv ? llama_basinkv::HEAD_DIM : 0;
+    id.indexer_top_k        = hparams.indexer_top_k;
+    id.indexer_head_size    = hparams.indexer_head_size;
+
+    const auto * hyb_idx = dynamic_cast<const llama_memory_hybrid_idx *>(memory.get());
+    const auto * hyb     = dynamic_cast<const llama_memory_hybrid *>(memory.get());
+    id.is_recurrent = (hyb != nullptr || hyb_idx != nullptr || dynamic_cast<const llama_memory_recurrent *>(memory.get()) != nullptr);
+
+    id.type_k = ggml_type_name(GGML_TYPE_F16);
+    id.type_v = ggml_type_name(GGML_TYPE_F16);
+    id.type_idx = "";
+    if (hyb_idx) {
+        if (const auto * kv = hyb_idx->get_mem_attn()) {
+            id.v_trans = kv->is_v_trans();
+            if (!id.basinkv_enabled) {
+                for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+                    if (hparams.is_recr(il)) continue;
+                    if (auto * tk = kv->get_k_storage(int32_t(il))) id.type_k = ggml_type_name(tk->type);
+                    if (auto * tv = kv->get_v_storage(int32_t(il))) id.type_v = ggml_type_name(tv->type);
+                    break;
+                }
+            }
+        }
+        if (const auto * kidx = hyb_idx->get_mem_idx()) {
+            for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+                if (hparams.is_recr(il)) continue;
+                if (auto * ti = kidx->get_k_storage(int32_t(il))) {
+                    id.type_idx = ggml_type_name(ti->type);
+                    break;
+                }
+            }
+        }
+    } else if (hyb) {
+        if (const auto * kv = hyb->get_mem_attn()) {
+            id.v_trans = kv->is_v_trans();
+            for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+                if (hparams.is_recr(il)) continue;
+                if (auto * tk = kv->get_k_storage(int32_t(il))) id.type_k = ggml_type_name(tk->type);
+                if (auto * tv = kv->get_v_storage(int32_t(il))) id.type_v = ggml_type_name(tv->type);
+                break;
+            }
+        }
+    }
+
+    id.n_tokens      = uint32_t(n_tokens);
+    id.tokens_sha256 = continuum_tokens_sha256(tokens, n_tokens);
+    id.pos_min       = n_tokens > 0 ? 0 : 0;
+    id.pos_max       = n_tokens > 0 ? int32_t(n_tokens) - 1 : -1;
+    id.seq_id        = int32_t(seq_id);
+
+    // Hash extra architecture/runtime flags that affect state semantics.
+    continuum_sha256_ctx ec;
+    ec.update(&cparams.causal_attn, sizeof(cparams.causal_attn));
+    ec.update(&cparams.yarn_ext_factor, sizeof(cparams.yarn_ext_factor));
+    ec.update(&cparams.yarn_attn_factor, sizeof(cparams.yarn_attn_factor));
+    ec.update(&cparams.n_ctx_orig_yarn, sizeof(cparams.n_ctx_orig_yarn));
+    ec.update(&model.attn_rot, sizeof(model.attn_rot));
+    id.extra_config_hash = ec.final_hex();
+}
+
+continuum_save_result llama_context::continuum_save(
+        const continuum_config & cfg,
+        const llama_token * tokens,
+        size_t n_tokens,
+        const continuum_save_options & opts) {
+    continuum_save_result res;
+    const int64_t t0 = ggml_time_us();
+
+    if (cfg.disabled) {
+        res.error = "continuum cache is disabled";
+        return res;
+    }
+    if (!memory || !tokens || n_tokens == 0) {
+        res.error = "cannot save empty context state";
+        return res;
+    }
+
+    // Settle all outstanding CUDA/async work before reading state.
+    synchronize();
+
+    continuum_store store(cfg);
+    if (!store.ensure_dirs(res.error)) {
+        return res;
+    }
+
+    continuum_manifest manifest;
+    continuum_fill_identity(manifest.identity, tokens, n_tokens, opts.seq_id);
+    manifest.parent_ckpt_id = opts.parent_ckpt_id;
+
+    uint64_t total_written = 0;
+    uint64_t total_dedup   = 0;
+
+    auto add_blob_mem = [&](const std::string & name, const std::string & kind, const void * data, size_t len, const std::string & meta_json) -> bool {
+        std::string sha;
+        uint64_t wb = 0, db = 0;
+        if (!store.put_blob_mem(data, len, sha, wb, db, res.error)) return false;
+        total_written += wb;
+        total_dedup   += db;
+        manifest.components.push_back({name, kind, 1, sha, uint64_t(len), meta_json});
+        return true;
+    };
+
+    // 1. Exact token IDs + sequence ownership metadata.
+    if (!add_blob_mem("tokens", "tokens_i32", tokens, n_tokens * sizeof(llama_token),
+            format("{\"n_tokens\":%zu,\"seq_id\":%d,\"pos_min\":0,\"pos_max\":%d}", n_tokens, int(opts.seq_id), int(n_tokens) - 1))) {
+        return res;
+    }
+
+    // 2. Architecture-aware memory components.
+    auto * hyb_idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+    if (hyb_idx && nemo_basinkv) {
+        // 2a. Dummy attention cell metadata only (no 1-cell dummy tensor data).
+        {
+            std::string sha;
+            uint64_t bytes = 0, wb = 0, db = 0;
+            const bool ok = store.put_blob_stream([&](continuum_blob_sink & sink, std::string & e) {
+                try {
+                    continuum_io_write_stream io(sink);
+                    hyb_idx->state_write_attn_meta(io, opts.seq_id);
+                    return true;
+                } catch (const std::exception & ex) {
+                    e = ex.what();
+                    return false;
+                }
+            }, sha, bytes, wb, db, res.error);
+            if (!ok) return res;
+            total_written += wb;
+            total_dedup   += db;
+            manifest.components.push_back({"attn_meta", "kv_cells_meta_v1", 1, sha, bytes, "{\"dummy_storage\":true}"});
+        }
+        // 2b. BasinKV paged lossless F16 state (content-addressed 8 MiB page chunks).
+        {
+            std::string bkv_meta_sha;
+            uint64_t bkv_meta_bytes = 0, bkv_logical = 0, bkv_wb = 0, bkv_db = 0;
+            if (!nemo_basinkv->continuum_export(uint32_t(n_tokens), store, bkv_meta_sha, bkv_meta_bytes, bkv_logical, bkv_wb, bkv_db, res.error)) {
+                return res;
+            }
+            total_written += bkv_wb;
+            total_dedup   += bkv_db;
+            // Register chunk blobs inside manifest so GC/orphan sweeps preserve every chunk!
+            std::vector<uint8_t> meta_raw;
+            if (!store.read_blob_mem(bkv_meta_sha, bkv_meta_bytes, false, meta_raw, res.error)) {
+                return res;
+            }
+            manifest.components.push_back({"basinkv_meta", "basinkv_meta_v1", 1, bkv_meta_sha, bkv_meta_bytes, ""});
+            // Parse chunk entries directly to register each chunk as a manifest component.
+            const std::string ms(meta_raw.begin(), meta_raw.end());
+            size_t pos = 0;
+            int cidx = 0;
+            while ((pos = ms.find("\"blob\":\"", pos)) != std::string::npos) {
+                pos += 8;
+                if (pos + 64 > ms.size()) break;
+                const std::string csha = ms.substr(pos, 64);
+                size_t bpos = ms.find("\"bytes\":", pos);
+                uint64_t cbytes = 0;
+                if (bpos != std::string::npos) {
+                    cbytes = std::strtoull(ms.c_str() + bpos + 8, nullptr, 10);
+                }
+                if (continuum_is_valid_hex64(csha) && cbytes > 0) {
+                    manifest.components.push_back({"basinkv_c" + std::to_string(cidx++), "basinkv_chunk_v1", 1, csha, cbytes, ""});
+                }
+            }
+        }
+        // 2c. GDP/GDN recurrent + convolutional state.
+        {
+            std::string sha;
+            uint64_t bytes = 0, wb = 0, db = 0;
+            const bool ok = store.put_blob_stream([&](continuum_blob_sink & sink, std::string & e) {
+                try {
+                    continuum_io_write_stream io(sink);
+                    hyb_idx->state_write_recr(io, opts.seq_id);
+                    return true;
+                } catch (const std::exception & ex) {
+                    e = ex.what();
+                    return false;
+                }
+            }, sha, bytes, wb, db, res.error);
+            if (!ok) return res;
+            total_written += wb;
+            total_dedup   += db;
+            manifest.components.push_back({"recr_state", "recurrent_v1", 1, sha, bytes, ""});
+        }
+        // 2d. Lightning Indexer keys and metadata.
+        if (hyb_idx->get_mem_idx()) {
+            std::string sha;
+            uint64_t bytes = 0, wb = 0, db = 0;
+            const bool ok = store.put_blob_stream([&](continuum_blob_sink & sink, std::string & e) {
+                try {
+                    continuum_io_write_stream io(sink);
+                    hyb_idx->state_write_idx(io, opts.seq_id);
+                    return true;
+                } catch (const std::exception & ex) {
+                    e = ex.what();
+                    return false;
+                }
+            }, sha, bytes, wb, db, res.error);
+            if (!ok) return res;
+            total_written += wb;
+            total_dedup   += db;
+            manifest.components.push_back({"idx_kv", "kv_cache_v1", 1, sha, bytes, ""});
+        }
+    } else if (memory->supports_state_io()) {
+        // Generic llama.cpp memory state (standard KV, hybrid, recurrent, etc.).
+        std::string sha;
+        uint64_t bytes = 0, wb = 0, db = 0;
+        const bool ok = store.put_blob_stream([&](continuum_blob_sink & sink, std::string & e) {
+            try {
+                continuum_io_write_stream io(sink);
+                memory->state_write(io, opts.seq_id, 0);
+                return true;
+            } catch (const std::exception & ex) {
+                e = ex.what();
+                return false;
+            }
+        }, sha, bytes, wb, db, res.error);
+        if (!ok) return res;
+        total_written += wb;
+        total_dedup   += db;
+        manifest.components.push_back({"memory_state", "llama_memory_v1", 1, sha, bytes, ""});
+    } else {
+        res.error = "current memory backend does not support Continuum serialization";
+        return res;
+    }
+
+    // 3. Pending FP32 output logits (when available).
+    if (opts.include_logits && logits.data != nullptr && n_outputs > 0) {
+        const size_t n_vocab = model.vocab.n_tokens();
+        if (logits.size >= n_vocab) {
+            const float * last_logits = logits.data + size_t(n_outputs - 1) * n_vocab;
+            if (!add_blob_mem("logits", "f32_vector", last_logits, n_vocab * sizeof(float),
+                    format("{\"n_vocab\":%zu}", n_vocab))) {
+                return res;
+            }
+        }
+    }
+
+    // 4. Optional serialized sampler state (RNG, repetition history, params).
+    if (opts.include_sampler && !opts.sampler_blob.empty()) {
+        if (!add_blob_mem("sampler", "sampler_state_v1", opts.sampler_blob.data(), opts.sampler_blob.size(), opts.sampler_meta_json)) {
+            return res;
+        }
+    }
+
+    // 5. Independent expert residency manifest (identities + placement + reuse policy, NO weights).
+    if (opts.save_experts && moe_cache && moe_cache->has_nemo_pager()) {
+        std::vector<uint8_t> exp_data;
+        std::string exp_err;
+        if (moe_cache->nemo_pager_export_manifest(manifest.identity.model_fingerprint, exp_data, exp_err)) {
+            std::string eid, esha;
+            uint64_t ewb = 0;
+            if (!store.put_expert_manifest(exp_data.data(), exp_data.size(), eid, esha, ewb, res.error)) {
+                return res;
+            }
+            manifest.expert_manifest        = eid;
+            manifest.expert_manifest_sha256 = esha;
+            manifest.expert_manifest_bytes  = uint64_t(exp_data.size());
+            total_written += ewb;
+            res.expert_manifest = eid;
+        }
+    }
+
+    // 6. Atomically publish versioned manifest (enforces budget, rejects if over cap).
+    if (!store.publish_manifest(manifest, opts.pin, opts.name, res.manifest_path, res.physical_bytes, res.error)) {
+        return res;
+    }
+
+    res.ok                = true;
+    res.ckpt_id           = manifest.ckpt_id;
+    res.name              = manifest.name;
+    res.n_tokens          = manifest.identity.n_tokens;
+    res.logical_bytes     = manifest.logical_bytes;
+    res.written_bytes     = total_written;
+    res.dedup_saved_bytes = total_dedup;
+    res.save_ms           = (ggml_time_us() - t0) * 1e-3;
+    return res;
+}
+
+continuum_restore_result llama_context::continuum_restore(
+        const continuum_config & cfg,
+        const continuum_restore_options & opts) {
+    continuum_restore_result res;
+    res.expert_mode = continuum_expert_mode_name(opts.expert_mode);
+    const int64_t t0 = ggml_time_us();
+
+    if (cfg.disabled) {
+        res.error = "continuum cache is disabled";
+        return res;
+    }
+    if (!memory) {
+        res.error = "no memory backend available for restore";
+        return res;
+    }
+
+    synchronize();
+
+    continuum_store store(cfg);
+    continuum_manifest manifest;
+    if (!store.load_manifest(opts.ckpt_id_or_name, manifest, res.error)) {
+        return res;
+    }
+
+    // Protect checkpoint against concurrent GC eviction while restoring.
+    struct active_guard {
+        std::string id;
+        explicit active_guard(std::string s) : id(std::move(s)) { continuum_store::pin_active(id); }
+        ~active_guard() { continuum_store::unpin_active(id); }
+    } agu(manifest.ckpt_id);
+
+    // Validate compatibility before mutating live context state.
+    continuum_identity cur_id;
+    continuum_fill_identity(cur_id, nullptr, 0, opts.seq_id);
+    if (!continuum_identity_compatible(manifest.identity, cur_id, res.error)) {
+        return res;
+    }
+
+    // 1. Restore & verify exact token IDs first.
+    const auto * tc = manifest.find("tokens");
+    if (!tc) {
+        res.error = "manifest missing tokens component";
+        return res;
+    }
+    std::vector<uint8_t> tok_raw;
+    if (!store.read_blob_mem(tc->blob, tc->bytes, opts.verify_checksums, tok_raw, res.error)) {
+        return res;
+    }
+    res.context_read_bytes += tok_raw.size();
+    if (tok_raw.size() != size_t(manifest.identity.n_tokens) * sizeof(llama_token)) {
+        res.error = "token component size mismatch";
+        return res;
+    }
+    res.tokens.resize(manifest.identity.n_tokens);
+    std::memcpy(res.tokens.data(), tok_raw.data(), tok_raw.size());
+    if (continuum_tokens_sha256(res.tokens.data(), res.tokens.size()) != manifest.identity.tokens_sha256) {
+        res.error = "token digest mismatch";
+        return res;
+    }
+
+    // 2. Restore memory components atomically (fail closed on any error).
+    uint64_t h2d_total = 0;
+    auto * hyb_idx = dynamic_cast<llama_memory_hybrid_idx *>(memory.get());
+    if (hyb_idx && nemo_basinkv) {
+        const auto * c_attn = manifest.find("attn_meta");
+        const auto * c_bkv  = manifest.find("basinkv_meta");
+        const auto * c_recr = manifest.find("recr_state");
+        const auto * c_idx  = manifest.find("idx_kv");
+        if (!c_attn || !c_bkv || !c_recr || (hyb_idx->get_mem_idx() && !c_idx)) {
+            res.error = "manifest missing required NemoChonk BasinKV/hybrid components";
+            return res;
+        }
+
+        // Pre-verify checksums fail-closed? We stream-verify each component during restore,
+        // and drop all caches + reset BasinKV on ANY error.
+        try {
+            continuum_io_read_stream io_attn(store.blob_path(c_attn->blob), c_attn->blob, c_attn->bytes, opts.verify_checksums);
+            continuum_io_read_stream io_recr(store.blob_path(c_recr->blob), c_recr->blob, c_recr->bytes, opts.verify_checksums);
+            std::unique_ptr<continuum_io_read_stream> io_idx;
+            if (c_idx) {
+                io_idx = std::make_unique<continuum_io_read_stream>(store.blob_path(c_idx->blob), c_idx->blob, c_idx->bytes, opts.verify_checksums);
+            }
+            hyb_idx->state_read_components(&io_attn, true, &io_recr, io_idx.get(), opts.seq_id);
+            io_attn.finalize();
+            io_recr.finalize();
+            res.context_read_bytes += io_attn.n_bytes() + io_recr.n_bytes();
+            h2d_total += io_recr.get_h2d_bytes();
+            if (io_idx) {
+                io_idx->finalize();
+                res.context_read_bytes += io_idx->n_bytes();
+                h2d_total += io_idx->get_h2d_bytes();
+            }
+        } catch (const std::exception & e) {
+            memory->clear(true);
+            nemo_basinkv->reset();
+            res.error = std::string("hybrid state restore failed: ") + e.what();
+            return res;
+        }
+
+        uint64_t bkv_rb = 0, bkv_h2d = 0;
+        uint32_t bkv_toks = 0;
+        if (!nemo_basinkv->continuum_import(store, c_bkv->blob, c_bkv->bytes, opts.verify_checksums, bkv_rb, bkv_h2d, bkv_toks, res.error)) {
+            memory->clear(true);
+            nemo_basinkv->reset();
+            return res;
+        }
+        if (bkv_toks != manifest.identity.n_tokens) {
+            memory->clear(true);
+            nemo_basinkv->reset();
+            res.error = "BasinKV token count mismatch against manifest";
+            return res;
+        }
+        res.context_read_bytes += bkv_rb;
+        h2d_total += bkv_h2d;
+    } else if (memory->supports_state_io()) {
+        const auto * c_mem = manifest.find("memory_state");
+        if (!c_mem) {
+            res.error = "manifest missing memory_state component";
+            return res;
+        }
+        try {
+            continuum_io_read_stream io_mem(store.blob_path(c_mem->blob), c_mem->blob, c_mem->bytes, opts.verify_checksums);
+            memory->state_read(io_mem, opts.seq_id, 0);
+            io_mem.finalize();
+            res.context_read_bytes += io_mem.n_bytes();
+            h2d_total += io_mem.get_h2d_bytes();
+        } catch (const std::exception & e) {
+            memory->clear(true);
+            res.error = std::string("memory state restore failed: ") + e.what();
+            return res;
+        }
+    } else {
+        res.error = "incompatible memory backend for checkpoint restore";
+        return res;
+    }
+
+    // 3. Restore pending FP32 logits if present.
+    if (opts.restore_logits) {
+        if (const auto * lc = manifest.find("logits")) {
+            std::vector<uint8_t> lraw;
+            if (!store.read_blob_mem(lc->blob, lc->bytes, opts.verify_checksums, lraw, res.error)) {
+                memory->clear(true);
+                if (nemo_basinkv) nemo_basinkv->reset();
+                return res;
+            }
+            const size_t n_vocab = model.vocab.n_tokens();
+            if (lraw.size() != n_vocab * sizeof(float)) {
+                memory->clear(true);
+                if (nemo_basinkv) nemo_basinkv->reset();
+                res.error = "logits blob size mismatch";
+                return res;
+            }
+            output_reserve(1);
+            if (logits.data && logits.size >= n_vocab) {
+                std::memcpy(logits.data, lraw.data(), lraw.size());
+                n_outputs = 1;
+                if (output_ids.empty()) output_ids.resize(cparams.n_batch, -1);
+                std::fill(output_ids.begin(), output_ids.end(), -1);
+                output_ids[0] = 0;
+                res.logits_restored = true;
+            }
+            res.context_read_bytes += lraw.size();
+        }
+    }
+
+    // 4. Load optional sampler state blob for caller (server).
+    if (const auto * sc = manifest.find("sampler")) {
+        if (!store.read_blob_mem(sc->blob, sc->bytes, opts.verify_checksums, res.sampler_blob, res.error)) {
+            memory->clear(true);
+            if (nemo_basinkv) nemo_basinkv->reset();
+            return res;
+        }
+        res.sampler_meta_json = sc->meta_json;
+        res.sampler_restored  = true;
+        res.context_read_bytes += res.sampler_blob.size();
+    }
+
+    // 5. Independent expert residency restoration (charged separately).
+    if (moe_cache && moe_cache->has_nemo_pager()) {
+        std::vector<uint8_t> exp_data;
+        const uint8_t * exp_ptr = nullptr;
+        size_t exp_sz = 0;
+        if (opts.expert_mode == CONTINUUM_EXPERT_SEED) {
+            if (opts.expert_manifest_path.empty()) {
+                res.error = "expert_mode=seed requires expert_manifest";
+                return res;
+            }
+            if (!store.read_expert_manifest(opts.expert_manifest_path, exp_data, res.error)) {
+                return res;
+            }
+            exp_ptr = exp_data.data();
+            exp_sz  = exp_data.size();
+        } else if (opts.expert_mode == CONTINUUM_EXPERT_SAVED) {
+            if (manifest.expert_manifest.empty()) {
+                res.error = "checkpoint has no saved expert manifest (use expert_mode=empty or seed)";
+                return res;
+            }
+            if (!store.read_expert_manifest(manifest.expert_manifest, exp_data, res.error)) {
+                return res;
+            }
+            exp_ptr = exp_data.data();
+            exp_sz  = exp_data.size();
+        }
+        if (!moe_cache->nemo_pager_import_manifest(
+                manifest.identity.model_fingerprint,
+                exp_ptr, exp_sz,
+                int(opts.expert_mode),
+                opts.restore_reuse_policy,
+                &res.expert_stats.ssd_read_bytes,
+                &res.expert_stats.h2d_bytes,
+                &res.expert_stats.gpu_loaded,
+                &res.expert_stats.host_loaded,
+                &res.expert_stats.gpu_slots,
+                &res.expert_stats.host_slots,
+                &res.expert_stats.restore_ms,
+                res.error)) {
+            return res;
+        }
+    }
+
+    (void) store.touch_manifest(manifest.ckpt_id);
+
+    res.ok                = true;
+    res.ckpt_id           = manifest.ckpt_id;
+    res.name              = manifest.name;
+    res.n_tokens          = manifest.identity.n_tokens;
+    res.context_h2d_bytes = h2d_total;
+    res.restore_ms        = (ggml_time_us() - t0) * 1e-3;
+    res.peak_rss_bytes    = continuum_current_peak_rss_bytes();
+    return res;
+}
+
+bool llama_continuum_fill_identity(const struct llama_context * ctx, const llama_token * tokens, size_t n_tokens, llama_seq_id seq_id, continuum_identity & out_id) {
+    if (!ctx) return false;
+    ctx->continuum_fill_identity(out_id, tokens, n_tokens, seq_id);
+    return true;
+}
+
+bool llama_continuum_save(struct llama_context * ctx, const continuum_config & cfg, const llama_token * tokens, size_t n_tokens, const continuum_save_options & opts, continuum_save_result & out_res) {
+    if (!ctx) {
+        out_res.error = "null context";
+        return false;
+    }
+    out_res = ctx->continuum_save(cfg, tokens, n_tokens, opts);
+    return out_res.ok;
+}
+
+bool llama_continuum_restore(struct llama_context * ctx, const continuum_config & cfg, const continuum_restore_options & opts, continuum_restore_result & out_res) {
+    if (!ctx) {
+        out_res.error = "null context";
+        return false;
+    }
+    out_res = ctx->continuum_restore(cfg, opts);
+    return out_res.ok;
+}
+
+bool llama_context::continuum_pending_logits(std::string & out_sha256, llama_token & out_top_tok, float & out_top_logit) const {
+    if (n_outputs == 0 || logits.data == nullptr) return false;
+    const size_t n_vocab = model.vocab.n_tokens();
+    const float * l = logits.data + size_t(n_outputs - 1) * n_vocab;
+    if (!l || n_vocab == 0 || logits.size < n_vocab) return false;
+    out_sha256 = continuum_sha256_hex(l, n_vocab * sizeof(float));
+    out_top_tok = 0;
+    out_top_logit = l[0];
+    for (size_t i = 1; i < n_vocab; ++i) {
+        if (l[i] > out_top_logit) {
+            out_top_logit = l[i];
+            out_top_tok = llama_token(i);
+        }
+    }
+    return true;
+}
+
+bool llama_continuum_has_pending_logits(const struct llama_context * ctx, std::string & out_sha256, llama_token & out_top_tok, float & out_top_logit) {
+    if (!ctx) return false;
+    return ctx->continuum_pending_logits(out_sha256, out_top_tok, out_top_logit);
 }
 
 float * llama_get_embeddings_nextn(llama_context * ctx) {

@@ -90,6 +90,7 @@ llama_kv_cache::llama_kv_cache(
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     host_backed(host_backed),
+    dummy_storage(dummy_storage),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
     other(static_cast<llama_kv_cache *>(mem_other)),
     v_cells_impl(other ? other->v_cells_impl : std::make_shared<llama_kv_cells_vec>()),
@@ -2620,6 +2621,81 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 
         state_write_meta(io, cr, seq_id);
         state_write_data(io, cr);
+    }
+}
+
+void llama_kv_cache::state_write_meta_only(llama_io_write_i & io, llama_seq_id seq_id) const {
+    if (other) {
+        return;
+    }
+
+    io.write(&n_stream, sizeof(n_stream));
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        cell_ranges_t cr { s, {} };
+        uint32_t cell_count = 0;
+        const auto & cells = v_cells[s];
+        uint32_t cell_range_begin = cells.size();
+
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            bool add_cell = !cells.is_empty(i) && (seq_id == -1 || cells.seq_has(i, seq_id));
+            if (add_cell) {
+                ++cell_count;
+                if (cell_range_begin == cells.size()) {
+                    cell_range_begin = i;
+                }
+            } else if (cell_range_begin != cells.size()) {
+                cr.data.emplace_back(cell_range_begin, i);
+                cell_range_begin = cells.size();
+            }
+        }
+        if (cell_range_begin != cells.size()) {
+            cr.data.emplace_back(cell_range_begin, cells.size());
+        }
+
+        io.write(&cell_count, sizeof(cell_count));
+        if (cell_count > 0) {
+            state_write_meta(io, cr, seq_id);
+        }
+    }
+}
+
+void llama_kv_cache::state_read_meta_only(llama_io_read_i & io, llama_seq_id seq_id, slot_info_vec_t * sinfos_out) {
+    if (other) {
+        return;
+    }
+
+    GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
+
+    if (sinfos_out) {
+        sinfos_out->assign(n_stream, slot_info{});
+    }
+
+    uint32_t n_stream_cur = 0;
+    io.read(&n_stream_cur, sizeof(n_stream_cur));
+    if (n_stream_cur != n_stream) {
+        throw std::runtime_error("n_stream mismatch");
+    }
+
+    if (seq_id == -1) {
+        clear(false);
+    }
+
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        uint32_t cell_count = 0;
+        io.read(&cell_count, sizeof(cell_count));
+        if (cell_count == 0) {
+            continue;
+        }
+        const uint32_t strm = seq_id == -1 ? s : seq_to_stream[seq_id];
+        slot_info sinfo;
+        if (!state_read_meta(io, strm, cell_count, sinfo, seq_id, nullptr)) {
+            state_clear(seq_id, strm, sinfo);
+            throw std::runtime_error("failed to restore kv cache metadata");
+        }
+        if (sinfos_out) {
+            (*sinfos_out)[s] = sinfo;
+        }
     }
 }
 

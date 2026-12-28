@@ -195,3 +195,16 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+// Betelgeuse Continuum persistent content-addressed context checkpoint API.
+struct continuum_config;
+struct continuum_identity;
+struct continuum_save_options;
+struct continuum_save_result;
+struct continuum_restore_options;
+struct continuum_restore_result;
+
+LLAMA_API bool llama_continuum_fill_identity(const struct llama_context * ctx, const llama_token * tokens, size_t n_tokens, llama_seq_id seq_id, continuum_identity & out_id);
+LLAMA_API bool llama_continuum_save(struct llama_context * ctx, const continuum_config & cfg, const llama_token * tokens, size_t n_tokens, const continuum_save_options & opts, continuum_save_result & out_res);
+LLAMA_API bool llama_continuum_restore(struct llama_context * ctx, const continuum_config & cfg, const continuum_restore_options & opts, continuum_restore_result & out_res);
+LLAMA_API bool llama_continuum_has_pending_logits(const struct llama_context * ctx, std::string & out_sha256, llama_token & out_top_tok, float & out_top_logit);

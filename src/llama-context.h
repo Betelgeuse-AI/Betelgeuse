@@ -28,6 +28,12 @@ struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
 class llama_basinkv;
+struct continuum_config;
+struct continuum_identity;
+struct continuum_save_options;
+struct continuum_save_result;
+struct continuum_restore_options;
+struct continuum_restore_result;
 class llama_nemo_bf16win;
 
 class llama_io_read_i;
@@ -217,6 +223,13 @@ struct llama_context {
             const char * filepath,
      const llama_token * tokens,
                 size_t   n_token_count);
+
+    // Betelgeuse Continuum persistent content-addressed state API.
+    std::string continuum_model_fingerprint() const;
+    void continuum_fill_identity(continuum_identity & id, const llama_token * tokens, size_t n_tokens, llama_seq_id seq_id) const;
+    continuum_save_result continuum_save(const continuum_config & cfg, const llama_token * tokens, size_t n_tokens, const continuum_save_options & opts);
+    continuum_restore_result continuum_restore(const continuum_config & cfg, const continuum_restore_options & opts);
+    bool continuum_pending_logits(std::string & out_sha256, llama_token & out_top_tok, float & out_top_logit) const;
 
     //
     // perf

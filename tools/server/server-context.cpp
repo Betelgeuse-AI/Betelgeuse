@@ -28,6 +28,7 @@
 #include "llama.h"
 #include "src/llama-vocab.h"
 #include "src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
+#include "src/llama-continuum.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -1016,6 +1017,9 @@ struct server_slot {
     void prompt_clear() {
         recr_snaps.clear();
         recr_prompt_end = -1;
+        continuum_has_logits = false;
+        continuum_logits_n_tokens = 0;
+        continuum_sampler_blob.clear();
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
 
         if (ctx_tgt) {
@@ -1024,6 +1028,10 @@ struct server_slot {
 
         prompt.clear();
     }
+
+    bool continuum_has_logits = false;
+    int32_t continuum_logits_n_tokens = 0;
+    std::vector<uint8_t> continuum_sampler_blob;
 
     std::vector<common_adapter_lora_info> lora;
     int32_t alora_invocation_start = -1;
@@ -5160,6 +5168,160 @@ public:
                     res->t_ms     = t_restore_ms;
                     queue_results.send(std::move(res));
                 } break;
+            case SERVER_TASK_TYPE_CONTINUUM_SAVE:
+                {
+                    const auto & ca = task.continuum_action;
+                    server_slot * slot = get_slot_by_id(ca.id_slot);
+                    if (slot == nullptr) {
+                        send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    if (slot->is_processing()) {
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+                    const auto & stoks = slot->prompt.tokens.get_text_tokens();
+                    if (stoks.empty()) {
+                        send_error(task, "Slot has no populated context to save", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    continuum_config ccfg = continuum_config::from_env();
+                    continuum_save_options opts;
+                    opts.name            = ca.name;
+                    opts.pin             = ca.pin;
+                    opts.save_experts    = ca.save_experts;
+                    opts.include_logits  = ca.include_logits;
+                    opts.include_sampler = ca.include_sampler;
+                    opts.seq_id          = slot->id;
+                    if (ca.include_sampler && slot->smpl) {
+                        common_sampler_export_state(slot->smpl.get(), opts.sampler_blob, opts.sampler_meta_json);
+                    }
+                    continuum_save_result sres;
+                    llama_continuum_save(ctx_tgt, ccfg, stoks.data(), stoks.size(), opts, sres);
+                    if (!sres.ok) {
+                        send_error(task, "Continuum save failed: " + sres.error, ERROR_TYPE_SERVER);
+                        break;
+                    }
+                    auto res = std::make_unique<server_task_result_router>();
+                    res->id = task.id;
+                    res->data = json{
+                        {"ok", true},
+                        {"ckpt_id", sres.ckpt_id},
+                        {"name", sres.name},
+                        {"manifest_path", sres.manifest_path},
+                        {"expert_manifest", sres.expert_manifest},
+                        {"n_tokens", sres.n_tokens},
+                        {"logical_bytes", sres.logical_bytes},
+                        {"written_bytes", sres.written_bytes},
+                        {"dedup_saved_bytes", sres.dedup_saved_bytes},
+                        {"physical_bytes", sres.physical_bytes},
+                        {"save_ms", sres.save_ms},
+                    };
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_CONTINUUM_RESTORE:
+                {
+                    const auto & ca = task.continuum_action;
+                    server_slot * slot = get_slot_by_id(ca.id_slot);
+                    if (slot == nullptr) {
+                        send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    if (slot->is_processing()) {
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+                    continuum_expert_mode emode = CONTINUUM_EXPERT_EMPTY;
+                    if (!continuum_parse_expert_mode(ca.expert_mode, emode)) {
+                        send_error(task, "Invalid expert_mode (expected empty|seed|saved|preserve)", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    continuum_config ccfg = continuum_config::from_env();
+                    continuum_restore_options opts;
+                    opts.ckpt_id_or_name      = ca.ckpt_id_or_name;
+                    opts.seq_id               = slot->id;
+                    opts.expert_mode          = emode;
+                    opts.expert_manifest_path = ca.expert_manifest;
+                    opts.restore_reuse_policy = ca.restore_reuse_policy;
+                    opts.verify_checksums     = ca.verify_checksums;
+                    opts.restore_logits       = ca.restore_logits;
+                    continuum_restore_result rres;
+                    llama_continuum_restore(ctx_tgt, ccfg, opts, rres);
+                    if (!rres.ok) {
+                        slot->prompt_clear();
+                        send_error(task, "Continuum restore failed: " + rres.error, ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    slot->prompt.clear();
+                    slot->recr_snaps.clear();
+                    slot->recr_prompt_end = int32_t(rres.n_tokens);
+                    slot->prompt.tokens.insert(rres.tokens);
+                    slot->continuum_has_logits      = rres.logits_restored;
+                    slot->continuum_logits_n_tokens = rres.logits_restored ? int32_t(rres.n_tokens) : 0;
+                    slot->continuum_sampler_blob    = std::move(rres.sampler_blob);
+                    json out = {
+                        {"ok", true},
+                        {"ckpt_id", rres.ckpt_id},
+                        {"name", rres.name},
+                        {"n_tokens", rres.n_tokens},
+                        {"logits_restored", rres.logits_restored},
+                        {"sampler_restored", rres.sampler_restored},
+                        {"expert_mode", rres.expert_mode},
+                        {"context_read_bytes", rres.context_read_bytes},
+                        {"context_h2d_bytes", rres.context_h2d_bytes},
+                        {"restore_ms", rres.restore_ms},
+                        {"expert_read_bytes", rres.expert_stats.ssd_read_bytes},
+                        {"expert_h2d_bytes", rres.expert_stats.h2d_bytes},
+                        {"expert_restore_ms", rres.expert_stats.restore_ms},
+                        {"expert_gpu_loaded", rres.expert_stats.gpu_loaded},
+                        {"expert_host_loaded", rres.expert_stats.host_loaded},
+                        {"expert_gpu_slots", rres.expert_stats.gpu_slots},
+                        {"expert_host_slots", rres.expert_stats.host_slots},
+                        {"peak_rss_bytes", rres.peak_rss_bytes},
+                    };
+                    if (ca.return_logits_sha256 && rres.logits_restored) {
+                        std::string lsha;
+                        llama_token top_tok = -1;
+                        float top_logit = 0.0f;
+                        if (llama_continuum_has_pending_logits(ctx_tgt, lsha, top_tok, top_logit)) {
+                            out["logits_sha256"] = lsha;
+                            out["top_token"]     = top_tok;
+                            out["top_logit"]     = top_logit;
+                        }
+                    }
+                    auto res = std::make_unique<server_task_result_router>();
+                    res->id = task.id;
+                    res->data = std::move(out);
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_CONTINUUM_PREFIX:
+                {
+                    const auto & ca = task.continuum_action;
+                    continuum_config ccfg = continuum_config::from_env();
+                    continuum_store store(ccfg);
+                    continuum_identity cur_id;
+                    llama_continuum_fill_identity(ctx_tgt, ca.prefix_tokens.data(), ca.prefix_tokens.size(), 0, cur_id);
+                    uint32_t match_len = 0;
+                    continuum_manifest matched;
+                    std::string err;
+                    const bool found = store.find_longest_prefix(cur_id, ca.prefix_tokens.data(), ca.prefix_tokens.size(), match_len, matched, err);
+                    auto res = std::make_unique<server_task_result_router>();
+                    res->id = task.id;
+                    if (found) {
+                        res->data = json{
+                            {"found", true},
+                            {"ckpt_id", matched.ckpt_id},
+                            {"name", matched.name},
+                            {"match_len", match_len},
+                            {"is_recurrent", matched.identity.is_recurrent},
+                            {"expert_manifest", matched.expert_manifest},
+                        };
+                    } else {
+                        res->data = json{{"found", false}, {"match_len", 0}};
+                        if (!err.empty()) res->data["error"] = err;
+                    }
+                    queue_results.send(std::move(res));
+                } break;
             case SERVER_TASK_TYPE_SLOT_ERASE:
                 {
                     const int id_slot = task.slot_action.id_slot;
@@ -6476,6 +6638,86 @@ public:
                             } else {
                                 // if we don't cache the prompt, we have to remove all previous tokens
                                 n_past = 0;
+                            }
+
+                            // Optional P1 automatic Continuum prefix-cache lookup (default OFF).
+                            static const bool auto_continuum = []() {
+                                const char * e = std::getenv("BEL_CONTINUUM_AUTO_PREFIX");
+                                return e && std::atoi(e) != 0;
+                            }();
+                            if (auto_continuum && slot.task->params.cache_prompt && !slot.task->is_stateless() && !input_tokens.has_mtmd) {
+                                continuum_config ccfg = continuum_config::from_env();
+                                if (!ccfg.disabled) {
+                                    continuum_store cstore(ccfg);
+                                    const auto & itoks = input_tokens.get_text_tokens();
+                                    continuum_identity cid;
+                                    llama_continuum_fill_identity(ctx_tgt, itoks.data(), itoks.size(), slot.id, cid);
+                                    uint32_t mlen = 0;
+                                    continuum_manifest cm;
+                                    std::string cerr;
+                                    if (cstore.find_longest_prefix(cid, itoks.data(), itoks.size(), mlen, cm, cerr) && int(mlen) > n_past) {
+                                        continuum_restore_options ropts;
+                                        ropts.ckpt_id_or_name = cm.ckpt_id;
+                                        ropts.seq_id = slot.id;
+                                        ropts.expert_mode = CONTINUUM_EXPERT_PRESERVE;
+                                        ropts.verify_checksums = true;
+                                        continuum_restore_result rres;
+                                        llama_continuum_restore(ctx_tgt, ccfg, ropts, rres);
+                                        if (rres.ok) {
+                                            slot.prompt.clear();
+                                            slot.recr_snaps.clear();
+                                            slot.recr_prompt_end = int32_t(rres.n_tokens);
+                                            slot.prompt.tokens.insert(rres.tokens);
+                                            slot.continuum_has_logits      = rres.logits_restored;
+                                            slot.continuum_logits_n_tokens = rres.logits_restored ? int32_t(rres.n_tokens) : 0;
+                                            slot.continuum_sampler_blob    = std::move(rres.sampler_blob);
+                                            n_past = int(rres.n_tokens);
+                                            SLT_INF(slot, "continuum auto-prefix restored %d tokens from %s in %.1f ms\n",
+                                                    n_past, rres.ckpt_id.substr(0, 12).c_str(), rres.restore_ms);
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Exact restored-logits fast path: emit first token without reprocessing or rolling back the prompt.
+                            if (slot.task->params.cache_prompt && !slot.task->is_stateless() &&
+                                slot.task->need_sampling() &&
+                                slot.continuum_has_logits &&
+                                n_past == slot.task->n_tokens() &&
+                                slot.continuum_logits_n_tokens == n_past) {
+                                slot.stats.n_prompt_cached = n_past;
+                                slot.stats.n_prompt_processed = 0;
+                                slot.stats.n_gen = 0;
+                                slot.init_sampler();
+                                if (!slot.continuum_sampler_blob.empty() && slot.smpl) {
+                                    common_sampler_import_state(slot.smpl.get(), slot.continuum_sampler_blob.data(), slot.continuum_sampler_blob.size());
+                                }
+                                slot.continuum_has_logits = false;
+                                slot.continuum_logits_n_tokens = 0;
+                                const llama_token id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, 0);
+                                common_sampler_accept(slot.smpl.get(), id, true);
+                                slot.state = SLOT_STATE_GENERATING;
+                                slot.i_batch = -1;
+                                slot.stats.n_gen = 1;
+                                slot.stats.update_prompt_last();
+                                slot.t_print_last = ggml_time_us();
+                                slot.n_gen_last = 0;
+                                slot.stats.update_gen_last();
+                                completion_token_output result;
+                                result.tok = id;
+                                result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok,
+                                        params_base.special || slot.task->params.sampling.preserved_tokens.find(result.tok) != slot.task->params.sampling.preserved_tokens.end());
+                                result.prob = 1.0f;
+                                if (!process_token(result, slot)) {
+                                    slot.print_timings();
+                                    send_final_response(slot);
+                                    slot.release();
+                                }
+                                return;
+                            }
+                            if (n_past < slot.task->n_tokens()) {
+                                slot.continuum_has_logits = false;
+                                slot.continuum_logits_n_tokens = 0;
                             }
 
                             llama_pos pos_next = slot.prompt.tokens.pos_next(n_past);
@@ -8960,6 +9202,285 @@ void server_routes::init_routes() {
         }
 
         res->error(format_error_response("Invalid action", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    };
+
+    // Betelgeuse Continuum persistent content-addressed checkpoint endpoints
+    auto parse_continuum_body = [](const std::string & s, json & out) -> bool {
+        if (s.empty()) {
+            out = json::object();
+            return true;
+        }
+        try {
+            out = json::parse(s);
+            return out.is_object();
+        } catch (const std::exception &) {
+            return false;
+        }
+    };
+    auto continuum_manifest_to_json = [](const continuum_manifest & m, bool include_components) -> json {
+        json j = {
+            {"ckpt_id", m.ckpt_id},
+            {"name", m.name},
+            {"format", m.format},
+            {"version", m.version},
+            {"pinned", m.pinned},
+            {"active", continuum_store::is_active(m.ckpt_id)},
+            {"created_unix", m.created_unix},
+            {"last_access_unix", m.last_access_unix},
+            {"logical_bytes", m.logical_bytes},
+            {"expert_manifest", m.expert_manifest},
+            {"expert_manifest_bytes", m.expert_manifest_bytes},
+            {"arch", m.identity.arch},
+            {"model_name", m.identity.model_name},
+            {"model_fingerprint", m.identity.model_fingerprint},
+            {"n_tokens", m.identity.n_tokens},
+            {"tokens_sha256", m.identity.tokens_sha256},
+            {"is_recurrent", m.identity.is_recurrent},
+            {"basinkv_enabled", m.identity.basinkv_enabled},
+        };
+        if (include_components) {
+            json comps = json::array();
+            for (const auto & c : m.components) {
+                comps.push_back({{"name", c.name}, {"kind", c.kind}, {"version", c.version}, {"blob", c.blob}, {"bytes", c.bytes}});
+            }
+            j["components"] = std::move(comps);
+        }
+        return j;
+    };
+
+    this->get_continuum = [this, continuum_manifest_to_json](const server_http_req &) {
+        auto res = create_response();
+        continuum_config cfg = continuum_config::from_env();
+        continuum_store store(cfg);
+        auto st = store.storage_stats();
+        std::vector<continuum_manifest> list;
+        std::string err;
+        (void) store.list_manifests(list, err);
+        json arr = json::array();
+        for (const auto & m : list) arr.push_back(continuum_manifest_to_json(m, false));
+        res->ok(json{
+            {"disabled", cfg.disabled},
+            {"root_dir", cfg.root_dir},
+            {"max_bytes", cfg.max_bytes},
+            {"ttl_seconds", cfg.ttl_seconds},
+            {"storage", {
+                {"physical_bytes", st.physical_bytes},
+                {"blob_physical_bytes", st.blob_physical_bytes},
+                {"expert_physical_bytes", st.expert_physical_bytes},
+                {"manifest_bytes", st.manifest_bytes},
+                {"logical_ref_bytes", st.logical_ref_bytes},
+                {"unique_blobs", st.unique_blobs},
+                {"manifests", st.manifests},
+                {"pinned_manifests", st.pinned_manifests},
+                {"expert_manifests", st.expert_manifests},
+                {"tmp_files", st.tmp_files},
+            }},
+            {"checkpoints", std::move(arr)},
+        });
+        return res;
+    };
+
+    this->get_continuum_one = [this, continuum_manifest_to_json](const server_http_req & req) {
+        auto res = create_response();
+        const std::string id = req.get_param("ckpt_id");
+        const bool verify = req.get_param("verify") == "1" || req.get_param("verify") == "true";
+        continuum_store store(continuum_config::from_env());
+        continuum_manifest m;
+        std::string err;
+        if (!store.load_manifest(id, m, err)) {
+            res->error(format_error_response(err, ERROR_TYPE_NOT_FOUND));
+            return res;
+        }
+        bool verified = false;
+        if (verify) {
+            if (!store.verify_manifest_blobs(m, true, err)) {
+                res->error(format_error_response("integrity check failed: " + err, ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            verified = true;
+        }
+        json out = continuum_manifest_to_json(m, true);
+        out["verified"] = verified;
+        res->ok(std::move(out));
+        return res;
+    };
+
+    this->post_continuum_inspect = [this, parse_continuum_body, continuum_manifest_to_json](const server_http_req & req) {
+        auto res = create_response();
+        json body;
+        if (!parse_continuum_body(req.body, body)) {
+            res->error(format_error_response("Invalid JSON body", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const std::string id = body.value("ckpt_id", body.value("name", ""));
+        const bool verify = body.value("verify", true);
+        continuum_store store(continuum_config::from_env());
+        continuum_manifest m;
+        std::string err;
+        if (!store.load_manifest(id, m, err)) {
+            res->error(format_error_response(err, ERROR_TYPE_NOT_FOUND));
+            return res;
+        }
+        bool verified = false;
+        if (verify) {
+            if (!store.verify_manifest_blobs(m, true, err)) {
+                res->error(format_error_response("integrity check failed: " + err, ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            verified = true;
+        }
+        json out = continuum_manifest_to_json(m, true);
+        out["verified"] = verified;
+        res->ok(std::move(out));
+        return res;
+    };
+
+    this->post_continuum_save = [this, parse_continuum_body](const server_http_req & req) {
+        auto res = create_response();
+        json body;
+        if (!parse_continuum_body(req.body, body)) {
+            res->error(format_error_response("Invalid JSON body", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        auto & rd = res->rd;
+        server_task task(SERVER_TASK_TYPE_CONTINUUM_SAVE);
+        task.id = rd.get_new_id();
+        task.continuum_action.id_slot         = body.value("id_slot", 0);
+        task.continuum_action.name            = body.value("name", "");
+        task.continuum_action.pin             = body.value("pin", false);
+        task.continuum_action.save_experts    = body.value("save_experts", true);
+        task.continuum_action.include_logits  = body.value("include_logits", true);
+        task.continuum_action.include_sampler = body.value("include_sampler", true);
+        rd.post_task(std::move(task));
+        auto result = rd.next(req.should_stop);
+        if (!result) return res;
+        if (result->is_error()) { res->error(result->to_json()); return res; }
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->post_continuum_restore = [this, parse_continuum_body](const server_http_req & req) {
+        auto res = create_response();
+        json body;
+        if (!parse_continuum_body(req.body, body)) {
+            res->error(format_error_response("Invalid JSON body", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        auto & rd = res->rd;
+        server_task task(SERVER_TASK_TYPE_CONTINUUM_RESTORE);
+        task.id = rd.get_new_id();
+        task.continuum_action.id_slot              = body.value("id_slot", 0);
+        task.continuum_action.ckpt_id_or_name      = body.value("ckpt_id", body.value("name", ""));
+        task.continuum_action.expert_mode          = body.value("expert_mode", "empty");
+        task.continuum_action.expert_manifest      = body.value("expert_manifest", "");
+        task.continuum_action.restore_reuse_policy = body.value("restore_reuse_policy", true);
+        task.continuum_action.verify_checksums     = body.value("verify_checksums", true);
+        task.continuum_action.restore_logits       = body.value("restore_logits", true);
+        task.continuum_action.return_logits_sha256 = body.value("return_logits_sha256", false);
+        if (task.continuum_action.ckpt_id_or_name.empty()) {
+            res->error(format_error_response("Missing ckpt_id or name", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        rd.post_task(std::move(task));
+        auto result = rd.next(req.should_stop);
+        if (!result) return res;
+        if (result->is_error()) { res->error(result->to_json()); return res; }
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->post_continuum_delete = [this, parse_continuum_body](const server_http_req & req) {
+        auto res = create_response();
+        json body;
+        if (!parse_continuum_body(req.body, body)) {
+            res->error(format_error_response("Invalid JSON body", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const std::string id = body.value("ckpt_id", body.value("name", ""));
+        const bool force = body.value("force", false);
+        continuum_store store(continuum_config::from_env());
+        uint64_t freed = 0;
+        std::string err;
+        if (!store.delete_checkpoint(id, force, freed, err)) {
+            res->error(format_error_response(err, ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        res->ok(json{{"ok", true}, {"deleted", id}, {"freed_bytes", freed}});
+        return res;
+    };
+
+    this->del_continuum_one = [this](const server_http_req & req) {
+        auto res = create_response();
+        const std::string id = req.get_param("ckpt_id");
+        const bool force = req.get_param("force") == "1" || req.get_param("force") == "true";
+        continuum_store store(continuum_config::from_env());
+        uint64_t freed = 0;
+        std::string err;
+        if (!store.delete_checkpoint(id, force, freed, err)) {
+            res->error(format_error_response(err, ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        res->ok(json{{"ok", true}, {"deleted", id}, {"freed_bytes", freed}});
+        return res;
+    };
+
+    this->post_continuum_gc = [this](const server_http_req &) {
+        auto res = create_response();
+        continuum_store store(continuum_config::from_env());
+        continuum_gc_stats gs{};
+        std::string err;
+        const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        if (!store.gc(now, true, gs, err)) {
+            res->error(format_error_response(err, ERROR_TYPE_SERVER));
+            return res;
+        }
+        res->ok(json{
+            {"ok", true},
+            {"tmp_removed", gs.tmp_removed},
+            {"expired_manifests", gs.expired_manifests},
+            {"evicted_manifests", gs.evicted_manifests},
+            {"orphan_blobs", gs.orphan_blobs},
+            {"orphan_experts", gs.orphan_experts},
+            {"freed_bytes", gs.freed_bytes},
+            {"physical_after", gs.physical_after},
+        });
+        return res;
+    };
+
+    this->post_continuum_clear = [this, parse_continuum_body](const server_http_req & req) {
+        auto res = create_response();
+        json body;
+        const bool force = parse_continuum_body(req.body, body) && body.value("force", false);
+        continuum_store store(continuum_config::from_env());
+        continuum_gc_stats gs{};
+        std::string err;
+        if (!store.clear(force, gs, err)) {
+            res->error(format_error_response(err, ERROR_TYPE_SERVER));
+            return res;
+        }
+        res->ok(json{{"ok", true}, {"freed_bytes", gs.freed_bytes}, {"physical_after", gs.physical_after}});
+        return res;
+    };
+
+    this->post_continuum_prefix_lookup = [this, parse_continuum_body](const server_http_req & req) {
+        auto res = create_response();
+        json body;
+        if (!parse_continuum_body(req.body, body) || !body.contains("tokens") || !body["tokens"].is_array()) {
+            res->error(format_error_response("Missing tokens array", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        auto & rd = res->rd;
+        server_task task(SERVER_TASK_TYPE_CONTINUUM_PREFIX);
+        task.id = rd.get_new_id();
+        for (const auto & t : body["tokens"]) {
+            task.continuum_action.prefix_tokens.push_back(t.get<llama_token>());
+        }
+        rd.post_task(std::move(task));
+        auto result = rd.next(req.should_stop);
+        if (!result) return res;
+        if (result->is_error()) { res->error(result->to_json()); return res; }
+        res->ok(result->to_json());
         return res;
     };
 
