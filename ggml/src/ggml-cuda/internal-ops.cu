@@ -689,15 +689,15 @@ static void nemo_bf16win_mm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 
 
 using nemo_basinkv_cb_t = int32_t (*)(
-        void * self_void, int32_t il, int32_t pos, int32_t n_kv,
+        void * self_void, int32_t il, int32_t slot, int32_t n_kv,
         const float * k_cur_f32, const float * v_cur_f32,
-        const int32_t * idxs, int32_t n_idxs,
+        const int32_t * idxs, int32_t n_idxs, const uint16_t * mask_f16,
         const uint16_t ** out_k, const uint16_t ** out_v);
 
 using nemo_basinkv_sub_zc_cb_t = int32_t (*)(
-        void * self_void, int32_t il, int32_t pos, int32_t n_kv,
+        void * self_void, int32_t il, int32_t slot, int32_t n_kv,
         const float * k_cur_f32, const float * v_cur_f32,
-        const int32_t * idxs, int32_t n_idxs,
+        const int32_t * idxs, int32_t n_idxs, const uint16_t * mask_f16,
         const uint32_t ** out_k_refs, const uint32_t ** out_v_refs,
         uint64_t * out_pool_dev_base, void ** out_ev_slot);
 
@@ -723,7 +723,7 @@ __global__ void nemo_basinkv_mqa_f16_kernel(
         qr[i] = qh[lane * 8 + i] * scale;
     }
 
-    float m = -1e30f, l = 0.0f;
+    float m = -INFINITY, l = 0.0f;
     for (int r = warp; r < K; r += 8) {
         const uint4 k4 = reinterpret_cast<const uint4 *>(k_rows + size_t(r) * D)[lane];
         const __half2 * kh2 = reinterpret_cast<const __half2 *>(&k4);
@@ -739,7 +739,8 @@ __global__ void nemo_basinkv_mqa_f16_kernel(
             d += __shfl_xor_sync(0xffffffff, d, off);
         }
         const float mn = fmaxf(m, d);
-        const float eo = expf(m - mn), en = expf(d - mn);
+        const float eo = (l > 0.0f) ? expf(m - mn) : 0.0f;
+        const float en = expf(d - mn);
         l = l * eo + en;
         m = mn;
 
@@ -767,15 +768,15 @@ __global__ void nemo_basinkv_mqa_f16_kernel(
     __syncthreads();
 
     if (warp == 0) {
-        float mg = -1e30f;
+        float mg = -INFINITY;
         for (int w = 0; w < 8; ++w) if (s_l[w] > 0.0f) mg = fmaxf(mg, s_m[w]);
         float lg = 0.0f;
         float w_scale[8];
         for (int w = 0; w < 8; ++w) {
-            w_scale[w] = (s_l[w] > 0.0f) ? expf(s_m[w] - mg) : 0.0f;
+            w_scale[w] = (s_l[w] > 0.0f && isfinite(mg)) ? expf(s_m[w] - mg) : 0.0f;
             lg += s_l[w] * w_scale[w];
         }
-        const float inv = 1.0f / fmaxf(lg, 1e-30f);
+        const float inv = (lg > 0.0f && isfinite(lg)) ? (1.0f / lg) : 0.0f;
         float * oh = out + h * D;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -788,12 +789,18 @@ __global__ void nemo_basinkv_mqa_f16_kernel(
 }
 
 static bool nemo_basinkv_mqa_supported(const ggml_tensor * op) {
-    return op->src[0] && op->src[1] && op->src[2] &&
+    return op->src[0] && op->src[1] && op->src[2] && op->src[3] && op->src[4] &&
         op->src[0]->type == GGML_TYPE_F32 &&
         op->src[1]->type == GGML_TYPE_F32 &&
         op->src[2]->type == GGML_TYPE_F32 &&
+        op->src[3]->type == GGML_TYPE_I64 &&
+        op->src[3]->ne[0] == 1 &&
+        op->src[4]->type == GGML_TYPE_F16 &&
+        op->src[4]->ne[1] == 1 && op->src[4]->ne[2] == 1 && op->src[4]->ne[3] == 1 &&
+        ggml_is_contiguous(op->src[4]) &&
+        (!op->src[5] || op->src[5]->type == GGML_TYPE_I32) &&
         op->type == GGML_TYPE_F32 &&
-        op->ne[0] == 256 && op->ne[1] == 16 && op->ne[2] == 1;
+        op->ne[0] == 256 && op->ne[1] == 16 && op->ne[2] == 1 && op->ne[3] == 1;
 }
 
 template <int SPLIT_K>
@@ -818,7 +825,7 @@ __global__ void nemo_basinkv_mqa_f16_splitk_kernel(
     const int r_end = min(K, r_beg + chunk);
     if (r_beg >= r_end) {
         if (tid == 0) {
-            part_m[sk * 16 + h] = -1e30f;
+            part_m[sk * 16 + h] = -INFINITY;
             part_l[sk * 16 + h] = 0.0f;
         }
         return;
@@ -833,7 +840,7 @@ __global__ void nemo_basinkv_mqa_f16_splitk_kernel(
         qr[i] = qh[lane * 8 + i] * qscale;
     }
 
-    float m = -1e30f, l = 0.0f;
+    float m = -INFINITY, l = 0.0f;
     for (int r = r_beg + warp; r < r_end; r += 8) {
         const uint4 k4 = reinterpret_cast<const uint4 *>(k_rows + size_t(r) * D)[lane];
         const __half2 * kh2 = reinterpret_cast<const __half2 *>(&k4);
@@ -849,7 +856,8 @@ __global__ void nemo_basinkv_mqa_f16_splitk_kernel(
             d += __shfl_xor_sync(0xffffffff, d, off);
         }
         const float mn = fmaxf(m, d);
-        const float eo = exp2f(m - mn), en = exp2f(d - mn);
+        const float eo = (l > 0.0f) ? exp2f(m - mn) : 0.0f;
+        const float en = exp2f(d - mn);
         l = l * eo + en;
         m = mn;
 
@@ -877,12 +885,12 @@ __global__ void nemo_basinkv_mqa_f16_splitk_kernel(
     __syncthreads();
 
     if (warp == 0) {
-        float mg = -1e30f;
+        float mg = -INFINITY;
         for (int w = 0; w < 8; ++w) if (s_l[w] > 0.0f) mg = fmaxf(mg, s_m[w]);
         float lg = 0.0f;
         float w_scale[8];
         for (int w = 0; w < 8; ++w) {
-            w_scale[w] = (s_l[w] > 0.0f) ? exp2f(s_m[w] - mg) : 0.0f;
+            w_scale[w] = (s_l[w] > 0.0f && isfinite(mg)) ? exp2f(s_m[w] - mg) : 0.0f;
             lg += s_l[w] * w_scale[w];
         }
         if (lane == 0) {
@@ -915,9 +923,9 @@ static void nemo_basinkv_mqa_forward(ggml_backend_cuda_context & ctx, ggml_tenso
     auto cb = reinterpret_cast<nemo_basinkv_cb_t>(fn_u);
     void * bkv = reinterpret_cast<void *>(ctx_u);
     const int32_t il   = p[4];
-    const int32_t pos  = p[5];
-    const int32_t n_kv = p[6];
-    const int32_t topk = p[7];
+    const int32_t n_kv = p[5];
+    const int32_t topk = p[6];
+    GGML_ASSERT(dst->src[4]->ne[0] == n_kv);
 
     static __half * d_stage_k = nullptr;
     static __half * d_stage_v = nullptr;
@@ -925,6 +933,9 @@ static void nemo_basinkv_mqa_forward(ggml_backend_cuda_context & ctx, ggml_tenso
     static float *  d_part_l = nullptr;
     static float *  d_part_acc = nullptr;
     static float *  h_kv_cur = nullptr;
+    static int64_t * h_k_idx_pin = nullptr;
+    static uint16_t * h_mask_pin = nullptr;
+    static int32_t  h_mask_cap = 0;
     static int32_t * h_idxs_pin = nullptr;
     static int32_t  d_stage_cap = 0;
     constexpr int SPLIT_K = 8;
@@ -935,6 +946,14 @@ static void nemo_basinkv_mqa_forward(ggml_backend_cuda_context & ctx, ggml_tenso
         CUDA_CHECK(cudaMalloc(&d_stage_v, size_t(topk) * 256 * sizeof(__half)));
         CUDA_CHECK(cudaHostAlloc(&h_idxs_pin, size_t(topk) * sizeof(int32_t), cudaHostAllocDefault));
         d_stage_cap = topk;
+    }
+    if (n_kv > h_mask_cap) {
+        if (h_mask_pin) { cudaFreeHost(h_mask_pin); h_mask_pin = nullptr; }
+        CUDA_CHECK(cudaHostAlloc(&h_mask_pin, size_t(n_kv) * sizeof(uint16_t), cudaHostAllocDefault));
+        h_mask_cap = n_kv;
+    }
+    if (!h_k_idx_pin) {
+        CUDA_CHECK(cudaHostAlloc(&h_k_idx_pin, sizeof(int64_t), cudaHostAllocDefault));
     }
     if (!h_kv_cur) {
         CUDA_CHECK(cudaHostAlloc(&h_kv_cur, 512 * sizeof(float), cudaHostAllocDefault));
@@ -950,18 +969,27 @@ static void nemo_basinkv_mqa_forward(ggml_backend_cuda_context & ctx, ggml_tenso
     float * h_v_cur = h_kv_cur + 256;
     CUDA_CHECK(cudaMemcpyAsync(h_k_cur, dst->src[1]->data, 256 * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(h_v_cur, dst->src[2]->data, 256 * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(h_k_idx_pin, dst->src[3]->data, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(h_mask_pin, dst->src[4]->data, size_t(n_kv) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
     const int32_t * h_idxs = nullptr;
     int32_t n_idx = 0;
-    if (dst->src[3] && n_kv > topk) {
-        n_idx = std::min<int32_t>(topk, int32_t(dst->src[3]->ne[0]));
-        CUDA_CHECK(cudaMemcpyAsync(h_idxs_pin, dst->src[3]->data, size_t(n_idx) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    if (dst->src[5] && n_kv > topk) {
+        n_idx = std::min<int32_t>(topk, int32_t(dst->src[5]->ne[0]));
+        CUDA_CHECK(cudaMemcpyAsync(h_idxs_pin, dst->src[5]->data, size_t(n_idx) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
         h_idxs = h_idxs_pin;
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
+    GGML_ASSERT(h_k_idx_pin[0] >= 0 && h_k_idx_pin[0] <= INT32_MAX);
+    const int32_t live_slot = int32_t(h_k_idx_pin[0]);
     const uint16_t * pk = nullptr, * pv = nullptr;
-    const int32_t n_rows = cb(bkv, il, pos, n_kv, h_k_cur, h_v_cur, h_idxs, n_idx, &pk, &pv);
-    GGML_ASSERT(n_rows > 0 && pk && pv);
+    const int32_t n_rows = cb(bkv, il, live_slot, n_kv, h_k_cur, h_v_cur, h_idxs, n_idx, h_mask_pin, &pk, &pv);
+    GGML_ASSERT(n_rows >= 0);
+    if (n_rows == 0) {
+        CUDA_CHECK(cudaMemsetAsync(dst->data, 0, 16 * 256 * sizeof(float), stream));
+        return;
+    }
+    GGML_ASSERT(pk && pv);
 
     const size_t copy_bytes = size_t(n_rows) * 256 * sizeof(__half);
     CUDA_CHECK(cudaMemcpyAsync(d_stage_k, pk, copy_bytes, cudaMemcpyHostToDevice, stream));
@@ -983,11 +1011,18 @@ __global__ void nemo_basinkv_append_zc_f16_kernel(
         const float * __restrict__ k_cur,
         const float * __restrict__ v_cur,
         uint8_t * __restrict__ layer_base,
-        int pos) {
+        const int64_t * __restrict__ k_idxs,
+        int ctx_cap,
+        int n_pages) {
     const int d = threadIdx.x;
     if (d >= 256) return;
-    const size_t page_off = size_t(pos >> 8) * 262144ULL;
-    const size_t row_off  = size_t(pos & 255) * 512ULL;
+    const int64_t slot64 = k_idxs[0];
+    if (slot64 < 0 || slot64 >= ctx_cap || (slot64 >> 8) >= n_pages) {
+        asm("trap;");
+    }
+    const int slot = (int) slot64;
+    const size_t page_off = size_t(slot >> 8) * 262144ULL;
+    const size_t row_off  = size_t(slot & 255) * 512ULL;
     __half * dst_k = reinterpret_cast<__half *>(layer_base + page_off + row_off);
     __half * dst_v = reinterpret_cast<__half *>(layer_base + page_off + 131072ULL + row_off);
     dst_k[d] = __float2half_rn(k_cur[d]);
@@ -1002,14 +1037,16 @@ __global__ void nemo_basinkv_append_zc_f16_kernel(
 template <int SPLIT_K>
 __global__ __launch_bounds__(256, 2) void nemo_basinkv_mqa_zc_splitk_kernel(
         const float * __restrict__ q,          // [16, 256]
-        const float * __restrict__ k_cur,      // [256] (used directly when j == pos)
+        const float * __restrict__ k_cur,      // [256] (used directly when j == live slot)
         const float * __restrict__ v_cur,      // [256]
         const uint8_t * __restrict__ layer_base,
+        const int64_t * __restrict__ k_idxs,   // [1] authoritative live physical KV slot
+        const __half * __restrict__ mask,      // [n_kv] F16 causal/validity mask
         const int32_t * __restrict__ idxs,     // [K] or nullptr if n_kv <= topk
         float * __restrict__ part_m,           // [SPLIT_K, 16]
         float * __restrict__ part_l,           // [SPLIT_K, 16]
         float * __restrict__ part_acc,         // [SPLIT_K, 16, 256]
-        int pos, int n_kv, int K, int n_pages, float scale) {
+        int n_kv, int K, int n_pages, int ctx_cap, float scale) {
     constexpr int D = 256;
     constexpr int TILE = 8;
     constexpr float LOG2E = 1.4426950408889634f;
@@ -1025,13 +1062,16 @@ __global__ __launch_bounds__(256, 2) void nemo_basinkv_mqa_zc_splitk_kernel(
     const int r_end = min(K, r_beg + chunk);
     if (r_beg >= r_end) {
         if (lane == 0) {
-            part_m[sk * 16 + h0] = -1e30f;
-            part_m[sk * 16 + h1] = -1e30f;
+            part_m[sk * 16 + h0] = -INFINITY;
+            part_m[sk * 16 + h1] = -INFINITY;
             part_l[sk * 16 + h0] = 0.0f;
             part_l[sk * 16 + h1] = 0.0f;
         }
         return;
     }
+
+    const int64_t slot64 = __ldg(&k_idxs[0]);
+    const int cur_slot = (slot64 >= 0 && slot64 < ctx_cap && (slot64 >> 8) < n_pages) ? (int) slot64 : -1;
 
     const float qscale = scale * LOG2E;
     const float * qv0 = q + h0 * D;
@@ -1045,34 +1085,40 @@ __global__ __launch_bounds__(256, 2) void nemo_basinkv_mqa_zc_splitk_kernel(
         qf1[i] = qv1[d] * qscale;
     }
 
-    float m0 = -1e30f, l0 = 0.0f;
-    float m1 = -1e30f, l1 = 0.0f;
+    float m0 = -INFINITY, l0 = 0.0f;
+    float m1 = -INFINITY, l1 = 0.0f;
 
     __shared__ __align__(16) __half s_k[TILE][D];
     __shared__ __align__(16) __half s_v[TILE][D];
+    __shared__ float s_m[TILE];
 
     for (int r0 = r_beg; r0 < r_end; r0 += TILE) {
         const int cnt = min(TILE, r_end - r0);
         // Each warp cooperatively loads one full 512B K row and 512B V row (128B-coalesced PCIe read).
         if (warp < cnt) {
             const int j = idxs ? __ldg(&idxs[r0 + warp]) : (r0 + warp);
-            if (j == pos) {
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const int d = lane * 8 + i;
-                    s_k[warp][d] = __float2half_rn(k_cur[d]);
-                    s_v[warp][d] = __float2half_rn(v_cur[d]);
+            const bool in_bounds = (j >= 0 && j < n_kv && j < ctx_cap && (j >> 8) < n_pages);
+            const float mv = in_bounds ? __half2float(__ldg(&mask[j])) : -INFINITY;
+            const bool valid = in_bounds && isfinite(mv);
+            if (lane == 0) {
+                s_m[warp] = valid ? (mv * LOG2E) : -INFINITY;
+            }
+            if (valid) {
+                if (j == cur_slot) {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int d = lane * 8 + i;
+                        s_k[warp][d] = __float2half_rn(k_cur[d]);
+                        s_v[warp][d] = __float2half_rn(v_cur[d]);
+                    }
+                } else {
+                    const uint8_t * pg = layer_base + size_t(j >> 8) * 262144ULL;
+                    const size_t ro = size_t(j & 255) * 512ULL;
+                    const uint4 * kp = reinterpret_cast<const uint4 *>(pg + ro);
+                    const uint4 * vp = reinterpret_cast<const uint4 *>(pg + 131072ULL + ro);
+                    reinterpret_cast<uint4 *>(s_k[warp])[lane] = __ldg(&kp[lane]);
+                    reinterpret_cast<uint4 *>(s_v[warp])[lane] = __ldg(&vp[lane]);
                 }
-            } else if (j >= 0 && j < n_kv && (j >> 8) < n_pages) {
-                const uint8_t * pg = layer_base + size_t(j >> 8) * 262144ULL;
-                const size_t ro = size_t(j & 255) * 512ULL;
-                const uint4 * kp = reinterpret_cast<const uint4 *>(pg + ro);
-                const uint4 * vp = reinterpret_cast<const uint4 *>(pg + 131072ULL + ro);
-                reinterpret_cast<uint4 *>(s_k[warp])[lane] = __ldg(&kp[lane]);
-                reinterpret_cast<uint4 *>(s_v[warp])[lane] = __ldg(&vp[lane]);
-            } else {
-                reinterpret_cast<uint4 *>(s_k[warp])[lane] = make_uint4(0, 0, 0, 0);
-                reinterpret_cast<uint4 *>(s_v[warp])[lane] = make_uint4(0, 0, 0, 0);
             }
         }
         __syncthreads();
@@ -1082,6 +1128,12 @@ __global__ __launch_bounds__(256, 2) void nemo_basinkv_mqa_zc_splitk_kernel(
         #pragma unroll
         for (int r = 0; r < TILE; ++r) {
             if (r >= cnt) break;
+            const float mb = s_m[r];
+            if (!isfinite(mb)) {
+                d0_arr[r] = -INFINITY;
+                d1_arr[r] = -INFINITY;
+                continue;
+            }
             const uint4 k4 = reinterpret_cast<const uint4 *>(s_k[r])[lane];
             const __half2 * kh2 = reinterpret_cast<const __half2 *>(&k4);
             float d0 = 0.0f, d1 = 0.0f;
@@ -1098,25 +1150,33 @@ __global__ __launch_bounds__(256, 2) void nemo_basinkv_mqa_zc_splitk_kernel(
                 d0 += __shfl_xor_sync(0xffffffff, d0, off);
                 d1 += __shfl_xor_sync(0xffffffff, d1, off);
             }
+            d0 += mb;
+            d1 += mb;
             d0_arr[r] = d0;
             d1_arr[r] = d1;
             mn0 = fmaxf(mn0, d0);
             mn1 = fmaxf(mn1, d1);
         }
 
-        const float eo0 = exp2f(m0 - mn0);
-        const float eo1 = exp2f(m1 - mn1);
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            acc0[i] *= eo0;
-            acc1[i] *= eo1;
+        if (isfinite(mn0)) {
+            const float eo0 = (l0 > 0.0f) ? exp2f(m0 - mn0) : 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc0[i] *= eo0;
+            l0 *= eo0;
+            m0 = mn0;
         }
-        l0 *= eo0; m0 = mn0;
-        l1 *= eo1; m1 = mn1;
+        if (isfinite(mn1)) {
+            const float eo1 = (l1 > 0.0f) ? exp2f(m1 - mn1) : 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc1[i] *= eo1;
+            l1 *= eo1;
+            m1 = mn1;
+        }
 
         #pragma unroll
         for (int r = 0; r < TILE; ++r) {
             if (r >= cnt) break;
+            if (!isfinite(s_m[r])) continue;
             const float en0 = exp2f(d0_arr[r] - m0);
             const float en1 = exp2f(d1_arr[r] - m1);
             l0 += en0;
@@ -1163,18 +1223,18 @@ __global__ void nemo_basinkv_mqa_zc_reduce_kernel(
     __shared__ float s_w[SPLIT_K];
     __shared__ float s_inv;
     if (d == 0) {
-        float mg = -1e30f;
+        float mg = -INFINITY;
         for (int s = 0; s < SPLIT_K; ++s) {
             if (part_l[s * 16 + h] > 0.0f) mg = fmaxf(mg, part_m[s * 16 + h]);
         }
         float lg = 0.0f;
         for (int s = 0; s < SPLIT_K; ++s) {
             const float ls = part_l[s * 16 + h];
-            const float ws = (ls > 0.0f) ? exp2f(part_m[s * 16 + h] - mg) : 0.0f;
+            const float ws = (ls > 0.0f && isfinite(mg)) ? exp2f(part_m[s * 16 + h] - mg) : 0.0f;
             s_w[s] = ws;
             lg += ls * ws;
         }
-        s_inv = 1.0f / fmaxf(lg, 1e-30f);
+        s_inv = (lg > 0.0f && isfinite(lg)) ? (1.0f / lg) : 0.0f;
     }
     __syncthreads();
     float sum = 0.0f;
@@ -1189,12 +1249,15 @@ static void nemo_basinkv_mqa_zc_forward(ggml_backend_cuda_context & ctx, ggml_te
     uint64_t layer_ptr_u = 0;
     memcpy(&layer_ptr_u, p + 0, sizeof(uint64_t));
     uint8_t * layer_base = reinterpret_cast<uint8_t *>(layer_ptr_u);
-    const int32_t pos     = p[2];
-    const int32_t n_kv    = p[3];
-    const int32_t topk    = p[4];
-    const int32_t n_pages = p[5];
-    const int32_t K = (dst->src[3] && n_kv > topk) ? std::min<int32_t>(topk, int32_t(dst->src[3]->ne[0])) : std::min<int32_t>(n_kv, topk);
-    const int32_t * d_idxs = (dst->src[3] && n_kv > topk) ? (const int32_t *) dst->src[3]->data : nullptr;
+    const int32_t n_kv    = p[2];
+    const int32_t topk    = p[3];
+    const int32_t n_pages = p[4];
+    const int32_t ctx_cap = p[5];
+    GGML_ASSERT(dst->src[4]->ne[0] == n_kv);
+    const int32_t K = (dst->src[5] && n_kv > topk) ? std::min<int32_t>(topk, int32_t(dst->src[5]->ne[0])) : std::min<int32_t>(n_kv, topk);
+    const int32_t * d_idxs = (dst->src[5] && n_kv > topk) ? (const int32_t *) dst->src[5]->data : nullptr;
+    const int64_t * d_k_idxs = (const int64_t *) dst->src[3]->data;
+    const __half  * d_mask   = (const __half  *) dst->src[4]->data;
 
     constexpr int SPLIT_K = 16;
     static float * d_part_m = nullptr;
@@ -1211,9 +1274,9 @@ static void nemo_basinkv_mqa_zc_forward(ggml_backend_cuda_context & ctx, ggml_te
     const float * k_ptr = (const float *) dst->src[1]->data;
     const float * v_ptr = (const float *) dst->src[2]->data;
 
-    nemo_basinkv_append_zc_f16_kernel<<<1, 256, 0, stream>>>(k_ptr, v_ptr, layer_base, pos);
+    nemo_basinkv_append_zc_f16_kernel<<<1, 256, 0, stream>>>(k_ptr, v_ptr, layer_base, d_k_idxs, ctx_cap, n_pages);
     nemo_basinkv_mqa_zc_splitk_kernel<SPLIT_K><<<SPLIT_K, 256, 0, stream>>>(
-        q_ptr, k_ptr, v_ptr, layer_base, d_idxs, d_part_m, d_part_l, d_part_acc, pos, n_kv, K, n_pages, 0.0625f);
+        q_ptr, k_ptr, v_ptr, layer_base, d_k_idxs, d_mask, d_idxs, d_part_m, d_part_l, d_part_acc, n_kv, K, n_pages, ctx_cap, 0.0625f);
     nemo_basinkv_mqa_zc_reduce_kernel<SPLIT_K><<<16, 256, 0, stream>>>(
         d_part_m, d_part_l, d_part_acc, (float *) dst->data);
 }
@@ -1245,8 +1308,8 @@ __global__ __launch_bounds__(256, 2) void nemo_basinkv_mqa_sub_zc_splitk_kernel(
     const int r_end = min(K, r_beg + chunk);
     if (r_beg >= r_end) {
         if (lane == 0) {
-            part_m[sk * 16 + h0] = -1e30f;
-            part_m[sk * 16 + h1] = -1e30f;
+            part_m[sk * 16 + h0] = -INFINITY;
+            part_m[sk * 16 + h1] = -INFINITY;
             part_l[sk * 16 + h0] = 0.0f;
             part_l[sk * 16 + h1] = 0.0f;
         }
@@ -1265,8 +1328,8 @@ __global__ __launch_bounds__(256, 2) void nemo_basinkv_mqa_sub_zc_splitk_kernel(
         qf1[i] = qv1[d] * qscale;
     }
 
-    float m0 = -1e30f, l0 = 0.0f;
-    float m1 = -1e30f, l1 = 0.0f;
+    float m0 = -INFINITY, l0 = 0.0f;
+    float m1 = -INFINITY, l1 = 0.0f;
 
     __shared__ __align__(16) __half s_k[TILE][D];
     __shared__ __align__(16) __half s_v[TILE][D];
@@ -1315,8 +1378,8 @@ __global__ __launch_bounds__(256, 2) void nemo_basinkv_mqa_sub_zc_splitk_kernel(
             mn1 = fmaxf(mn1, d1);
         }
 
-        const float eo0 = exp2f(m0 - mn0);
-        const float eo1 = exp2f(m1 - mn1);
+        const float eo0 = (l0 > 0.0f) ? exp2f(m0 - mn0) : 0.0f;
+        const float eo1 = (l1 > 0.0f) ? exp2f(m1 - mn1) : 0.0f;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             acc0[i] *= eo0;
@@ -1370,9 +1433,9 @@ static void nemo_basinkv_mqa_sub_zc_forward(ggml_backend_cuda_context & ctx, ggm
     auto cb = reinterpret_cast<nemo_basinkv_sub_zc_cb_t>(fn_u);
     void * bkv = reinterpret_cast<void *>(ctx_u);
     const int32_t il   = p[4];
-    const int32_t pos  = p[5];
-    const int32_t n_kv = p[6];
-    const int32_t topk = p[7];
+    const int32_t n_kv = p[5];
+    const int32_t topk = p[6];
+    GGML_ASSERT(dst->src[4]->ne[0] == n_kv);
 
     constexpr int SPLIT_K = 16;
     static uint32_t * d_k_refs = nullptr;
@@ -1382,6 +1445,9 @@ static void nemo_basinkv_mqa_sub_zc_forward(ggml_backend_cuda_context & ctx, ggm
     static float *    d_part_l = nullptr;
     static float *    d_part_acc = nullptr;
     static float *    h_kv_cur = nullptr;
+    static int64_t *  h_k_idx_pin = nullptr;
+    static uint16_t * h_mask_pin = nullptr;
+    static int32_t    h_mask_cap = 0;
     static int32_t *  h_idxs_pin = nullptr;
     static int32_t    h_idxs_cap = 0;
     static cudaEvent_t done_ev = nullptr;
@@ -1396,6 +1462,14 @@ static void nemo_basinkv_mqa_sub_zc_forward(ggml_backend_cuda_context & ctx, ggm
         if (h_idxs_pin) { cudaFreeHost(h_idxs_pin); h_idxs_pin = nullptr; }
         CUDA_CHECK(cudaHostAlloc(&h_idxs_pin, size_t(topk) * sizeof(int32_t), cudaHostAllocDefault));
         h_idxs_cap = topk;
+    }
+    if (n_kv > h_mask_cap) {
+        if (h_mask_pin) { cudaFreeHost(h_mask_pin); h_mask_pin = nullptr; }
+        CUDA_CHECK(cudaHostAlloc(&h_mask_pin, size_t(n_kv) * sizeof(uint16_t), cudaHostAllocDefault));
+        h_mask_cap = n_kv;
+    }
+    if (!h_k_idx_pin) {
+        CUDA_CHECK(cudaHostAlloc(&h_k_idx_pin, sizeof(int64_t), cudaHostAllocDefault));
     }
     if (!h_kv_cur) {
         CUDA_CHECK(cudaHostAlloc(&h_kv_cur, 512 * sizeof(float), cudaHostAllocDefault));
@@ -1414,20 +1488,29 @@ static void nemo_basinkv_mqa_sub_zc_forward(ggml_backend_cuda_context & ctx, ggm
     float * h_v_cur = h_kv_cur + 256;
     CUDA_CHECK(cudaMemcpyAsync(h_k_cur, dst->src[1]->data, 256 * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(h_v_cur, dst->src[2]->data, 256 * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(h_k_idx_pin, dst->src[3]->data, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(h_mask_pin, dst->src[4]->data, size_t(n_kv) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
     const int32_t * h_idxs = nullptr;
     int32_t n_idx = 0;
-    if (dst->src[3] && n_kv > topk) {
-        n_idx = std::min<int32_t>(topk, int32_t(dst->src[3]->ne[0]));
-        CUDA_CHECK(cudaMemcpyAsync(h_idxs_pin, dst->src[3]->data, size_t(n_idx) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    if (dst->src[5] && n_kv > topk) {
+        n_idx = std::min<int32_t>(topk, int32_t(dst->src[5]->ne[0]));
+        CUDA_CHECK(cudaMemcpyAsync(h_idxs_pin, dst->src[5]->data, size_t(n_idx) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
         h_idxs = h_idxs_pin;
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
+    GGML_ASSERT(h_k_idx_pin[0] >= 0 && h_k_idx_pin[0] <= INT32_MAX);
+    const int32_t live_slot = int32_t(h_k_idx_pin[0]);
     const uint32_t * pk = nullptr, * pv = nullptr;
     uint64_t pool_dev_u = 0;
     void * ev_slot = nullptr;
-    const int32_t n_rows = cb(bkv, il, pos, n_kv, h_k_cur, h_v_cur, h_idxs, n_idx, &pk, &pv, &pool_dev_u, &ev_slot);
-    GGML_ASSERT(n_rows > 0 && pk && pv && pool_dev_u != 0);
+    const int32_t n_rows = cb(bkv, il, live_slot, n_kv, h_k_cur, h_v_cur, h_idxs, n_idx, h_mask_pin, &pk, &pv, &pool_dev_u, &ev_slot);
+    GGML_ASSERT(n_rows >= 0);
+    if (n_rows == 0) {
+        CUDA_CHECK(cudaMemsetAsync(dst->data, 0, 16 * 256 * sizeof(float), stream));
+        return;
+    }
+    GGML_ASSERT(pk && pv && pool_dev_u != 0);
 
     const size_t ref_bytes = size_t(n_rows) * sizeof(uint32_t);
     CUDA_CHECK(cudaMemcpyAsync(d_k_refs, pk, ref_bytes, cudaMemcpyHostToDevice, stream));
@@ -1502,6 +1585,7 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy", ggml_cuda_internal_saxpy_supported, ggml_cuda_internal_saxpy },
     { "nemo_i8_mm", nemo_i8_supported, nemo_i8_mm },
     { "nemo_basinkv_mqa", nemo_basinkv_mqa_supported, nemo_basinkv_mqa_forward },
+    { "nemo_basinkv_mqa_sub_zc", nemo_basinkv_mqa_supported, nemo_basinkv_mqa_sub_zc_forward },
     { "nemo_basinkv_mqa_zc", nemo_basinkv_mqa_supported, nemo_basinkv_mqa_zc_forward },
     { "nemo_bf16win_native", nemo_bf16win_mm_supported, nemo_bf16win_mm },
     { "nemo_bf16win_mm", nemo_bf16win_mm_supported, nemo_bf16win_mm },

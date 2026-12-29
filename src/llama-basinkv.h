@@ -119,7 +119,7 @@ public:
     const std::string & ssd_file_path() const { return backing_path; }
 
     // Zero-copy GPU-mapped device pointer for layer il's contiguous RAM pages (0 if unavailable).
-    uint64_t prepare_zc_layer(int32_t il, int32_t pos, int32_t n_kv);
+    uint64_t zc_layer_dev_ptr(int32_t il) const;
 
     // Bulk write contiguous F16 K/V rows [p0, p0 + n_tokens) for layer il into BasinKV pages.
     bool write_layer_kv_bulk(int32_t il, int32_t p0, int32_t n_tokens,
@@ -134,28 +134,31 @@ public:
 
     // Gather exact lossless F16 rows selected by authoritative indexer top-k indices.
     // If idxs == nullptr (n_vis <= top_k), reads [0, n_vis).
-    // Returns number of valid rows written into dst_k/dst_v (each [n_out, HEAD_DIM] F16).
+    // When mask_f16 is non-null, skips any row whose mask_f16[slot] is non-finite.
+    // Returns number of valid rows written into dst_k/dst_v (each [n_out, HEAD_DIM] F16), or -1 on error.
     int32_t gather_rows(int32_t il, const int32_t * idxs, int32_t n_idxs, int32_t n_vis,
-                        uint16_t * dst_k, uint16_t * dst_v);
+                        uint16_t * dst_k, uint16_t * dst_v, const uint16_t * mask_f16 = nullptr);
 
     // Pinned host staging buffer for zero-overhead H2D transfer during decode.
     uint16_t * host_stage_k() const { return h_stage_k; }
     uint16_t * host_stage_v() const { return h_stage_v; }
 
     // C-ABI callback invoked by ggml-cuda nemo_basinkv_mqa custom op (avoids cross-library link dep).
-    // Returns number of lossless F16 K/V rows staged into *out_k / *out_v.
+    // slot is the live physical KV slot from attn->get_k_idxs().
+    // Returns number of valid unmasked F16 K/V rows staged into *out_k / *out_v, or -1 on error.
     static int32_t decode_append_gather_cb(
-            void * self_void, int32_t il, int32_t pos, int32_t n_kv,
+            void * self_void, int32_t il, int32_t slot, int32_t n_kv,
             const float * k_cur_f32, const float * v_cur_f32,
-            const int32_t * idxs, int32_t n_idxs,
+            const int32_t * idxs, int32_t n_idxs, const uint16_t * mask_f16,
             const uint16_t ** out_k, const uint16_t ** out_v);
 
     // C-ABI callback for zero-copy sub4k GPU direct consumption (zero 2 MiB CPU memcpy / H2D).
+    // slot is the live physical KV slot from attn->get_k_idxs().
     // Writes packed uint32_t ((slot << 3) | off_in_sp) into *out_k_refs / *out_v_refs.
     static int32_t decode_append_gather_sub_zc_cb(
-            void * self_void, int32_t il, int32_t pos, int32_t n_kv,
+            void * self_void, int32_t il, int32_t slot, int32_t n_kv,
             const float * k_cur_f32, const float * v_cur_f32,
-            const int32_t * idxs, int32_t n_idxs,
+            const int32_t * idxs, int32_t n_idxs, const uint16_t * mask_f16,
             const uint32_t ** out_k_refs, const uint32_t ** out_v_refs,
             uint64_t * out_pool_dev_base, void ** out_ev_slot);
 

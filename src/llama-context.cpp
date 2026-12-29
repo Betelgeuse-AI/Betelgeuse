@@ -7862,6 +7862,16 @@ continuum_restore_result llama_context::continuum_restore(
             return res;
         }
 
+        auto * kv_attn_r = hyb_idx->get_mem_attn();
+        if (!kv_attn_r || kv_attn_r->get_n_stream() != 1) {
+            res.error = "BasinKV Continuum restore requires single-stream KV storage";
+            return res;
+        }
+        // Reset allocation head so restored cells align 1:1 with 0-based BasinKV page slots.
+        if (opts.seq_id == -1 || kv_attn_r->get_n_seq_max() == 1 || kv_attn_r->get_used_max_p1() == 0) {
+            hyb_idx->clear(false);
+        }
+
         // Pre-verify checksums fail-closed? We stream-verify each component during restore,
         // and drop all caches + reset BasinKV on ANY error.
         try {
@@ -7886,6 +7896,23 @@ continuum_restore_result llama_context::continuum_restore(
             nemo_basinkv->reset();
             res.error = std::string("hybrid state restore failed: ") + e.what();
             return res;
+        }
+        if (kv_attn_r->get_used_max_p1() != manifest.identity.n_tokens) {
+            memory->clear(true);
+            nemo_basinkv->reset();
+            res.error = "BasinKV restore cell extent mismatch against manifest";
+            return res;
+        }
+        if (opts.seq_id >= 0) {
+            const auto & cells_r = kv_attn_r->get_cells(opts.seq_id);
+            for (uint32_t ci = 0; ci < manifest.identity.n_tokens; ++ci) {
+                if (cells_r.is_empty(ci) || !cells_r.seq_has(ci, opts.seq_id)) {
+                    memory->clear(true);
+                    nemo_basinkv->reset();
+                    res.error = "BasinKV restore requires contiguous [0, n_tokens) physical cells";
+                    return res;
+                }
+            }
         }
 
         uint64_t bkv_rb = 0, bkv_h2d = 0;
