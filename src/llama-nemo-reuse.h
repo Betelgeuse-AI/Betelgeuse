@@ -2,6 +2,7 @@
 
 #include "llama-moe-cache-lru.h"
 #include "llama-nemo-horizon.h"
+#include "llama-nemo-sentinel.h"
 
 #include <array>
 #include <cmath>
@@ -35,6 +36,7 @@ struct llama_nemo_reuse {
     };
 
     std::optional<llama_nemo_horizon> horizon;
+    std::optional<llama_nemo_sentinel> sentinel;
     bool bridge = false;
     float slow_hl = 128.0f;
     float slow_pwr = 0.0f;
@@ -114,7 +116,11 @@ struct llama_nemo_reuse {
 
     // Update zero-I/O near-miss rank EMA from already-computed router logits.
     void observe_logits(int layer, int64_t clock_val, const float * logits, int n_expert) {
-        if (nm_alpha <= 0.0f || !logits || n_expert != 512) return;
+        if ((!sentinel && nm_alpha <= 0.0f) || !logits || n_expert != 512) return;
+        if (sentinel) {
+            sentinel->margins(layer, logits);
+            return;
+        }
         std::array<int, 512> ord;
         for (int i = 0; i < 512; ++i) ord[i] = i;
         const int k = std::min(nm_k, 512);
@@ -159,6 +165,13 @@ struct llama_nemo_reuse {
     }
 
     void observe(const moe_cache_lru & lru, int layer, bool decode, int fills = 0) {
+        if (sentinel) {
+            if (decode) {
+                sentinel->observe(layer, lru.uniq);
+            } else if (sentinel->decoding) {
+                sentinel->reset();
+            }
+        }
         if (horizon) {
             if (decode) {
                 horizon->observe(lru, layer, prior, fills);
@@ -207,6 +220,9 @@ struct llama_nemo_reuse {
     }
 
     double host_eviction_score(const moe_cache_lru & lru, int key) const {
+        if (sentinel && sentinel->decoding) {
+            return sentinel->eviction(key, prior[key]);
+        }
         double score = eviction_score(lru, key);
         const int layer = lru.key_layer(key);
         if (!epochs.empty()) {

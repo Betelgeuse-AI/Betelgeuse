@@ -1411,7 +1411,8 @@ struct llama_nemo_pager {
             double oldest = -1;
             slot = -1;
             const bool horizon = reuse && reuse->horizon && reuse->horizon->decoding;
-            const int sample = horizon ? llama_nemo_horizon::probes : host_sample;
+            const bool sentinel = reuse && reuse->sentinel && reuse->sentinel->decoding;
+            const int sample = sentinel ? llama_nemo_sentinel::probes : horizon ? llama_nemo_horizon::probes : host_sample;
             const int probes = sample == 0 ? (int) keys.size() : std::min<int>(sample, (int) keys.size());
             for (int i = 0; i < probes || slot < 0; ++i) {
                 const int candidate = hand;
@@ -1425,6 +1426,9 @@ struct llama_nemo_pager {
                     oldest = age;
                     slot = candidate;
                 }
+            }
+            if (sentinel && !lru.is_selected(layer, key) && eviction_score(lru, key) >= oldest) {
+                return -1;
             }
             if (!keep_evicted && pressure && eviction_score(lru, key) >= oldest) {
                 return -1;

@@ -1,6 +1,7 @@
 // CPU replay worker for n26_atlas.py. All keys include the physical block ID.
 #include "n24-replay.h"
 #include "n26-atlas.h"
+#include "n33-saved.h"
 
 #include <chrono>
 #include <iostream>
@@ -159,7 +160,7 @@ struct cache : n24_cache {
         }
         // Horizon weights can change at other layers. Only cache legacy scores.
         const int t = int(lru.clock[lru.key_layer(key)]);
-        if (reuse.horizon || scored[key] != t) {
+        if (reuse.horizon || reuse.sentinel || scored[key] != t) {
             scored[key] = t;
             scores[key] = -reuse.host_eviction_score(lru, key);
         }
@@ -173,7 +174,8 @@ struct cache : n24_cache {
         }
         const int size = int(keys.size());
         const bool rotate = sampled || active != ANCHOR;
-        const int probes = rotate ? std::min(size, reuse.horizon ? llama_nemo_horizon::probes : 128) : size;
+        const int count = reuse.sentinel ? llama_nemo_sentinel::probes : reuse.horizon ? llama_nemo_horizon::probes : 128;
+        const int probes = rotate ? std::min(size, count) : size;
         int dst = -1;
         double worst = 0;
         for (int i = 0; i < probes; ++i) {
@@ -192,7 +194,8 @@ struct cache : n24_cache {
         if (dst == -1) {
             throw std::runtime_error("No host victim");
         }
-        if (active != ANCHOR && admission && loss(key) < worst) {
+        const bool bypass = reuse.sentinel && !lru.is_selected(layer, key) && loss(key) <= worst;
+        if (bypass || (active != ANCHOR && admission && loss(key) < worst)) {
             ++rejected;
             return;
         }
@@ -290,7 +293,7 @@ struct delivery {
 };
 
 static void run(const char * fit, const std::string & mode, bool detail, bool ranked) {
-    const std::set<std::string> modes = { "atlas", "delivery", "lease", "static", "solo", "always", "sample", "n11", "n24", "n25", "horizon" };
+    const std::set<std::string> modes = { "atlas", "delivery", "lease", "static", "solo", "always", "sample", "n11", "n24", "n25", "horizon", "sentinel" };
     if (!modes.count(mode)) {
         throw std::runtime_error("Unknown replay policy");
     }
@@ -327,7 +330,14 @@ static void run(const char * fit, const std::string & mode, bool detail, bool ra
         const int k = order[i];
         c.seed(blocks[k / width] * width + k % width, i < gpu_slots);
     }
-    if (!batches) {
+    if (const char * path = std::getenv("N35_REPLAY_SAVED")) {
+        if (batches || seeds || capacity < gpu_slots + 3202) {
+            throw std::runtime_error("Saved placement needs an empty prefix and at least 3202 host slots");
+        }
+        std::unique_ptr<FILE, int (*)(FILE *)> file(std::fopen(path, "rb"), fclose);
+        if (!file) throw std::runtime_error("Cannot open BEL_EXP1");
+        n33::seed(file.get(), c);
+    } else if (!batches) {
         for (int layer : blocks) {
             c.reuse.seed_epoch(layer, 0);
         }
@@ -359,7 +369,16 @@ static void run(const char * fit, const std::string & mode, bool detail, bool ra
         c.active = cache::LEASE;
     }
     c.admission = mode != "always";
-    c.sampled = mode == "sample" || mode == "horizon";
+    c.sampled = mode == "sample" || mode == "horizon" || mode == "sentinel";
+    if (mode == "sentinel") {
+        if (!ranked || c.reuse.horizon) throw std::runtime_error("Sentinel needs raw router logits and no Horizon");
+        auto & controller = c.reuse.sentinel.emplace(n_keys);
+        for (int layer : blocks) {
+            if (!std::cin.read(reinterpret_cast<char *>(controller.bias.data() + layer*width), width*sizeof(float))) {
+                throw std::runtime_error("Truncated bias record");
+            }
+        }
+    }
     if (mode == "horizon") {
         c.reuse.horizon.emplace(n_keys);
     }

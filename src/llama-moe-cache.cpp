@@ -1414,6 +1414,20 @@ struct llama_moe_cache::impl {
                     }
                 }
                 pager->init(std::atoi(budget), g.lru, g.banks);
+                if (const char * e = std::getenv("BEL_NEMO_SENTINEL"); e && std::atoi(e)) {
+                    if (!pager->reuse || pager->reuse->horizon || !nm_pin || pager->pf_cap || g.lru.clock.size() != 40) {
+                        throw std::runtime_error("Sentinel needs the Nano reuse pager without Horizon or prefetch");
+                    }
+                    auto & policy = *pager->reuse;
+                    auto & sentinel = policy.sentinel.emplace(policy.prior.size());
+                    for (int il : g.layers) {
+                        const auto * b = model.layers[il].ffn_exp_probs_b;
+                        if (!b || b->type != GGML_TYPE_F32 || ggml_nelements(b) != 512 || !ggml_is_contiguous(b)) {
+                            throw std::runtime_error("Sentinel needs F32 expert biases");
+                        }
+                        ggml_backend_tensor_get(b, sentinel.bias.data() + il*512, 0, 512*sizeof(float));
+                    }
+                }
                 if (pager->n29) {
                     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices.front().backend));
                     auto get = reinterpret_cast<const ggml_cuda_n29 * (*)()>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_n29_get"));
@@ -2636,7 +2650,7 @@ struct llama_moe_cache::impl {
         }
 #if defined(__linux__) && defined(GGML_USE_CUDA)
         bool nemo_nm_copied = false;
-        if (pager && pager->reuse && pager->reuse->nm_alpha > 0.0f && n_tokens == 1 &&
+        if (pager && pager->reuse && (pager->reuse->sentinel || pager->reuse->nm_alpha > 0.0f) && n_tokens == 1 &&
             nm_pin && l.nemo_laplace_lg && l.nemo_laplace_lg->buffer &&
             l.nemo_laplace_lg->type == GGML_TYPE_F32 && l.nemo_laplace_lg->ne[0] == 512 &&
             ggml_is_contiguous(l.nemo_laplace_lg)) {
@@ -4058,7 +4072,7 @@ void llama_moe_cache::nemo_laplace_set_tensors(int32_t blk, ggml_tensor * shortc
 
 bool llama_moe_cache::nemo_nearmiss_enabled() const {
 #if defined(__linux__) && defined(GGML_USE_CUDA)
-    return pimpl->pager && pimpl->pager->reuse && pimpl->pager->reuse->nm_alpha > 0.0f;
+    return pimpl->pager && pimpl->pager->reuse && (pimpl->pager->reuse->sentinel || pimpl->pager->reuse->nm_alpha > 0.0f);
 #else
     return false;
 #endif
@@ -4647,6 +4661,9 @@ bool llama_moe_cache::nemo_pager_import_manifest(
         std::fill(p.reuse->slow_last.begin(), p.reuse->slow_last.end(), -10000);
         std::fill(p.reuse->nm_ema.begin(), p.reuse->nm_ema.end(), 0.0f);
         std::fill(p.reuse->nm_last.begin(), p.reuse->nm_last.end(), -10000);
+        if (p.reuse->sentinel) {
+            p.reuse->sentinel->reset();
+        }
         if (p.reuse->horizon) {
             p.reuse->horizon->prompt();
         }
