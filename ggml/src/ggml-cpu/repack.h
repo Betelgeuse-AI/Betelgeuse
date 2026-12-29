@@ -126,6 +126,16 @@ struct block_iq4_nlx16 {
 };
 
 static_assert(sizeof(block_iq4_nlx16) == 16 * sizeof(ggml_half) + QK4_NL * 8, "wrong iq4_nlx16 block size/padding");
+
+// 4-row interleaved IQ4_XS block (same byte size as 4 x block_iq4_xs, 544 bytes).
+// qs[p][r] packs sub-block 2p in low nibbles and 2p+1 in high nibbles for 256-bit vpshufb lookup.
+struct block_iq4_xsx4 {
+    ggml_half d[4];
+    uint16_t  scales_h[4];
+    uint8_t   scales_l[4][4];
+    uint8_t   qs[4][4][32];
+};
+static_assert(sizeof(block_iq4_xsx4) == 4 * sizeof(block_iq4_xs), "wrong iq4_xsx4 block size/padding");
 struct block_mxfp4x4 {
     uint8_t e[4];
     uint8_t qs[QK_MXFP4 * 2];
