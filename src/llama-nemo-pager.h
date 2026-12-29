@@ -1014,8 +1014,13 @@ struct llama_nemo_pager {
     // ---- FluxAeros Q1 demand submission (supports whole-expert and segmented chunks) ----
     static constexpr uint64_t SEG_TAG = 1ULL << 61;
 
-    void pump_seg_q() {
-        const int max_qd = sched ? sched->exp_qd : 32;
+    void pump_seg_q(int qd_override = -1, bool force = false) {
+        int max_qd = (qd_override >= 0) ? qd_override : (sched ? sched->exp_qd : 32);
+        if (!force && sched && sched->mode == fluxaeros_io_sched::MODE_DOORBELL_V2 &&
+            sched->kv_io_busy.load(std::memory_order_relaxed)) {
+            if (sched->v2_kv_qd <= 0) return;
+            max_qd = std::min(max_qd, sched->v2_kv_qd);
+        }
         bool pushed = false;
         while (seg_inflight < max_qd && !seg_q.empty()) {
             auto * sqe = io_uring_get_sqe(&ring);
@@ -1033,6 +1038,8 @@ struct llama_nemo_pager {
         }
         if (pushed) submit();
     }
+
+    int cur_seg_qd_cap = -1;
 
     void enqueue_nss_sqe_sync(size_t off, unsigned len, char * stage, char * dev0, bool is_pair, int slot) {
         const int parent = pending++;
@@ -1060,7 +1067,7 @@ struct llama_nemo_pager {
                 seg_q[base_idx + size_t(si--)] = { off + pos, take, stage + pos, parent };
                 pos += take;
             }
-            pump_seg_q();
+            pump_seg_q(cur_seg_qd_cap);
         } else {
             auto * sqe = io_uring_get_sqe(&ring);
             GGML_ASSERT(sqe);
@@ -1075,12 +1082,15 @@ struct llama_nemo_pager {
         std::vector<dem_q_item> to_go;
         {
             std::lock_guard<std::mutex> lk(hold_mu);
-            if (held_dem_q.empty()) {
-                if (sched) sched->note_hold_released(reason);
-                return;
-            }
             to_go.swap(held_dem_q);
             held_reads_cnt = 0;
+        }
+        if (to_go.empty()) {
+            if (!async_io && sched && sched->mode == fluxaeros_io_sched::MODE_DOORBELL_V2 && !seg_q.empty()) {
+                pump_seg_q(-1, true);
+            }
+            if (sched) sched->note_hold_released(reason);
+            return;
         }
         (void) il;
         if (async_io) {
@@ -1612,7 +1622,7 @@ struct llama_nemo_pager {
             return;
         }
         while (pending || pf_demand_wait) {
-            if (!seg_q.empty()) pump_seg_q();
+            if (!seg_q.empty()) pump_seg_q(-1, true);
             io_uring_cqe * cqe = nullptr;
             const int rc = io_uring_wait_cqe(&ring, &cqe);
             if (rc == -EINTR) continue;
@@ -1634,7 +1644,7 @@ struct llama_nemo_pager {
                 completed_bytes += cqe->res;
                 --seg_inflight;
                 io_uring_cqe_seen(&ring, cqe);
-                if (!seg_q.empty()) pump_seg_q();
+                if (!seg_q.empty()) pump_seg_q(-1, true);
                 if (--t.parts_rem == 0) {
                     if (t.remaining != 0) {
                         GGML_ABORT("Nemo incomplete expert read: %zu bytes missing", t.remaining);
@@ -1811,6 +1821,9 @@ struct llama_nemo_pager {
                     }
                     wake_io();
                 } else {
+                    const bool v2_pace = (sched && sched->mode == fluxaeros_io_sched::MODE_DOORBELL_V2 &&
+                                          decode && overlap && sched->is_mqa_ssd_layer(layer));
+                    cur_seg_qd_cap = v2_pace ? sched->v2_pre_qd : -1;
                     for (size_t fi = 0; fi < fills.size(); ++fi) {
                         if (!is_pre_ssd[fi]) continue;
                         const auto & f = fills[fi];
@@ -1819,6 +1832,7 @@ struct llama_nemo_pager {
                         enqueue_nss_sqe_sync(nss_offset(layer, f.expert), len, stage, nullptr, true, f.slot);
                         read_bytes += len;
                     }
+                    cur_seg_qd_cap = -1;
                     submit();
                 }
             }

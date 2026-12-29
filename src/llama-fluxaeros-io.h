@@ -21,6 +21,7 @@ struct fluxaeros_io_sched {
         MODE_KV_FIRST_SUBMIT = 2, // hold Q1 until Q0 SQEs are submitted (overlaps on NVMe queue)
         MODE_KV_FIRST_SEG    = 3, // MODE_KV_FIRST_DRAIN + segmented expert reads (exp_seg_bytes)
         MODE_ADAPTIVE        = 4, // MODE_KV_FIRST_DRAIN + adaptive QD + starvation guard + optional seg
+        MODE_DOORBELL_V2     = 5, // paced Q1 start during idx GPU scan, yield on Q0 busy, full pump on KV_EV_DONE
     };
 
     enum kv_event_t : int {
@@ -50,6 +51,8 @@ struct fluxaeros_io_sched {
     int      mode              = MODE_KV_FIRST_DRAIN;
     size_t   exp_seg_bytes     = 256ULL * 1024ULL; // 256 KiB matches NVMe max_sectors_kb; 0 = whole expert (3.1875 MiB)
     int      exp_qd            = 32;    // max in-flight expert SQEs
+    int      v2_pre_qd         = 8;     // initial Q1 segment QD during idx GPU scan in MODE_DOORBELL_V2
+    int      v2_kv_qd          = 0;     // Q1 segment QD while kv_io_busy in MODE_DOORBELL_V2 (0 = pause)
     int      kv_qd             = 32;    // adaptive KV queue depth ceiling
     uint64_t hold_deadline_ns  = 40000000ULL; // 40 ms hard cap before starving Q1
     int      max_starve_streak = 4;
@@ -92,7 +95,13 @@ struct fluxaeros_io_sched {
         mqa_ssd_mask.fill(0);
         for (auto & c : stat_size_hist) c.store(0, std::memory_order_relaxed);
         if (const char * e = std::getenv("BEL_NEMO_SCHED_MODE"); e && *e) {
-            mode = std::max(0, std::min(4, std::atoi(e)));
+            mode = std::max(0, std::min(5, std::atoi(e)));
+        }
+        if (const char * vq = std::getenv("BEL_NEMO_V2_PRE_QD"); vq && *vq) {
+            v2_pre_qd = std::max(0, std::min(32, std::atoi(vq)));
+        }
+        if (const char * vk = std::getenv("BEL_NEMO_V2_KV_QD"); vk && *vk) {
+            v2_kv_qd = std::max(0, std::min(32, std::atoi(vk)));
         }
         if (const char * s = std::getenv("BEL_NEMO_EXP_SEG_KB"); s && *s) {
             const int kb = std::atoi(s);
@@ -130,7 +139,7 @@ struct fluxaeros_io_sched {
     }
 
     bool should_hold_experts(int32_t il) const {
-        if (mode == MODE_LEGACY) return false;
+        if (mode == MODE_LEGACY || mode == MODE_DOORBELL_V2) return false;
         if (!is_mqa_ssd_layer(il)) return false;
         if (mode == MODE_ADAPTIVE && kv_win_streak >= max_starve_streak) {
             return false;
@@ -217,6 +226,9 @@ struct fluxaeros_io_sched {
                         should_release = true;
                     }
                 }
+            } else if (mode == MODE_DOORBELL_V2 && (ev == KV_EV_DONE || ev == KV_EV_NO_MISS)) {
+                // Resume full-QD expert segment pumping immediately after Q0 finishes.
+                should_release = true;
             }
             if (should_release) {
                 cb = release_cb;

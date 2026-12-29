@@ -9,6 +9,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #endif
 
@@ -115,6 +116,23 @@ static inline void idx_pack_6b_128(const int32_t q[128], uint32_t out_w[24]) {
         bytes[g * 3 + 2] = uint8_t((w >> 16) & 0xffu);
     }
     std::memcpy(out_w, bytes, 96);
+}
+
+static inline void idx_pack_12b_128(const int32_t q[128], uint32_t out_w[48]) {
+    for (int s = 0; s < 16; ++s) {
+        const int b = s * 8;
+        const uint32_t u0 = uint32_t(q[b + 0] + 2047);
+        const uint32_t u1 = uint32_t(q[b + 1] + 2047);
+        const uint32_t u2 = uint32_t(q[b + 2] + 2047);
+        const uint32_t u3 = uint32_t(q[b + 3] + 2047);
+        const uint32_t u4 = uint32_t(q[b + 4] + 2047);
+        const uint32_t u5 = uint32_t(q[b + 5] + 2047);
+        const uint32_t u6 = uint32_t(q[b + 6] + 2047);
+        const uint32_t u7 = uint32_t(q[b + 7] + 2047);
+        out_w[s]      = u0 | (u1 << 12) | ((u2 & 0xffu) << 24);
+        out_w[16 + s] = (u2 >> 8) | (u3 << 4) | (u4 << 16) | ((u5 & 0xfu) << 28);
+        out_w[32 + s] = (u5 >> 4) | (u6 << 8) | (u7 << 20);
+    }
 }
 
 static bool idx_pread_all(int fd, void * buf, size_t len, uint64_t off) {
@@ -278,6 +296,24 @@ bool llama_idx_infinity::init(const std::vector<int32_t> & mqa_layers,
     for (int32_t mi = 0; mi < n_mqa; ++mi) il_to_mi[size_t(mqa_layers[mi])] = mi;
 
     // Auto-size VRAM Stage-1 rows from available free VRAM minus safety reserve.
+    if (const char * b2 = std::getenv("BEL_NEMO_IDX_S2_BITS"); b2 && *b2) {
+        const int v = std::atoi(b2);
+        s2_bits = (v == 12) ? 12 : ((v == 8) ? 8 : 6);
+    } else {
+        s2_bits = 6;
+    }
+    s2_codes_bytes = (s2_bits == 12) ? 192 : ((s2_bits == 8) ? size_t(HEAD_DIM) : CODES_BYTES);
+    s2_words       = int32_t(s2_codes_bytes / sizeof(uint32_t));
+    if (const char * qe = std::getenv("BEL_NEMO_IDX_QD"); qe && std::atoi(qe) > 0) {
+        s3_qd = std::min(64, std::max(1, std::atoi(qe)));
+    }
+    if (const char * wm = std::getenv("BEL_NEMO_IDX_WAIT_MIN"); wm && std::atoi(wm) > 0) {
+        s3_wait_min = std::min(32, std::max(1, std::atoi(wm)));
+    }
+    if (const char * ce = std::getenv("BEL_NEMO_IDX_COALESCE"); ce && std::atoi(ce) > 0) {
+        s3_coalesce_iov = std::min(32, std::max(1, std::atoi(ce)));
+    }
+
     size_t gpu_budget = 0;
 #if defined(GGML_USE_CUDA)
     size_t free_b = 0, tot_b = 0;
@@ -286,6 +322,8 @@ bool llama_idx_infinity::init(const std::vector<int32_t> & mqa_layers,
         if (const char * re = std::getenv("BEL_NEMO_IDX_VRAM_RESERVE_MIB"); re && std::atoi(re) >= 0) {
             reserve = size_t(std::atoi(re)) * 1024 * 1024;
         }
+        LLAMA_LOG_INFO("idx-infinity: cudaMemGetInfo free=%.1f MiB total=%.1f MiB reserve=%.1f MiB\n",
+            free_b / 1048576.0, tot_b / 1048576.0, reserve / 1048576.0);
         if (free_b > reserve) gpu_budget = free_b - reserve;
     } else {
         cudaGetLastError();
@@ -346,7 +384,7 @@ bool llama_idx_infinity::init(const std::vector<int32_t> & mqa_layers,
             lb.dev_meta1_hi = md;
         }
         {
-            const size_t c2_b = size_t(ctx_cap) * CODES_BYTES;
+            const size_t c2_b = size_t(ctx_cap) * s2_codes_bytes;
             const size_t e2_b = size_t(ctx_cap) * sizeof(uint16_t);
             void * ch = nullptr, * cd = nullptr, * eh = nullptr, * ed = nullptr;
             if (!alloc_pinned_mapped(c2_b, &ch, &cd) || !alloc_pinned_mapped(e2_b, &eh, &ed)) {
@@ -408,9 +446,10 @@ bool llama_idx_infinity::init(const std::vector<int32_t> & mqa_layers,
     }
 #endif
 
-    LLAMA_LOG_INFO("idx-infinity: init exact 6b+6b+SSD layers=%d ctx=%d topk=%d | s1_gpu_rows=%d/%d (%.1f MiB VRAM) host_total=%.1f MiB | delta=%s uring=%d\n",
-        n_mqa, ctx_cap, topk_cap, gpu_rows, n_tiles * 32,
+    LLAMA_LOG_INFO("idx-infinity: init exact 6b+%db+SSD layers=%d ctx=%d topk=%d | s1_gpu_rows=%d/%d (%.1f MiB VRAM) host_total=%.1f MiB | qd=%d wm=%d iov=%d delta=%s uring=%d\n",
+        s2_bits, n_mqa, ctx_cap, topk_cap, gpu_rows, n_tiles * 32,
         total_vram_bytes / 1048576.0, total_host_bytes / 1048576.0,
+        s3_qd, s3_wait_min, s3_coalesce_iov,
         delta_fd >= 0 ? delta_path.c_str() : "none", (int) (ring != nullptr));
     return true;
 }
@@ -498,7 +537,7 @@ void llama_idx_infinity::encode_row_internal(int32_t mi, int32_t slot, const uin
     }
 
     uint32_t c1[WORDS_6B] = {};
-    uint32_t c2[WORDS_6B] = {};
+    uint32_t c2[48] = {};
     uint16_t sc1_h = 0, e1_h = 0x7c00u, e2_h = 0x7c00u;
     if (finite_ok) {
         const float sc1_raw = (amax > 0.0f) ? (amax / 31.0f) : 1.0f;
@@ -507,8 +546,10 @@ void llama_idx_infinity::encode_row_internal(int32_t mi, int32_t slot, const uin
         if (sc1 > 0.0f && std::isfinite(sc1)) {
             int32_t q1[HEAD_DIM];
             int32_t q2[HEAD_DIM];
+            int8_t  q2_i8[HEAD_DIM];
             const float inv_sc1 = 1.0f / sc1;
-            const float sc2 = sc1 / 62.0f;
+            const int32_t qmax2 = (s2_bits == 12) ? 2047 : ((s2_bits == 8) ? 127 : 31);
+            const float sc2 = sc1 / float(2 * qmax2);
             const float inv_sc2 = 1.0f / sc2;
             double s1 = 0.0, s2 = 0.0;
             for (int32_t d = 0; d < HEAD_DIM; ++d) {
@@ -519,21 +560,28 @@ void llama_idx_infinity::encode_row_internal(int32_t mi, int32_t slot, const uin
                 const float r1 = x[d] - xh1;
                 s1 += double(r1) * double(r1);
                 int32_t v2 = int32_t(std::lrintf(r1 * inv_sc2));
-                v2 = std::max(-31, std::min(31, v2));
+                v2 = std::max(-qmax2, std::min(qmax2, v2));
                 q2[d] = v2;
+                q2_i8[d] = int8_t(v2);
                 const float r2 = x[d] - (xh1 + sc2 * float(v2));
                 s2 += double(r2) * double(r2);
             }
             idx_pack_6b_128(q1, c1);
-            idx_pack_6b_128(q2, c2);
+            if (s2_bits == 12) {
+                idx_pack_12b_128(q2, c2);
+            } else if (s2_bits == 8) {
+                std::memcpy(c2, q2_i8, HEAD_DIM);
+            } else {
+                idx_pack_6b_128(q2, c2);
+            }
             e1_h = idx_f32_to_f16_up(float(std::sqrt(s1)));
             e2_h = idx_f32_to_f16_up(float(std::sqrt(s2)));
         }
     }
     const uint32_t meta1 = uint32_t(sc1_h) | (uint32_t(e1_h) << 16);
 
-    // Stage 2 (AoS-24 mapped host)
-    std::memcpy(lb.h_codes2 + size_t(slot) * WORDS_6B, c2, CODES_BYTES);
+    // Stage 2 (AoS mapped host)
+    std::memcpy(lb.h_codes2 + size_t(slot) * size_t(s2_words), c2, s2_codes_bytes);
     lb.h_err2[size_t(slot)] = e2_h;
 
     // Stage 1 (SoA-32 in VRAM or mapped host tail)
@@ -910,15 +958,17 @@ bool llama_idx_infinity::continuum_import_kv_cache_v1(
                     amax = std::max(amax, std::fabs(v));
                 }
                 uint32_t c1[WORDS_6B] = {};
-                uint32_t c2[WORDS_6B] = {};
+                uint32_t c2[48] = {};
                 uint16_t sc1_h = 0, e1_h = 0x7c00u, e2_h = 0x7c00u;
                 if (ok) {
                     sc1_h = idx_f32_to_f16_rn(amax > 0.0f ? (amax / 31.0f) : 1.0f);
                     const float sc1 = idx_f16_to_f32(sc1_h);
                     if (sc1 > 0.0f && std::isfinite(sc1)) {
                         int32_t q1[HEAD_DIM], q2[HEAD_DIM];
+                        int8_t  q2_i8[HEAD_DIM];
                         const float inv1 = 1.0f / sc1;
-                        const float sc2 = sc1 / 62.0f;
+                        const int32_t qmax2 = (s2_bits == 12) ? 2047 : ((s2_bits == 8) ? 127 : 31);
+                        const float sc2 = sc1 / float(2 * qmax2);
                         const float inv2 = 1.0f / sc2;
                         double s1 = 0.0, s2 = 0.0;
                         for (int32_t d = 0; d < HEAD_DIM; ++d) {
@@ -927,19 +977,26 @@ bool llama_idx_infinity::continuum_import_kv_cache_v1(
                             const float xh1 = sc1 * float(v1);
                             const float r1 = x[d] - xh1;
                             s1 += double(r1) * double(r1);
-                            const int32_t v2 = std::max(-31, std::min(31, int32_t(std::lrintf(r1 * inv2))));
+                            const int32_t v2 = std::max(-qmax2, std::min(qmax2, int32_t(std::lrintf(r1 * inv2))));
                             q2[d] = v2;
+                            q2_i8[d] = int8_t(v2);
                             const float r2 = x[d] - (xh1 + sc2 * float(v2));
                             s2 += double(r2) * double(r2);
                         }
                         idx_pack_6b_128(q1, c1);
-                        idx_pack_6b_128(q2, c2);
+                        if (s2_bits == 12) {
+                            idx_pack_12b_128(q2, c2);
+                        } else if (s2_bits == 8) {
+                            std::memcpy(c2, q2_i8, HEAD_DIM);
+                        } else {
+                            idx_pack_6b_128(q2, c2);
+                        }
                         e1_h = idx_f32_to_f16_up(float(std::sqrt(s1)));
                         e2_h = idx_f32_to_f16_up(float(std::sqrt(s2)));
                     }
                 }
                 const uint32_t meta1 = uint32_t(sc1_h) | (uint32_t(e1_h) << 16);
-                std::memcpy(lb.h_codes2 + size_t(slot) * WORDS_6B, c2, CODES_BYTES);
+                std::memcpy(lb.h_codes2 + size_t(slot) * size_t(s2_words), c2, s2_codes_bytes);
                 lb.h_err2[size_t(slot)] = e2_h;
                 if (slot < gpu_rows) {
                     const int32_t t = slot >> 5;
@@ -966,6 +1023,7 @@ bool llama_idx_infinity::continuum_import_kv_cache_v1(
         }
 #endif
     }
+    (void) posix_fadvise(bfd, 0, 0, POSIX_FADV_DONTNEED);
     close(bfd);
     prefix_fd = fd;
     prefix_path = blob_path;
@@ -1080,6 +1138,7 @@ bool llama_idx_infinity::append_row_f32(int32_t il, int32_t slot, const float * 
     out_desc.h_err2 = static_cast<const uint16_t *>(lb.dev_err2);
     out_desc.gpu_rows = gpu_rows;
     out_desc.ctx_cap = ctx_cap;
+    out_desc.s2_bits = s2_bits;
     return true;
 }
 
@@ -1154,33 +1213,81 @@ bool llama_idx_infinity::read_exact_batch(int32_t mi, const int32_t * slots, int
         if (io_cb) io_cb(io_cb_user, true);
         bool ok = true;
         uint64_t bytes = 0;
+        uint64_t n_ops = uint64_t(batch.size());
 #if defined(__linux__)
         if (ring && batch.size() > 1) {
-            const int qd = 32;
+            static constexpr int MAX_QD  = 64;
+            static constexpr int MAX_IOV = 32;
+            const int qd = std::min(MAX_QD, std::max(1, s3_qd));
+            const int wait_min = std::min(qd, std::max(1, s3_wait_min));
+            const int max_iov = std::min(MAX_IOV, std::max(1, s3_coalesce_iov));
+            struct run_t { size_t beg; int cnt; };
+            std::vector<run_t> runs;
+            runs.reserve(batch.size());
+            for (size_t i = 0; i < batch.size(); ) {
+                int cnt = 1;
+                while (i + size_t(cnt) < batch.size() && cnt < max_iov &&
+                       batch[i + size_t(cnt)].fd == batch[i].fd &&
+                       batch[i + size_t(cnt)].aoff == batch[i + size_t(cnt - 1)].aoff + batch[i + size_t(cnt - 1)].len &&
+                       !(batch[i + size_t(cnt - 1)].fd == prefix_fd && prefix_bytes > 0 &&
+                         batch[i + size_t(cnt - 1)].aoff + batch[i + size_t(cnt - 1)].len >= prefix_bytes)) {
+                    cnt++;
+                }
+                runs.push_back({ i, cnt });
+                i += size_t(cnt);
+            }
+            n_ops = uint64_t(runs.size());
+            struct sqe_ctx {
+                struct iovec iovs[MAX_IOV];
+                int fd;
+                uint64_t aoff;
+                size_t total_len;
+            };
+            sqe_ctx ctxs[MAX_QD];
+            int free_ctx[MAX_QD];
+            for (int i = 0; i < qd; ++i) free_ctx[i] = i;
+            int free_top = qd;
+
             size_t issued = 0, done = 0;
             int inflight = 0;
-            while (done < batch.size()) {
-                while (inflight < qd && issued < batch.size()) {
+            while (done < runs.size()) {
+                while (inflight < qd && issued < runs.size() && free_top > 0) {
                     io_uring_sqe * sqe = io_uring_get_sqe(ring);
                     if (!sqe) break;
-                    const auto & pg = batch[issued];
-                    io_uring_prep_read(sqe, pg.fd, s3_pool + pg.buf_off, pg.len, off_t(pg.aoff));
-                    sqe->user_data = issued;
+                    const int ci = free_ctx[--free_top];
+                    const run_t & rd = runs[issued];
+                    sqe_ctx & sc = ctxs[ci];
+                    sc.fd = batch[rd.beg].fd;
+                    sc.aoff = batch[rd.beg].aoff;
+                    sc.total_len = 0;
+                    for (int k = 0; k < rd.cnt; ++k) {
+                        const auto & pg = batch[rd.beg + size_t(k)];
+                        sc.iovs[k].iov_base = s3_pool + pg.buf_off;
+                        sc.iovs[k].iov_len  = pg.len;
+                        sc.total_len += pg.len;
+                    }
+                    if (rd.cnt == 1) {
+                        io_uring_prep_read(sqe, sc.fd, sc.iovs[0].iov_base, sc.iovs[0].iov_len, off_t(sc.aoff));
+                    } else {
+                        io_uring_prep_readv(sqe, sc.fd, sc.iovs, rd.cnt, off_t(sc.aoff));
+                    }
+                    sqe->user_data = uint64_t(ci);
                     issued++;
                     inflight++;
                 }
-                io_uring_submit_and_wait(ring, 1);
+                io_uring_submit_and_wait(ring, std::min(wait_min, inflight));
                 io_uring_cqe * cqe;
                 unsigned head;
                 int cnt = 0;
                 io_uring_for_each_cqe(ring, head, cqe) {
-                    const size_t idx = size_t(cqe->user_data);
-                    const auto & pg = batch[idx];
-                    const int min_ok = (pg.fd == prefix_fd && prefix_bytes > 0 && pg.aoff < prefix_bytes)
-                        ? int(std::min<uint64_t>(pg.len, prefix_bytes - pg.aoff))
-                        : int(pg.len);
+                    const int ci = int(cqe->user_data);
+                    const sqe_ctx & sc = ctxs[ci];
+                    const int min_ok = (sc.fd == prefix_fd && prefix_bytes > 0 && sc.aoff < prefix_bytes)
+                        ? int(std::min<uint64_t>(sc.total_len, prefix_bytes - sc.aoff))
+                        : int(sc.total_len);
                     if (cqe->res < min_ok) ok = false;
                     else bytes += uint64_t(cqe->res);
+                    free_ctx[free_top++] = ci;
                     done++;
                     inflight--;
                     cnt++;
@@ -1200,7 +1307,7 @@ bool llama_idx_infinity::read_exact_batch(int32_t mi, const int32_t * slots, int
         }
         if (io_cb) io_cb(io_cb_user, false);
         st.stage3_io_ms += idx_now_ms() - t0;
-        st.stage3_ssd_ops += uint64_t(batch.size());
+        st.stage3_ssd_ops += n_ops;
         st.stage3_ssd_pg += uint64_t(bytes / 4096);
         st.stage3_ssd_bytes += bytes;
         return ok;
@@ -1300,7 +1407,7 @@ int32_t llama_idx_infinity::append_cb(
         const uint32_t ** out_d_c1, const uint32_t ** out_d_m1,
         const uint32_t ** out_h_c1, const uint32_t ** out_h_m1,
         const uint32_t ** out_h_c2, const uint16_t ** out_h_e2,
-        int32_t * out_gpu_rows, int32_t * out_ctx_cap) {
+        int32_t * out_gpu_rows, int32_t * out_ctx_cap, int32_t * out_s2_bits) {
     auto * self = static_cast<llama_idx_infinity *>(self_void);
     if (!self) return -1;
     gpu_layer_desc desc;
@@ -1314,6 +1421,7 @@ int32_t llama_idx_infinity::append_cb(
     *out_h_e2 = desc.h_err2;
     *out_gpu_rows = desc.gpu_rows;
     *out_ctx_cap = desc.ctx_cap;
+    *out_s2_bits = desc.s2_bits;
     return 0;
 }
 
@@ -1338,7 +1446,9 @@ const llama_idx_infinity::op_cbs * llama_idx_infinity::get_op_cbs() {
 }
 
 void llama_idx_infinity::record_op_stats_cb(void * self_void, int32_t is_fallback, int32_t n_cands,
-                                            int32_t n_cert, int32_t n_bnd, double op_ms) {
+                                            int32_t n_cert, int32_t n_bnd, double op_ms,
+                                            double h2d_ms, double s1_ms, double s1_sync_ms,
+                                            double s2_ms, double s2_sync_ms, double d2h_ms) {
     auto * self = static_cast<llama_idx_infinity *>(self_void);
     if (!self) return;
     std::lock_guard<std::mutex> lk(self->mu);
@@ -1348,6 +1458,12 @@ void llama_idx_infinity::record_op_stats_cb(void * self_void, int32_t is_fallbac
     self->st.stage2_cert_in += uint64_t(std::max(0, n_cert));
     self->st.stage3_bnd_rows += uint64_t(std::max(0, n_bnd));
     self->st.total_op_ms += op_ms;
+    self->st.prof_h2d_sync_ms += h2d_ms;
+    self->st.prof_s1_ms += s1_ms;
+    self->st.prof_s1_sync_ms += s1_sync_ms;
+    self->st.prof_s2_ms += s2_ms;
+    self->st.prof_s2_sync_ms += s2_sync_ms;
+    self->st.prof_d2h_sync_ms += d2h_ms;
 }
 
 llama_idx_infinity::stats llama_idx_infinity::get_stats() const {
@@ -1363,8 +1479,8 @@ void llama_idx_infinity::reset_stats() {
 void llama_idx_infinity::log_summary(const char * tag) const {
     std::lock_guard<std::mutex> lk(mu);
     const double q = st.queries > 0 ? double(st.queries) : 1.0;
-    fprintf(stderr, "idx-infinity[%s]: layers=%d ctx=%d gpu_rows=%d vram=%.1f MiB host=%.1f MiB | q=%llu fb=%llu app=%llu | avg_cands=%.1f avg_cert=%.1f avg_bnd=%.1f | tail_hits=%llu ssd_ops=%llu ssd_r=%.2f MB (%llu pg) io_ms=%.1f cpu_ms=%.1f op_ms=%.1f (%.2f ms/q)\n",
-        tag ? tag : "summary", n_mqa, ctx_cap, gpu_rows,
+    fprintf(stderr, "idx-infinity[%s]: layers=%d ctx=%d s2_bits=%d gpu_rows=%d vram=%.1f MiB host=%.1f MiB | q=%llu fb=%llu app=%llu | avg_cands=%.1f avg_cert=%.1f avg_bnd=%.1f | tail_hits=%llu ssd_ops=%llu ssd_r=%.2f MB (%llu pg) io_ms=%.1f cpu_ms=%.1f op_ms=%.1f (%.2f ms/q) | prof(h2d=%.1f s1=%.1f s1w=%.1f s2=%.1f s2w=%.1f d2h=%.1f)\n",
+        tag ? tag : "summary", n_mqa, ctx_cap, s2_bits, gpu_rows,
         total_vram_bytes / 1048576.0, total_host_bytes / 1048576.0,
         (unsigned long long) st.queries, (unsigned long long) st.stage1_fallbacks,
         (unsigned long long) st.appends,
@@ -1373,6 +1489,8 @@ void llama_idx_infinity::log_summary(const char * tag) const {
         (unsigned long long) st.stage3_ssd_ops,
         st.stage3_ssd_bytes / 1e6, (unsigned long long) st.stage3_ssd_pg,
         st.stage3_io_ms, st.stage3_cpu_ms, st.total_op_ms,
-        st.queries ? st.total_op_ms / q : 0.0);
+        st.queries ? st.total_op_ms / q : 0.0,
+        st.prof_h2d_sync_ms, st.prof_s1_ms, st.prof_s1_sync_ms,
+        st.prof_s2_ms, st.prof_s2_sync_ms, st.prof_d2h_sync_ms);
     fflush(stderr);
 }

@@ -40,6 +40,12 @@ public:
         double   stage3_cpu_ms   = 0.0;
         double   total_op_ms     = 0.0;
         uint64_t appends         = 0;
+        double   prof_h2d_sync_ms = 0.0;
+        double   prof_s1_ms       = 0.0;
+        double   prof_s1_sync_ms  = 0.0;
+        double   prof_s2_ms       = 0.0;
+        double   prof_s2_sync_ms  = 0.0;
+        double   prof_d2h_sync_ms = 0.0;
     };
 
     struct gpu_layer_desc {
@@ -48,10 +54,11 @@ public:
         const uint32_t * d_meta1     = nullptr; // [gpu_rows] packed (sc1_f16 | err1_f16<<16) on GPU
         const uint32_t * h_codes1_hi = nullptr; // mapped device ptr for rows [gpu_rows, ctx_cap)
         const uint32_t * h_meta1_hi  = nullptr; // mapped device ptr for rows [gpu_rows, ctx_cap)
-        const uint32_t * h_codes2    = nullptr; // mapped device ptr for [0, ctx_cap) AoS-24
+        const uint32_t * h_codes2    = nullptr; // mapped device ptr for [0, ctx_cap) AoS-24 (6b) or int8[128] (8b)
         const uint16_t * h_err2      = nullptr; // mapped device ptr for [0, ctx_cap)
         int32_t          gpu_rows    = 0;
         int32_t          ctx_cap     = 0;
+        int32_t          s2_bits     = 6;
     };
 
     using io_busy_cb_t = void (*)(void * user, bool busy);
@@ -124,7 +131,7 @@ public:
                              const uint32_t ** out_d_c1, const uint32_t ** out_d_m1,
                              const uint32_t ** out_h_c1, const uint32_t ** out_h_m1,
                              const uint32_t ** out_h_c2, const uint16_t ** out_h_e2,
-                             int32_t * out_gpu_rows, int32_t * out_ctx_cap);
+                             int32_t * out_gpu_rows, int32_t * out_ctx_cap, int32_t * out_s2_bits);
 
     static int32_t verify_cb(void * self_void, int32_t il, int32_t n_kv, int32_t topk,
                              const float * q_f32, const float * w_f32,
@@ -138,20 +145,24 @@ public:
                           const uint32_t ** out_d_c1, const uint32_t ** out_d_m1,
                           const uint32_t ** out_h_c1, const uint32_t ** out_h_m1,
                           const uint32_t ** out_h_c2, const uint16_t ** out_h_e2,
-                          int32_t * out_gpu_rows, int32_t * out_ctx_cap);
+                          int32_t * out_gpu_rows, int32_t * out_ctx_cap, int32_t * out_s2_bits);
         int32_t (*verify)(void * self_void, int32_t il, int32_t n_kv, int32_t topk,
                           const float * q_f32, const float * w_f32,
                           const int32_t * cert_idxs, const float * cert_scores, int32_t n_cert,
                           const int32_t * bnd_idxs, int32_t n_bnd,
                           int32_t * out_topk);
         void    (*record_stats)(void * self_void, int32_t is_fallback, int32_t n_cands,
-                                int32_t n_cert, int32_t n_bnd, double op_ms);
+                                int32_t n_cert, int32_t n_bnd, double op_ms,
+                                double h2d_ms, double s1_ms, double s1_sync_ms,
+                                double s2_ms, double s2_sync_ms, double d2h_ms);
     };
 
     static const op_cbs * get_op_cbs();
 
     static void record_op_stats_cb(void * self_void, int32_t is_fallback, int32_t n_cands,
-                                   int32_t n_cert, int32_t n_bnd, double op_ms);
+                                   int32_t n_cert, int32_t n_bnd, double op_ms,
+                                   double h2d_ms, double s1_ms, double s1_sync_ms,
+                                   double s2_ms, double s2_sync_ms, double d2h_ms);
 
     // Helper exposed for standalone unit tests.
     bool encode_row_host(int32_t mi, int32_t slot, const uint16_t * k_f16);
@@ -201,6 +212,12 @@ private:
     int32_t gpu_tiles = 0;
     int32_t host_hi_rows = 0;
     int32_t host_hi_tiles = 0;
+    int32_t s2_bits = 6;
+    size_t  s2_codes_bytes = CODES_BYTES;
+    int32_t s2_words = WORDS_6B;
+    int32_t s3_qd = 64;
+    int32_t s3_wait_min = 8;
+    int32_t s3_coalesce_iov = 32;
     size_t  total_vram_bytes = 0;
     size_t  total_host_bytes = 0;
     std::vector<int32_t> il_to_mi;

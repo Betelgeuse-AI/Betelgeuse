@@ -115,6 +115,8 @@ public:
     size_t  ssd_backing_bytes() const { return use_ssd ? size_t(n_mqa) * size_t(n_pages) * PAGE_BYTES : 0; }
     bool    is_ssd_backed() const { return use_ssd; }
     bool    is_subpage_mode() const { return subpage_mode; }
+    bool    is_kv4k_mode() const { return kv4k_mode; }
+    bool    is_kv1k_mode() const { return kv1k_mode; }
     bool    is_zc_enabled() const { return zc_enabled; }
     bool    is_sub_zc_enabled() const { return sub_zc_enabled; }
     bool    is_direct_extent_mode() const { return direct_extent_mode; }
@@ -230,7 +232,7 @@ private:
     bool read_sub_source(uint32_t key, uint8_t * dst);
 
     uint8_t * slot_ptr(int32_t slot) const { return pool_base + size_t(slot) * PAGE_BYTES; }
-    uint8_t * sub_slot_ptr(int32_t slot) const { return pool_base + size_t(slot) * SUBPAGE_BYTES; }
+    uint8_t * sub_slot_ptr(int32_t slot) const { return pool_base + size_t(slot) * sub_slot_bytes; }
     uint64_t  page_file_off(int32_t mi, int32_t pi) const {
         return (uint64_t(mi) * uint64_t(n_pages) + uint64_t(pi)) * uint64_t(PAGE_BYTES);
     }
@@ -246,6 +248,30 @@ private:
         const uint64_t sp     = row_sp & 31;
         return page_file_off(int32_t(mi), int32_t(pi)) + (is_v ? PART_PAGE_BYTES : 0) + sp * SUBPAGE_BYTES;
     }
+
+    uint32_t  make_kv4k_key(int32_t mi, int32_t row_sp4) const {
+        return uint32_t(size_t(mi) * size_t(n_kv4k_parts) + size_t(row_sp4));
+    }
+    uint64_t  kv4k_file_off(uint32_t key) const {
+        return uint64_t(key) * SUBPAGE_BYTES;
+    }
+    uint64_t  kv4k_base_off(uint32_t key) const {
+        const uint64_t mi = uint64_t(key) / uint64_t(n_kv4k_parts);
+        const uint64_t sp = uint64_t(key) - mi * uint64_t(n_kv4k_parts);
+        return (mi * uint64_t(kv4k_base_per_layer) + sp) * SUBPAGE_BYTES;
+    }
+    uint32_t  make_kv1k_key(int32_t mi, int32_t pos) const {
+        return uint32_t(size_t(mi) * size_t(n_kv1k_parts) + size_t(pos));
+    }
+    uint64_t  kv1k_file_off(uint32_t key) const {
+        return uint64_t(key) * 1024ULL;
+    }
+    uint64_t  kv1k_base_off(uint32_t key) const {
+        const uint64_t mi  = uint64_t(key) / uint64_t(n_kv1k_parts);
+        const uint64_t pos = uint64_t(key) - mi * uint64_t(n_kv1k_parts);
+        return (mi * uint64_t(kv4k_base_per_layer) * 4ULL + pos) * 1024ULL;
+    }
+    void close_kv4k_base();
 
     int32_t acquire_page(int32_t mi, int32_t pi, bool load_from_ssd);
     int32_t alloc_slot(int32_t mi, int32_t pi);
@@ -280,6 +306,14 @@ private:
 
     // 4 KiB sub-page overflow state (used when subpage_mode == true)
     bool                       subpage_mode = false;
+    bool                       kv4k_mode = false;
+    bool                       kv1k_mode = false;
+    size_t                     sub_slot_bytes = SUBPAGE_BYTES; // 4096 (sub4k/kv4k) or 1024 (kv1k)
+    int32_t                    n_kv4k_parts = 0; // n_pages * 64 (4 interleaved K+V rows per 4 KiB)
+    int32_t                    n_kv1k_parts = 0; // n_pages * 256 (1 interleaved K+V row per 1 KiB)
+    uint32_t                   kv4k_base_per_layer = 0;
+    int                        kv4k_base_fd = -1;
+    std::string                kv4k_base_path;
     int32_t                    subpage_qd = 32;
     int32_t                    subpage_wait_min = 1;
     int32_t                    subpage_coalesce_iov = 32;
