@@ -3031,8 +3031,10 @@ public:
 
         char target_arch[32] = {};
         llama_model_meta_val_str(model_tgt, "general.architecture", target_arch, sizeof(target_arch));
-        const bool qwen4_dflash2 = spec && model_dft && std::string_view(target_arch) == "qwen4exp" &&
+        const bool arch_dflash2 = spec && model_dft &&
+                (std::string_view(target_arch) == "qwen4exp" || std::string_view(target_arch) == "nemochonk") &&
                 llama_model_dflash_variant(model_dft) == LLAMA_DFLASH_VARIANT_DFLASH2;
+        const bool qwen4_dflash2 = arch_dflash2;
         spec_dflash2_serial = qwen4_dflash2 && params_base.speculative.qwen4_dflash2_sequential;
         // the custom batched verifier only engages for pure draft-dflash2;
         // the supported ngram-mod pairing uses the generic verification loop

@@ -211,9 +211,10 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     const auto kv_head = mctx_cur->get_head();
 
-    const int64_t n_pend       = cparams.n_rs_seq + 1;
+    const int64_t r_mul        = hparams.ssm_householder_count > 1 ? (int64_t) hparams.ssm_householder_count : 1;
+    const int64_t n_pend       = (cparams.n_rs_seq + 1) * r_mul;
     const int64_t n_seqs       = ubatch.n_seqs;
-    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
+    const int64_t n_seq_tokens = ubatch.n_seq_tokens * r_mul;
 
     const int64_t S_k = k->ne[0];
     const int64_t H_k = k->ne[1];
@@ -243,7 +244,7 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     ggml_tensor * pv  = gather(spv,  cv);
     ggml_tensor * pgb = gather(spgb, cgb);
 
-    const bool keep = rs_replay_keep(cparams, n_seq_tokens);
+    const bool keep = rs_replay_keep(cparams, ubatch.n_seq_tokens);
 
     ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head*row_size);
 
@@ -265,7 +266,8 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     };
 
     // the gdn op replays the kept pending tokens, then runs the new tokens
-    ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
+    ggml_tensor * rep_n = inp->rep_n_gdn ? inp->rep_n_gdn : inp->rep_n;
+    ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, rep_n, keep);
 
     ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_seq_tokens, n_seqs,
             ggml_row_size(result->type, S_v),

@@ -1399,7 +1399,7 @@ llama_context::llama_context(
     // delta-net rollback keeps one state and the inputs of the last ubatch; the gdn op replays the kept tokens before the new ones
     cparams.rs_replay = cparams.n_rs_seq > 0 && (
             model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN35MOE || model.arch == LLM_ARCH_QWEN4EXP ||
-            model.arch == LLM_ARCH_CLOVER_MOE ||
+            model.arch == LLM_ARCH_CLOVER_MOE || model.arch == LLM_ARCH_NEMOCHONK ||
             // KDA
             model.arch == LLM_ARCH_KIMI_K3 || model.arch == LLM_ARCH_KIMI_K31 || model.arch == LLM_ARCH_GLM5_NEXT ||
             model.arch == LLM_ARCH_BAILINGMOE3 || model.arch == LLM_ARCH_RAON1_MINI);
@@ -2945,7 +2945,7 @@ void llama_context::layer_inp_dev_alloc() {
     };
     // Rows index the whole target batch. Keep the capture buffer stable across phase changes for draft graphs.
     uint32_t n_rows = cparams.n_batch;
-    if (cparams.causal_attn && !cparams.training && !model.no_alloc() && model.hparams.n_expert > 0 &&
+    if (model.arch != LLM_ARCH_NEMOCHONK && cparams.causal_attn && !cparams.training && !model.no_alloc() && model.hparams.n_expert > 0 &&
             model.split_mode() != LLAMA_SPLIT_MODE_TENSOR &&
             (prefill_gpu_backend || std::any_of(backend_ptrs.begin(), backend_ptrs.end(), [](ggml_backend_t backend) {
                 return ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_GPU;

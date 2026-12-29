@@ -1,8 +1,10 @@
 #include "models.h"
 
 #include "llama-impl.h"
+#include "llama-context.h"
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
+#include "llama-nemo-bf16win.h"
 
 void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
@@ -558,7 +560,29 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     auto * output = get_lm_head(*this, model);
-    cur = build_lora_mm(output, cur);
+    const llama_nemo_bf16win_entry * e = nullptr;
+    if (!model.output && cparams.ctx_other && loras->empty() && cur->type == GGML_TYPE_F32) {
+        if (const auto * win = cparams.ctx_other->get_nemo_bf16win()) {
+            e = win->get(output);
+        }
+    }
+    if (e && e->group == 0 && e->raw && e->codes && e->offsets && e->escapes) {
+        if (!ggml_is_contiguous(cur)) {
+            cur = ggml_cont(ctx0, cur);
+        }
+        ggml_tensor * args[5] = { cur, e->raw, e->codes, e->offsets, e->escapes };
+        static char native[] = "nemo_bf16win_native";
+        static char regular[] = "nemo_bf16win_mm";
+        char * op_id = e->paired ? native : regular;
+        cur = ggml_custom_4d(ctx0, GGML_TYPE_F32, output->ne[1], cur->ne[1], 1, 1, args, 5, nullptr, 1, op_id);
+        cur->op_params[GGML_INTERNAL_OP_PARAMS]     = (int32_t) e->base;
+        cur->op_params[GGML_INTERNAL_OP_PARAMS + 1] = (int32_t) e->padded;
+        cur->op_params[GGML_INTERNAL_OP_PARAMS + 2] = e->c42 ? 1 : 0;
+        cur->op_params[GGML_INTERNAL_OP_PARAMS + 3] = e->row_base_off;
+        cur->op_params[GGML_INTERNAL_OP_PARAMS + 4] = e->row_off ? 1 : 0;
+    } else {
+        cur = build_lora_mm(output, cur);
+    }
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
     if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {

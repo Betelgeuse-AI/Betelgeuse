@@ -625,17 +625,28 @@ void llm_graph_input_rs::set_input_rep(const llama_memory_recurrent_context * mc
 
     const int64_t n_seqs = ubatch->n_seqs;
 
-    int32_t * reps = (int32_t *) rep_n->data;
-    int32_t * cols = (int32_t *) rep_cols->data;
+    int32_t * reps     = rep_n ? (int32_t *) rep_n->data : nullptr;
+    int32_t * reps_gdn = (rep_n_gdn && rep_n_gdn != rep_n) ? (int32_t *) rep_n_gdn->data : nullptr;
+    int32_t * cols     = (int32_t *) rep_cols->data;
 
-    GGML_ASSERT(ggml_backend_buffer_is_host(rep_n->buffer));
+    if (reps) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(rep_n->buffer));
+    }
     GGML_ASSERT(ggml_backend_buffer_is_host(rep_cols->buffer));
+    if (reps_gdn) {
+        GGML_ASSERT(ggml_backend_buffer_is_host(rep_n_gdn->buffer));
+    }
 
     for (int64_t s = 0; s < n_seqs; ++s) {
         const int64_t n_rep = mctx->get_rs_rep(s);
         GGML_ASSERT(n_rep <= n_pend);
 
-        reps[s] = n_rep;
+        if (reps) {
+            reps[s] = n_rep;
+        }
+        if (reps_gdn) {
+            reps_gdn[s] = (int32_t) (n_rep * r_mul);
+        }
 
         // the conv history is [window | pending]: the window after the kept tokens
         for (int64_t c = 0; c < n_conv; ++c) {
@@ -4600,6 +4611,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
         inp->n_conv = std::max(n_conv_r, n_conv_p);
         inp->n_pend = cparams.n_rs_seq + 1;
+        inp->r_mul  = hparams.ssm_householder_count > 1 ? (int64_t) hparams.ssm_householder_count : 1;
 
         inp->rep_cols = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->n_conv, n_seqs);
         ggml_set_input(inp->rep_cols);
@@ -4612,9 +4624,17 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
         inp->rep_cols_r = win(n_conv_r);
         inp->rep_cols_p = n_conv_p > 0 ? win(n_conv_p) : nullptr;
 
-        inp->rep_n = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs);
-        ggml_set_input(inp->rep_n);
-        ggml_set_name(inp->rep_n, "rs_rep_n");
+        if (inp->r_mul > 1) {
+            inp->rep_n = nullptr;
+            inp->rep_n_gdn = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs);
+            ggml_set_input(inp->rep_n_gdn);
+            ggml_set_name(inp->rep_n_gdn, "rs_rep_n_gdn");
+        } else {
+            inp->rep_n = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_seqs);
+            ggml_set_input(inp->rep_n);
+            ggml_set_name(inp->rep_n, "rs_rep_n");
+            inp->rep_n_gdn = inp->rep_n;
+        }
     }
 
     return inp;
