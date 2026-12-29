@@ -49,6 +49,7 @@ struct llama_nemo_pager {
     int efd = -1;
     bool use_nss = false;
     bool packed_nss = false;
+    bool direct_rows = false;
     size_t nss_stride = BEL_NEMO_EXPERT_BYTES;
     std::unique_ptr<llama_nemo_reuse> reuse;
     std::unique_ptr<llama_nemo_n29> n29;
@@ -333,11 +334,13 @@ struct llama_nemo_pager {
         std::memcpy(&h, hdr_buf, sizeof(h));
         struct stat st{};
         const char * opt = std::getenv("BEL_NEMO_NB33");
-        packed_nss = opt && std::atoi(opt) != 0;
+        const char * rows = std::getenv("BEL_NEMO_NB35");
+        direct_rows = rows && std::atoi(rows) != 0;
+        packed_nss = direct_rows || (opt && std::atoi(opt) != 0);
         if (packed_nss) {
             nss_stride = (ggml_cuda_n29::pair + page - 1) & ~(page - 1);
         }
-        if (std::memcmp(h.magic, packed_nss ? "NB33" : "NNS1", 4) != 0 || h.version != 1 ||
+        if (std::memcmp(h.magic, direct_rows ? "NB35" : packed_nss ? "NB33" : "NNS1", 4) != 0 || h.version != 1 ||
             h.n_moe != 28 || h.n_expert != (uint32_t) lru.n_expert ||
             h.proj_bytes != projection || h.expert_bytes != BEL_NEMO_EXPERT_BYTES ||
             h.data_offset != nss_data_off || fstat(nfd, &st) != 0 ||
@@ -418,8 +421,9 @@ struct llama_nemo_pager {
         }
         if (packed_nss) {
             if (!n29) {
-                throw std::runtime_error("NB33 needs N29");
+                throw std::runtime_error("NB33 and NB35 need N29");
             }
+            n29->rows = direct_rows;
             host_stride = nss_stride;
         }
         const int slots = (bytes - stage_bytes) / host_stride;
@@ -1709,7 +1713,11 @@ struct llama_nemo_pager {
             retire_pending();
         }
         if (reuse) {
-            if (n29 && !decode) n29->restore(landing, nss_total);
+            if (direct_rows) {
+                n29->set_decode(previous, decode);
+            } else if (n29 && !decode) {
+                n29->restore(landing, nss_total);
+            }
             reuse->observe(lru, layer, decode, int(fills.size()));
             reuse->recycle(lru, directory);
         }

@@ -5,6 +5,21 @@
 #include "n28-sparse.cuh"
 #if defined(__linux__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #include "n29.cuh"
+
+static __device__ __forceinline__ float n35_dot(const void * bank, const block_q8_1 * y, int slot, int i, int iqs, bool up) {
+    const uint8_t * data = (const uint8_t *) bank + size_t(slot) * 98304 * sizeof(block_mxfp4);
+    const int2 codes = ((const int2 *) data)[2 * i + iqs / 2];
+    const uint8_t e = n35_exponent(data + ggml_cuda_n29::codes, i, up);
+    const int * q8 = (const int *) y->qs + iqs;
+    const int2 a = get_int_from_table_16(codes.x, kvalues_mxfp4);
+    const int2 b = get_int_from_table_16(codes.y, kvalues_mxfp4);
+    int sumi = ggml_cuda_dp4a(a.x, q8[0], 0);
+    sumi = ggml_cuda_dp4a(a.y, q8[4], sumi);
+    sumi = ggml_cuda_dp4a(b.x, q8[1], sumi);
+    sumi = ggml_cuda_dp4a(b.y, q8[5], sumi);
+    const float d = ggml_cuda_e8m0_to_fp32(e) * 0.5f * __low2float(y->ds);
+    return d * sumi;
+}
 #endif
 
 #include <atomic>
@@ -749,7 +764,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
     return 1;
 }
 
-template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false>
+template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, bool compact = false>
 __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
@@ -913,8 +928,14 @@ static __global__ void mul_mat_vec_q(
         for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp[j][i] += vec_dot_q_cuda(
-                    vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+#if defined(__linux__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                if constexpr (compact) {
+                    tmp[j][i] += n35_dot(vx, &y[kby], channel_x, (row0 + i)*stride_row_x + kbx, kqs, ncols_x == 768);
+                } else
+#endif
+                {
+                    tmp[j][i] += vec_dot_q_cuda(vx, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                }
                 if constexpr (has_fusion) {
                     if (use_gate) {
                         tmp_gate[j][i] += vec_dot_q_cuda(
@@ -1473,6 +1494,19 @@ static void mul_mat_vec_q_switch_fusion(
     GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
+#if defined(__linux__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if constexpr (type == GGML_TYPE_MXFP4 && c_ncols_dst == 1) {
+        const void * up = n35_up_bank.load();
+        if (up && ids && (vx == up || vx == n29_bank.load())) {
+            GGML_ASSERT(stride_channel_x == 98304 && stride_row_x == ncols_x/32 && ncols_x == (vx == up ? 768 : 4096));
+            ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters, true>, launch_params,
+                vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
+                channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
+            return;
+        }
+    }
+#endif
     ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters>, launch_params,
         vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
@@ -2084,7 +2118,12 @@ void ggml_cuda_mul_mat_vec_q(
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #if defined(__linux__)
-    if (src0->data == n29_bank.load() && ids && ncols_dst == 1) {
+    const void * compact_up = n35_up_bank.load();
+    const bool compact = compact_up && (src0->data == compact_up || src0->data == n29_bank.load());
+    if (compact && ncols_dst == 1) {
+        GGML_ASSERT(ids && !fusion && ne03 == 1 && ne3 == 1 && nchannels_dst == 10 && src0->type == GGML_TYPE_MXFP4);
+    }
+    if (!compact && src0->data == n29_bank.load() && ids && ncols_dst == 1) {
         GGML_ASSERT(ne00 == 4096 && ne01 == 768 && nchannels_y == 10 && nchannels_dst == 10 && ne3 == 1 && s11 == 128 && src0->type == GGML_TYPE_MXFP4);
         n29_down<true><<<dim3(32, 3, 10), 256, 0, stream>>>((block_mxfp4 *) src0->data, nullptr, n29_slots, ids_d, (const block_q8_1 *) src1_q8_1.get());
     }
@@ -2143,6 +2182,9 @@ void ggml_cuda_mul_mat_vec_q(
         const char * e = getenv("BEL_NEMO_MXFP4_FAST");
         return !e || atoi(e) != 0;
     }();
+#if defined(__linux__)
+    GGML_ASSERT(!compact || !nemo_mxfp4_fast);
+#endif
     if (nemo_mxfp4_fast && ids && ncols_dst == 1 && ne03 == 1 && ne13 == 1 && ne3 == 1 &&
             src0->type == GGML_TYPE_MXFP4 && ne00 % QK_MXFP4 == 0 && ne00 <= 1024 && !fusion &&
             ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_AMPERE_GA10X &&

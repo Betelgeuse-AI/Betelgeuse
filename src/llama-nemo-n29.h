@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-// The pager stream owns the packed scratch pair. SSD landing pages always remain NNS1.
+// The pager stream owns the packed scratch pair.
 struct llama_nemo_n29 {
     static constexpr size_t raw = BEL_NEMO_EXPERT_BYTES / 2;
     const ggml_cuda_n29 * api = nullptr;
@@ -22,6 +22,8 @@ struct llama_nemo_n29 {
     std::vector<int> backing;
     std::vector<uint8_t> pinned;
     std::vector<std::pair<int, int>> arrivals;
+    bool rows = false;
+    bool compact = false;
     size_t packs = 0, promotions = 0, loans = 0, ssd_loans = 0;
 
     static void check(cudaError_t rc) {
@@ -43,11 +45,11 @@ struct llama_nemo_n29 {
         check(cudaMalloc(reinterpret_cast<void **>(&tmp), ggml_cuda_n29::pair));
         check(cudaMalloc(reinterpret_cast<void **>(&slots), g * sizeof(*slots)));
         reset();
-        if (!api->bind(down, slots)) throw std::runtime_error("N29 requires exclusive GPU ownership");
+        if (!api->bind(down, slots, rows ? up : nullptr)) throw std::runtime_error("N29 requires exclusive GPU ownership");
     }
 
     ~llama_nemo_n29() {
-        if (api) api->bind(gpu[1], nullptr);
+        if (api) api->bind(gpu[1], nullptr, nullptr);
         if (slots) cudaFree(slots);
         if (tmp) cudaFree(tmp);
         if (addresses) cudaFreeHost(addresses);
@@ -68,14 +70,52 @@ struct llama_nemo_n29 {
     }
 
     void reset() {
+        compact = rows;
         std::fill(pinned.begin(), pinned.end(), 0);
         std::fill(backing.begin(), backing.end(), -1);
         check(cudaMemsetAsync(slots, 0, backing.size() * sizeof(*slots), stream));
         check(cudaStreamSynchronize(stream));
     }
 
+    void copy_rows(int g, char * pair, cudaMemcpyKind kind) {
+        for (int i = 0; i < 2; ++i) {
+            char * bank = gpu[i] + g * raw;
+            char * data = pair + (i ? ggml_cuda_n29::up : 0);
+            const size_t bytes = i ? ggml_cuda_n29::down : ggml_cuda_n29::up;
+            if (kind == cudaMemcpyHostToDevice) {
+                check(cudaMemcpyAsync(bank, data, bytes, kind, stream));
+            } else {
+                check(cudaMemcpyAsync(data, bank, bytes, kind, stream));
+            }
+        }
+    }
+
+    // Multi-token kernels use native banks. Change format only at a batch boundary.
+    void set_decode(const std::vector<int32_t> & previous, bool decode) {
+        if (decode == compact) return;
+        for (size_t g = 0; g < previous.size(); ++g) {
+            if (previous[g] < 0) continue;
+            char * up = gpu[0] + g * raw;
+            char * down = gpu[1] + g * raw;
+            if (decode) {
+                api->pack_rows(up, down, tmp, stream);
+                check(cudaMemcpyAsync(up, tmp, ggml_cuda_n29::up, cudaMemcpyDeviceToDevice, stream));
+                check(cudaMemcpyAsync(down, tmp + ggml_cuda_n29::up, ggml_cuda_n29::down, cudaMemcpyDeviceToDevice, stream));
+            } else {
+                copy_rows(g, tmp, cudaMemcpyDeviceToDevice);
+                api->unpack_rows(up, down, tmp, stream);
+            }
+        }
+        check(cudaStreamSynchronize(stream));
+        compact = decode;
+    }
+
     void save(int g, char * dest) {
-        api->pack(gpu[0] + g * raw, gpu[1] + g * raw, tmp, stream);
+        if (compact) {
+            copy_rows(g, dest, cudaMemcpyDeviceToHost);
+            return;
+        }
+        (rows ? api->pack_rows : api->pack)(gpu[0] + g * raw, gpu[1] + g * raw, tmp, stream);
         check(cudaMemcpyAsync(dest, tmp, ggml_cuda_n29::pair, cudaMemcpyDeviceToHost, stream));
         ++packs;
     }
@@ -89,6 +129,16 @@ struct llama_nemo_n29 {
     }
 
     void load(int g, int h, char * src, bool borrow) {
+        if (rows) {
+            if (compact) {
+                copy_rows(g, src, cudaMemcpyHostToDevice);
+            } else {
+                check(cudaMemcpyAsync(tmp, src, ggml_cuda_n29::pair, cudaMemcpyHostToDevice, stream));
+                api->unpack_rows(gpu[0] + g * raw, gpu[1] + g * raw, tmp, stream);
+            }
+            ++promotions;
+            return;
+        }
         const size_t bytes = borrow ? ggml_cuda_n29::up : ggml_cuda_n29::pair;
         check(cudaMemcpyAsync(tmp, src, bytes, cudaMemcpyHostToDevice, stream));
         api->unpack(gpu[0] + g * raw, borrow ? nullptr : gpu[1] + g * raw, tmp, stream);

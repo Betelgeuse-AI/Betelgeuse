@@ -26,8 +26,9 @@ static void check(cudaError_t err) {
 }
 
 int main(int argc, char ** argv) try {
-    if (argc != 3) {
-        std::fprintf(stderr, "usage: n33-pack input.nss new-output.nb33\n");
+    const bool rows = argc == 4 && !std::strcmp(argv[3], "--rows");
+    if (argc != 3 && !rows) {
+        std::fprintf(stderr, "usage: n33-pack input.nss new-output [--rows]\n");
         return 2;
     }
     const int in = open(argv[1], O_RDONLY | O_DIRECT);
@@ -69,8 +70,8 @@ int main(int argc, char ** argv) try {
         }
         check(cudaMemcpy(input, src, batch*raw, cudaMemcpyHostToDevice));
         for (size_t j = 0; j < batch; ++j) {
-            codec->pack(input + j*raw, input + j*raw + raw/2, compact + j*stride, nullptr);
-            codec->unpack(decoded + j*raw, decoded + j*raw + raw/2, compact + j*stride, nullptr);
+            (rows ? codec->pack_rows : codec->pack)(input + j*raw, input + j*raw + raw/2, compact + j*stride, nullptr);
+            (rows ? codec->unpack_rows : codec->unpack)(decoded + j*raw, decoded + j*raw + raw/2, compact + j*stride, nullptr);
         }
         check(cudaMemcpy(test, decoded, batch*raw, cudaMemcpyDeviceToHost));
         if (std::memcmp(test, src, batch*raw)) {
@@ -78,13 +79,13 @@ int main(int argc, char ** argv) try {
         }
         check(cudaMemcpy(dst, compact, batch*stride, cudaMemcpyDeviceToHost));
         if (pwrite(out, dst, batch*stride, page + i*stride) != batch*stride) {
-            throw std::runtime_error("short NB33 write");
+            throw std::runtime_error("short compact write");
         }
     }
     // The header retains the source geometry, layer order and source checksum. Publish the magic last.
-    std::memcpy(header, "NB33", 4);
+    std::memcpy(header, rows ? "NB35" : "NB33", 4);
     if (fsync(out) || pwrite(out, header, page, 0) != page || fsync(out) || close(out)) {
-        throw std::runtime_error("cannot publish NB33 header");
+        throw std::runtime_error("cannot publish compact header");
     }
     close(in);
     check(cudaFree(decoded));

@@ -13,5 +13,7 @@ struct ggml_cuda_n29 {
     using convert = void (*)(void * raw_up, void * raw_down, void * packed, void * stream);
     convert pack;
     convert unpack;
-    bool (*bind)(void * bank, const uint8_t ** device_slots);
+    bool (*bind)(void * bank, const uint8_t ** device_slots, void * compact_up);
+    convert pack_rows;
+    convert unpack_rows;
 };
