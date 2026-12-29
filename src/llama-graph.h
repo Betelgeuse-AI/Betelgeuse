@@ -27,6 +27,7 @@ struct llama_hadamard;
 class llama_moe_cache;
 class llama_nemo_bf16win;
 class llama_basinkv;
+class llama_idx_infinity;
 struct llama_weight_scales;
 
 struct llama_memory_context_i;
@@ -943,6 +944,8 @@ struct llm_graph_params {
     const llama_nemo_bf16win * nemo_bf16win = nullptr;
     // lossless F16 paged BasinKV store for nemochonk sparse MQA layers (nullptr when disabled)
     llama_basinkv * nemo_basinkv = nullptr;
+    // exact 3-stage Lightning Indexer Infinity store (nullptr when disabled)
+    llama_idx_infinity * nemo_idx_inf = nullptr;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
@@ -1210,6 +1213,7 @@ struct llm_graph_context {
     const llama_moe_cache        * moe_cache;
     const llama_nemo_bf16win     * nemo_bf16win;
     llama_basinkv                * nemo_basinkv;
+    llama_idx_infinity           * nemo_idx_inf;
     const std::unordered_map<const ggml_tensor *, ggml_tensor *> * prefill_stage_map;
 
     const llama_hadamard * hdmd;

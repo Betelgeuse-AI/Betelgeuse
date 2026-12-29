@@ -3,6 +3,7 @@
 #include "llama-memory-recurrent.h"
 #include "llama-nemo-bf16win.h"
 #include "llama-basinkv.h"
+#include "llama-idx-infinity.h"
 
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
@@ -301,26 +302,48 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
         auto * ik = build_lora_mm(l.indexer_attn_k, x);
         ik = build_norm(ik, l.indexer_k_norm, l.indexer_k_norm_b, LLM_NORM, il);
         ik = ggml_reshape_3d(ctx0, ik, dim, 1, n_tokens);
-        ggml_build_forward_expand(gf, idx_cache->cpy_k(ctx0, ik, k_idxs, il));
-
-        // n_kv is a padded graph extent, never a live slot; pass k_idxs and mask as dynamic graph inputs
         const int32_t n_kv = int32_t(idx_cache->get_n_kv());
         const int32_t topk = int32_t(hparams.indexer_top_k);
         auto * mask_raw = attn->self_attn_mask.raw;
         auto * mask_f16 = mask_raw->type == GGML_TYPE_F16 ? mask_raw : ggml_cast(ctx0, mask_raw, GGML_TYPE_F16);
         ggml_tensor * indices = nullptr;
-        if (n_kv > topk) {
-            auto * keys = idx_cache->get_k(ctx0, il);
-            const int64_t streams = keys->ne[3];
-            const int64_t tokens = n_tokens / streams;
+        if (nemo_idx_inf && nemo_idx_inf->is_layer_managed(il)) {
             auto * iq = build_norm(x, l.indexer_q_norm, l.indexer_q_norm_b, LLM_NORM, il);
-            iq = ggml_reshape_4d(ctx0, build_lora_mm(l.indexer_attn_q_b, iq), dim, heads, tokens, streams);
+            iq = ggml_reshape_2d(ctx0, build_lora_mm(l.indexer_attn_q_b, iq), dim, heads);
             auto * weights = ggml_scale(ctx0, build_lora_mm(l.indexer_proj, x), 1.0f / sqrtf(float(dim * heads)));
-            weights = ggml_reshape_4d(ctx0, weights, heads, tokens, 1, streams);
-            auto * scores = ggml_lightning_indexer(ctx0, iq, keys, weights, mask_f16);
-            cb(scores, "indexer_score", il);
-            indices = ggml_top_k(ctx0, scores, topk);
+            weights = ggml_reshape_1d(ctx0, weights, heads);
+            auto * ik1 = ggml_reshape_1d(ctx0, ggml_cont(ctx0, ik), dim);
+            ggml_tensor * idx_args[5] = { ggml_cont(ctx0, iq), ggml_cont(ctx0, weights), ik1, k_idxs, mask_f16 };
+            static char idx_inf_op_id[] = "nemo_idx_inf_topk";
+            indices = ggml_custom_4d(ctx0, GGML_TYPE_I32, topk, 1, 1, 1, idx_args, 5, nullptr, 1, idx_inf_op_id);
+            int32_t * ip = indices->op_params + GGML_INTERNAL_OP_PARAMS;
+            uint64_t cbs_u  = reinterpret_cast<uint64_t>(llama_idx_infinity::get_op_cbs());
+            uint64_t self_u = reinterpret_cast<uint64_t>(nemo_idx_inf);
+            std::memcpy(ip + 0, &cbs_u,  sizeof(uint64_t));
+            std::memcpy(ip + 2, &self_u, sizeof(uint64_t));
+            ip[4] = il;
+            ip[5] = n_kv;
+            ip[6] = topk;
+            ggml_build_forward_expand(gf, indices);
             cb(indices, "indexer_top_k", il);
+            if (n_kv <= topk) {
+                indices = nullptr;
+            }
+        } else {
+            ggml_build_forward_expand(gf, idx_cache->cpy_k(ctx0, ik, k_idxs, il));
+            if (n_kv > topk) {
+                auto * keys = idx_cache->get_k(ctx0, il);
+                const int64_t streams = keys->ne[3];
+                const int64_t tokens = n_tokens / streams;
+                auto * iq = build_norm(x, l.indexer_q_norm, l.indexer_q_norm_b, LLM_NORM, il);
+                iq = ggml_reshape_4d(ctx0, build_lora_mm(l.indexer_attn_q_b, iq), dim, heads, tokens, streams);
+                auto * weights = ggml_scale(ctx0, build_lora_mm(l.indexer_proj, x), 1.0f / sqrtf(float(dim * heads)));
+                weights = ggml_reshape_4d(ctx0, weights, heads, tokens, 1, streams);
+                auto * scores = ggml_lightning_indexer(ctx0, iq, keys, weights, mask_f16);
+                cb(scores, "indexer_score", il);
+                indices = ggml_top_k(ctx0, scores, topk);
+                cb(indices, "indexer_top_k", il);
+            }
         }
         ggml_tensor * qc = ggml_cont(ctx0, q);
         ggml_tensor * kc = ggml_cont(ctx0, k);

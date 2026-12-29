@@ -383,7 +383,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                  uint32_t   host_kv_format,
                  int32_t    kv_hot_mib,
                  int32_t    kv_gpu_resident,
-                     bool   dummy_attn) :
+                     bool   dummy_attn,
+                     bool   dummy_idx) :
     llama_memory_hybrid(
         model,
         no_alloc,
@@ -393,6 +394,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         filter_attn, filter_recr, host_attn, host_budget, host_uva, host_write_rows, host_kv_format, kv_hot_mib, kv_gpu_resident, dummy_attn),
     host_attn(host_attn),
     dummy_attn(dummy_attn),
+    dummy_idx(dummy_idx),
     compact_idx(compact_idx_enabled(model, type_k, filter_idx)),
     hparams_idx(model.hparams),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
@@ -410,12 +412,13 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         hparams_idx.n_embd_head_k_mla_impl = model.hparams.indexer_head_size;
         hparams_idx.n_embd_head_v_mla_impl = model.hparams.indexer_head_size;
 
-        LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells%s\n", __func__, kv_size, compact_idx ? " (compact pooled)" : "");
+        LLAMA_LOG_INFO("%s: creating indexer KV cache, size = %u cells%s\n", __func__, kv_size,
+            dummy_idx ? " (dummy Infinity placeholder)" : (compact_idx ? " (compact pooled)" : ""));
 
         return new llama_kv_cache(
             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
-            nullptr, filter_idx, nullptr, nullptr, "idx_", false, false, compact_idx);
+            nullptr, filter_idx, nullptr, nullptr, "idx_", false, false, compact_idx || dummy_idx);
     }()),
     compact(compact_idx ? std::make_unique<compact_store>(
         model, hparams_idx, no_alloc, kv_size, mem_idx->get_n_stream(), offload, filter_idx) : nullptr) {}
@@ -716,7 +719,11 @@ void llama_memory_hybrid_idx::state_read_components(
             get_mem_recr()->state_read(*recr_io, seq_id, 0);
         }
         if (idx_io && mem_idx) {
-            mem_idx->state_read_sinfo(*idx_io, seq_id, 0, nullptr, attn_io ? &sinfos_attn : nullptr);
+            if (mem_idx->is_dummy_storage()) {
+                mem_idx->state_read_meta_only(*idx_io, seq_id, nullptr);
+            } else {
+                mem_idx->state_read_sinfo(*idx_io, seq_id, 0, nullptr, attn_io ? &sinfos_attn : nullptr);
+            }
             if (!sinfos_attn.empty()) {
                 mem_idx_stale_set(seq_id, 0);
             }

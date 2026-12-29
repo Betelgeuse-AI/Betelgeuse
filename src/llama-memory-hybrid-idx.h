@@ -48,7 +48,8 @@ public:
                  uint32_t   host_kv_format = 0,
                  int32_t    kv_hot_mib = 0,
                  int32_t    kv_gpu_resident = -1,
-                     bool   dummy_attn = false);
+                     bool   dummy_attn = false,
+                     bool   dummy_idx = false);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();
@@ -79,7 +80,7 @@ public:
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
-    bool supports_state_io() const override { return !host_attn && !compact_idx && !dummy_attn; }
+    bool supports_state_io() const override { return !host_attn && !compact_idx && !dummy_attn && !dummy_idx; }
 
     // state write/load
 
@@ -104,6 +105,7 @@ public:
     // The model's indexer pool size.
     bool has_host_attn() const { return host_attn; }
     bool has_dummy_attn() const { return dummy_attn; }
+    bool has_dummy_idx() const { return dummy_idx; }
     bool is_compact_idx() const { return compact_idx; }
     uint32_t get_raw_version() const;
 
@@ -140,6 +142,7 @@ private:
     friend class llama_memory_hybrid_idx_context;
     const bool host_attn;
     const bool dummy_attn;
+    const bool dummy_idx;
     const bool compact_idx;
 
     // forget seq_id (all of it if seq_id < 0) in every cache at once, so a failed restore cannot leave the caches out of step
@@ -231,6 +234,7 @@ public:
     uint32_t get_n_stream() const;
     bool has_host_attn() const { return mem && mem->has_host_attn(); }
     bool has_dummy_attn() const { return mem && mem->has_dummy_attn(); }
+    bool has_dummy_idx() const { return mem && mem->has_dummy_idx(); }
     bool is_compact_idx() const { return mem && mem->is_compact_idx(); }
     uint32_t get_raw_version() const { return mem ? mem->get_raw_version() : 0; }
     qsa_host::store * get_host_store() const;

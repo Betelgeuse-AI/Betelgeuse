@@ -28,6 +28,7 @@ struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
 class llama_basinkv;
+class llama_idx_infinity;
 struct continuum_config;
 struct continuum_identity;
 struct continuum_save_options;
@@ -528,6 +529,7 @@ private:
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
     std::unique_ptr<llama_basinkv> nemo_basinkv;
+    std::unique_ptr<llama_idx_infinity> nemo_idx_inf;
     std::unique_ptr<llama_nemo_bf16win> nemo_bf16win;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])

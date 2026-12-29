@@ -1796,13 +1796,19 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
     // Single-layer lossless F16 BasinKV GPU buffer when BasinKV is active (replaces 8-layer GPU KV!).
     const int max_kv_cap = desc->p0 + T_total;
     __half * d_bkv_k = nullptr, * d_bkv_v = nullptr;
+    __half * d_idx_k_f16 = nullptr;
     const bool use_bkv = (desc->basinkv != nullptr && desc->basinkv_write_layer != nullptr);
+    const bool use_idx_inf = (desc->idx_inf != nullptr && desc->idx_inf_write_layer != nullptr);
     const size_t bkv_layer_bytes = size_t(max_kv_cap) * NP_HEAD_DIM * sizeof(__half);
-    std::vector<uint16_t> h_bkv_k, h_bkv_v;
+    std::vector<uint16_t> h_bkv_k, h_bkv_v, h_idx_k;
     if (use_bkv) {
         d_bkv_k = (__half *) np_gpu_alloc(bkv_layer_bytes);
         d_bkv_v = (__half *) np_gpu_alloc(bkv_layer_bytes);
         if (!d_bkv_k || !d_bkv_v) { cleanup_owned(); return -1; }
+    }
+    if (use_idx_inf) {
+        d_idx_k_f16 = (__half *) np_gpu_alloc(size_t(max_kv_cap) * NP_IDX_D * sizeof(__half));
+        if (!d_idx_k_f16) { cleanup_owned(); return -1; }
     }
 
     // Tile activation buffers on GPU (borrow from moe_cache banks first, then claim remaining VRAM for streams!)
@@ -2122,7 +2128,9 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
 
             void * cur_kv_k = use_bkv ? (void *) d_bkv_k : l.kv_k;
             void * cur_kv_v = use_bkv ? (void *) d_bkv_v : l.kv_v;
+            void * cur_idx_k = use_idx_inf ? (void *) d_idx_k_f16 : l.idx_k;
             const int cur_kv_f32 = use_bkv ? 0 : l.kv_is_f32;
+            const int cur_idx_f32 = use_idx_inf ? 0 : l.idx_is_f32;
             auto write_kv = [&](const float * src, void * dst, int p0, int cnt, int dim, int fmt) {
                 if (fmt >= 3) {
                     const int64_t n_blk = int64_t(cnt) * (dim / 32);
@@ -2133,7 +2141,7 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
             };
             write_kv(d_gdp_q, cur_kv_k, pos0, B, NP_HEAD_DIM, cur_kv_f32);
             write_kv(d_gdp_k, cur_kv_v, pos0, B, NP_HEAD_DIM, cur_kv_f32);
-            write_kv(d_gdp_v, l.idx_k, pos0, B, NP_IDX_D, l.idx_is_f32);
+            write_kv(d_gdp_v, cur_idx_k, pos0, B, NP_IDX_D, cur_idx_f32);
 
             // Compute indexer Q & W only if any token in tile has pos >= NP_IDX_TOPK
             const int end_pos = pos0 + B;
@@ -2151,8 +2159,8 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
                 if (end_pos > idx_k_bf16_valid) {
                     const int64_t off_k = int64_t(idx_k_bf16_valid) * NP_IDX_D;
                     const int64_t nk = int64_t(end_pos - idx_k_bf16_valid) * NP_IDX_D;
-                    const uint8_t * src_k = reinterpret_cast<const uint8_t *>(l.idx_k) + size_t(idx_k_bf16_valid) * np_kv_row_bytes(l.idx_is_f32, NP_IDX_D);
-                    np_idx_k_to_bf16<<<(nk + 255) / 256, 256, 0, ctx.compute_s>>>(src_k, d_idx_k_bf16 + off_k, nk, l.idx_is_f32);
+                    const uint8_t * src_k = reinterpret_cast<const uint8_t *>(cur_idx_k) + size_t(idx_k_bf16_valid) * np_kv_row_bytes(cur_idx_f32, NP_IDX_D);
+                    np_idx_k_to_bf16<<<(nk + 255) / 256, 256, 0, ctx.compute_s>>>(src_k, d_idx_k_bf16 + off_k, nk, cur_idx_f32);
                     idx_k_bf16_valid = end_pos;
                 }
             }
@@ -2301,35 +2309,62 @@ extern "C" int ggml_backend_cuda_nemo_prefill(void * backend_void, const void * 
         // Helpers for chunked direct BasinKV lossless F16 page load/flush (4 MiB host scratch vs 64-128 MiB!)
         static constexpr int BKV_IO_STEP = 4096;
         auto bkv_load_prefix = [&](int il) -> int {
-            if (!use_bkv || global_p0 <= 0) return 0;
-            if (!desc->basinkv_read_layer) return -1;
-            const int step_cap = std::min(BKV_IO_STEP, global_p0);
-            h_bkv_k.resize(size_t(step_cap) * NP_HEAD_DIM);
-            h_bkv_v.resize(size_t(step_cap) * NP_HEAD_DIM);
-            for (int rp = 0; rp < global_p0; rp += BKV_IO_STEP) {
-                const int rn = std::min(BKV_IO_STEP, global_p0 - rp);
-                const size_t n_el = size_t(rn) * NP_HEAD_DIM;
-                if (desc->basinkv_read_layer(desc->basinkv, il, rp, rn, h_bkv_k.data(), h_bkv_v.data()) != 0) return -1;
-                NP_CUDA(cudaMemcpyAsync(d_bkv_k + size_t(rp) * NP_HEAD_DIM, h_bkv_k.data(), n_el * sizeof(uint16_t), cudaMemcpyHostToDevice, ctx.compute_s));
-                NP_CUDA(cudaMemcpyAsync(d_bkv_v + size_t(rp) * NP_HEAD_DIM, h_bkv_v.data(), n_el * sizeof(uint16_t), cudaMemcpyHostToDevice, ctx.compute_s));
-                NP_CUDA(cudaStreamSynchronize(ctx.compute_s));
+            if (use_bkv && global_p0 > 0) {
+                if (!desc->basinkv_read_layer) return -1;
+                const int step_cap = std::min(BKV_IO_STEP, global_p0);
+                h_bkv_k.resize(size_t(step_cap) * NP_HEAD_DIM);
+                h_bkv_v.resize(size_t(step_cap) * NP_HEAD_DIM);
+                for (int rp = 0; rp < global_p0; rp += BKV_IO_STEP) {
+                    const int rn = std::min(BKV_IO_STEP, global_p0 - rp);
+                    const size_t n_el = size_t(rn) * NP_HEAD_DIM;
+                    if (desc->basinkv_read_layer(desc->basinkv, il, rp, rn, h_bkv_k.data(), h_bkv_v.data()) != 0) return -1;
+                    NP_CUDA(cudaMemcpyAsync(d_bkv_k + size_t(rp) * NP_HEAD_DIM, h_bkv_k.data(), n_el * sizeof(uint16_t), cudaMemcpyHostToDevice, ctx.compute_s));
+                    NP_CUDA(cudaMemcpyAsync(d_bkv_v + size_t(rp) * NP_HEAD_DIM, h_bkv_v.data(), n_el * sizeof(uint16_t), cudaMemcpyHostToDevice, ctx.compute_s));
+                    NP_CUDA(cudaStreamSynchronize(ctx.compute_s));
+                }
+            }
+            if (use_idx_inf && global_p0 > 0) {
+                if (!desc->idx_inf_read_layer) return -1;
+                const int step_cap = std::min(BKV_IO_STEP, global_p0);
+                h_idx_k.resize(size_t(step_cap) * NP_IDX_D);
+                for (int rp = 0; rp < global_p0; rp += BKV_IO_STEP) {
+                    const int rn = std::min(BKV_IO_STEP, global_p0 - rp);
+                    const size_t n_el = size_t(rn) * NP_IDX_D;
+                    if (desc->idx_inf_read_layer(desc->idx_inf, il, rp, rn, h_idx_k.data()) != 0) return -1;
+                    NP_CUDA(cudaMemcpyAsync(d_idx_k_f16 + size_t(rp) * NP_IDX_D, h_idx_k.data(), n_el * sizeof(uint16_t), cudaMemcpyHostToDevice, ctx.compute_s));
+                    NP_CUDA(cudaStreamSynchronize(ctx.compute_s));
+                }
             }
             return 0;
         };
         auto bkv_flush_chunk = [&](int il) -> int {
-            if (!use_bkv) return 0;
+            if (!use_bkv && !use_idx_inf) return 0;
             const double tb0 = np_now_ms();
-            const int step_cap = std::min(BKV_IO_STEP, C);
-            h_bkv_k.resize(size_t(step_cap) * NP_HEAD_DIM);
-            h_bkv_v.resize(size_t(step_cap) * NP_HEAD_DIM);
-            for (int wp = 0; wp < C; wp += BKV_IO_STEP) {
-                const int wn = std::min(BKV_IO_STEP, C - wp);
-                const size_t n_el = size_t(wn) * NP_HEAD_DIM;
-                const size_t off = size_t(global_p0 + wp) * NP_HEAD_DIM;
-                NP_CUDA(cudaMemcpyAsync(h_bkv_k.data(), d_bkv_k + off, n_el * sizeof(uint16_t), cudaMemcpyDeviceToHost, ctx.compute_s));
-                NP_CUDA(cudaMemcpyAsync(h_bkv_v.data(), d_bkv_v + off, n_el * sizeof(uint16_t), cudaMemcpyDeviceToHost, ctx.compute_s));
-                NP_CUDA(cudaStreamSynchronize(ctx.compute_s));
-                if (desc->basinkv_write_layer(desc->basinkv, il, global_p0 + wp, wn, h_bkv_k.data(), h_bkv_v.data()) != 0) return -1;
+            if (use_bkv) {
+                const int step_cap = std::min(BKV_IO_STEP, C);
+                h_bkv_k.resize(size_t(step_cap) * NP_HEAD_DIM);
+                h_bkv_v.resize(size_t(step_cap) * NP_HEAD_DIM);
+                for (int wp = 0; wp < C; wp += BKV_IO_STEP) {
+                    const int wn = std::min(BKV_IO_STEP, C - wp);
+                    const size_t n_el = size_t(wn) * NP_HEAD_DIM;
+                    const size_t off = size_t(global_p0 + wp) * NP_HEAD_DIM;
+                    NP_CUDA(cudaMemcpyAsync(h_bkv_k.data(), d_bkv_k + off, n_el * sizeof(uint16_t), cudaMemcpyDeviceToHost, ctx.compute_s));
+                    NP_CUDA(cudaMemcpyAsync(h_bkv_v.data(), d_bkv_v + off, n_el * sizeof(uint16_t), cudaMemcpyDeviceToHost, ctx.compute_s));
+                    NP_CUDA(cudaStreamSynchronize(ctx.compute_s));
+                    if (desc->basinkv_write_layer(desc->basinkv, il, global_p0 + wp, wn, h_bkv_k.data(), h_bkv_v.data()) != 0) return -1;
+                }
+            }
+            if (use_idx_inf) {
+                const int step_cap = std::min(BKV_IO_STEP, C);
+                h_idx_k.resize(size_t(step_cap) * NP_IDX_D);
+                for (int wp = 0; wp < C; wp += BKV_IO_STEP) {
+                    const int wn = std::min(BKV_IO_STEP, C - wp);
+                    const size_t n_el = size_t(wn) * NP_IDX_D;
+                    const size_t off = size_t(global_p0 + wp) * NP_IDX_D;
+                    NP_CUDA(cudaMemcpyAsync(h_idx_k.data(), d_idx_k_f16 + off, n_el * sizeof(uint16_t), cudaMemcpyDeviceToHost, ctx.compute_s));
+                    NP_CUDA(cudaStreamSynchronize(ctx.compute_s));
+                    if (desc->idx_inf_write_layer(desc->idx_inf, il, global_p0 + wp, wn, h_idx_k.data()) != 0) return -1;
+                }
             }
             if (do_prof) prof_bkv += np_now_ms() - tb0;
             return 0;

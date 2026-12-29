@@ -935,22 +935,25 @@ static void nemo_basinkv_mqa_forward(ggml_backend_cuda_context & ctx, ggml_tenso
     static float *  h_kv_cur = nullptr;
     static int64_t * h_k_idx_pin = nullptr;
     static uint16_t * h_mask_pin = nullptr;
+    static uint16_t * d_sel_mask = nullptr;
     static int32_t  h_mask_cap = 0;
     static int32_t * h_idxs_pin = nullptr;
     static int32_t  d_stage_cap = 0;
     constexpr int SPLIT_K = 8;
     if (topk > d_stage_cap) {
         if (d_stage_k) { cudaFree(d_stage_k); d_stage_k = nullptr; d_stage_v = nullptr; }
+        if (d_sel_mask) { cudaFree(d_sel_mask); d_sel_mask = nullptr; }
         if (h_idxs_pin) { cudaFreeHost(h_idxs_pin); h_idxs_pin = nullptr; }
         CUDA_CHECK(cudaMalloc(&d_stage_k, size_t(topk) * 256 * sizeof(__half)));
         CUDA_CHECK(cudaMalloc(&d_stage_v, size_t(topk) * 256 * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&d_sel_mask, size_t(topk) * sizeof(uint16_t)));
         CUDA_CHECK(cudaHostAlloc(&h_idxs_pin, size_t(topk) * sizeof(int32_t), cudaHostAllocDefault));
         d_stage_cap = topk;
     }
-    if (n_kv > h_mask_cap) {
+    if (topk > h_mask_cap) {
         if (h_mask_pin) { cudaFreeHost(h_mask_pin); h_mask_pin = nullptr; }
-        CUDA_CHECK(cudaHostAlloc(&h_mask_pin, size_t(n_kv) * sizeof(uint16_t), cudaHostAllocDefault));
-        h_mask_cap = n_kv;
+        CUDA_CHECK(cudaHostAlloc(&h_mask_pin, size_t(topk) * sizeof(uint16_t), cudaHostAllocDefault));
+        h_mask_cap = topk;
     }
     if (!h_k_idx_pin) {
         CUDA_CHECK(cudaHostAlloc(&h_k_idx_pin, sizeof(int64_t), cudaHostAllocDefault));
@@ -970,20 +973,27 @@ static void nemo_basinkv_mqa_forward(ggml_backend_cuda_context & ctx, ggml_tenso
     CUDA_CHECK(cudaMemcpyAsync(h_k_cur, dst->src[1]->data, 256 * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(h_v_cur, dst->src[2]->data, 256 * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(h_k_idx_pin, dst->src[3]->data, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaMemcpyAsync(h_mask_pin, dst->src[4]->data, size_t(n_kv) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
     const int32_t * h_idxs = nullptr;
     int32_t n_idx = 0;
+    int32_t mask_indexed = 0;
     if (dst->src[5] && n_kv > topk) {
         n_idx = std::min<int32_t>(topk, int32_t(dst->src[5]->ne[0]));
         CUDA_CHECK(cudaMemcpyAsync(h_idxs_pin, dst->src[5]->data, size_t(n_idx) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        nemo_basinkv_gather_sel_mask_kernel<<<1, 256, 0, stream>>>(
+            (const uint16_t *) dst->src[4]->data, (const int32_t *) dst->src[5]->data, d_sel_mask, n_idx, n_kv);
+        CUDA_CHECK(cudaMemcpyAsync(h_mask_pin, d_sel_mask, size_t(n_idx) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
         h_idxs = h_idxs_pin;
+        mask_indexed = 1;
+    } else {
+        const int32_t m_cnt = std::min<int32_t>(n_kv, topk);
+        CUDA_CHECK(cudaMemcpyAsync(h_mask_pin, dst->src[4]->data, size_t(m_cnt) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     GGML_ASSERT(h_k_idx_pin[0] >= 0 && h_k_idx_pin[0] <= INT32_MAX);
     const int32_t live_slot = int32_t(h_k_idx_pin[0]);
     const uint16_t * pk = nullptr, * pv = nullptr;
-    const int32_t n_rows = cb(bkv, il, live_slot, n_kv, h_k_cur, h_v_cur, h_idxs, n_idx, h_mask_pin, &pk, &pv);
+    const int32_t n_rows = cb(bkv, il, live_slot, n_kv, h_k_cur, h_v_cur, h_idxs, n_idx, h_mask_pin, mask_indexed, &pk, &pv);
     GGML_ASSERT(n_rows >= 0);
     if (n_rows == 0) {
         CUDA_CHECK(cudaMemsetAsync(dst->data, 0, 16 * 256 * sizeof(float), stream));
@@ -1447,6 +1457,7 @@ static void nemo_basinkv_mqa_sub_zc_forward(ggml_backend_cuda_context & ctx, ggm
     static float *    h_kv_cur = nullptr;
     static int64_t *  h_k_idx_pin = nullptr;
     static uint16_t * h_mask_pin = nullptr;
+    static uint16_t * d_sel_mask = nullptr;
     static int32_t    h_mask_cap = 0;
     static int32_t *  h_idxs_pin = nullptr;
     static int32_t    h_idxs_cap = 0;
@@ -1454,8 +1465,10 @@ static void nemo_basinkv_mqa_sub_zc_forward(ggml_backend_cuda_context & ctx, ggm
 
     if (topk > d_refs_cap) {
         if (d_k_refs) { cudaFree(d_k_refs); d_k_refs = nullptr; d_v_refs = nullptr; }
+        if (d_sel_mask) { cudaFree(d_sel_mask); d_sel_mask = nullptr; }
         CUDA_CHECK(cudaMalloc(&d_k_refs, size_t(topk) * sizeof(uint32_t)));
         CUDA_CHECK(cudaMalloc(&d_v_refs, size_t(topk) * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_sel_mask, size_t(topk) * sizeof(uint16_t)));
         d_refs_cap = topk;
     }
     if (topk > h_idxs_cap) {
@@ -1463,10 +1476,10 @@ static void nemo_basinkv_mqa_sub_zc_forward(ggml_backend_cuda_context & ctx, ggm
         CUDA_CHECK(cudaHostAlloc(&h_idxs_pin, size_t(topk) * sizeof(int32_t), cudaHostAllocDefault));
         h_idxs_cap = topk;
     }
-    if (n_kv > h_mask_cap) {
+    if (topk > h_mask_cap) {
         if (h_mask_pin) { cudaFreeHost(h_mask_pin); h_mask_pin = nullptr; }
-        CUDA_CHECK(cudaHostAlloc(&h_mask_pin, size_t(n_kv) * sizeof(uint16_t), cudaHostAllocDefault));
-        h_mask_cap = n_kv;
+        CUDA_CHECK(cudaHostAlloc(&h_mask_pin, size_t(topk) * sizeof(uint16_t), cudaHostAllocDefault));
+        h_mask_cap = topk;
     }
     if (!h_k_idx_pin) {
         CUDA_CHECK(cudaHostAlloc(&h_k_idx_pin, sizeof(int64_t), cudaHostAllocDefault));
@@ -1489,13 +1502,20 @@ static void nemo_basinkv_mqa_sub_zc_forward(ggml_backend_cuda_context & ctx, ggm
     CUDA_CHECK(cudaMemcpyAsync(h_k_cur, dst->src[1]->data, 256 * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(h_v_cur, dst->src[2]->data, 256 * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(h_k_idx_pin, dst->src[3]->data, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaMemcpyAsync(h_mask_pin, dst->src[4]->data, size_t(n_kv) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
     const int32_t * h_idxs = nullptr;
     int32_t n_idx = 0;
+    int32_t mask_indexed = 0;
     if (dst->src[5] && n_kv > topk) {
         n_idx = std::min<int32_t>(topk, int32_t(dst->src[5]->ne[0]));
         CUDA_CHECK(cudaMemcpyAsync(h_idxs_pin, dst->src[5]->data, size_t(n_idx) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+        nemo_basinkv_gather_sel_mask_kernel<<<1, 256, 0, stream>>>(
+            (const uint16_t *) dst->src[4]->data, (const int32_t *) dst->src[5]->data, d_sel_mask, n_idx, n_kv);
+        CUDA_CHECK(cudaMemcpyAsync(h_mask_pin, d_sel_mask, size_t(n_idx) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
         h_idxs = h_idxs_pin;
+        mask_indexed = 1;
+    } else {
+        const int32_t m_cnt = std::min<int32_t>(n_kv, topk);
+        CUDA_CHECK(cudaMemcpyAsync(h_mask_pin, dst->src[4]->data, size_t(m_cnt) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
@@ -1504,7 +1524,7 @@ static void nemo_basinkv_mqa_sub_zc_forward(ggml_backend_cuda_context & ctx, ggm
     const uint32_t * pk = nullptr, * pv = nullptr;
     uint64_t pool_dev_u = 0;
     void * ev_slot = nullptr;
-    const int32_t n_rows = cb(bkv, il, live_slot, n_kv, h_k_cur, h_v_cur, h_idxs, n_idx, h_mask_pin, &pk, &pv, &pool_dev_u, &ev_slot);
+    const int32_t n_rows = cb(bkv, il, live_slot, n_kv, h_k_cur, h_v_cur, h_idxs, n_idx, h_mask_pin, mask_indexed, &pk, &pv, &pool_dev_u, &ev_slot);
     GGML_ASSERT(n_rows >= 0);
     if (n_rows == 0) {
         CUDA_CHECK(cudaMemsetAsync(dst->data, 0, 16 * 256 * sizeof(float), stream));

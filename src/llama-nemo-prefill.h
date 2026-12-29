@@ -224,6 +224,13 @@ struct nemo_prefill_desc {
     int (*basinkv_read_layer)(void * bkv, int32_t il, int32_t p0, int32_t n_tokens,
                               uint16_t * k_f16, uint16_t * v_f16) = nullptr;
 
+    // Optional Lightning Indexer Infinity store (exact F16 prefix/chunk I/O during prefill).
+    void * idx_inf = nullptr;
+    int (*idx_inf_write_layer)(void * inf, int32_t il, int32_t p0, int32_t n_tokens,
+                               const uint16_t * k_f16) = nullptr;
+    int (*idx_inf_read_layer)(void * inf, int32_t il, int32_t p0, int32_t n_tokens,
+                              uint16_t * k_f16) = nullptr;
+
     // SSD slab provider callbacks
     void * slab_user = nullptr;
     nemo_prefill_begin_layer_fn begin_layer = nullptr;

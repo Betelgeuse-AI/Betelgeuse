@@ -207,7 +207,8 @@ public:
                          uint64_t & out_bytes,
                          uint64_t & out_written_bytes,
                          uint64_t & out_dedup_saved_bytes,
-                         std::string & err_out) const;
+                         std::string & err_out,
+                         bool nocow = false) const;
 
     bool put_blob_mem(const void * data, size_t len,
                       std::string & out_sha256,

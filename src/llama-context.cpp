@@ -17,6 +17,7 @@
 #include "llama-moe-cache.h"
 #include "llama-nemo-bf16win.h"
 #include "llama-basinkv.h"
+#include "llama-idx-infinity.h"
 #include "llama-continuum.h"
 #include "llama-nemo-prefill.h"
 #include "llama-nemochonk-trace.h"
@@ -1869,6 +1870,26 @@ llama_context::llama_context(
                     }
                 }
                 nemo_basinkv = std::move(bkv);
+                const char * idx_env = std::getenv("BEL_NEMO_IDX_INFINITY");
+                if (idx_env && std::atoi(idx_env) != 0) {
+                    std::string idx_ssd;
+                    if (const char * ie = std::getenv("BEL_NEMO_IDX_SSD"); ie && *ie) {
+                        idx_ssd = ie;
+                    } else if (ssd_path && *ssd_path) {
+                        idx_ssd = std::string(ssd_path) + ".idx";
+                    }
+                    auto inf = std::make_unique<llama_idx_infinity>();
+                    if (!inf->init(mqa_layers, int32_t(cparams.n_ctx_seq), int32_t(hparams.indexer_top_k),
+                                   idx_ssd.empty() ? nullptr : idx_ssd.c_str(), io_cb, moe_cache.get())) {
+                        throw std::runtime_error("failed to initialize NemoChonk Lightning Indexer Infinity store");
+                    }
+                    nemo_idx_inf = std::move(inf);
+                }
+                if (moe_cache && (nemo_basinkv->is_ssd_backed() || nemo_idx_inf != nullptr)) {
+                    for (int32_t il : mqa_layers) {
+                        moe_cache->nemo_pager_register_mqa_ssd_layer(il, true);
+                    }
+                }
             }
         }
 
@@ -1982,6 +2003,9 @@ llama_context::~llama_context() {
     synchronize();
     if (bel_op_prof_level() > 0) {
         bel_op_prof_dump(this);
+    }
+    if (nemo_idx_inf) {
+        nemo_idx_inf->log_summary("teardown");
     }
     if (nemo_basinkv) {
         nemo_basinkv->log_summary("teardown");
@@ -4017,6 +4041,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify, llama_
                             return static_cast<llama_basinkv *>(bkv)->read_layer_kv_bulk(il, rp0, rn, k, v) ? 0 : -1;
                         };
                     }
+                    if (nemo_idx_inf) {
+                        desc.idx_inf = nemo_idx_inf.get();
+                        desc.idx_inf_write_layer = [](void * inf, int32_t il, int32_t wp0, int32_t wn, const uint16_t * k) -> int {
+                            return static_cast<llama_idx_infinity *>(inf)->write_layer_bulk(il, wp0, wn, k) ? 0 : -1;
+                        };
+                        desc.idx_inf_read_layer = [](void * inf, int32_t il, int32_t rp0, int32_t rn, uint16_t * k) -> int {
+                            return static_cast<llama_idx_infinity *>(inf)->read_layer_bulk(il, rp0, rn, k) ? 0 : -1;
+                        };
+                    }
                     nemo_prefill_stats pstats{};
                     desc.stats = &pstats;
 
@@ -4034,6 +4067,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify, llama_
                             rstats.host_slots, rstats.host_bytes / 1048576.0,
                             rstats.gpu_seeded, rstats.host_seeded, rstats.free_host_slots);
                         fflush(stderr);
+                    }
+                    if (nemo_idx_inf && rc == 0) {
+                        nemo_idx_inf->log_summary("post-prefill");
+                        nemo_idx_inf->reset_stats();
                     }
                     if (nemo_basinkv && rc == 0) {
                         nemo_basinkv->flush_all();
@@ -5098,6 +5135,7 @@ llm_graph_params llama_context::graph_params(
         /*.verify =*/ verify,
         /*.nemo_bf16win =*/ nemo_bf16win.get(),
         /*.nemo_basinkv =*/ nemo_basinkv.get(),
+        /*.nemo_idx_inf =*/ nemo_idx_inf.get(),
     };
 }
 
@@ -7636,7 +7674,7 @@ continuum_save_result llama_context::continuum_save(
                     e = ex.what();
                     return false;
                 }
-            }, sha, bytes, wb, db, res.error);
+            }, sha, bytes, wb, db, res.error, true);
             if (!ok) return res;
             total_written += wb;
             total_dedup   += db;
@@ -7688,7 +7726,7 @@ continuum_save_result llama_context::continuum_save(
                     e = ex.what();
                     return false;
                 }
-            }, sha, bytes, wb, db, res.error);
+            }, sha, bytes, wb, db, res.error, true);
             if (!ok) return res;
             total_written += wb;
             total_dedup   += db;
@@ -7700,6 +7738,25 @@ continuum_save_result llama_context::continuum_save(
             uint64_t bytes = 0, wb = 0, db = 0;
             const bool ok = store.put_blob_stream([&](continuum_blob_sink & sink, std::string & e) {
                 try {
+                    if (nemo_idx_inf) {
+                        struct vec_io_write : public llama_io_write_i {
+                            std::vector<uint8_t> buf;
+                            void write(const void * ptr, size_t size) override {
+                                const auto * p = static_cast<const uint8_t *>(ptr);
+                                buf.insert(buf.end(), p, p + size);
+                            }
+                            void write_tensor(ggml_tensor *, size_t, size_t) override {
+                                throw std::logic_error("unexpected write_tensor in idx meta header");
+                            }
+                            size_t n_bytes() override { return buf.size(); }
+                        } hdr_io;
+                        hyb_idx->get_mem_idx()->state_write_meta_only(hdr_io, opts.seq_id);
+                        auto sink_fn = [](void * ctx, const void * data, size_t len) -> bool {
+                            return static_cast<continuum_blob_sink *>(ctx)->write(data, len);
+                        };
+                        return nemo_idx_inf->continuum_export_kv_cache_v1(
+                            hdr_io.buf.data(), hdr_io.buf.size(), uint32_t(n_tokens), &sink, sink_fn, e);
+                    }
                     continuum_io_write_stream io(sink);
                     hyb_idx->state_write_idx(io, opts.seq_id);
                     return true;
@@ -7707,7 +7764,7 @@ continuum_save_result llama_context::continuum_save(
                     e = ex.what();
                     return false;
                 }
-            }, sha, bytes, wb, db, res.error);
+            }, sha, bytes, wb, db, res.error, true);
             if (!ok) return res;
             total_written += wb;
             total_dedup   += db;
@@ -7878,7 +7935,7 @@ continuum_restore_result llama_context::continuum_restore(
             continuum_io_read_stream io_attn(store.blob_path(c_attn->blob), c_attn->blob, c_attn->bytes, opts.verify_checksums);
             continuum_io_read_stream io_recr(store.blob_path(c_recr->blob), c_recr->blob, c_recr->bytes, opts.verify_checksums);
             std::unique_ptr<continuum_io_read_stream> io_idx;
-            if (c_idx) {
+            if (c_idx && !nemo_idx_inf) {
                 io_idx = std::make_unique<continuum_io_read_stream>(store.blob_path(c_idx->blob), c_idx->blob, c_idx->bytes, opts.verify_checksums);
             }
             hyb_idx->state_read_components(&io_attn, true, &io_recr, io_idx.get(), opts.seq_id);
@@ -7891,15 +7948,21 @@ continuum_restore_result llama_context::continuum_restore(
                 res.context_read_bytes += io_idx->n_bytes();
                 h2d_total += io_idx->get_h2d_bytes();
             }
+            if (c_idx && nemo_idx_inf && hyb_idx->get_mem_idx()) {
+                continuum_io_read_stream io_idx_hdr(store.blob_path(c_idx->blob), c_idx->blob, c_idx->bytes, false);
+                hyb_idx->get_mem_idx()->state_read_meta_only(io_idx_hdr, opts.seq_id, nullptr);
+            }
         } catch (const std::exception & e) {
             memory->clear(true);
             nemo_basinkv->reset();
+            if (nemo_idx_inf) nemo_idx_inf->reset();
             res.error = std::string("hybrid state restore failed: ") + e.what();
             return res;
         }
         if (kv_attn_r->get_used_max_p1() != manifest.identity.n_tokens) {
             memory->clear(true);
             nemo_basinkv->reset();
+            if (nemo_idx_inf) nemo_idx_inf->reset();
             res.error = "BasinKV restore cell extent mismatch against manifest";
             return res;
         }
@@ -7909,10 +7972,31 @@ continuum_restore_result llama_context::continuum_restore(
                 if (cells_r.is_empty(ci) || !cells_r.seq_has(ci, opts.seq_id)) {
                     memory->clear(true);
                     nemo_basinkv->reset();
+                    if (nemo_idx_inf) nemo_idx_inf->reset();
                     res.error = "BasinKV restore requires contiguous [0, n_tokens) physical cells";
                     return res;
                 }
             }
+        }
+        if (c_idx && nemo_idx_inf) {
+            if (hyb_idx->get_mem_idx() && hyb_idx->get_mem_idx()->get_used_max_p1() != manifest.identity.n_tokens) {
+                memory->clear(true);
+                nemo_basinkv->reset();
+                nemo_idx_inf->reset();
+                res.error = "idx-infinity restore cell extent mismatch against manifest";
+                return res;
+            }
+            uint64_t idx_rb = 0, idx_h2d = 0;
+            if (!nemo_idx_inf->continuum_import_kv_cache_v1(
+                    store.blob_path(c_idx->blob), c_idx->bytes, manifest.identity.n_tokens,
+                    opts.verify_checksums, c_idx->blob, idx_rb, idx_h2d, res.error)) {
+                memory->clear(true);
+                nemo_basinkv->reset();
+                nemo_idx_inf->reset();
+                return res;
+            }
+            res.context_read_bytes += idx_rb;
+            h2d_total += idx_h2d;
         }
 
         uint64_t bkv_rb = 0, bkv_h2d = 0;
@@ -7920,11 +8004,13 @@ continuum_restore_result llama_context::continuum_restore(
         if (!nemo_basinkv->continuum_import(store, c_bkv->blob, c_bkv->bytes, opts.verify_checksums, bkv_rb, bkv_h2d, bkv_toks, res.error)) {
             memory->clear(true);
             nemo_basinkv->reset();
+            if (nemo_idx_inf) nemo_idx_inf->reset();
             return res;
         }
         if (bkv_toks != manifest.identity.n_tokens) {
             memory->clear(true);
             nemo_basinkv->reset();
+            if (nemo_idx_inf) nemo_idx_inf->reset();
             res.error = "BasinKV token count mismatch against manifest";
             return res;
         }
@@ -7959,12 +8045,14 @@ continuum_restore_result llama_context::continuum_restore(
             if (!store.read_blob_mem(lc->blob, lc->bytes, opts.verify_checksums, lraw, res.error)) {
                 memory->clear(true);
                 if (nemo_basinkv) nemo_basinkv->reset();
+                if (nemo_idx_inf) nemo_idx_inf->reset();
                 return res;
             }
             const size_t n_vocab = model.vocab.n_tokens();
             if (lraw.size() != n_vocab * sizeof(float)) {
                 memory->clear(true);
                 if (nemo_basinkv) nemo_basinkv->reset();
+                if (nemo_idx_inf) nemo_idx_inf->reset();
                 res.error = "logits blob size mismatch";
                 return res;
             }

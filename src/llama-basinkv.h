@@ -31,6 +31,8 @@ public:
         uint64_t ssd_write_bytes    = 0; // physical SSD bytes written
         uint64_t ssd_read_pages     = 0; // physical sub-pages (or pages) read
         uint64_t ssd_write_pages    = 0; // physical sub-pages (or pages) written
+        uint64_t ext_read_bytes     = 0; // bytes read directly from immutable Continuum extent blobs
+        uint64_t ext_read_pages     = 0; // sub-pages read directly from immutable Continuum extent blobs
         uint64_t logical_miss_bytes = 0; // unique K/V row halves (512 B each) that required an SSD read
         uint64_t logical_req_bytes  = 0; // total K+V row bytes requested by attention
         uint64_t io_read_ops        = 0; // io_uring SQEs / pread calls after coalescing
@@ -115,6 +117,7 @@ public:
     bool    is_subpage_mode() const { return subpage_mode; }
     bool    is_zc_enabled() const { return zc_enabled; }
     bool    is_sub_zc_enabled() const { return sub_zc_enabled; }
+    bool    is_direct_extent_mode() const { return direct_extent_mode; }
     uint64_t sub_pool_dev_base() const { return reinterpret_cast<uint64_t>(pool_dev_base); }
     const std::string & ssd_file_path() const { return backing_path; }
 
@@ -134,10 +137,11 @@ public:
 
     // Gather exact lossless F16 rows selected by authoritative indexer top-k indices.
     // If idxs == nullptr (n_vis <= top_k), reads [0, n_vis).
-    // When mask_f16 is non-null, skips any row whose mask_f16[slot] is non-finite.
+    // When mask_f16 is non-null, skips any row whose mask is non-finite (indexed by i when mask_indexed, else by slot).
     // Returns number of valid rows written into dst_k/dst_v (each [n_out, HEAD_DIM] F16), or -1 on error.
     int32_t gather_rows(int32_t il, const int32_t * idxs, int32_t n_idxs, int32_t n_vis,
-                        uint16_t * dst_k, uint16_t * dst_v, const uint16_t * mask_f16 = nullptr);
+                        uint16_t * dst_k, uint16_t * dst_v, const uint16_t * mask_f16 = nullptr,
+                        bool mask_indexed = false);
 
     // Pinned host staging buffer for zero-overhead H2D transfer during decode.
     uint16_t * host_stage_k() const { return h_stage_k; }
@@ -149,7 +153,7 @@ public:
     static int32_t decode_append_gather_cb(
             void * self_void, int32_t il, int32_t slot, int32_t n_kv,
             const float * k_cur_f32, const float * v_cur_f32,
-            const int32_t * idxs, int32_t n_idxs, const uint16_t * mask_f16,
+            const int32_t * idxs, int32_t n_idxs, const uint16_t * mask_f16, int32_t mask_indexed,
             const uint16_t ** out_k, const uint16_t ** out_v);
 
     // C-ABI callback for zero-copy sub4k GPU direct consumption (zero 2 MiB CPU memcpy / H2D).
@@ -158,7 +162,7 @@ public:
     static int32_t decode_append_gather_sub_zc_cb(
             void * self_void, int32_t il, int32_t slot, int32_t n_kv,
             const float * k_cur_f32, const float * v_cur_f32,
-            const int32_t * idxs, int32_t n_idxs, const uint16_t * mask_f16,
+            const int32_t * idxs, int32_t n_idxs, const uint16_t * mask_f16, int32_t mask_indexed,
             const uint32_t ** out_k_refs, const uint32_t ** out_v_refs,
             uint64_t * out_pool_dev_base, void ** out_ev_slot);
 
@@ -182,20 +186,48 @@ private:
     struct sub_slot_meta {
         uint32_t key   = UINT32_MAX;
         uint8_t  flags = 0; // bit 0: dirty, bit 1: pinned, bit 2: ref
-        uint8_t  pad[3] = {};
+        uint8_t  freq  = 0; // 4-bit saturating hit counter (0..15) for aged eviction
+        uint8_t  pad[2] = {};
         bool dirty()  const { return (flags & 1u) != 0; }
         bool pinned() const { return (flags & 2u) != 0; }
         bool ref()    const { return (flags & 4u) != 0; }
         void set_dirty(bool v)  { flags = v ? (flags | 1u) : (flags & ~1u); }
         void set_pinned(bool v) { flags = v ? (flags | 2u) : (flags & ~2u); }
         void set_ref(bool v)    { flags = v ? (flags | 4u) : (flags & ~4u); }
+        void touch()            { set_ref(true); if (freq < 15u) freq++; }
     };
 
     struct sub_miss_req {
         uint64_t off;
         int32_t  slot;
         uint32_t key;
+        int      fd = -1;
+        bool     is_ext = false;
     };
+
+    struct extent_entry {
+        std::string path;
+        std::string blob;
+        uint64_t    bytes   = 0;
+        int32_t     p_start = 0;
+        int32_t     p_count = 0;
+    };
+
+    struct ext_fd_slot {
+        int      ext_idx = -1;
+        int      fd      = -1;
+        uint64_t lru     = 0;
+        int      pins    = 0;
+    };
+
+    static constexpr int32_t EXT_CHUNK_PAGES = 32;
+    static constexpr int32_t EXT_FD_MAX      = 1280;
+
+    void clear_extents();
+    bool resolve_sub_read(uint32_t key, int & out_fd, uint64_t & out_off, bool & out_is_ext, int & out_temp_fd);
+    void unpin_ext_fd(int fd, bool is_temp);
+    int  acquire_ext_fd(int ext_idx, bool & out_is_temp);
+    bool read_sub_source(uint32_t key, uint8_t * dst);
 
     uint8_t * slot_ptr(int32_t slot) const { return pool_base + size_t(slot) * PAGE_BYTES; }
     uint8_t * sub_slot_ptr(int32_t slot) const { return pool_base + size_t(slot) * SUBPAGE_BYTES; }
@@ -253,13 +285,26 @@ private:
     int32_t                    subpage_coalesce_iov = 32;
     bool                       subpage_sort_offs = true;
     bool                       exact_log_miss = false;
+    bool                       aged_evict = true;
+    bool                       direct_extent_mode = false;
     int32_t                    max_clock_scan = 128;
     std::vector<int32_t>       sub_dir;      // [n_mqa * n_sub_parts * 2] -> slot or -1
     std::vector<sub_slot_meta> sub_slots;
     std::vector<int32_t>       free_sub_slots;
-    std::vector<uint8_t>       sub_written;  // [n_mqa * n_sub_parts * 2] -> 1 if ever written
+    std::vector<uint8_t>       sub_written;  // 0=unwritten, 1=delta ssd_fd, 2=immutable Continuum extent
     uint8_t *                  bulk_io_buf = nullptr;
     size_t                     bulk_io_bytes = 0;
+
+    // Immutable Continuum extent table (active when direct_extent_mode == true and checkpoint attached).
+    std::vector<extent_entry>  extents;
+    std::vector<int32_t>       page_ext_idx; // [n_mqa * n_pages] -> index into extents or -1
+    std::vector<ext_fd_slot>   ext_fds;
+    std::vector<int32_t>       ext_to_slot;
+    std::vector<int32_t>       ext_fd_to_slot;
+    int32_t                    ext_fd_limit = 64;
+    uint64_t                   ext_lru_clock = 0;
+    std::vector<int>           scratch_pinned_fds;
+    std::vector<int>           scratch_temp_fds;
 
     bool    use_ssd = false;
     bool    direct_io = false;

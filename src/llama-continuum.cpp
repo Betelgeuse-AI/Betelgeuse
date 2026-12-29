@@ -22,6 +22,10 @@
 #include <psapi.h>
 #else
 #include <fcntl.h>
+#ifdef __linux__
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#endif
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -703,7 +707,8 @@ bool continuum_store::put_blob_stream(
         uint64_t & out_bytes,
         uint64_t & out_written_bytes,
         uint64_t & out_dedup_saved_bytes,
-        std::string & err_out) const {
+        std::string & err_out,
+        bool nocow) const {
     if (!ensure_dirs(err_out)) return false;
     const fs::path tmp = fs::path(cfg.root_dir) / "tmp" / make_tmp_name("blob");
     FILE * fp = std::fopen(tmp.c_str(), "wb");
@@ -711,6 +716,19 @@ bool continuum_store::put_blob_stream(
         err_out = "failed to create temp blob file";
         return false;
     }
+#ifdef __linux__
+    // Set FS_NOCOW_FL before first write so btrfs skips compression/csums for random O_DIRECT blobs.
+    if (nocow) {
+        int attr = 0;
+        const int fd = fileno(fp);
+        if (fd >= 0 && ioctl(fd, FS_IOC_GETFLAGS, &attr) == 0) {
+            attr |= FS_NOCOW_FL;
+            (void) ioctl(fd, FS_IOC_SETFLAGS, &attr);
+        }
+    }
+#else
+    (void) nocow;
+#endif
     file_sha_sink sink(fp);
     bool ok = writer(sink, err_out);
     if (ok && !fsync_file_fd(fp)) {
