@@ -1601,12 +1601,16 @@ void nemo_bf16win_unpack_to_bf16(
     }
 }
 
+extern bool nemo_idx_inf_topk_supported(const ggml_tensor * op);
+extern void nemo_idx_inf_topk_forward(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy", ggml_cuda_internal_saxpy_supported, ggml_cuda_internal_saxpy },
     { "nemo_i8_mm", nemo_i8_supported, nemo_i8_mm },
     { "nemo_basinkv_mqa", nemo_basinkv_mqa_supported, nemo_basinkv_mqa_forward },
     { "nemo_basinkv_mqa_sub_zc", nemo_basinkv_mqa_supported, nemo_basinkv_mqa_sub_zc_forward },
     { "nemo_basinkv_mqa_zc", nemo_basinkv_mqa_supported, nemo_basinkv_mqa_zc_forward },
+    { "nemo_idx_inf_topk", nemo_idx_inf_topk_supported, nemo_idx_inf_topk_forward },
     { "nemo_bf16win_native", nemo_bf16win_mm_supported, nemo_bf16win_mm },
     { "nemo_bf16win_mm", nemo_bf16win_mm_supported, nemo_bf16win_mm },
 };
