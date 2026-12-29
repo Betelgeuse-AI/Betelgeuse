@@ -202,9 +202,70 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
     };
 
+    const auto tap_mode = []() {
+        const char * e = std::getenv("BEL_NEMO_TAP_MODE");
+        return e ? std::atoi(e) : 0;
+    }();
+    auto emit_tap = [&](int tap_il, ggml_tensor * pre_cur, ggml_tensor * next_read_w, ggml_tensor * next_norm_w, ggml_tensor * read_out) {
+        if ((size_t) tap_il >= cparams.embeddings_layer_inp.size() || !cparams.embeddings_layer_inp[tap_il]) {
+            return;
+        }
+        ggml_tensor * tap = nullptr;
+        switch (tap_mode) {
+            case 0: // post-block readout with next layer's hc_attn_read + attn_norm (final: hc_head_read + output_norm)
+                tap = read_out;
+                break;
+            case 1: // unnormalized post-block readout with next layer's hc_attn_read (final: hc_head_read)
+                tap = ggml_reshape_2d(ctx0, build_lora_mm(next_read_w, streams), n_embd, n_tokens);
+                break;
+            case 2: // unnormalized hc_head_read across all taps
+                tap = ggml_reshape_2d(ctx0, build_lora_mm(model.hc_head_read, streams), n_embd, n_tokens);
+                break;
+            case 3: // hc_head_read + output_norm across all taps
+                tap = read(model.hc_head_read, model.output_norm, -1);
+                break;
+            case 4: { // mean of hyper-connection streams
+                auto * s3 = ggml_reshape_3d(ctx0, streams, n_stream, n_embd, n_tokens);
+                auto * mean_w = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_stream), 1.0f / float(n_stream));
+                tap = ggml_reshape_2d(ctx0, ggml_mul_mat(ctx0, mean_w, s3), n_embd, n_tokens);
+                break;
+            }
+            case 5: // RMS-normed post-block readout without norm weight
+                tap = ggml_rms_norm(ctx0, ggml_reshape_2d(ctx0, build_lora_mm(next_read_w, streams), n_embd, n_tokens), hparams.f_norm_rms_eps);
+                break;
+            case 6: { // sum of hyper-connection streams
+                auto * s3 = ggml_reshape_3d(ctx0, streams, n_stream, n_embd, n_tokens);
+                auto * sum_w = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_stream), 1.0f);
+                tap = ggml_reshape_2d(ctx0, ggml_mul_mat(ctx0, sum_w, s3), n_embd, n_tokens);
+                break;
+            }
+            case 7: // RMS-normed mean of hyper-connection streams
+                tap = ggml_rms_norm(ctx0, ggml_reshape_2d(ctx0,
+                        ggml_mul_mat(ctx0, ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_stream), 1.0f / float(n_stream)),
+                            ggml_reshape_3d(ctx0, streams, n_stream, n_embd, n_tokens)),
+                        n_embd, n_tokens), hparams.f_norm_rms_eps);
+                break;
+            case 8: // pre-block normalized readout (input to block tap_il - 1)
+                tap = pre_cur;
+                break;
+            case 9: // hc_head_read + next_norm_w
+                tap = build_norm(ggml_reshape_2d(ctx0, build_lora_mm(model.hc_head_read, streams), n_embd, n_tokens), next_norm_w, nullptr, LLM_NORM_RMS, -1);
+                break;
+            default:
+                tap = read_out;
+                break;
+        }
+        res->t_layer_inp[tap_il] = tap;
+        cb(tap, "layer_inp", tap_il);
+        ggml_build_forward_expand(gf, tap);
+    };
+
     for (int il = 0; il < n_layer; ++il) {
         const auto & l = model.layers[il];
         auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
+        if (il > 0) {
+            emit_tap(il, cur, l.hc_attn_read, l.attn_norm, cur);
+        }
         auto * shortcut = l.hc_moe_read ? read(l.hc_moe_read, l.ffn_pre_exp_norm, il) : nullptr;
         // opt-in: build router logits from the shortcut stream before the mixer
         // so topk/slot-lookup nodes can be scheduled (and fills issued) early
@@ -276,7 +337,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         }
         cb(streams, "l_out", il);
     }
-    return read(model.hc_head_read, model.output_norm, -1);
+    auto * final_out = read(model.hc_head_read, model.output_norm, -1);
+    emit_tap(n_layer, final_out, model.hc_head_read, model.output_norm, final_out);
+    return final_out;
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
