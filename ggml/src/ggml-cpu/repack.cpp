@@ -4510,6 +4510,254 @@ static void ggml_gemm_iq4_xs_4x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs,
 }
 
 #if defined(__AVX2__)
+struct iq4_xs_cgroup_mem_info {
+    bool    has_limit    = false;
+    bool    has_headroom = false;
+    int64_t limit_mib    = 0;
+    int64_t headroom_mib = 0;
+};
+
+#if defined(__linux__)
+static bool iq4_xs_valid_cgroup_rel_path(const std::string & rel) {
+    if (rel.empty() || rel[0] != '/' || rel.size() > 4096) {
+        return false;
+    }
+    size_t i = 0;
+    while (i < rel.size()) {
+        if ((unsigned char) rel[i] < 0x20 || rel[i] == 0x7f) {
+            return false;
+        }
+        if (rel[i] == '/') {
+            ++i;
+            continue;
+        }
+        size_t j = i;
+        while (j < rel.size() && rel[j] != '/') {
+            if ((unsigned char) rel[j] < 0x20 || rel[j] == 0x7f) {
+                return false;
+            }
+            ++j;
+        }
+        if (j - i == 2 && rel[i] == '.' && rel[i + 1] == '.') {
+            return false;
+        }
+        i = j;
+    }
+    return true;
+}
+
+static bool iq4_xs_read_u64_file(const std::string & path, uint64_t & out_val) {
+    FILE * f = std::fopen(path.c_str(), "r");
+    if (!f) {
+        return false;
+    }
+    char buf[128];
+    const bool ok = std::fgets(buf, sizeof(buf), f) != nullptr;
+    std::fclose(f);
+    if (!ok) {
+        return false;
+    }
+    const char * p = buf;
+    while (*p == ' ' || *p == '\t') {
+        ++p;
+    }
+    if (*p == '\0' || *p == '\n' || *p == '\r' || *p == '-' || std::strncmp(p, "max", 3) == 0) {
+        return false;
+    }
+    char * end = nullptr;
+    errno = 0;
+    const unsigned long long val = std::strtoull(p, &end, 10);
+    if (errno != 0 || end == p || (*end != '\0' && *end != '\n' && *end != '\r' && *end != ' ' && *end != '\t')) {
+        return false;
+    }
+    out_val = (uint64_t) val;
+    return true;
+}
+
+static uint64_t iq4_xs_read_inactive_file(const std::string & stat_path, const char * key) {
+    FILE * f = std::fopen(stat_path.c_str(), "r");
+    if (!f) {
+        return 0;
+    }
+    const size_t key_len = std::strlen(key);
+    uint64_t inactive = 0;
+    char line[256];
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::strncmp(line, key, key_len) == 0 && (line[key_len] == ' ' || line[key_len] == '\t')) {
+            char * end = nullptr;
+            errno = 0;
+            const unsigned long long val = std::strtoull(line + key_len + 1, &end, 10);
+            if (errno == 0 && end != line + key_len + 1) {
+                inactive = (uint64_t) val;
+            }
+            break;
+        }
+    }
+    std::fclose(f);
+    return inactive;
+}
+
+static bool iq4_xs_has_memory_controller(const char * controllers, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        while (i < len && controllers[i] == ',') {
+            ++i;
+        }
+        size_t j = i;
+        while (j < len && controllers[j] != ',') {
+            ++j;
+        }
+        if (j - i == 6 && std::strncmp(controllers + i, "memory", 6) == 0) {
+            return true;
+        }
+        i = j;
+    }
+    return false;
+}
+
+static iq4_xs_cgroup_mem_info iq4_xs_walk_cgroup_limits(
+        const char * root_in,
+        const std::string & rel,
+        bool is_v2,
+        int64_t host_mem_total_mib) {
+    iq4_xs_cgroup_mem_info info;
+    if (!root_in || !*root_in || !iq4_xs_valid_cgroup_rel_path(rel)) {
+        return info;
+    }
+    std::string root(root_in);
+    while (root.size() > 1 && root.back() == '/') {
+        root.pop_back();
+    }
+    std::string dir = (root == "/") ? rel : (root + rel);
+    while (dir.size() > root.size() && dir.back() == '/') {
+        dir.pop_back();
+    }
+
+    const uint64_t v1_sentinel = (uint64_t) std::numeric_limits<int64_t>::max() - (1ull << 30);
+    const uint64_t host_bytes  = host_mem_total_mib > 0 ? (uint64_t) host_mem_total_mib * 1024ull * 1024ull : 0;
+
+    std::string best_dir;
+    uint64_t best_limit_bytes = 0;
+    const char * lim_file = is_v2 ? "/memory.max" : "/memory.limit_in_bytes";
+
+    while (dir.size() >= root.size()) {
+        uint64_t lim = 0;
+        if (iq4_xs_read_u64_file(dir + lim_file, lim)) {
+            const bool ignore_v1 = !is_v2 && (lim >= v1_sentinel || lim >= (1ull << 60) || (host_bytes > 0 && lim >= host_bytes));
+            if (!ignore_v1 && (!info.has_limit || lim < best_limit_bytes)) {
+                info.has_limit   = true;
+                best_limit_bytes = lim;
+                best_dir         = dir;
+            }
+        }
+        if (dir.size() == root.size()) {
+            break;
+        }
+        const size_t slash = dir.find_last_of('/');
+        if (slash == std::string::npos || slash < root.size()) {
+            break;
+        }
+        dir.resize(slash == 0 ? 1 : slash);
+        while (dir.size() > root.size() && dir.back() == '/') {
+            dir.pop_back();
+        }
+    }
+
+    if (!info.has_limit) {
+        return info;
+    }
+    info.limit_mib = (int64_t) (best_limit_bytes / (1024ull * 1024ull));
+
+    // Subtract reclaimable inactive_file cache so large mmap'd GGUFs do not zero out headroom.
+    uint64_t current = 0;
+    const char * cur_file = is_v2 ? "/memory.current" : "/memory.usage_in_bytes";
+    if (iq4_xs_read_u64_file(best_dir + cur_file, current)) {
+        const uint64_t inactive = iq4_xs_read_inactive_file(
+                best_dir + "/memory.stat",
+                is_v2 ? "inactive_file" : "total_inactive_file");
+        const uint64_t used_non_reclaimable = (current > inactive) ? (current - inactive) : 0;
+        const uint64_t headroom_bytes = (best_limit_bytes > used_non_reclaimable) ? (best_limit_bytes - used_non_reclaimable) : 0;
+        info.has_headroom = true;
+        info.headroom_mib = (int64_t) (headroom_bytes / (1024ull * 1024ull));
+    }
+    return info;
+}
+
+static iq4_xs_cgroup_mem_info iq4_xs_read_cgroup_mem_info(
+        const char * proc_cgroup_path,
+        const char * v2_root,
+        const char * v1_root,
+        int64_t host_mem_total_mib) {
+    FILE * f = std::fopen(proc_cgroup_path, "r");
+    if (!f) {
+        return iq4_xs_cgroup_mem_info{};
+    }
+    std::string v2_rel;
+    std::string v1_rel;
+    char line[4352];
+    while (std::fgets(line, sizeof(line), f)) {
+        size_t len = std::strlen(line);
+        // Skip truncated lines longer than our buffer so we never parse a partial path.
+        if (len == sizeof(line) - 1 && line[len - 1] != '\n') {
+            int ch;
+            while ((ch = std::fgetc(f)) != EOF && ch != '\n') {}
+            continue;
+        }
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+            line[--len] = '\0';
+        }
+        if (std::strncmp(line, "0::", 3) == 0) {
+            v2_rel.assign(line + 3, len - 3);
+            continue;
+        }
+        const char * c1 = std::strchr(line, ':');
+        if (!c1) {
+            continue;
+        }
+        const char * c2 = std::strchr(c1 + 1, ':');
+        if (!c2) {
+            continue;
+        }
+        if (iq4_xs_has_memory_controller(c1 + 1, (size_t) (c2 - (c1 + 1)))) {
+            v1_rel.assign(c2 + 1);
+        }
+    }
+    std::fclose(f);
+
+    if (!v2_rel.empty()) {
+        const iq4_xs_cgroup_mem_info v2_info = iq4_xs_walk_cgroup_limits(v2_root, v2_rel, true, host_mem_total_mib);
+        if (v2_info.has_limit) {
+            return v2_info;
+        }
+    }
+    if (!v1_rel.empty()) {
+        return iq4_xs_walk_cgroup_limits(v1_root, v1_rel, false, host_mem_total_mib);
+    }
+    return iq4_xs_cgroup_mem_info{};
+}
+#endif
+
+static int64_t iq4_xs_compute_default_budget_mib(int64_t host_mem_total_mib, const iq4_xs_cgroup_mem_info & cg) {
+    // Enforce cgroup memory.max as the OOM boundary (MemoryHigh is a soft throttle threshold).
+    int64_t mem_total_mib = host_mem_total_mib;
+    if (cg.has_limit && cg.limit_mib < mem_total_mib) {
+        mem_total_mib = cg.limit_mib;
+    }
+    // Reserve 7 GiB for OS/GPU/KV and use up to 50% of remainder (<= 4096 MiB on <= 20 GiB hosts).
+    int64_t safe_mib = (mem_total_mib > 7168) ? ((mem_total_mib - 7168) / 2) : 0;
+    if (mem_total_mib <= 20480 && safe_mib > 4096) {
+        safe_mib = 4096;
+    }
+    // Keep 2 GiB reserve inside cgroup headroom and use at most 50% of what remains.
+    if (cg.has_limit && cg.has_headroom) {
+        const int64_t headroom_cap_mib = (cg.headroom_mib > 2048) ? ((cg.headroom_mib - 2048) / 2) : 0;
+        if (headroom_cap_mib < safe_mib) {
+            safe_mib = headroom_cap_mib;
+        }
+    }
+    return safe_mib;
+}
+
 static bool iq4_xs_repack_budget_allow(const struct ggml_tensor * cur) {
     static const int64_t max_bytes = []() -> int64_t {
         const char * env = std::getenv("BEL_IQ4XS_REPACK_MAX_MIB");
@@ -4524,26 +4772,24 @@ static bool iq4_xs_repack_budget_allow(const struct ggml_tensor * cur) {
                 return (int64_t) mib * 1024ll * 1024ll;
             }
         }
-        // Reserve 7 GiB for OS/GPU/KV and use up to 50% of remainder (<= 4096 MiB on <= 20 GiB hosts).
-        int64_t mem_total_mib = 16384;
+        int64_t host_mem_total_mib = 16384;
+        iq4_xs_cgroup_mem_info cg;
 #if defined(__linux__)
         if (FILE * f = std::fopen("/proc/meminfo", "r")) {
             char line[256];
             while (std::fgets(line, sizeof(line), f)) {
                 unsigned long long kb = 0;
                 if (std::sscanf(line, "MemTotal: %llu kB", &kb) == 1) {
-                    mem_total_mib = (int64_t) (kb / 1024ull);
+                    host_mem_total_mib = (int64_t) (kb / 1024ull);
                     break;
                 }
             }
             std::fclose(f);
         }
+        cg = iq4_xs_read_cgroup_mem_info(
+                "/proc/self/cgroup", "/sys/fs/cgroup", "/sys/fs/cgroup/memory", host_mem_total_mib);
 #endif
-        int64_t safe_mib = (mem_total_mib > 7168) ? ((mem_total_mib - 7168) / 2) : 0;
-        if (mem_total_mib <= 20480 && safe_mib > 4096) {
-            safe_mib = 4096;
-        }
-        return safe_mib * 1024ll * 1024ll;
+        return iq4_xs_compute_default_budget_mib(host_mem_total_mib, cg) * 1024ll * 1024ll;
     }();
 
     if (max_bytes < 0) {
