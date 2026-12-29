@@ -4124,14 +4124,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify, llama_
         return -1;
     }
 
-    // a span cannot be split over two ubatches
-    if (output_all && balloc->has_spans() && n_tokens_all > cparams.n_ubatch) {
-        LLAMA_LOG_ERROR("%s: a batch with spans is read in one pass, n_tokens = %u > n_ubatch = %u, increase n_ubatch (-ub)\n",
-                __func__, n_tokens_all, cparams.n_ubatch);
+    // BasinKV has a one-cell placeholder in the graph. Only the dedicated prefill path above can process multiple rows at once.
+    const uint32_t graph_ubatch = nemo_basinkv ? 1u : cparams.n_ubatch;
+    if (nemo_basinkv && !cparams.causal_attn && n_tokens_all > graph_ubatch) {
+        LLAMA_LOG_ERROR("%s: BasinKV requires causal attention for multi-token batches\n", __func__);
         return -1;
     }
 
-    GGML_ASSERT((cparams.causal_attn || cparams.n_ubatch >= n_tokens_all) && "non-causal attention requires n_ubatch >= n_tokens");
+    // a span cannot be split over two ubatches
+    if (output_all && balloc->has_spans() && n_tokens_all > graph_ubatch) {
+        LLAMA_LOG_ERROR("%s: a batch with spans is read in one pass, n_tokens = %u > n_ubatch = %u, increase n_ubatch (-ub)\n",
+                __func__, n_tokens_all, graph_ubatch);
+        return -1;
+    }
+
+    GGML_ASSERT((cparams.causal_attn || graph_ubatch >= n_tokens_all) && "non-causal attention requires n_ubatch >= n_tokens");
 
     // TODO: this clear of the buffer can easily be forgotten - need something better
     // sync first so any in-flight async copies into embd_seq complete before it is freed
@@ -4159,7 +4166,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify, llama_
     llama_memory_context_ptr mctx;
 
     while (true) {
-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        mctx = memory->init_batch(*balloc, graph_ubatch, embd_all);
         if (!mctx) {
             return -2;
         }

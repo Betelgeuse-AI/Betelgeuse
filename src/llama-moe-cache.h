@@ -110,6 +110,7 @@ public:
     bool has_fixed_layout() const;
     bool has_split_banks() const;
     bool has_nemo_pager() const;
+    bool nemo_lookup_before_latent() const;
     size_t host_arena_bytes() const;
     double gpu_fill_fraction() const;
     double host_fill_fraction() const;

@@ -1560,6 +1560,28 @@ struct llama_nemo_pager {
         }
     }
 
+    void complete_whole(io_uring_cqe * cqe, uint64_t tag) {
+        const transfer & t = reads[tag];
+        if (cqe->res != int(t.length)) GGML_ABORT("Nemo short read: %d / %u", cqe->res, t.length);
+        ++completed_reads;
+        completed_bytes += cqe->res;
+        upload_demand(t);
+        io_uring_cqe_seen(&ring, cqe);
+        --pending;
+    }
+
+    // KV callbacks run on the scheduler thread after start() enqueues all victim saves. Keep the event join in finish().
+    void poll_demand() {
+        if (async_io || !packed_nss || !n29->compact) return;
+        while (pending) {
+            io_uring_cqe * cqe = nullptr;
+            if (io_uring_peek_cqe(&ring, &cqe) != 0) return;
+            const uint64_t tag = io_uring_cqe_get_data64(cqe);
+            if (tag & (SEG_TAG | PF_TAG)) return;
+            complete_whole(cqe, tag);
+        }
+    }
+
     void finish(void (*wait_event)(void *, void *) = nullptr, void * backend = nullptr) {
         // Hard barrier: release any held Q1 demand reads if BasinKV did not already trigger release.
         if (sched && sched->kv_hold_active.load(std::memory_order_relaxed)) {
@@ -1654,13 +1676,7 @@ struct llama_nemo_pager {
                 }
                 continue;
             }
-            const transfer & t = reads[tag];
-            if (cqe->res != int(t.length)) GGML_ABORT("Nemo short read: %d / %u", cqe->res, t.length);
-            ++completed_reads;
-            completed_bytes += cqe->res;
-            upload_demand(t);
-            io_uring_cqe_seen(&ring, cqe);
-            --pending;
+            complete_whole(cqe, tag);
         }
         if (exp_batch_t0_ns > 0 && exp_batch_ops > 0 && sched) {
             sched->record_exp_batch_end(exp_batch_t0_ns, mono_ns(), exp_batch_ops, exp_batch_bytes);

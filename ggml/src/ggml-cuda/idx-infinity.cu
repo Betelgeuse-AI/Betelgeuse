@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -557,7 +558,7 @@ __global__ __launch_bounds__(256, 4) void idx_inf_stage2_coop_kernel(
         float * __restrict__ out_lb2,
         float * __restrict__ out_ub2,
         int32_t gpu_rows) {
-    static_assert(S2_BITS == 8 || S2_BITS == 12, "coop stage2 supports 8 or 12 bits");
+    static_assert(S2_BITS == 8 || S2_BITS == 12 || S2_BITS == 16, "unsupported stage 2 layout");
     constexpr int GROUP = (S2_BITS == 8) ? 8 : 16;
     __shared__ float4 sq[IDX_INF_D];
     __shared__ float  sw[IDX_INF_H];
@@ -686,20 +687,38 @@ __global__ __launch_bounds__(256, 4) void idx_inf_stage2_coop_kernel(
                     gs1[0] = (b1 >> 16) | ((c1 & 0xffu) << 16);
                     gs1[1] = c1 >> 8;
                 }
-                const uint32_t * c2base = h_c2 + size_t(j) * 48ULL;
-                const uint32_t w0 = c2base[sub];
-                const uint32_t w1 = c2base[16 + sub];
-                const uint32_t w2 = c2base[32 + sub];
-                const int32_t qv2[8] = {
-                    int32_t(w0 & 0xfffu) - 2047,
-                    int32_t((w0 >> 12) & 0xfffu) - 2047,
-                    int32_t((w0 >> 24) | ((w1 & 0xfu) << 8)) - 2047,
-                    int32_t((w1 >> 4) & 0xfffu) - 2047,
-                    int32_t((w1 >> 16) & 0xfffu) - 2047,
-                    int32_t((w1 >> 28) | ((w2 & 0xffu) << 4)) - 2047,
-                    int32_t((w2 >> 8) & 0xfffu) - 2047,
-                    int32_t(w2 >> 20) - 2047,
-                };
+                int32_t qv2[8];
+                if (S2_BITS == 16) {
+                    // Recreate the same 12-bit residuals as the host encoder. Keep the two rounded divisions separate.
+                    const float inv2 = __fdiv_rn(1.0f, __fdiv_rn(sc1, 4094.0f));
+                    const uint4 raw = reinterpret_cast<const uint4 *>(h_c2 + size_t(j) * 64)[sub];
+                    const uint32_t pairs[] = { raw.x, raw.y, raw.z, raw.w };
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        const float kf = __half2float(__ushort_as_half(uint16_t(pairs[k / 2] >> (16 * (k & 1)))));
+                        const float x = __fsub_rn(kf, mu[sub * 8 + k]);
+                        const int v1 = int((gs1[k / 4] >> (6 * (k & 3))) & 63u) - 31;
+                        const float r1 = __fsub_rn(x, sc1 * v1);
+                        qv2[k] = max(-2047, min(2047, __float2int_rn(r1 * inv2)));
+                    }
+                } else {
+                    const uint32_t * c2base = h_c2 + size_t(j) * 48ULL;
+                    const uint32_t w0 = c2base[sub];
+                    const uint32_t w1 = c2base[16 + sub];
+                    const uint32_t w2 = c2base[32 + sub];
+                    const int32_t unpacked[8] = {
+                        int32_t(w0 & 0xfffu) - 2047,
+                        int32_t((w0 >> 12) & 0xfffu) - 2047,
+                        int32_t((w0 >> 24) | ((w1 & 0xfu) << 8)) - 2047,
+                        int32_t((w1 >> 4) & 0xfffu) - 2047,
+                        int32_t((w1 >> 16) & 0xfffu) - 2047,
+                        int32_t((w1 >> 28) | ((w2 & 0xffu) << 4)) - 2047,
+                        int32_t((w2 >> 8) & 0xfffu) - 2047,
+                        int32_t(w2 >> 20) - 2047,
+                    };
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) qv2[k] = unpacked[k];
+                }
                 const int d_base = sub * 8;
 #pragma unroll
                 for (int g = 0; g < 2; ++g) {
@@ -738,7 +757,7 @@ __global__ __launch_bounds__(256, 4) void idx_inf_stage2_coop_kernel(
                 out_lb2[ci] = -INFINITY;
                 out_ub2[ci] = INFINITY;
             } else {
-                const float sc2 = sc1 * ((S2_BITS == 12) ? (1.0f / 4094.0f) : (1.0f / 254.0f));
+                const float sc2 = sc1 * ((S2_BITS >= 12) ? (1.0f / 4094.0f) : (1.0f / 254.0f));
                 const float e0 = fmaf(d2_0, sc2, fmaf(d1_0, sc1, md0));
                 const float e1 = fmaf(d2_1, sc2, fmaf(d1_1, sc1, md1));
                 const float e2 = fmaf(d2_2, sc2, fmaf(d1_2, sc1, md2));
@@ -1001,27 +1020,24 @@ void nemo_idx_inf_topk_forward(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         return;
     }
 
-    // Stage 2: refine candidates with 6b, 8b (coop 8-lane uint4), or 12b (coop 16-lane planar) residual.
+    // Stage 2: refine candidates with packed residuals or derive them from mapped F16 keys.
     const auto ts2 = std::chrono::steady_clock::now();
     const int32_t s2_blocks = std::min(112, std::max(1, (n_cands + 255) / 256));
-    if (s2_bits == 12) {
-        const int32_t s2_cblocks = std::min(224, std::max(1, (n_cands + 15) / 16));
-        if (use_subset_cs) {
-            idx_inf_stage2_coop_kernel<true, 12><<<s2_cblocks, 256, 0, stream>>>(
+    if (s2_bits == 16 || s2_bits == 12 || s2_bits == 8) {
+        auto launch = [&](auto bits, auto subset) {
+            constexpr int width = decltype(bits)::value;
+            constexpr int rows = width == 8 ? 32 : 16;
+            const int blocks = std::min(224, (n_cands + rows - 1) / rows);
+            idx_inf_stage2_coop_kernel<decltype(subset)::value, width><<<blocks, 256, 0, stream>>>(
                 q_d, w_d, d_mu, mask_d, d_cand, n_cands, d_c1, d_m1, h_c1, h_m1, h_c2, h_e2, d_lb2, d_ub2, gpu_rows);
-        } else {
-            idx_inf_stage2_coop_kernel<false, 12><<<s2_cblocks, 256, 0, stream>>>(
-                q_d, w_d, d_mu, mask_d, d_cand, n_cands, d_c1, d_m1, h_c1, h_m1, h_c2, h_e2, d_lb2, d_ub2, gpu_rows);
-        }
-    } else if (s2_bits == 8) {
-        const int32_t s2_cblocks = std::min(224, std::max(1, (n_cands + 31) / 32));
-        if (use_subset_cs) {
-            idx_inf_stage2_coop_kernel<true, 8><<<s2_cblocks, 256, 0, stream>>>(
-                q_d, w_d, d_mu, mask_d, d_cand, n_cands, d_c1, d_m1, h_c1, h_m1, h_c2, h_e2, d_lb2, d_ub2, gpu_rows);
-        } else {
-            idx_inf_stage2_coop_kernel<false, 8><<<s2_cblocks, 256, 0, stream>>>(
-                q_d, w_d, d_mu, mask_d, d_cand, n_cands, d_c1, d_m1, h_c1, h_m1, h_c2, h_e2, d_lb2, d_ub2, gpu_rows);
-        }
+        };
+        auto refine = [&](auto bits) {
+            if (use_subset_cs) launch(bits, std::true_type{});
+            else               launch(bits, std::false_type{});
+        };
+        if (s2_bits == 16)      refine(std::integral_constant<int, 16>{});
+        else if (s2_bits == 12) refine(std::integral_constant<int, 12>{});
+        else                    refine(std::integral_constant<int, 8>{});
     } else {
         if (use_subset_cs) {
             idx_inf_stage2_kernel<true, 6><<<s2_blocks, 256, 0, stream>>>(

@@ -691,15 +691,27 @@ static void nemo_bf16win_mm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
 using nemo_basinkv_cb_t = int32_t (*)(
         void * self_void, int32_t il, int32_t slot, int32_t n_kv,
         const float * k_cur_f32, const float * v_cur_f32,
-        const int32_t * idxs, int32_t n_idxs, const uint16_t * mask_f16,
+        const int32_t * idxs, int32_t n_idxs, const uint16_t * mask_f16, int32_t mask_indexed,
         const uint16_t ** out_k, const uint16_t ** out_v);
 
 using nemo_basinkv_sub_zc_cb_t = int32_t (*)(
         void * self_void, int32_t il, int32_t slot, int32_t n_kv,
         const float * k_cur_f32, const float * v_cur_f32,
-        const int32_t * idxs, int32_t n_idxs, const uint16_t * mask_f16,
+        const int32_t * idxs, int32_t n_idxs, const uint16_t * mask_f16, int32_t mask_indexed,
         const uint32_t ** out_k_refs, const uint32_t ** out_v_refs,
         uint64_t * out_pool_dev_base, void ** out_ev_slot);
+
+// Gather only the top-k mask entries to avoid D2H copying the full n_kv mask at long context.
+__global__ void nemo_basinkv_gather_sel_mask_kernel(
+        const uint16_t * __restrict__ mask_f16,
+        const int32_t * __restrict__ idxs,
+        uint16_t * __restrict__ out_mask,
+        int32_t n_idx, int32_t n_kv) {
+    for (int32_t i = threadIdx.x; i < n_idx; i += blockDim.x) {
+        const int32_t slot = idxs[i];
+        out_mask[i] = (slot >= 0 && slot < n_kv) ? mask_f16[slot] : uint16_t(0x7e00u);
+    }
+}
 
 // Lossless F16 16-head sparse MQA kernel over compact BasinKV-gathered K/V rows [K, 256].
 // Grid: 16 blocks (1 block per head), 256 threads (8 warps splitting K across blocks' threads).
@@ -1606,7 +1618,6 @@ extern void nemo_idx_inf_topk_forward(ggml_backend_cuda_context & ctx, ggml_tens
 
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy", ggml_cuda_internal_saxpy_supported, ggml_cuda_internal_saxpy },
-    { "nemo_i8_mm", nemo_i8_supported, nemo_i8_mm },
     { "nemo_basinkv_mqa", nemo_basinkv_mqa_supported, nemo_basinkv_mqa_forward },
     { "nemo_basinkv_mqa_sub_zc", nemo_basinkv_mqa_supported, nemo_basinkv_mqa_sub_zc_forward },
     { "nemo_basinkv_mqa_zc", nemo_basinkv_mqa_supported, nemo_basinkv_mqa_zc_forward },

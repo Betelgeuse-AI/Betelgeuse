@@ -22,6 +22,7 @@ struct fluxaeros_io_sched {
         MODE_KV_FIRST_SEG    = 3, // MODE_KV_FIRST_DRAIN + segmented expert reads (exp_seg_bytes)
         MODE_ADAPTIVE        = 4, // MODE_KV_FIRST_DRAIN + adaptive QD + starvation guard + optional seg
         MODE_DOORBELL_V2     = 5, // paced Q1 start during idx GPU scan, yield on Q0 busy, full pump on KV_EV_DONE
+        MODE_DOORBELL_V3     = 6, // issue before latent projection and drain whole-expert CQEs during KV waits
     };
 
     enum kv_event_t : int {
@@ -95,7 +96,7 @@ struct fluxaeros_io_sched {
         mqa_ssd_mask.fill(0);
         for (auto & c : stat_size_hist) c.store(0, std::memory_order_relaxed);
         if (const char * e = std::getenv("BEL_NEMO_SCHED_MODE"); e && *e) {
-            mode = std::max(0, std::min(5, std::atoi(e)));
+            mode = std::max(0, std::min(6, std::atoi(e)));
         }
         if (const char * vq = std::getenv("BEL_NEMO_V2_PRE_QD"); vq && *vq) {
             v2_pre_qd = std::max(0, std::min(32, std::atoi(vq)));
@@ -139,7 +140,7 @@ struct fluxaeros_io_sched {
     }
 
     bool should_hold_experts(int32_t il) const {
-        if (mode == MODE_LEGACY || mode == MODE_DOORBELL_V2) return false;
+        if (mode == MODE_LEGACY || mode == MODE_DOORBELL_V2 || mode == MODE_DOORBELL_V3) return false;
         if (!is_mqa_ssd_layer(il)) return false;
         if (mode == MODE_ADAPTIVE && kv_win_streak >= max_starve_streak) {
             return false;

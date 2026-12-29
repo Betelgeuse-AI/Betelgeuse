@@ -298,11 +298,11 @@ bool llama_idx_infinity::init(const std::vector<int32_t> & mqa_layers,
     // Auto-size VRAM Stage-1 rows from available free VRAM minus safety reserve.
     if (const char * b2 = std::getenv("BEL_NEMO_IDX_S2_BITS"); b2 && *b2) {
         const int v = std::atoi(b2);
-        s2_bits = (v == 12) ? 12 : ((v == 8) ? 8 : 6);
+        s2_bits = (v == 16 || v == 12 || v == 8) ? v : 6;
     } else {
         s2_bits = 6;
     }
-    s2_codes_bytes = (s2_bits == 12) ? 192 : ((s2_bits == 8) ? size_t(HEAD_DIM) : CODES_BYTES);
+    s2_codes_bytes = HEAD_DIM * size_t(s2_bits) / 8;
     s2_words       = int32_t(s2_codes_bytes / sizeof(uint32_t));
     if (const char * qe = std::getenv("BEL_NEMO_IDX_QD"); qe && std::atoi(qe) > 0) {
         s3_qd = std::min(64, std::max(1, std::atoi(qe)));
@@ -548,7 +548,7 @@ void llama_idx_infinity::encode_row_internal(int32_t mi, int32_t slot, const uin
             int32_t q2[HEAD_DIM];
             int8_t  q2_i8[HEAD_DIM];
             const float inv_sc1 = 1.0f / sc1;
-            const int32_t qmax2 = (s2_bits == 12) ? 2047 : ((s2_bits == 8) ? 127 : 31);
+            const int32_t qmax2 = (s2_bits >= 12) ? 2047 : ((s2_bits == 8) ? 127 : 31);
             const float sc2 = sc1 / float(2 * qmax2);
             const float inv_sc2 = 1.0f / sc2;
             double s1 = 0.0, s2 = 0.0;
@@ -571,7 +571,7 @@ void llama_idx_infinity::encode_row_internal(int32_t mi, int32_t slot, const uin
                 idx_pack_12b_128(q2, c2);
             } else if (s2_bits == 8) {
                 std::memcpy(c2, q2_i8, HEAD_DIM);
-            } else {
+            } else if (s2_bits == 6) {
                 idx_pack_6b_128(q2, c2);
             }
             e1_h = idx_f32_to_f16_up(float(std::sqrt(s1)));
@@ -581,7 +581,7 @@ void llama_idx_infinity::encode_row_internal(int32_t mi, int32_t slot, const uin
     const uint32_t meta1 = uint32_t(sc1_h) | (uint32_t(e1_h) << 16);
 
     // Stage 2 (AoS mapped host)
-    std::memcpy(lb.h_codes2 + size_t(slot) * size_t(s2_words), c2, s2_codes_bytes);
+    std::memcpy(lb.h_codes2 + size_t(slot) * size_t(s2_words), s2_bits == 16 ? static_cast<const void *>(k_f16) : c2, s2_codes_bytes);
     lb.h_err2[size_t(slot)] = e2_h;
 
     // Stage 1 (SoA-32 in VRAM or mapped host tail)
@@ -591,10 +591,11 @@ void llama_idx_infinity::encode_row_internal(int32_t mi, int32_t slot, const uin
             const int32_t tile = slot >> 5;
             const int32_t off  = slot & 31;
             const size_t base = size_t(tile) * WORDS_6B * 32ULL + size_t(off);
-            for (int32_t w = 0; w < WORDS_6B; ++w) {
-                cudaMemcpy(lb.d_codes1 + base + size_t(w) * 32ULL, &c1[w], sizeof(uint32_t), cudaMemcpyHostToDevice);
+            // Copy one column of the SoA tile, not 24 independent four-byte transfers.
+            if (cudaMemcpy2D(lb.d_codes1 + base, 32 * sizeof(uint32_t), c1, sizeof(uint32_t), sizeof(uint32_t), WORDS_6B, cudaMemcpyHostToDevice) != cudaSuccess ||
+                    cudaMemcpy(lb.d_meta1 + size_t(slot), &meta1, sizeof(uint32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+                GGML_ABORT("Indexer Infinity row upload failed");
             }
-            cudaMemcpy(lb.d_meta1 + size_t(slot), &meta1, sizeof(uint32_t), cudaMemcpyHostToDevice);
 #endif
         }
     } else {
@@ -967,7 +968,7 @@ bool llama_idx_infinity::continuum_import_kv_cache_v1(
                         int32_t q1[HEAD_DIM], q2[HEAD_DIM];
                         int8_t  q2_i8[HEAD_DIM];
                         const float inv1 = 1.0f / sc1;
-                        const int32_t qmax2 = (s2_bits == 12) ? 2047 : ((s2_bits == 8) ? 127 : 31);
+                        const int32_t qmax2 = (s2_bits >= 12) ? 2047 : ((s2_bits == 8) ? 127 : 31);
                         const float sc2 = sc1 / float(2 * qmax2);
                         const float inv2 = 1.0f / sc2;
                         double s1 = 0.0, s2 = 0.0;
@@ -988,7 +989,7 @@ bool llama_idx_infinity::continuum_import_kv_cache_v1(
                             idx_pack_12b_128(q2, c2);
                         } else if (s2_bits == 8) {
                             std::memcpy(c2, q2_i8, HEAD_DIM);
-                        } else {
+                        } else if (s2_bits == 6) {
                             idx_pack_6b_128(q2, c2);
                         }
                         e1_h = idx_f32_to_f16_up(float(std::sqrt(s1)));
@@ -996,7 +997,7 @@ bool llama_idx_infinity::continuum_import_kv_cache_v1(
                     }
                 }
                 const uint32_t meta1 = uint32_t(sc1_h) | (uint32_t(e1_h) << 16);
-                std::memcpy(lb.h_codes2 + size_t(slot) * size_t(s2_words), c2, s2_codes_bytes);
+                std::memcpy(lb.h_codes2 + size_t(slot) * size_t(s2_words), s2_bits == 16 ? static_cast<const void *>(kr) : c2, s2_codes_bytes);
                 lb.h_err2[size_t(slot)] = e2_h;
                 if (slot < gpu_rows) {
                     const int32_t t = slot >> 5;
@@ -1146,6 +1147,15 @@ bool llama_idx_infinity::read_exact_batch(int32_t mi, const int32_t * slots, int
     out_rows.resize(size_t(count) * HEAD_DIM);
     if (count <= 0) return true;
     auto & lb = layers[size_t(mi)];
+
+    // In F16 mode the mapped refinement table is also the authoritative boundary store.
+    if (s2_bits == 16) {
+        for (int32_t i = 0; i < count; ++i) {
+            if (slots[i] < 0 || slots[i] >= ctx_cap) return false;
+            std::memcpy(out_rows.data() + size_t(i) * HEAD_DIM, lb.h_codes2 + size_t(slots[i]) * s2_words, ROW_F16_B);
+        }
+        return true;
+    }
 
     struct disk_item {
         int      fd;

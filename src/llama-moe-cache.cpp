@@ -4377,10 +4377,22 @@ void llama_moe_cache::nemo_pager_set_kv_io_busy(bool busy) {
 #endif
 }
 
+bool llama_moe_cache::nemo_lookup_before_latent() const {
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    const auto & p = pimpl->pager;
+    return p && p->n29 && p->sched && p->sched->mode == fluxaeros_io_sched::MODE_DOORBELL_V3 && !pimpl->oracle_enabled;
+#else
+    return false;
+#endif
+}
+
 void llama_moe_cache::nemo_pager_kv_event(int32_t il, int kv_event) {
 #if defined(__linux__) && defined(GGML_USE_CUDA)
     if (!pimpl->pager || !pimpl->pager->sched) return;
     pimpl->pager->sched->notify_kv_event(il, kv_event);
+    if (pimpl->pager->sched->mode == fluxaeros_io_sched::MODE_DOORBELL_V3) {
+        pimpl->pager->poll_demand();
+    }
 #else
     (void) il;
     (void) kv_event;
