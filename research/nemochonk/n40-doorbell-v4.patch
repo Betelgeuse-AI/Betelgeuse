@@ -1,0 +1,214 @@
+--- a/src/llama-fluxaeros-io.h
++++ b/src/llama-fluxaeros-io.h
+@@ -22,6 +22,7 @@
+         MODE_KV_FIRST_SEG    = 3, // MODE_KV_FIRST_DRAIN + segmented expert reads (exp_seg_bytes)
+         MODE_ADAPTIVE        = 4, // MODE_KV_FIRST_DRAIN + adaptive QD + starvation guard + optional seg
+         MODE_DOORBELL_V2     = 5, // paced Q1 start during idx GPU scan, yield on Q0 busy, full pump on KV_EV_DONE
++        MODE_DOORBELL_V4     = 7,
+         MODE_DOORBELL_V3     = 6, // issue before latent projection and drain whole-expert CQEs during KV waits
+     };
+
+@@ -96,7 +97,7 @@
+         mqa_ssd_mask.fill(0);
+         for (auto & c : stat_size_hist) c.store(0, std::memory_order_relaxed);
+         if (const char * e = std::getenv("BEL_NEMO_SCHED_MODE"); e && *e) {
+-            mode = std::max(0, std::min(6, std::atoi(e)));
++            mode = std::max(0, std::min(7, std::atoi(e)));
+         }
+         if (const char * vq = std::getenv("BEL_NEMO_V2_PRE_QD"); vq && *vq) {
+             v2_pre_qd = std::max(0, std::min(32, std::atoi(vq)));
+@@ -221,7 +222,7 @@
+             if (kv_hold_active.load(std::memory_order_relaxed)) {
+                 const int32_t hil = kv_hold_il.load(std::memory_order_relaxed);
+                 if (hil == il || il < 0) {
+-                    if (ev == KV_EV_SUBMITTED && mode == MODE_KV_FIRST_SUBMIT) {
++                    if (ev == KV_EV_SUBMITTED && (mode == MODE_KV_FIRST_SUBMIT || mode == MODE_DOORBELL_V4)) {
+                         should_release = true;
+                     } else if (ev == KV_EV_DONE || ev == KV_EV_NO_MISS) {
+                         should_release = true;
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -2822,6 +2822,23 @@
+         ) {
+             nemo_old_keys = g.lru.key_of;
+         }
++#if defined(__linux__) && defined(GGML_USE_CUDA)
++        if (il == 3 && pager && pager->n29 && pager->n29->compact && n_tokens == 1) {
++            static FILE * fp = getenv("N40_SEED") ? fopen(getenv("N40_SEED"), "wbx") : nullptr;
++            if (fp) {
++                uint8_t mask[28*512]{};
++                for (int block = 0; block < 40; ++block) {
++                    const int ord = pager->nss_moe_idx[block];
++                    if (ord < 0 || ord >= 28) continue;
++                    for (int e = 0; e < 512; ++e) {
++                        mask[ord*512 + e] = g.lru.slot_map[block][e] < g.lru.n_slots ||
++                            pager->directory[g.lru.make_key(block, e)] >= 0;
++                    }
++                }
++                if (fwrite(mask, 1, sizeof(mask), fp) != sizeof(mask)) abort();
++            }
++        }
++#endif
+         size_t n_hit = 0;
+         if (!g.lru.plan(il, ids_ptr, (size_t) n_elem, n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+@@ -4380,7 +4397,7 @@
+ bool llama_moe_cache::nemo_lookup_before_latent() const {
+ #if defined(__linux__) && defined(GGML_USE_CUDA)
+     const auto & p = pimpl->pager;
+-    return p && p->n29 && p->sched && p->sched->mode == fluxaeros_io_sched::MODE_DOORBELL_V3 && !pimpl->oracle_enabled;
++    return p && p->n29 && p->sched && p->sched->mode >= fluxaeros_io_sched::MODE_DOORBELL_V3 && !pimpl->oracle_enabled;
+ #else
+     return false;
+ #endif
+@@ -4390,7 +4407,11 @@
+ #if defined(__linux__) && defined(GGML_USE_CUDA)
+     if (!pimpl->pager || !pimpl->pager->sched) return;
+     pimpl->pager->sched->notify_kv_event(il, kv_event);
+-    if (pimpl->pager->sched->mode == fluxaeros_io_sched::MODE_DOORBELL_V3) {
++    if (pimpl->pager->sched->mode >= fluxaeros_io_sched::MODE_DOORBELL_V3) {
++        if (pimpl->pager->sched->mode == fluxaeros_io_sched::MODE_DOORBELL_V4) {
++            pimpl->pager->observe_deadline(il, kv_event);
++            if (pimpl->pager->sched->kv_hold_active.load(std::memory_order_relaxed)) return;
++        }
+         pimpl->pager->poll_demand();
+     }
+ #else
+--- a/src/llama-nemo-pager.h
++++ b/src/llama-nemo-pager.h
+@@ -143,6 +143,32 @@
+     int seg_inflight = 0;
+     int pending = 0;
+     int held_reads_cnt = 0;
++    uint64_t route_ns = 0;
++    int route_layer = -1;
++    std::array<uint64_t, 40> kv_lead{};
++    uint64_t service_ns = 2000000;
++    uint64_t issued_ns = 0;
++    uint64_t issue_count = 0;
++    void observe_deadline(int il, int event) {
++        if (event == fluxaeros_io_sched::KV_EV_START && il == route_layer && il >= 0 && il < 40 && route_ns) {
++            const auto lead = mono_ns() - route_ns;
++            auto & est = kv_lead[il];
++            est = est ? (est*7 + lead)/8 : lead;
++        }
++    }
++    struct diagnostic {
++        FILE * out = nullptr;
++        int tick = 0;
++        int key[depth]{};
++        uint64_t submit[depth]{};
++        diagnostic() {
++            if (const char * p = std::getenv("BEL_NEMO_N40_IO")) {
++                out = std::fopen(p, "wbx");
++                if (!out) throw std::runtime_error("Could not open trace");
++            }
++        }
++        ~diagnostic() { if (out) std::fclose(out); }
++    } diag;
+     uint64_t exp_batch_t0_ns = 0;
+     uint64_t exp_batch_bytes = 0;
+     uint64_t exp_batch_ops = 0;
+@@ -1043,6 +1069,7 @@
+
+     void enqueue_nss_sqe_sync(size_t off, unsigned len, char * stage, char * dev0, bool is_pair, int slot) {
+         const int parent = pending++;
++        if (diag.out) diag.key[parent] = int((off - nss_data_off)/nss_stride);
+         const size_t seg_sz = (sched && sched->exp_seg_bytes >= 65536) ? sched->exp_seg_bytes : 0;
+         if (exp_batch_t0_ns == 0) {
+             exp_batch_t0_ns = mono_ns();
+@@ -1489,6 +1516,10 @@
+             if (n < 0 && n != -EINTR) GGML_ABORT("Nemo submission failed: %d", n);
+             return;
+         }
++        if (diag.out && io_uring_sq_ready(&ring)) {
++            const auto ns = mono_ns();
++            for (int i = 0; i < pending; ++i) if (!diag.submit[i]) diag.submit[i] = ns;
++        }
+         while (io_uring_sq_ready(&ring)) {
+             const int n = io_uring_submit(&ring);
+             if (n <= 0 && n != -EINTR) GGML_ABORT("Nemo submission failed: %d", n);
+@@ -1565,6 +1596,15 @@
+         if (cqe->res != int(t.length)) GGML_ABORT("Nemo short read: %d / %u", cqe->res, t.length);
+         ++completed_reads;
+         completed_bytes += cqe->res;
++        if (diag.out) {
++            fprintf(diag.out, "I %d %d %llu %llu\n", diag.tick, diag.key[tag], (unsigned long long) diag.submit[tag], (unsigned long long) mono_ns());
++            diag.submit[tag] = 0;
++        }
++        if (issued_ns && issue_count && pending == 1) {
++            const auto sample = (mono_ns()-issued_ns)/issue_count;
++            if (sample > 500000 && sample < 6000000) service_ns = (service_ns*15 + sample)/16;
++            issued_ns = 0;
++        }
+         upload_demand(t);
+         io_uring_cqe_seen(&ring, cqe);
+         --pending;
+@@ -1751,6 +1791,27 @@
+             reuse->observe(lru, layer, decode, int(fills.size()));
+             reuse->recycle(lru, directory);
+         }
++        const bool deadline = sched && sched->mode == fluxaeros_io_sched::MODE_DOORBELL_V4 &&
++                packed_nss && n29 && n29->compact && decode && overlap && !async_io && !use_sqpoll &&
++                !sched->exp_seg_bytes && !pf_cap && layer >= 0 && layer < 40;
++        route_ns = deadline ? mono_ns() : 0;
++        route_layer = deadline ? layer : -1;
++        if (diag.out && decode) {
++            fprintf(diag.out, "R %d %d %llu", ++diag.tick, layer, (unsigned long long) mono_ns());
++            int target = layer + 1;
++            while (target < 40 && nss_moe_idx[target] < 0) ++target;
++            if (target < 40) {
++                char tier[513]{};
++                for (int e = 0; e < 512; ++e) {
++                    tier[e] = lru.slot_map[target][e] < lru.n_slots ? 'G' : directory[lru.make_key(target,e)] >= 0 ? 'H' : '-';
++                }
++                fprintf(diag.out, " %s", tier);
++            }
++            for (const auto & f : fills) {
++                fprintf(diag.out, " %d:%d", f.expert, directory[lru.make_key(layer, f.expert)] >= 0);
++            }
++            fprintf(diag.out, "\n");
++        }
+         // Pass 0: submit NNS1 O_DIRECT SSD reads immediately (or hold in Q1 on SSD-overflow MQA layers).
+         const bool hold_q1 = sched && use_nss && decode && overlap && sched->should_hold_experts(layer) && fills.size() <= (size_t) nss_cap;
+         int pre_submitted = 0;
+@@ -1779,7 +1840,27 @@
+                     ++pre_submitted;
+                 }
+             }
+-            if (hold_q1 && pre_submitted > 0) {
++            // Protect the predicted KV submission window. Submitted reads cannot be withdrawn.
++            const int budget = deadline ? std::clamp(int(kv_lead[layer]/service_ns), 1, 3) : 0;
++            const bool pace = hold_q1 && deadline && pre_submitted > budget;
++            if (pace) {
++                std::lock_guard<std::mutex> hlk(hold_mu);
++                for (size_t fi = 0; fi < fills.size(); ++fi) {
++                    if (!is_pre_ssd[fi]) continue;
++                    const auto & f = fills[fi];
++                    const size_t off = nss_offset(layer, f.expert);
++                    const unsigned len = unsigned(nss_stride);
++                    char * stage = nss_stage(held_reads_cnt++);
++                    if (pending < budget) {
++                        enqueue_nss_sqe_sync(off, len, stage, nullptr, true, f.slot);
++                    } else {
++                        held_dem_q.push_back({ off, len, stage, nullptr, nullptr, true, f.slot, -1, 0 });
++                    }
++                    read_bytes += len;
++                }
++                submit();
++                sched->note_hold_begin(layer);
++            } else if (hold_q1 && pre_submitted > 0 && sched->mode != fluxaeros_io_sched::MODE_DOORBELL_V4) {
+                 std::lock_guard<std::mutex> hlk(hold_mu);
+                 for (size_t fi = 0; fi < fills.size(); ++fi) {
+                     if (!is_pre_ssd[fi]) continue;
+@@ -1849,6 +1930,10 @@
+                         read_bytes += len;
+                     }
+                     cur_seg_qd_cap = -1;
++                    if (deadline && pending && !hold_q1) {
++                        issued_ns = mono_ns();
++                        issue_count = pending;
++                    }
+                     submit();
+                 }
+             }
