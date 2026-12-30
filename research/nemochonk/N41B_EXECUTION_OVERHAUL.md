@@ -118,9 +118,55 @@ Across `~/bench/n27/act/*.n27a`:
   - `research/nemochonk/n41b_idx_gpu_exact.patch` (`BEL_NEMO_IDX_GPU_EXACT=1`)
   - `research/nemochonk/n41b_bf16_fast_shfl.patch` (`BEL_NEMO_BF16_FAST_SHFL=1`)
 
-## Multi-domain `NB35_STREAM=1` check
+## Multi-domain `NB35_STREAM=1` check (512 tokens, 6/6 exact)
 
-The `code,prose` batch command exited `1` before creating a run directory (likely lock/GPU busy or comma arg syntax) while approaching the 10% five-hour wrap-up floor; full 6-case and Continuum ladder validation of `NB35_STREAM=1`, `IDX_GPU_EXACT=1`, and `BF16_FAST_SHFL=1` (plus 4K/1M teacher-forced logit/attention checks) remain open follow-up items before flipping any flag on by default.
+All 6 diverse 512-token workloads (`code`, `reasoning`, `prose`, `structured`, `transition`, `warm`; `n24_bench.py --cases code reasoning prose structured transition`, `NB35_GROUPS=1 NB35_STREAM=1`, `MemoryMax=14G`, `MemorySwapMax=0`, `swap=0.0`) beat `N41-A` (`n41a/shortgr`) on every case with **100% identical digests and MCT1 route traces**:
+
+| Case (512 tok) | N41-A (`GROUPS=1`) | `NB35_STREAM=1` | Gain | `after128` | `p10` | `decode_mb` | `eff` GB/s | `dig_eq` / `mct_eq` |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `code` | 16.446 | **16.836** | +2.37% | 17.495 | 13.869 | 57.063 | 1.559 | `True / True` |
+| `reasoning` | 15.685 | **16.177** | +3.14% | 16.676 | 14.755 | 61.373 | 1.559 | `True / True` |
+| `prose` | 18.139 | **18.578** | +2.42% | 19.214 | 15.805 | 46.276 | 1.549 | `True / True` |
+| `structured` | 16.795 | **17.206** | +2.45% | 16.992 | 14.103 | 54.626 | 1.552 | `True / True` |
+| `transition` | 16.363 | **16.820** | +2.79% | 17.100 | 13.456 | 56.239 | 1.574 | `True / True` |
+| `warm` | 16.906 | **17.381** | +2.81% | 18.232 | 15.277 | 54.031 | - | `True / n/a` |
+| **Cold pooled (2,555)** | **16.647** | **17.087** | **+2.64%** | - | - | **55.115** | - | **6/6 exact** |
+
+## 4K verification suite (all 7 checks)
+
+Rebased `research/nemochonk/n41b_idx_gpu_exact.patch` cleanly onto `HEAD` (`d059c615b`) with a `B == 1` guard (`git apply --check` passed). Executed using the isolated `n41b` build (`46352902f` + `NB35_STREAM=1` + `IDX_GPU_EXACT=1` + `BF16_FAST_SHFL=1`) plus optional `BEL_NEMO_IDX_DUMP_ATT` / `idx-exact` / `idx-app` diagnostics:
+
+1. **Attention execution counters (8/8 MQA layers)**:
+   - Layers `3,7,12,17,22,27,32,36` executed on every applicable token across every run:
+     - 4K teacher (`64` tok, `63` decode): `canon_calls=504` (`t4_d0`) / `gx_calls=504` (`t4_d1`), `63` each; `idx-app=520`, `65` each (incl. 2 init passes).
+     - Populated 4K `512` tok: `4,088` calls (`511` each) for both `l4_stream_512` and `l4_gx_512`.
+     - Short `-ub 1..128` (`118` prompt + `31` decode + `2` init): `idx-app=1,208` (`151` each).
+     - 4K sensitivity (`4,254` prompt + `16` decode): `idx-exact=17,768` (`2,221` each), `idx-app=34,168` (`4,271` each).
+     - `8,192` boundary (`8,184` prompt + `32` decode): `idx-exact=49,336` (`6,167` each), `idx-app=65,736` (`8,217` each).
+2. **Selected index parity (`BEL_NEMO_IDX_DUMP_ATT` / `ATT_OUT`)**:
+   - `t4_stream` (`NB35_STREAM=1`) vs `bteach`: **`att_diff_ints=0/1,032,192` (`4,128,768 B` byte-exact)**.
+   - `t4_d1` (`IDX_GPU_EXACT=1`) vs `t4_d0` (canonical): across tokens 0 and 1 (all 16/16 queries, 8/8 layers), **`set_diff=0`, `uniq=2048`, `max_rank_disp=1` on every single record**. Every ordered difference is a distance-1 adjacent swap (`(523,524)`, `(771,772)`, etc.) caused by `verify_boundary_cb` sorting certified rows by Stage-2 interval midpoint `0.5*(lb+ub)` rather than exact IEEE-754 F16 score.
+   - `t4_shfl` (`BF16_FAST_SHFL=1`) vs `bteach`: token 0 `set_symdiff=0` on 8/8 layers (tiny adjacent tie swaps), then cascades at token 2 (`ord_diff` up to `1,856`) and trace rec 19 (`347/245` swap).
+3. **Complete FP32 logits (`67,108,864 B` / `16,777,216` words vs `bteach`)**:
+   - `t4_stream`: **`diff_words=0/16,777,216`, `max|d|=0.000e+00`, `rms=0.000e+00`**, `trace_eq=True`, `ids_eq=True`.
+   - `t4_idx`: `ids_eq=True`, tok 0 `0.0`, tok 1 `1.00e-05`, tok 2 `1.51e-05`, then expert order swap at trace rec 133 (tok 3, L29: `73,255,322 -> 322,73,255`) propagates to `max|d|=1.698`, `rms=6.190e-02`. Keep `IDX_GPU_EXACT=1` **opt-in** when strict midpoint-ordered FP32 parity against Stage 2 is required.
+   - `t4_shfl`: `ids_eq=True`, tok 0 `0.0`, tok 1 `1.48e-05`, tok 2 `1.24e-05`, then rec 19 swap propagates to `max|d|=7.232`, `rms=1.321e-01`. Keep `BF16_FAST_SHFL=1` **opt-in**.
+   - `t4_all`: `ids_eq=True`, tok 0 `0.0`, tok 1 `5.52e-02` (rec 19), `max|d|=1.929`, `rms=1.012e-01`.
+4. **Prompt processing microbatch sweep (`-ub 1, 8, 16, 32, 64, 128`; N38 bypass check)**:
+   - Tested on a `118`-token prompt (`< PF_MIN=512`, exact N38 `dummy_attn` bypass range) + `32` decode tokens (`--moe-cache-mib 4096`). (Note: `ub=64` exceeded VRAM at `5376`, fitting cleanly at `4096`.)
+   - **All 6 microbatch sizes** matched `-ub 1` identically: **`diff_words=0/8,388,608` (`max|d|=0.000e+00`, `rms=0.000e+00`)**, `ids_exact=True`, `dig=80e2c366b0e152c0`, `ssd_read=24,068.57 MB`, and `idx-app=1,208` (`151` per layer across all 8 layers). No N38 attention bypass.
+5. **Longer generation (`>= 512` tokens)**:
+   - All 6 short diverse workloads above (`512` tok each, 6/6 exact digests and MCT1).
+   - Populated 4K (`nemo_4k_analysis_v1`, empty start, `512` tok, `4096 -> 4608`, `swap=0`):
+     - `l4_stream_512` (`IDX_GPU_EXACT=0`): `12.836 tok/s`, `a128=16.297`, `p10=10.207`, `dig=9482e18b071ce65a`, `op_ms=2,506.0` (`0.61 ms/q`).
+     - `l4_gx_512` (`IDX_GPU_EXACT=1`): `12.936 tok/s`, `a128=16.633` (`+2.06%`), `p10=10.226`, `dig=9482e18b071ce65a`, `op_ms=1,244.9` (`0.30 ms/q`, `-1,261.1 ms` / `-2.47 ms/tok`). **All `512/512` generated token IDs matched `l4_stream_512` byte-for-byte (`cmp t0.i32`)**.
+6. **4K attention sensitivity (`prompt_toks=4,254`, passcode at ~pos 20, outside `topk=2048`)**:
+   - `A_739142`: both `gx=0` and `gx=1` retrieved **`739142`** (`ids_eq=True`, `44838`).
+   - `B_482619`: both `gx=0` and `gx=1` retrieved **`482619`** (`ids_eq=True`, `38104`).
+   - `A` vs `B`: `logits max|d|=34.78` (`rms=0.698`), `att set_symdiff=9,732,494`, token-0 early-pos `[10..80]` selected counts **`[71, 71, 71, 71, 71, 71, 71, 71]`** across all 8 layers. First selectable step (`n_kv=2304`, `L3..L17`) showed `set_diff=0, max_disp=1`.
+7. **Exact 8,192-token boundary (`prompt_n=8,184`, `pred_n=32`, `-c 12288`, `gpu_rows=12,288`)**:
+   - `b8192_gx0` vs `b8192_gx1`: **`ids_eq=True`** (`dig=3c8aa20e13ac32ab`), `fb=0`, zero errors.
+   - Eligibility gate switched cleanly on all 8 layers between `rec 49151` (`n_kv=8192`, `used_gx=1`) and `rec 49152` (`n_kv=8448`, `used_gx=0`): `n_kv<=8192 (gx=49152, canon=0) | n_kv>8192 (gx=0, canon=184)`.
 
 ## Quota checkpoints (IST, 2026-12-30)
 
@@ -130,6 +176,9 @@ The `code,prose` batch command exited `1` before creating a run directory (likel
 - `~16:26`: 5h 31%, weekly 33%
 - `~16:48`: 5h 15%, weekly 30% (wrapping up above 10% safety floor)
 - `~16:56`: 5h 10%, weekly 28% (wrap-up floor reached; committing and pushing `main`)
+- `~20:21`: 5h 96% (restored, reset `2026-12-31 01:20`), weekly 26%
+- `~20:56`: 5h 83%, weekly 23%
+- `~21:34`: 5h 77%, weekly 21%
 
 ## Reproduction
 
