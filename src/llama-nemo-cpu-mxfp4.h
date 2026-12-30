@@ -8,8 +8,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -659,6 +661,8 @@ struct worker_pool {
     std::atomic<uint64_t> epoch{0};
     std::atomic<int> done{0};
     std::atomic<bool> stop{false};
+    std::mutex park_mu;
+    std::condition_variable park_cv;
     void (*fn)(int tid, int nt, void * ctx) = nullptr;
     void * ctx = nullptr;
 
@@ -668,14 +672,27 @@ struct worker_pool {
             workers.emplace_back([this, i]() {
                 uint64_t seen = 0;
                 for (;;) {
-                    uint64_t e;
-                    while ((e = epoch.load(std::memory_order_acquire)) == seen) {
-                        if (stop.load(std::memory_order_relaxed)) {
-                            return;
-                        }
+                    uint64_t e = epoch.load(std::memory_order_acquire);
+                    if (e == seen) {
+                        for (int s = 0; s < 2000; ++s) {
+                            if (stop.load(std::memory_order_relaxed)) {
+                                return;
+                            }
+                            e = epoch.load(std::memory_order_acquire);
+                            if (e != seen) {
+                                break;
+                            }
 #if BEL_NEMO_CPU_X86
-                        _mm_pause();
+                            _mm_pause();
 #endif
+                        }
+                    }
+                    if (e == seen) {
+                        std::unique_lock<std::mutex> lk(park_mu);
+                        park_cv.wait(lk, [&]() {
+                            return stop.load(std::memory_order_relaxed) || epoch.load(std::memory_order_acquire) != seen;
+                        });
+                        e = epoch.load(std::memory_order_acquire);
                     }
                     seen = e;
                     if (stop.load(std::memory_order_relaxed)) {
@@ -689,8 +706,12 @@ struct worker_pool {
     }
 
     ~worker_pool() {
-        stop.store(true, std::memory_order_release);
-        epoch.fetch_add(1, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(park_mu);
+            stop.store(true, std::memory_order_release);
+            epoch.fetch_add(1, std::memory_order_release);
+        }
+        park_cv.notify_all();
         for (auto & t : workers) {
             t.join();
         }
@@ -704,7 +725,11 @@ struct worker_pool {
         fn = f;
         ctx = c;
         done.store(0, std::memory_order_relaxed);
-        epoch.fetch_add(1, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(park_mu);
+            epoch.fetch_add(1, std::memory_order_release);
+        }
+        park_cv.notify_all();
         f(0, n_threads, c);
         while (done.load(std::memory_order_acquire) < n_threads - 1) {
 #if BEL_NEMO_CPU_X86

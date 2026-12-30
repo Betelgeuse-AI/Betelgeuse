@@ -112,7 +112,10 @@ struct llama_nemo_groups {
                 } while (rc == -EINTR);
                 GGML_ASSERT(rc == 0 && cqe);
                 p.poll_demand();
-                GGML_ASSERT(p.group_ready_n > consumed);
+                if (p.group_ready_n == consumed) {
+                    // Streaming UP half may complete before DOWN; keep waiting for a full pair.
+                    continue;
+                }
             }
             check(cudaEventRecord(copied, p.stream));
             check(cudaStreamWaitEvent(stream, copied, 0));

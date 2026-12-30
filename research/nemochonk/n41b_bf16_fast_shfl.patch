@@ -1,0 +1,79 @@
+--- a/ggml/src/ggml-cuda/internal-ops.cu
++++ b/ggml/src/ggml-cuda/internal-ops.cu
+@@ -313,6 +313,56 @@
+     }
+ }
+ 
++template<int kThreads, int N_ACC>
++static __global__ __launch_bounds__(kThreads) void nemo_window_native_mv_c42_rowoff_shfl(
++        const uint4 * __restrict__ raw_v2, const uint32_t * __restrict__ c4, const uint16_t * __restrict__ c2,
++        const uint32_t * __restrict__ row_off, const uint8_t * __restrict__ escapes,
++        const float2 * __restrict__ x, float * __restrict__ dst, int rows, int cols, unsigned base, int row_base_off) {
++    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
++    if (row >= rows) {
++        return;
++    }
++    if (row_base_off >= 0) {
++        base = __ldg(escapes + row_base_off + row);
++    }
++    const int lane = threadIdx.x & 31;
++    const unsigned lmask = (1u << lane) - 1u;
++    unsigned cur = __ldg(row_off + row);
++    float sums[N_ACC] = {};
++    const int np = cols / 512;
++    const size_t rbase = (size_t) row * np;
++    for (int p = 0; p < np; ++p) {
++        const size_t idx = (rbase + p) * 32 + lane;
++        const uint4 rv = __ldcs(raw_v2 + idx);
++        const uint32_t lo = __ldcs(c4 + idx);
++        const uint32_t hi = __ldcs(c2 + idx);
++        unsigned w0[8], w1[8];
++        nemo_decode_c42_block_ro(rv.x, rv.y, cur, lo & 0x00ffffffu, escapes, base, lmask, w0);
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const float2 v = __ldg(x + (2 * p) * 128 + i * 32 + lane);
++            sums[i % N_ACC] = fmaf(__uint_as_float(w0[2 * i] << 16), v.x, sums[i % N_ACC]);
++            sums[i % N_ACC] = fmaf(__uint_as_float(w0[2 * i + 1] << 16), v.y, sums[i % N_ACC]);
++        }
++        nemo_decode_c42_block_ro(rv.z, rv.w, cur, (lo >> 24) | (hi << 8), escapes, base, lmask, w1);
++#pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const float2 v = __ldg(x + (2 * p + 1) * 128 + i * 32 + lane);
++            sums[(4 + i) % N_ACC] = fmaf(__uint_as_float(w1[2 * i] << 16), v.x, sums[(4 + i) % N_ACC]);
++            sums[(4 + i) % N_ACC] = fmaf(__uint_as_float(w1[2 * i + 1] << 16), v.y, sums[(4 + i) % N_ACC]);
++        }
++    }
++    float total = 0.0f;
++#pragma unroll
++    for (int i = 0; i < N_ACC; ++i) {
++        total += sums[i];
++    }
++    total = warp_reduce_sum(total);
++    if (lane == 0) {
++        dst[row] = total;
++    }
++}
++
+ template<int kThreads>
+ static __global__ __launch_bounds__(kThreads) void nemo_window_native_mv_c42_rowoff(
+         const uint4 * __restrict__ raw_v2, const uint32_t * __restrict__ c4, const uint16_t * __restrict__ c2,
+@@ -573,7 +623,18 @@
+                 const uint16_t * c2 = (const uint16_t *) (codes_p + total_pairs * 32 * sizeof(uint32_t));
+                 if (is_rowoff) {
+                     static const bool use_t128 = getenv("BEL_NEMO_BF16_T128") && atoi(getenv("BEL_NEMO_BF16_T128")) != 0;
+-                    if (use_t128 || rows >= 32768) {
++                    static const bool use_shfl = getenv("BEL_NEMO_BF16_FAST_SHFL") && atoi(getenv("BEL_NEMO_BF16_FAST_SHFL")) != 0;
++                    if (use_shfl) {
++                        if (use_t128 || rows >= 32768) {
++                            const int b128 = (int) ((rows * 32 + 127) / 128);
++                            nemo_window_native_mv_c42_rowoff_shfl<128, 1><<<b128, 128, 0, ctx.stream()>>>(
++                                (const uint4 *) raw_p, c4, c2, offs_p, escs_p, (const float2 *) x_p, dst_p, rows, cols, base, row_base_off);
++                        } else {
++                            const int b64 = (int) ((rows * 32 + 63) / 64);
++                            nemo_window_native_mv_c42_rowoff_shfl<64, 2><<<b64, 64, 0, ctx.stream()>>>(
++                                (const uint4 *) raw_p, c4, c2, offs_p, escs_p, (const float2 *) x_p, dst_p, rows, cols, base, row_base_off);
++                        }
++                    } else if (use_t128 || rows >= 32768) {
+                         const int b128 = (int) ((rows * 32 + 127) / 128);
+                         nemo_window_native_mv_c42_rowoff<128><<<b128, 128, 0, ctx.stream()>>>(
+                             (const uint4 *) raw_p, c4, c2, offs_p, escs_p, (const float2 *) x_p, dst_p, rows, cols, base, row_base_off);

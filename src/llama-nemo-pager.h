@@ -157,6 +157,8 @@ struct llama_nemo_pager {
     int seg_inflight = 0;
     bool grouped = false;
     bool group_decode = false;
+    bool stream_up = false;
+    static constexpr uint64_t UP_PART_TAG = 1ULL << 60;
     int group_ready_n = 0;
     int32_t group_ready[10]{};
     int pending = 0;
@@ -354,6 +356,8 @@ struct llama_nemo_pager {
         const char * opt = std::getenv("BEL_NEMO_NB33");
         const char * rows = std::getenv("BEL_NEMO_NB35");
         direct_rows = rows && std::atoi(rows) != 0;
+        const char * su = std::getenv("BEL_NEMO_NB35_STREAM");
+        stream_up = direct_rows && su && std::atoi(su) != 0;
         const char * mt_env = std::getenv("BEL_NEMO_N35_MT");
         n35_mt = direct_rows && (!mt_env || std::atoi(mt_env) != 0);
         packed_nss = direct_rows || (opt && std::atoi(opt) != 0);
@@ -1088,6 +1092,22 @@ struct llama_nemo_pager {
                 pos += take;
             }
             pump_seg_q(cur_seg_qd_cap);
+        } else if (stream_up && group_decode && direct_rows && n29 && n29->compact && is_pair && len == nss_stride) {
+            // Issue 4K-aligned W_up and W_down concurrently so W_up H2D overlaps W_down NVMe service.
+            const unsigned up_len = unsigned(ggml_cuda_n29::up);
+            const unsigned dn_len = unsigned(nss_stride - ggml_cuda_n29::up);
+            auto * sqe0 = io_uring_get_sqe(&ring);
+            auto * sqe1 = io_uring_get_sqe(&ring);
+            GGML_ASSERT(sqe0 && sqe1);
+            io_uring_prep_read(sqe0, nss_fd, stage, up_len, off_t(off));
+            io_uring_sqe_set_data64(sqe0, UP_PART_TAG | (uint64_t(parent) << 1) | 0ULL);
+            io_uring_prep_read(sqe1, nss_fd, stage + up_len, dn_len, off_t(off + up_len));
+            io_uring_sqe_set_data64(sqe1, UP_PART_TAG | (uint64_t(parent) << 1) | 1ULL);
+            reads[parent] = { dev0, stage, len, is_pair, slot, 2, len };
+            if (sched) {
+                sched->record_io_size(up_len);
+                sched->record_io_size(dn_len);
+            }
         } else {
             auto * sqe = io_uring_get_sqe(&ring);
             GGML_ASSERT(sqe);
@@ -1581,6 +1601,31 @@ struct llama_nemo_pager {
     }
 
     void complete_whole(io_uring_cqe * cqe, uint64_t tag) {
+        if (tag & UP_PART_TAG) {
+            const uint64_t raw_idx = tag & ~UP_PART_TAG;
+            const int idx = int(raw_idx >> 1);
+            const bool is_down = (raw_idx & 1) != 0;
+            transfer & t = reads[idx];
+            const unsigned exp_len = is_down ? unsigned(nss_stride - ggml_cuda_n29::up) : unsigned(ggml_cuda_n29::up);
+            if (cqe->res != int(exp_len)) GGML_ABORT("Nemo stream short read: %d / %u", cqe->res, exp_len);
+            ++completed_reads;
+            completed_bytes += cqe->res;
+            if (!is_down) {
+                check(cudaMemcpyAsync(n29->gpu[0] + size_t(t.slot) * n29->raw, t.source, ggml_cuda_n29::up, cudaMemcpyHostToDevice, stream));
+            } else {
+                check(cudaMemcpyAsync(n29->gpu[1] + size_t(t.slot) * n29->raw, t.source + ggml_cuda_n29::up, ggml_cuda_n29::down, cudaMemcpyHostToDevice, stream));
+                ++n29->promotions;
+            }
+            io_uring_cqe_seen(&ring, cqe);
+            if (--t.parts_rem == 0) {
+                if (group_decode) {
+                    GGML_ASSERT(group_ready_n < 10);
+                    group_ready[group_ready_n++] = t.slot;
+                }
+                --pending;
+            }
+            return;
+        }
         const transfer & t = reads[tag];
         if (cqe->res != int(t.length)) GGML_ABORT("Nemo short read: %d / %u", cqe->res, t.length);
         ++completed_reads;
