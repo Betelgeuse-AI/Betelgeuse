@@ -1,0 +1,371 @@
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -1,3 +1,4 @@
++#include "ggml-alloc.h"
+ #include "llama-moe-cache.h"
+ #include "llama-moe-cache-lru.h"
+ #include "llama-nemochonk-trace.h"
+@@ -352,7 +353,126 @@
+
+ }
+
++extern "C" int n41_dispatch(void * stream, const void * up, const void * down, const float * x, float * out, void * temp, int n, const int * slots) __attribute__((weak));
++
++struct n41_pipeline {
++    int mode;
++    ggml_context_ptr ctx;
++    ggml_backend_buffer_ptr buf;
++    ggml_tensor * x = nullptr;
++    ggml_tensor * out = nullptr;
++    ggml_tensor * tmp = nullptr;
++    cudaStream_t compute = nullptr;
++    cudaEvent_t gate = nullptr;
++    cudaEvent_t copied = nullptr;
++    cudaEvent_t early = nullptr;
++    cudaEvent_t done = nullptr;
++    int hits[10], host[10], slots[10];
++    int nhit, nhost, total, nssd;
++    double service = 2097;
++    static void ck(cudaError_t code) { llama_nemo_pager::check(code); }
++
++    n41_pipeline(int policy, ggml_context_ptr space, ggml_backend_buffer_type_t buft, int capacity) : mode(policy), ctx(std::move(space)) {
++        if (!n41_dispatch) throw std::runtime_error("Missing rank kernel");
++        x = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 768);
++        out = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 768, capacity);
++        tmp = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 65536);
++        buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
++        if (!buf) throw std::runtime_error("N41 CUDA allocation failed");
++        ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        ck(cudaStreamCreateWithFlags(&compute, cudaStreamNonBlocking));
++        for (auto * e : {&gate, &copied, &early, &done}) ck(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
++    }
++    ~n41_pipeline() {
++        cudaStreamSynchronize(compute);
++        cudaStreamDestroy(compute);
++        for (auto e : {gate, copied, early, done}) cudaEventDestroy(e);
++    }
++    void plan(llama_nemo_pager & p, const int32_t * map, const int32_t * ids, const std::vector<moe_cache_lru::fill> & fills) {
++        nhit = nhost = 0;
++        total = 10;
++        nssd = p.pending;
++        GGML_ASSERT(nssd <= 10 && p.pf_demand_wait == 0);
++        for (int i = 0; i < total; ++i) {
++            const int s = map[ids[i]];
++            GGML_ASSERT(s >= 0 && s < out->ne[1]);
++            slots[i] = s;
++            bool gpu = true, ssd = false;
++            for (const auto & f : fills) {
++                if (f.slot == s) gpu = false;
++            }
++            for (int j = 0; j < nssd; ++j) if (p.reads[j].slot == s) ssd = true;
++            if (gpu) hits[nhit++] = s;
++            else if (!ssd) host[nhost++] = s;
++        }
++        GGML_ASSERT(nhit + nhost + nssd == total);
++        if (nhost) ck(cudaEventRecord(copied, p.stream));
++    }
++    void issue(llama_nemo_pager & p, int il) {
++        static constexpr int windows[40] = {0,0,0,591,619,611,0,437,603,587,563,0,387,566,543,544,0,379,546,547,541,0,377,556,547,551,0,384,553,535,539,0,381,553,549,0,389,555,0,0};
++        cudaStream_t st = compute;
++        ck(cudaStreamWaitEvent(st, gate, 0));
++        int issued = 0;
++        auto launch = [&](int n, const int * group) {
++            if (n == 0) return;
++            ck((cudaError_t)n41_dispatch(st, p.banks[0], p.banks[1], issued ? nullptr : (float *)x->data,
++                                        (float *)out->data, tmp->data, n, group));
++            issued += n;
++        };
++        auto drain = [&]() {
++            io_uring_cqe * cqe = nullptr;
++            int rc;
++            do { rc = io_uring_wait_cqe(&p.ring, &cqe); } while (rc == -EINTR);
++            GGML_ASSERT(rc == 0 && cqe);
++            const int old = p.pending;
++            p.poll_demand();
++            GGML_ASSERT(p.pending < old);
++        };
++        auto wait_transfer = [&]() {
++            ck(cudaEventRecord(copied, p.stream));
++            ck(cudaStreamWaitEvent(st, copied, 0));
++        };
++        const int budget = std::max(0, int((windows[il] - 166) / (service + 230)));
++        if (mode == 1 || (mode >= 3 && nssd <= budget && nhost*155 < windows[il]+60)) {
++            while (p.pending) drain();
++            if (nhost || nssd) wait_transfer();
++            launch(total, slots);
++        } else {
++            const bool merge = mode >= 3 && nhost*155 < windows[il]+60;
++            if (!merge) launch(nhit, hits);
++            if (nhost) ck(cudaStreamWaitEvent(st, copied, 0));
++            if (merge) {
++                std::copy_n(host, nhost, hits+nhit);
++                launch(nhit+nhost, hits);
++            } else launch(nhost, host);
++            int consumed = 0;
++            while (consumed < nssd) {
++                if (p.n41_ready_n == consumed) drain();
++                const int n = p.n41_ready_n - consumed;
++                const int * group = p.n41_ready + consumed;
++                if (mode == 4) {
++                    ck(cudaStreamWaitEvent(st, early, 0));
++                    ck((cudaError_t)n41_dispatch(st, p.banks[0], p.banks[1], issued ? nullptr : (float *)x->data,
++                                                (float *)out->data, tmp->data, 100+n, group));
++                    wait_transfer();
++                    ck((cudaError_t)n41_dispatch(st, p.banks[0], p.banks[1], nullptr,
++                                                (float *)out->data, tmp->data, 200+n, group));
++                    issued += n;
++                } else {
++                    wait_transfer();
++                    launch(n, group);
++                }
++                consumed = p.n41_ready_n;
++            }
++        }
++        if (nssd && p.n41_elapsed > 0) service += (p.n41_elapsed / nssd - service)/16;
++        GGML_ASSERT(issued == total && !p.pending);
++        ck(cudaEventRecord(done, st));
++    }
++};
++
+ struct llama_moe_cache::impl {
++    std::unique_ptr<n41_pipeline> n41;
+     using copy_stream_set_t           = void (*)(ggml_backend_t, ggml_tensor *, const void *, size_t, size_t);
+     using copy_stream_record_t        = void (*)(ggml_backend_t);
+     using wait_copy_stream_t          = void (*)(ggml_backend_t);
+@@ -1516,6 +1636,15 @@
+                 if (pager->n29 && (!nemo_single_pass || !overlap_enabled)) {
+                     throw std::runtime_error("N29 requires single-pass overlap");
+                 }
++                if (const char * a = getenv("BEL_NEMO_N41_MODE"); a && atoi(a)) {
++                    if (atoi(a) < 1 || atoi(a) > 4 || !pager->n29 || !pager->n29->rows || pager->async_io || !pager->sched ||
++                            pager->sched->mode != fluxaeros_io_sched::MODE_DOORBELL_V3 || pager->sched->exp_seg_bytes || groups.size() != 1) {
++                        throw std::runtime_error("N41 requires one synchronous V3 NB35 group and whole reads");
++                    }
++                    pager->n41_active = true;
++                    n41.reset(new n41_pipeline(atoi(a), init_ctx(3), devices.front().buft, groups.front().lru.n_slots));
++                    if (n41->mode == 4) pager->n29->up_ready = n41->early;
++                }
+                 const char * batch = std::getenv("BEL_NEMO_BATCH");
+                 nemo_batch = batch && std::atoi(batch) != 0;
+                 buf_host_size += pager->bytes;
+@@ -2521,6 +2650,12 @@
+             const device & d = devices[groups[l.ig].id];
+             GGML_ASSERT(backend == d.backend);
+ #if defined(__linux__) && defined(GGML_USE_CUDA)
++            if (n41 && pager->n29->compact) {
++                GGML_ASSERT(d.stream_record && d.wait_event);
++                d.stream_record(backend, n41->gate, false);
++                n41->issue(*pager, it_fill->second);
++                d.wait_event(backend, n41->done);
++            }
+             if (pager && l.has_fills) {
+                 const auto start = now_ns();
+                 pager->n41('F', it_fill->second);
+@@ -2889,6 +3024,10 @@
+ #if defined(__linux__) && defined(GGML_USE_CUDA)
+         if (pager) {
+             pager->start(il, g.lru, fills, nemo_old_keys, overlap, n_tokens == 1);
++            if (n41 && n_tokens == 1) {
++                GGML_ASSERT(n_used == 10);
++                n41->plan(*pager, g.lru.slot_map[il], ids_ptr, fills);
++            }
+             pager->n41('P', il, fills.size());
+             if (nemo_cpu_oracle) {
+                 nemo_cpu_oracle->dma_busy.store(pager->host_hits + pager->saves >= 3, std::memory_order_relaxed);
+@@ -3829,6 +3968,13 @@
+
+     const llama_moe_cache_bank slot_bank = split ? LLAMA_MOE_CACHE_BANK_DYN : LLAMA_MOE_CACHE_BANK_DEFAULT;
+     if (pimpl->nemo_single_pass && selected_experts->ne[1] == 1 && lookup.fill_slots) {
++        if (pimpl->n41) {
++            auto & n = *pimpl->n41;
++            GGML_ASSERT(cur->type == GGML_TYPE_F32 && ggml_nelements(cur) == 768 && ggml_nelements(lookup.fill_slots) == 10);
++            ggml_build_forward_expand(g.gf, ggml_cpy(g.ctx0, cur, n.x));
++            if (extra_overlap) ggml_build_forward_expand(g.gf, extra_overlap);
++            return ggml_get_rows(g.ctx0, n.out, lookup.fill_slots);
++        }
+         // Launch the mixer and shared FFN before the fence, then evaluate all routed experts together.
+         if (extra_overlap) {
+             ggml_build_forward_expand(g.gf, extra_overlap);
+--- a/src/llama-nemo-pager.h
++++ b/src/llama-nemo-pager.h
+@@ -150,6 +150,11 @@
+     std::vector<seg_sqe_item> seg_q;
+     int seg_inflight = 0;
+     int pending = 0;
++    bool n41_active = false;
++    int n41_ready_n = 0;
++    int n41_ready[10]{};
++    uint64_t n41_begin = 0;
++    double n41_elapsed = 0;
+     int held_reads_cnt = 0;
+     uint64_t exp_batch_t0_ns = 0;
+     uint64_t exp_batch_bytes = 0;
+@@ -1573,6 +1578,11 @@
+         if (cqe->res != int(t.length)) GGML_ABORT("Nemo short read: %d / %u", cqe->res, t.length);
+         ++completed_reads;
+         completed_bytes += cqe->res;
++        if (n41_begin) {
++            GGML_ASSERT(n41_ready_n < 10);
++            n41_ready[n41_ready_n++] = t.slot;
++            n41_elapsed = (mono_ns() - n41_begin)/1000.;
++        }
+         n41('C', t.slot, tag);
+         upload_demand(t);
+         io_uring_cqe_seen(&ring, cqe);
+@@ -1717,6 +1727,7 @@
+
+     void start(int layer, moe_cache_lru & lru, const std::vector<moe_cache_lru::fill> & fills,
+                const std::vector<int32_t> & previous, bool overlap, bool decode) {
++        n41_begin = n41_ready_n = 0;
+         host_hits = saves = read_bytes = 0;
+         GGML_ASSERT(pending == 0);
+         const uint64_t bind_ns = mono_ns();
+@@ -1859,6 +1870,7 @@
+                         read_bytes += len;
+                     }
+                     cur_seg_qd_cap = -1;
++                    if (n41_active && decode) n41_begin = mono_ns();
+                     n41('S', layer, pending);
+                     submit();
+                     n41('E', layer, pending);
+--- a/src/llama-nemo-n29.h
++++ b/src/llama-nemo-n29.h
+@@ -22,6 +22,7 @@
+     std::vector<int> backing;
+     std::vector<uint8_t> pinned;
+     std::vector<std::pair<int, int>> arrivals;
++    cudaEvent_t up_ready = nullptr;
+     bool rows = false;
+     bool compact = false;
+     size_t packs = 0, promotions = 0, loans = 0, ssd_loans = 0;
+@@ -84,6 +85,7 @@
+             const size_t bytes = i ? ggml_cuda_n29::down : ggml_cuda_n29::up;
+             if (kind == cudaMemcpyHostToDevice) {
+                 check(cudaMemcpyAsync(bank, data, bytes, kind, stream));
++                if (!i && up_ready) check(cudaEventRecord(up_ready, stream));
+             } else {
+                 check(cudaMemcpyAsync(data, bank, bytes, kind, stream));
+             }
+--- /dev/null
++++ b/scripts/nemochonk/n41-groups.cu
+@@ -0,0 +1,120 @@
++#include "mmvq.cuh"
++#include "quantize.cuh"
++#include "unary.cuh"
++#include "vecdotq.cuh"
++#include "n28-sparse.cuh"
++
++#include "ggml-cuda-n29.h"
++static __device__ __forceinline__ uint8_t n35_exponent(const uint8_t * scale, int i, bool up) {
++    if (up) {
++        const int row = i / 24;
++        const int lane = i % 24;
++        const uint8_t * bits = scale + 4096 + row * 6 + lane / 8;
++        return scale[row] + ((bits[0] >> (lane & 7)) & 1) + 2 * ((bits[3] >> (lane & 7)) & 1);
++    }
++    const int row = i / 128;
++    const int b = i % 128;
++    return scale[(row / 32) * 128 + b] + ((scale[3072 + (row / 2) * 128 + b] >> (4 * (row & 1))) & 15);
++}
++static __device__ __forceinline__ float n35_dot(const void * bank, const block_q8_1 * y, int slot, int i, int iqs, bool up) {
++    const uint8_t * data = (const uint8_t *) bank + size_t(slot) * 98304 * sizeof(block_mxfp4);
++    const int2 codes = ((const int2 *) data)[2 * i + iqs / 2];
++    const uint8_t e = n35_exponent(data + ggml_cuda_n29::codes, i, up);
++    const int * q8 = (const int *) y->qs + iqs;
++    const int2 a = get_int_from_table_16(codes.x, kvalues_mxfp4);
++    const int2 b = get_int_from_table_16(codes.y, kvalues_mxfp4);
++    int sumi = ggml_cuda_dp4a(a.x, q8[0], 0);
++    sumi = ggml_cuda_dp4a(a.y, q8[4], sumi);
++    sumi = ggml_cuda_dp4a(b.x, q8[1], sumi);
++    sumi = ggml_cuda_dp4a(b.y, q8[5], sumi);
++    const float d = ggml_cuda_e8m0_to_fp32(e) * 0.5f * __low2float(y->ds);
++    return d * sumi;
++}
++struct n41_group {int slots[10];};
++struct n41_buffers {
++    block_q8_1 x[24];
++    float hidden[10*4096];
++    block_q8_1 y[128*10];
++};
++static __global__ void n41_quant(const float * x, block_q8_1 * out) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    const float val = x[i];
++    const float amax = warp_reduce_max<QK8_1>(fabsf(val));
++    const float d = amax / 127.0f;
++    const int8_t q = amax == 0.0f ? 0 : roundf(val / d);
++    const int sum = warp_reduce_sum<QK8_1, true>((int) q);
++    out[i / QK8_1].qs[i % QK8_1] = q;
++    if (i % QK8_1 == 0) out[i / QK8_1].ds = make_half2(d, d * sum);
++}
++static __global__ void n41_activated_up(const void * bank, const block_q8_1 * activation, n41_group jobs, float * dst) {
++    constexpr int width = ggml_cuda_get_physical_warp_size() / 2;
++    const int rank = blockIdx.y;
++    const int slot = jobs.slots[rank];
++    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / width;
++    const int lane = threadIdx.x % width;
++    const int i = lane / 2;
++    const int iqs = 2 * (lane & 1);
++    float sum = 0.0f;
++    if (slot >= 0) {
++        // Match the MMVQ inter-warp add before its first XOR shuffle. Do not contract these products into FMAs.
++        const float a = n35_dot(bank, activation + i, slot, row * 24 + i, iqs, true);
++        const float b = n35_dot(bank, activation + i + 16, slot, row * 24 + i + 16, iqs, true);
++        const float c = n35_dot(bank, activation + i + 8, slot, row * 24 + i + 8, iqs, true);
++        sum = warp_reduce_sum<width>(__fadd_rn(__fadd_rn(a, b), c));
++    }
++    if (lane == 0) {
++        const float r = fmaxf(tanhf(sum * (1.0f / 16.0f)) * 16.0f, 0.0f);
++        dst[rank * 4096 + row] = r * r;
++    }
++}
++
++static __global__ void n41_down(const void * bank, const block_q8_1 * activation, n41_group jobs, float * dst) {
++    constexpr int width = ggml_cuda_get_physical_warp_size();
++    __shared__ float partial[3][width];
++    const int rank = blockIdx.y;
++    const int slot = jobs.slots[rank];
++    const int row = blockIdx.x;
++    const int lane = threadIdx.x % width;
++    const int warp = threadIdx.x / width;
++    const int i = threadIdx.x / 2;
++    const int iqs = 2 * (lane & 1);
++    float sum = 0.0f;
++    if (slot >= 0) {
++        activation += rank * 128;
++        sum = n35_dot(bank, activation + i, slot, row * 128 + i, iqs, false);
++        sum += n35_dot(bank, activation + i + 64, slot, row * 128 + i + 64, iqs, false);
++        if (warp != 0) {
++            partial[warp - 1][lane] = sum;
++        }
++        __syncthreads();
++        if (warp != 0) {
++            return;
++        }
++        sum += partial[0][lane];
++        sum += partial[1][lane];
++        sum += partial[2][lane];
++        sum = warp_reduce_sum<width>(sum);
++    }
++    if (threadIdx.x == 0) {
++        dst[slot * 768 + row] = sum;
++    }
++}
++
++extern "C" int n41_dispatch(void * stream, const void * up, const void * down, const float * x, float * out, void * temp, int n, const int * slots);
++extern "C" int n41_dispatch(void * stream, const void * up, const void * down, const float * x, float * out, void * temp, int n, const int * slots) {
++    static_assert(sizeof(n41_buffers) < 256*1024);
++    auto * buf = static_cast<n41_buffers *>(temp);
++    cudaStream_t st = (cudaStream_t)stream;
++    if (n < 0 || n > 210 || n % 100 > 10) return (int)cudaErrorInvalidValue;
++    if (x) n41_quant<<<3,256,0,st>>>(x,buf->x);
++    const int phase = n / 100;
++    n %= 100;
++    if (n) {
++        n41_group group{};
++        for (int i = 0; i < n; ++i) group.slots[i] = slots[i];
++        if (phase != 2) n41_activated_up<<<dim3(512,n),128,0,st>>>(up,buf->x,group,buf->hidden);
++        if (phase != 2) n41_quant<<<16*n,256,0,st>>>(buf->hidden,buf->y);
++        if (phase != 1) n41_down<<<dim3(768,n),128,0,st>>>(down,buf->y,group,out);
++    }
++    return (int)cudaGetLastError();
++}
