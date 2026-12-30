@@ -2,6 +2,10 @@
 
 #define MMVQ_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVQ kernels.
 
+#if defined(__linux__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+extern "C" void ggml_cuda_n35_issue(void * stream, const void * up, const void * down, const float * input, float * out, void * temp, int count, const int32_t * slots);
+#endif
+
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
 
 // Returns the maximum batch size for which MMVQ should be used for MUL_MAT_ID,

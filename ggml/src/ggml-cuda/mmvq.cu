@@ -21,12 +21,8 @@ static __device__ __forceinline__ float n35_dot(const void * bank, const block_q
     return d * sumi;
 }
 
-static __global__ void n35_up_mv(const void * bank, const block_q8_1 * activation, const int32_t * ids, float * dst) {
+static __device__ __forceinline__ float n35_up_sum(const void * bank, const block_q8_1 * activation, int slot, int row, int lane) {
     constexpr int width = ggml_cuda_get_physical_warp_size() / 2;
-    const int rank = blockIdx.y;
-    const int slot = ids[rank];
-    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / width;
-    const int lane = threadIdx.x % width;
     const int i = lane / 2;
     const int iqs = 2 * (lane & 1);
     float sum = 0.0f;
@@ -37,9 +33,89 @@ static __global__ void n35_up_mv(const void * bank, const block_q8_1 * activatio
         const float c = n35_dot(bank, activation + i + 8, slot, row * 24 + i + 8, iqs, true);
         sum = warp_reduce_sum<width>(__fadd_rn(__fadd_rn(a, b), c));
     }
+    return sum;
+}
+
+static __global__ void n35_up_mv(const void * bank, const block_q8_1 * activation, const int32_t * ids, float * dst) {
+    constexpr int width = ggml_cuda_get_physical_warp_size() / 2;
+    const int rank = blockIdx.y;
+    const int slot = ids[rank];
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / width;
+    const int lane = threadIdx.x % width;
+    const float sum = n35_up_sum(bank, activation, slot, row, lane);
     if (lane == 0) {
         dst[rank * 4096 + row] = sum;
     }
+}
+
+struct n35_jobs {
+    int32_t slots[10];
+};
+
+struct n35_scratch {
+    block_q8_1 x[32];
+    float hidden[10 * 4096];
+    block_q8_1 y[10 * 128];
+};
+
+static __global__ void n35_group_up(const void * bank, const block_q8_1 * activation, n35_jobs jobs, float * dst) {
+    constexpr int width = ggml_cuda_get_physical_warp_size() / 2;
+    const int rank = blockIdx.y;
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / width;
+    const int lane = threadIdx.x % width;
+    const float sum = n35_up_sum(bank, activation, jobs.slots[rank], row, lane);
+    if (lane == 0) {
+        const float r = fmaxf(tanhf(sum * (1.0f / 16.0f)) * 16.0f, 0.0f);
+        dst[rank * 4096 + row] = r * r;
+    }
+}
+
+static __global__ void n35_group_down(const void * bank, const block_q8_1 * activation, n35_jobs jobs, float * dst) {
+    constexpr int width = ggml_cuda_get_physical_warp_size();
+    __shared__ float partial[3][width];
+    const int rank = blockIdx.y;
+    const int slot = jobs.slots[rank];
+    const int row = blockIdx.x;
+    const int lane = threadIdx.x % width;
+    const int warp = threadIdx.x / width;
+    const int i = threadIdx.x / 2;
+    const int iqs = 2 * (lane & 1);
+    float sum = 0.0f;
+    if (slot >= 0) {
+        activation += rank * 128;
+        sum = n35_dot(bank, activation + i, slot, row * 128 + i, iqs, false);
+        sum += n35_dot(bank, activation + i + 64, slot, row * 128 + i + 64, iqs, false);
+        if (warp != 0) {
+            partial[warp - 1][lane] = sum;
+        }
+        __syncthreads();
+        if (warp != 0) {
+            return;
+        }
+        sum += partial[0][lane];
+        sum += partial[1][lane];
+        sum += partial[2][lane];
+        sum = warp_reduce_sum<width>(sum);
+    }
+    if (threadIdx.x == 0) {
+        dst[slot * 768 + row] = sum;
+    }
+}
+
+extern "C" void ggml_cuda_n35_issue(void * stream, const void * up, const void * down, const float * input, float * out, void * temp, int count, const int32_t * slots) {
+    static_assert(sizeof(n35_scratch) <= 256 * 1024);
+    auto * buf = static_cast<n35_scratch *>(temp);
+    auto st = static_cast<cudaStream_t>(stream);
+    GGML_ASSERT(count > 0 && count <= 10);
+    n35_jobs jobs{};
+    std::copy_n(slots, count, jobs.slots);
+    if (input) {
+        quantize_row_q8_1_cuda(input, GGML_TYPE_F32, buf->x, 768, 768, 768, 768, 1024, 1, 1, 1, st);
+    }
+    n35_group_up<<<dim3(512, count), 128, 0, st>>>(up, buf->x, jobs, buf->hidden);
+    quantize_row_q8_1_cuda(buf->hidden, GGML_TYPE_F32, buf->y, 4096, 4096, count * 4096, count * 4096, 4096, count, 1, 1, st);
+    n35_group_down<<<dim3(768, count), 128, 0, st>>>(down, buf->y, jobs, out);
+    CUDA_CHECK(cudaGetLastError());
 }
 #endif
 

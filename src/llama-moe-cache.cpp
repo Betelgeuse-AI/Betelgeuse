@@ -20,6 +20,7 @@
 #include <cuda_runtime_api.h>
 #ifdef __linux__
 #include "llama-nemo-pager.h"
+#include "llama-nemo-groups.h"
 #include "llama-nemo-n28.h"
 #include "llama-nemo-prefill.h"
 #include "llama-nemo-oracle.h"
@@ -720,6 +721,7 @@ struct llama_moe_cache::impl {
 
 #if defined(__linux__) && defined(GGML_USE_CUDA)
     std::unique_ptr<llama_nemo_pager> pager;
+    std::unique_ptr<llama_nemo_groups> nemo_groups;
     std::unique_ptr<llama_nemo_oracle_gpu> nemo_oracle;
     std::unique_ptr<llama_nemo_cpu_oracle> nemo_cpu_oracle;
     std::unique_ptr<llama_nemo_laplace> nemo_laplace;
@@ -1515,6 +1517,23 @@ struct llama_moe_cache::impl {
                 nemo_single_pass = single && std::atoi(single) != 0;
                 if (pager->n29 && (!nemo_single_pass || !overlap_enabled)) {
                     throw std::runtime_error("N29 requires single-pass overlap");
+                }
+                if (const char * e = std::getenv("BEL_NEMO_NB35_GROUPS"); e && std::atoi(e)) {
+                    const auto & dev = devices.front();
+                    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(dev.backend));
+                    auto kernel = reinterpret_cast<llama_nemo_groups::kernel_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_n35_issue"));
+                    int gpu = 0, major = 0, minor = 0;
+                    llama_nemo_pager::check(cudaGetDevice(&gpu));
+                    llama_nemo_pager::check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, gpu));
+                    llama_nemo_pager::check(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, gpu));
+                    if (!pager->n29 || !pager->n29->rows || pager->async_io || !pager->sched || pager->sched->exp_seg_bytes ||
+                            pager->sched->mode != fluxaeros_io_sched::MODE_DOORBELL_V3 || groups.size() != 1 || devices.size() != 1 ||
+                            major != 8 || minor != 6 || !dev.stream_record || !dev.wait_event || !kernel || pager->pf_cap ||
+                            oracle_enabled || nemo_cpu_oracle || nemo_laplace || nemo_oracle || nemo_tokpf.enabled) {
+                        throw std::runtime_error("Nano grouped decode requires SM86, single-device V3 NB35 whole reads without prefetch");
+                    }
+                    nemo_groups = std::make_unique<llama_nemo_groups>(kernel, init_ctx(3), dev.buft, groups.front().lru.n_slots);
+                    pager->grouped = true;
                 }
                 const char * batch = std::getenv("BEL_NEMO_BATCH");
                 nemo_batch = batch && std::atoi(batch) != 0;
@@ -2521,6 +2540,11 @@ struct llama_moe_cache::impl {
             const device & d = devices[groups[l.ig].id];
             GGML_ASSERT(backend == d.backend);
 #if defined(__linux__) && defined(GGML_USE_CUDA)
+            if (nemo_groups && pager->group_decode) {
+                d.stream_record(backend, nemo_groups->gate, false);
+                nemo_groups->issue(*pager, it_fill->second);
+                d.wait_event(backend, nemo_groups->done);
+            }
             if (pager && l.has_fills) {
                 const auto start = now_ns();
                 pager->finish(d.wait_event, backend);
@@ -2869,6 +2893,10 @@ struct llama_moe_cache::impl {
 #if defined(__linux__) && defined(GGML_USE_CUDA)
         if (pager) {
             pager->start(il, g.lru, fills, nemo_old_keys, overlap, n_tokens == 1);
+            if (nemo_groups && n_tokens == 1) {
+                GGML_ASSERT(n_used == 10);
+                nemo_groups->plan(*pager, g.lru.slot_map[il], ids_ptr, fills);
+            }
             if (nemo_cpu_oracle) {
                 nemo_cpu_oracle->dma_busy.store(pager->host_hits + pager->saves >= 3, std::memory_order_relaxed);
             }
@@ -3807,6 +3835,18 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
     }
 
     const llama_moe_cache_bank slot_bank = split ? LLAMA_MOE_CACHE_BANK_DYN : LLAMA_MOE_CACHE_BANK_DEFAULT;
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    if (pimpl->nemo_groups && selected_experts->ne[1] == 1 && lookup.fill_slots) {
+        auto & n = *pimpl->nemo_groups;
+        GGML_ASSERT(cur->type == GGML_TYPE_F32 && ggml_nelements(cur) == 768 && ggml_nelements(lookup.fill_slots) == 10);
+        ggml_build_forward_expand(g.gf, ggml_cpy(g.ctx0, cur, n.input));
+        if (extra_overlap) {
+            ggml_build_forward_expand(g.gf, extra_overlap);
+        }
+        // The fill callback writes by slot. Gather in the authoritative rank order before weighting.
+        return ggml_get_rows(g.ctx0, n.out, lookup.fill_slots);
+    }
+#endif
     if (pimpl->nemo_single_pass && selected_experts->ne[1] == 1 && lookup.fill_slots) {
         // Launch the mixer and shared FFN before the fence, then evaluate all routed experts together.
         if (extra_overlap) {

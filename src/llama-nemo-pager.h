@@ -141,6 +141,10 @@ struct llama_nemo_pager {
     std::array<transfer, depth> reads{};
     std::vector<seg_sqe_item> seg_q;
     int seg_inflight = 0;
+    bool grouped = false;
+    bool group_decode = false;
+    int group_ready_n = 0;
+    int32_t group_ready[10]{};
     int pending = 0;
     int held_reads_cnt = 0;
     uint64_t exp_batch_t0_ns = 0;
@@ -1566,6 +1570,10 @@ struct llama_nemo_pager {
         ++completed_reads;
         completed_bytes += cqe->res;
         upload_demand(t);
+        if (group_decode) {
+            GGML_ASSERT(group_ready_n < 10);
+            group_ready[group_ready_n++] = t.slot;
+        }
         io_uring_cqe_seen(&ring, cqe);
         --pending;
     }
@@ -1708,6 +1716,8 @@ struct llama_nemo_pager {
 
     void start(int layer, moe_cache_lru & lru, const std::vector<moe_cache_lru::fill> & fills,
                const std::vector<int32_t> & previous, bool overlap, bool decode) {
+        group_decode = grouped && decode;
+        group_ready_n = 0;
         host_hits = saves = read_bytes = 0;
         GGML_ASSERT(pending == 0);
         const uint64_t bind_ns = mono_ns();
