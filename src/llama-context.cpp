@@ -307,7 +307,7 @@ static void bel_op_prof_dump(const llama_context * ctx) {
         for (int c = 0; c < BEL_CAT_COUNT; ++c) {
             sum_ops_us += b.cat_us[c];
         }
-        LLAMA_LOG_INFO("BEL_OP_PROF[level=%d phase=%s]: steps=%" PRId64 " tokens=%" PRId64 " wall=%.2f ms/step copy=%.2f ms/step (%" PRId64 " calls) op_sum=%.2f ms/step\n",
+        fprintf(stderr, "BEL_OP_PROF[level=%d phase=%s]: steps=%" PRId64 " tokens=%" PRId64 " wall=%.2f ms/step copy=%.2f ms/step (%" PRId64 " calls) op_sum=%.2f ms/step\n",
                 level, BEL_PHASE_NAMES[p], b.steps, b.tokens,
                 (double) b.wall_us / (1000.0 * b.steps),
                 (double) b.copy_us / (1000.0 * b.steps),
@@ -318,7 +318,7 @@ static void bel_op_prof_dump(const llama_context * ctx) {
                 if (b.cat_n[c] == 0) {
                     continue;
                 }
-                LLAMA_LOG_INFO("  cat %-16s : %7.3f ms/step (%7.1f ms total, %7" PRId64 " ops, %5.1f us/op)\n",
+                fprintf(stderr, "  cat %-16s : %7.3f ms/step (%7.1f ms total, %7" PRId64 " ops, %5.1f us/op)\n",
                         BEL_CAT_NAMES[c],
                         (double) b.cat_us[c] / (1000.0 * b.steps),
                         (double) b.cat_us[c] / 1000.0,
@@ -334,7 +334,7 @@ static void bel_op_prof_dump(const llama_context * ctx) {
                 std::sort(top.begin(), top.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
                 const size_t limit = std::min<size_t>(6, top.size());
                 for (size_t i = 0; i < limit; ++i) {
-                    LLAMA_LOG_INFO("    other[%zu] %-28s : %7.3f ms/step\n",
+                    fprintf(stderr, "    other[%zu] %-28s : %7.3f ms/step\n",
                             i, top[i].second.c_str(), (double) top[i].first / (1000.0 * b.steps));
                 }
             }
@@ -8643,11 +8643,36 @@ int32_t llama_decode_solospec(llama_context * ctx, llama_batch_ext * batch, llam
     return ctx->decode(*batch, !draft_only, {depth, adapter, draft_only});
 }
 
+void llama_context::nemo_begin_verify(int32_t n_tokens) {
+    if (moe_cache) {
+        moe_cache->nemo_begin_verify(n_tokens);
+    }
+}
+
+void llama_context::nemo_end_verify() {
+    if (moe_cache) {
+        moe_cache->nemo_end_verify();
+    }
+}
+
+int32_t llama_context::get_nemo_valid_prefix() const {
+    return moe_cache ? moe_cache->nemo_valid_prefix() : 0;
+}
+
+int32_t llama_nemo_valid_prefix(const llama_context * ctx) {
+    return ctx ? ctx->get_nemo_valid_prefix() : 0;
+}
+
 int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_ext * batch) {
     switch (type) {
         case LLAMA_PROCESS_TYPE_ENCODE: return ctx->encode(*batch);
         case LLAMA_PROCESS_TYPE_DECODE: return ctx->decode(*batch);
-        case LLAMA_PROCESS_TYPE_VERIFY: return ctx->decode(*batch, true);
+        case LLAMA_PROCESS_TYPE_VERIFY: {
+            ctx->nemo_begin_verify(batch ? (int32_t) batch->tokens.size() : 0);
+            const int32_t rc = ctx->decode(*batch, true);
+            ctx->nemo_end_verify();
+            return rc;
+        }
     }
     return -1;
 }

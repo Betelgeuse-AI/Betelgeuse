@@ -361,6 +361,134 @@ static __global__ __launch_bounds__(kThreads) void nemo_window_native_mv_c42_row
     }
 }
 
+template<int kThreads, int NT_MAX>
+static __global__ __launch_bounds__(kThreads) void nemo_window_native_mm_c42_rowoff(
+        const uint4 * __restrict__ raw_v2, const uint32_t * __restrict__ c4, const uint16_t * __restrict__ c2,
+        const uint32_t * __restrict__ row_off, const uint8_t * __restrict__ escapes,
+        const float2 * __restrict__ x, float * __restrict__ dst, int rows, int cols, int tokens, unsigned base, int row_base_off) {
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (row >= rows) {
+        return;
+    }
+    if (row_base_off >= 0) {
+        base = __ldg(escapes + row_base_off + row);
+    }
+    const int lane = threadIdx.x & 31;
+    const unsigned lmask = (1u << lane) - 1u;
+    unsigned cur = __ldg(row_off + row);
+    float sums[NT_MAX] = {};
+    const int np = cols / 512;
+    const int cols2 = cols / 2;
+    const size_t rbase = (size_t) row * np;
+    for (int p = 0; p < np; ++p) {
+        const size_t idx = (rbase + p) * 32 + lane;
+        const uint4 rv = __ldcs(raw_v2 + idx);
+        const uint32_t lo = __ldcs(c4 + idx);
+        const uint32_t hi = __ldcs(c2 + idx);
+        unsigned w0[8], w1[8];
+        nemo_decode_c42_block_ro(rv.x, rv.y, cur, lo & 0x00ffffffu, escapes, base, lmask, w0);
+        nemo_decode_c42_block_ro(rv.z, rv.w, cur, (lo >> 24) | (hi << 8), escapes, base, lmask, w1);
+        float wf0[8], wf1[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            wf0[i] = __uint_as_float(w0[i] << 16);
+            wf1[i] = __uint_as_float(w1[i] << 16);
+        }
+        const int off0 = (2 * p) * 128 + lane;
+        const int off1 = (2 * p + 1) * 128 + lane;
+#pragma unroll
+        for (int t = 0; t < NT_MAX; ++t) {
+            if (t < tokens) {
+                const float2 * xt = x + (size_t) t * cols2;
+                float acc = sums[t];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 v0 = __ldg(xt + off0 + i * 32);
+                    acc = fmaf(wf0[2 * i],     v0.x, acc);
+                    acc = fmaf(wf0[2 * i + 1], v0.y, acc);
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 v1 = __ldg(xt + off1 + i * 32);
+                    acc = fmaf(wf1[2 * i],     v1.x, acc);
+                    acc = fmaf(wf1[2 * i + 1], v1.y, acc);
+                }
+                sums[t] = acc;
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT_MAX; ++t) {
+        if (t < tokens) {
+            const float s = warp_reduce_sum(sums[t]);
+            if (lane == 0) {
+                dst[(size_t) t * rows + row] = s;
+            }
+        }
+    }
+}
+
+template<int NT_MAX>
+static __global__ __launch_bounds__(64) void nemo_window_native_mm_c42_768(
+        const uint2 * __restrict__ raw_b, const uint32_t * __restrict__ c4a, const uint32_t * __restrict__ c4b,
+        const uint8_t * __restrict__ c1c, const uint32_t * __restrict__ offs, const uint8_t * __restrict__ escapes,
+        const float2 * __restrict__ x, float * __restrict__ dst, int rows, int tokens, unsigned base, int row_base_off, bool row_off) {
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (row >= rows) {
+        return;
+    }
+    if (row_base_off >= 0) {
+        base = __ldg(escapes + row_base_off + row);
+    }
+    const int lane = threadIdx.x & 31;
+    const unsigned lmask = (1u << lane) - 1u;
+    const size_t cidx = (size_t) row * 32 + lane;
+    const uint32_t a = __ldcs(c4a + cidx);
+    const uint32_t b = __ldcs(c4b + cidx);
+    const uint32_t c = __ldcs(c1c + cidx);
+    const uint32_t bits[3] = { a & 0x00ffffffu, (a >> 24) | ((b & 0xffffu) << 8), (b >> 16) | (c << 16) };
+    unsigned cur = row_off ? __ldg(offs + row) : 0u;
+    float sums[NT_MAX] = {};
+#pragma unroll
+    for (int blk = 0; blk < 3; ++blk) {
+        const uint2 rv = __ldcs(raw_b + ((size_t) row * 3 + blk) * 32 + lane);
+        if (!row_off) {
+            cur = __ldg(offs + (size_t) row * 3 + blk);
+        }
+        unsigned words[8];
+        nemo_decode_c42_block_ro(rv.x, rv.y, cur, bits[blk], escapes, base, lmask, words);
+        float wf[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            wf[i] = __uint_as_float(words[i] << 16);
+        }
+        const int off = blk * 128 + lane;
+#pragma unroll
+        for (int t = 0; t < NT_MAX; ++t) {
+            if (t < tokens) {
+                const float2 * xt = x + (size_t) t * 384 + off;
+                float acc = sums[t];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 v = __ldg(xt + i * 32);
+                    acc = fmaf(wf[2 * i],     v.x, acc);
+                    acc = fmaf(wf[2 * i + 1], v.y, acc);
+                }
+                sums[t] = acc;
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT_MAX; ++t) {
+        if (t < tokens) {
+            const float s = warp_reduce_sum(sums[t]);
+            if (lane == 0) {
+                dst[(size_t) t * rows + row] = s;
+            }
+        }
+    }
+}
+
 static __global__ __launch_bounds__(64) void nemo_window_native_mv_c42_768(
         const uint2 * __restrict__ raw_b, const uint32_t * __restrict__ c4a, const uint32_t * __restrict__ c4b,
         const uint8_t * __restrict__ c1c, const uint32_t * __restrict__ offs, const uint8_t * __restrict__ escapes,
@@ -606,6 +734,54 @@ static void nemo_bf16win_mm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
                     raw_p, codes_p, offs_p, escs_p, (const float2 *) x_p, dst_p, rows, cols, base);
             }
             return;
+        }
+        static const bool fused_mm = []() {
+            const char * e = std::getenv("BEL_NEMO_BF16_FUSED_MM");
+            return !e || std::atoi(e) != 0;
+        }();
+        static const int fused_mm_max = []() {
+            const char * e = std::getenv("BEL_NEMO_BF16_FUSED_MM_MAX");
+            return e && *e ? std::atoi(e) : 8;
+        }();
+        if (fused_mm && tokens >= 2 && tokens <= fused_mm_max && is_c42 && padded == cols) {
+            if (is_rowoff && cols % 512 == 0) {
+                const uint32_t * c4 = (const uint32_t *) codes_p;
+                const uint16_t * c2 = (const uint16_t *) (codes_p + total_pairs * 32 * sizeof(uint32_t));
+                const bool use_t128 = rows >= 32768;
+                const int blk = use_t128 ? 128 : 64;
+                const int grid = (int) ((rows * 32 + blk - 1) / blk);
+                auto launch_ro = [&](auto nt_tag) {
+                    constexpr int NT = decltype(nt_tag)::value;
+                    if (use_t128) {
+                        nemo_window_native_mm_c42_rowoff<128, NT><<<grid, 128, 0, ctx.stream()>>>(
+                            (const uint4 *) raw_p, c4, c2, offs_p, escs_p, (const float2 *) x_p, dst_p, (int) rows, (int) cols, (int) tokens, base, row_base_off);
+                    } else {
+                        nemo_window_native_mm_c42_rowoff<64, NT><<<grid, 64, 0, ctx.stream()>>>(
+                            (const uint4 *) raw_p, c4, c2, offs_p, escs_p, (const float2 *) x_p, dst_p, (int) rows, (int) cols, (int) tokens, base, row_base_off);
+                    }
+                };
+                if (tokens <= 4)       launch_ro(std::integral_constant<int, 4>{});
+                else if (tokens <= 8)  launch_ro(std::integral_constant<int, 8>{});
+                else                   launch_ro(std::integral_constant<int, 16>{});
+                return;
+            }
+            if (cols == 768) {
+                const uint32_t * c4a = (const uint32_t *) codes_p;
+                const uint32_t * c4b = (const uint32_t *) (codes_p + (size_t) rows * 32 * sizeof(uint32_t));
+                const uint8_t  * c1c = codes_p + (size_t) rows * 32 * 2 * sizeof(uint32_t);
+                const int b64 = (int) ((rows * 32 + 63) / 64);
+                if (tokens <= 4) {
+                    nemo_window_native_mm_c42_768<4><<<b64, 64, 0, ctx.stream()>>>(
+                        (const uint2 *) raw_p, c4a, c4b, c1c, offs_p, escs_p, (const float2 *) x_p, dst_p, (int) rows, (int) tokens, base, row_base_off, is_rowoff);
+                } else if (tokens <= 8) {
+                    nemo_window_native_mm_c42_768<8><<<b64, 64, 0, ctx.stream()>>>(
+                        (const uint2 *) raw_p, c4a, c4b, c1c, offs_p, escs_p, (const float2 *) x_p, dst_p, (int) rows, (int) tokens, base, row_base_off, is_rowoff);
+                } else {
+                    nemo_window_native_mm_c42_768<16><<<b64, 64, 0, ctx.stream()>>>(
+                        (const uint2 *) raw_p, c4a, c4b, c1c, offs_p, escs_p, (const float2 *) x_p, dst_p, (int) rows, (int) tokens, base, row_base_off, is_rowoff);
+                }
+                return;
+            }
         }
         // Let native dispatch select activation precision and tensor-core math for prefill.
         const int64_t tile = std::min(rows, std::max<int64_t>(1, (72 << 20) / (2 * cols * 32)) * 32);

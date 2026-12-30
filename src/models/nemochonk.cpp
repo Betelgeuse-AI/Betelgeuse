@@ -457,7 +457,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
 
 ggml_tensor * llama_model_nemochonk::graph::build_moe(const std::function<ggml_tensor *()> & mixer, ggml_tensor * routed, int il, ggml_tensor * probs_in) {
     const auto & l = model.layers[il];
-    const bool overlap = probs_in && moe_cache && n_tokens == 1;
+    static const bool mt_overlap = []() {
+        const char * e = std::getenv("BEL_NEMO_MT_OVERLAP");
+        return !e || std::atoi(e) != 0;
+    }();
+    const bool overlap = probs_in && moe_cache && (n_tokens == 1 || (mt_overlap && n_tokens <= 16));
     auto * x = overlap ? nullptr : mixer();
     ggml_tensor * shared = nullptr;
     auto build_shared = [&](ggml_tensor * x) {

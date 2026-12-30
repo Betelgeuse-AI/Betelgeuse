@@ -1141,6 +1141,8 @@ extern "C" {
                              enum llama_process_type   type,
                               struct llama_batch_ext * batch);
 
+    LLAMA_API int32_t llama_nemo_valid_prefix(const struct llama_context * ctx);
+
     // Experimental single-sequence Glimmer verification. The first depth+1
     // tokens are causal. The remaining 2*depth+1 tokens share draft attention.
     // In draft-only mode all depth+1 rows receive the adapter and share attention.

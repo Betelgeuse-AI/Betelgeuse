@@ -139,6 +139,9 @@ public:
     bool nemo_nearmiss_enabled() const;
     void nemo_nearmiss_set_logits(int32_t blk, ggml_tensor * logits) const;
     void nemo_begin_ubatch(const int32_t * tokens, int32_t n_tokens);
+    void nemo_begin_verify(int32_t n_tokens);
+    void nemo_end_verify();
+    int32_t nemo_valid_prefix() const;
     struct nemo_borrow_info {
         int gguf_fd = -1;
         int nss_fd  = -1;

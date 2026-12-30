@@ -115,6 +115,9 @@ struct llama_context {
 
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
     const llama_nemo_bf16win * get_nemo_bf16win() const { return nemo_bf16win.get(); }
+    void    nemo_begin_verify(int32_t n_tokens);
+    void    nemo_end_verify();
+    int32_t get_nemo_valid_prefix() const;
     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
 
     llama_token * get_sampled_tokens() const;

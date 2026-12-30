@@ -50,6 +50,20 @@ struct llama_nemo_pager {
     bool use_nss = false;
     bool packed_nss = false;
     bool direct_rows = false;
+    bool n35_mt = false;
+    struct union_bucket {
+        uint64_t calls = 0;
+        uint64_t total_sel = 0;
+        uint64_t uniq_sel = 0;
+        uint64_t gpu_hit = 0;
+        uint64_t host_fill = 0;
+        uint64_t ssd_fill = 0;
+        uint64_t read_bytes = 0;
+    };
+    std::array<union_bucket, 17> mt_union{};
+    uint64_t tot_host_hits = 0;
+    uint64_t tot_saves = 0;
+    uint64_t tot_ssd_fills = 0;
     size_t nss_stride = BEL_NEMO_EXPERT_BYTES;
     std::unique_ptr<llama_nemo_reuse> reuse;
     std::unique_ptr<llama_nemo_n29> n29;
@@ -340,6 +354,8 @@ struct llama_nemo_pager {
         const char * opt = std::getenv("BEL_NEMO_NB33");
         const char * rows = std::getenv("BEL_NEMO_NB35");
         direct_rows = rows && std::atoi(rows) != 0;
+        const char * mt_env = std::getenv("BEL_NEMO_N35_MT");
+        n35_mt = direct_rows && (!mt_env || std::atoi(mt_env) != 0);
         packed_nss = direct_rows || (opt && std::atoi(opt) != 0);
         if (packed_nss) {
             nss_stride = (ggml_cuda_n29::pair + page - 1) & ~(page - 1);
@@ -1715,10 +1731,11 @@ struct llama_nemo_pager {
     }
 
     void start(int layer, moe_cache_lru & lru, const std::vector<moe_cache_lru::fill> & fills,
-               const std::vector<int32_t> & previous, bool overlap, bool decode) {
+               const std::vector<int32_t> & previous, bool overlap, bool decode, bool keep_compact = false, int n_tokens = 1) {
         group_decode = grouped && decode;
         group_ready_n = 0;
         host_hits = saves = read_bytes = 0;
+        const bool use_compact = decode || keep_compact;
         GGML_ASSERT(pending == 0);
         const uint64_t bind_ns = mono_ns();
         if (async_io) {
@@ -1754,11 +1771,11 @@ struct llama_nemo_pager {
         }
         if (reuse) {
             if (direct_rows) {
-                n29->set_decode(previous, decode);
+                n29->set_decode(previous, use_compact);
             } else if (n29 && !decode) {
                 n29->restore(landing, nss_total);
             }
-            reuse->observe(lru, layer, decode, int(fills.size()));
+            reuse->observe(lru, layer, use_compact, int(fills.size()));
             reuse->recycle(lru, directory);
         }
         // Pass 0: submit NNS1 O_DIRECT SSD reads immediately (or hold in Q1 on SSD-overflow MQA layers).
@@ -1872,12 +1889,14 @@ struct llama_nemo_pager {
         int pre_idx = 0;
         std::vector<std::pair<char *, char *>> deferred_d2h;
         bool wake_needed = false;
+        size_t cur_host_fills = 0, cur_ssd_fills = 0;
         for (size_t fi = 0; fi < fills.size(); ++fi) {
             const auto & f = fills[fi];
             const int key = lru.make_key(layer, f.expert);
             const int src = directory[key];
             const int victim = previous[f.slot];
-            const bool can_borrow = reuse && decode && lru.n_filled == lru.n_slots && reuse->borrow(key);
+            const bool can_borrow = reuse && (decode || (direct_rows && keep_compact && fills.size() <= (size_t) nss_cap)) &&
+                lru.n_filled == lru.n_slots && reuse->borrow(key);
             const bool borrow = can_borrow && (!reuse->ssd_only || src < 0);
             int dst = -1;
             if (victim >= 0 && directory[victim] >= 0) {
@@ -1893,11 +1912,19 @@ struct llama_nemo_pager {
             }
             if (dst >= 0) {
                 ++saves;
+                ++tot_saves;
                 if (!n28_host_is_col.empty() && !n28_gpu_is_col.empty()) {
                     n28_host_is_col[dst] = n28_gpu_is_col[f.slot];
                 }
             }
-            if (src >= 0) ++host_hits;
+            if (src >= 0) {
+                ++host_hits;
+                ++tot_host_hits;
+                ++cur_host_fills;
+            } else {
+                ++tot_ssd_fills;
+                ++cur_ssd_fills;
+            }
             if (n29) {
                 GGML_ASSERT(n29->backing[f.slot] < 0 || (victim >= 0 && directory[victim] == n29->backing[f.slot]));
                 n29->release(f.slot);
@@ -2110,10 +2137,21 @@ struct llama_nemo_pager {
         for (const auto & p : deferred_d2h) {
             check(cudaMemcpyAsync(p.first, p.second, projection, cudaMemcpyDeviceToHost, stream));
         }
+        if (n_tokens >= 1 && n_tokens <= 16) {
+            auto & b = mt_union[n_tokens];
+            const uint64_t uniq = (uint64_t) lru.uniq.size();
+            b.calls++;
+            b.total_sel += (uint64_t) n_tokens * 10u;
+            b.uniq_sel += uniq;
+            b.gpu_hit += uniq >= fills.size() ? uniq - fills.size() : 0;
+            b.host_fill += cur_host_fills;
+            b.ssd_fill += cur_ssd_fills;
+            b.read_bytes += read_bytes;
+        }
         disk_history = (disk_history << 1) | (read_bytes != 0);
         if (reuse) {
             reuse->recycle(lru, directory);
-            if (n29 && decode) {
+            if (n29 && use_compact) {
                 n29->observe(lru.n_filled, keys.size() - free_slots.size(), reuse->loans.size());
             }
         } else {

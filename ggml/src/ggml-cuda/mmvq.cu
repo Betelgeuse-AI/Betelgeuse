@@ -117,6 +117,251 @@ extern "C" void ggml_cuda_n35_issue(void * stream, const void * up, const void *
     n35_group_down<<<dim3(768, count), 128, 0, st>>>(down, buf->y, jobs, out);
     CUDA_CHECK(cudaGetLastError());
 }
+
+struct n35_group_ws {
+    int32_t n_groups;
+    int32_t g_slot[160];
+    int32_t g_off[161];
+    int32_t pair_tok[160];
+    int32_t pair_ch[160];
+};
+
+static __global__ void n35_group_ids_kernel(
+        const int32_t * __restrict__ ids, int32_t ids_stride, int32_t n_tok, n35_group_ws * __restrict__ ws) {
+    __shared__ int16_t bhead[512];
+    __shared__ int16_t bnext[160];
+    __shared__ int16_t g_head[160];
+    __shared__ int16_t g_tail[160];
+    __shared__ int16_t p_next[160];
+    __shared__ int32_t g_slot_s[160];
+    const int lane = threadIdx.x;
+    for (int i = lane; i < 512; i += 32) {
+        bhead[i] = -1;
+    }
+    __syncwarp();
+    if (lane != 0) {
+        return;
+    }
+    int n_g = 0;
+    int neg_head = -1, neg_tail = -1;
+    const int m = n_tok * 10;
+    for (int p = 0; p < m; ++p) {
+        const int tok = p / 10;
+        const int ch  = p - tok * 10;
+        const int32_t slot = ids[tok * ids_stride + ch];
+        p_next[p] = -1;
+        if (slot < 0) {
+            if (neg_head < 0) {
+                neg_head = neg_tail = p;
+            } else {
+                p_next[neg_tail] = (int16_t) p;
+                neg_tail = p;
+            }
+            continue;
+        }
+        const uint32_t h = (uint32_t(slot) * 2654435761u) & 511u;
+        int g = bhead[h];
+        while (g >= 0 && g_slot_s[g] != slot) {
+            g = bnext[g];
+        }
+        if (g < 0) {
+            g = n_g++;
+            g_slot_s[g] = slot;
+            g_head[g] = g_tail[g] = (int16_t) p;
+            bnext[g] = bhead[h];
+            bhead[h] = (int16_t) g;
+        } else {
+            p_next[g_tail[g]] = (int16_t) p;
+            g_tail[g] = (int16_t) p;
+        }
+    }
+    int out = 0;
+    for (int g = 0; g < n_g; ++g) {
+        ws->g_slot[g] = g_slot_s[g];
+        ws->g_off[g] = out;
+        for (int p = g_head[g]; p >= 0; p = p_next[p]) {
+            const int tok = p / 10;
+            ws->pair_tok[out] = tok;
+            ws->pair_ch[out]  = p - tok * 10;
+            ++out;
+        }
+    }
+    if (neg_head >= 0) {
+        ws->g_slot[n_g] = -1;
+        ws->g_off[n_g] = out;
+        for (int p = neg_head; p >= 0; p = p_next[p]) {
+            const int tok = p / 10;
+            ws->pair_tok[out] = tok;
+            ws->pair_ch[out]  = p - tok * 10;
+            ++out;
+        }
+        ++n_g;
+    }
+    ws->g_off[n_g] = out;
+    ws->n_groups = n_g;
+}
+
+template <bool UP, int NWARPS = 4, int TILE = 8>
+static __global__ __launch_bounds__(NWARPS * 32) void n35_grouped_mxfp4_kernel(
+        const void * __restrict__ bank, const block_q8_1 * __restrict__ q8,
+        const n35_group_ws * __restrict__ ws, float * __restrict__ dst,
+        int32_t stride_ch_y, int32_t stride_col_y, int32_t stride_ch_dst, int32_t stride_col_dst) {
+    const int g = blockIdx.y;
+    if (g >= ws->n_groups) {
+        return;
+    }
+    const int lane = threadIdx.x;
+    const int row  = blockIdx.x * NWARPS + threadIdx.y;
+    const int32_t slot = ws->g_slot[g];
+    const int beg = ws->g_off[g];
+    const int end = ws->g_off[g + 1];
+    const int cnt = end - beg;
+    if (slot < 0) {
+        if (lane == 0) {
+            for (int c = 0; c < cnt; ++c) {
+                const int tok = ws->pair_tok[beg + c];
+                const int ch  = ws->pair_ch[beg + c];
+                dst[size_t(tok) * stride_col_dst + size_t(ch) * stride_ch_dst + row] = 0.0f;
+            }
+        }
+        return;
+    }
+    static_assert(sizeof(block_mxfp4) == 17);
+    const uint8_t * data  = (const uint8_t *) bank + size_t(slot) * 98304 * sizeof(block_mxfp4);
+    const uint8_t * scale = data + ggml_cuda_n29::codes;
+    const uint4 * codes_p = (const uint4 *) data;
+    constexpr int NB = UP ? 24 : 128;
+
+    for (int c0 = 0; c0 < cnt; c0 += TILE) {
+        const int tn = min(TILE, cnt - c0);
+        int32_t y_off[TILE];
+        int32_t d_off[TILE];
+        float acc[TILE];
+#pragma unroll
+        for (int c = 0; c < TILE; ++c) {
+            acc[c] = 0.0f;
+            if (c < tn) {
+                const int tok = ws->pair_tok[beg + c0 + c];
+                const int ch  = ws->pair_ch[beg + c0 + c];
+                y_off[c] = tok * stride_col_y + (UP ? 0 : ch * stride_ch_y);
+                d_off[c] = tok * stride_col_dst + ch * stride_ch_dst + row;
+            } else {
+                y_off[c] = 0;
+                d_off[c] = 0;
+            }
+        }
+        for (int kbx = lane; kbx < NB; kbx += 32) {
+            const int bi = row * NB + kbx;
+            const uint4 cv = codes_p[bi];
+            const uint8_t e = n35_exponent(scale, bi, UP);
+            const float dw = ggml_cuda_e8m0_to_fp32(e) * 0.5f;
+            const int2 a0 = get_int_from_table_16((int) cv.x, kvalues_mxfp4);
+            const int2 b0 = get_int_from_table_16((int) cv.y, kvalues_mxfp4);
+            const int2 a1 = get_int_from_table_16((int) cv.z, kvalues_mxfp4);
+            const int2 b1 = get_int_from_table_16((int) cv.w, kvalues_mxfp4);
+#pragma unroll
+            for (int c = 0; c < TILE; ++c) {
+                if (c < tn) {
+                    const block_q8_1 * y = q8 + y_off[c] + kbx;
+                    const int * q = (const int *) y->qs;
+                    int sumi = ggml_cuda_dp4a(a0.x, q[0], 0);
+                    sumi = ggml_cuda_dp4a(a0.y, q[4], sumi);
+                    sumi = ggml_cuda_dp4a(b0.x, q[1], sumi);
+                    sumi = ggml_cuda_dp4a(b0.y, q[5], sumi);
+                    sumi = ggml_cuda_dp4a(a1.x, q[2], sumi);
+                    sumi = ggml_cuda_dp4a(a1.y, q[6], sumi);
+                    sumi = ggml_cuda_dp4a(b1.x, q[3], sumi);
+                    sumi = ggml_cuda_dp4a(b1.y, q[7], sumi);
+                    acc[c] += (dw * __low2float(y->ds)) * float(sumi);
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < TILE; ++c) {
+            if (c < tn) {
+                const float s = warp_reduce_sum<32>(acc[c]);
+                if (lane == 0) {
+                    dst[d_off[c]] = s;
+                }
+            }
+        }
+    }
+}
+
+static bool n35_mt_env_enabled() {
+    static const bool on = []() {
+        const char * e = getenv("BEL_NEMO_N35_MT");
+        return !e || atoi(e) != 0;
+    }();
+    return on;
+}
+
+bool ggml_cuda_n35_mt_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst) {
+    if (!n35_mt_env_enabled() || !src0 || !src1 || !ids || !dst) {
+        return false;
+    }
+    const void * up = n35_up_bank.load();
+    if (!up || (src0->data != up && src0->data != n29_bank.load())) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_MXFP4 || dst->type != GGML_TYPE_F32 ||
+            (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||
+            ids->type != GGML_TYPE_I32) {
+        return false;
+    }
+    const bool is_up = (src0->data == up);
+    const int64_t ne2 = dst->ne[2];
+    if (ne2 < 2 || ne2 > 16 || ids->ne[0] != 10 || ids->ne[1] != ne2 || dst->ne[1] != 10 ||
+            src0->ne[3] != 1 || src1->ne[3] != 1 || dst->ne[3] != 1 || src1->ne[2] != ne2 ||
+            ggml_get_src_scale(dst, 0) != nullptr) {
+        return false;
+    }
+    if (src0->nb[2] / ggml_type_size(src0->type) != 98304) {
+        return false;
+    }
+    return is_up
+        ? (src0->ne[0] == 768 && src0->ne[1] == 4096 && src1->ne[0] == 768 && src1->ne[1] == 1 && dst->ne[0] == 4096)
+        : (src0->ne[0] == 4096 && src0->ne[1] == 768 && src1->ne[0] == 4096 && src1->ne[1] == 10 && dst->ne[0] == 768);
+}
+
+void ggml_cuda_n35_mt_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+    cudaStream_t stream = ctx.stream();
+    const bool is_up = (src0->data == n35_up_bank.load());
+    const int64_t ne10 = src1->ne[0];
+    const int64_t ne11 = src1->ne[1];
+    const int64_t ne12 = src1->ne[2];
+    const int64_t ne13 = src1->ne[3];
+    const size_t ts_src1 = ggml_type_size(src1->type);
+    const size_t ts_dst  = ggml_type_size(dst->type);
+    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13 * ne12 * ne11 * ne10_padded * sizeof(block_q8_1) / QK8_1);
+    quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10,
+            src1->nb[1] / ts_src1, src1->nb[2] / ts_src1, src1->nb[3] / ts_src1,
+            ne10_padded, ne11, ne12, ne13, stream);
+
+    ggml_cuda_pool_alloc<n35_group_ws> ws(ctx.pool(), 1);
+    const int32_t ids_stride = (int32_t) (ids->nb[1] / sizeof(int32_t));
+    const int32_t n_tok = (int32_t) dst->ne[2];
+    n35_group_ids_kernel<<<1, 32, 0, stream>>>((const int32_t *) ids->data, ids_stride, n_tok, ws.get());
+
+    const int32_t s11 = (int32_t) (ne10_padded / QK8_1);
+    const int32_t s12 = (int32_t) (ne11 * s11);
+    const int32_t s1  = (int32_t) (dst->nb[1] / ts_dst);
+    const int32_t s2  = (int32_t) (dst->nb[2] / ts_dst);
+    const int32_t max_g = n_tok * 10;
+    const dim3 block(32, 4);
+    if (is_up) {
+        const dim3 grid(4096 / 4, max_g);
+        n35_grouped_mxfp4_kernel<true, 4, 8><<<grid, block, 0, stream>>>(
+            src0->data, (const block_q8_1 *) src1_q8_1.get(), ws.get(), (float *) dst->data,
+            s11, s12, s1, s2);
+    } else {
+        const dim3 grid(768 / 4, max_g);
+        n35_grouped_mxfp4_kernel<false, 4, 8><<<grid, block, 0, stream>>>(
+            src0->data, (const block_q8_1 *) src1_q8_1.get(), ws.get(), (float *) dst->data,
+            s11, s12, s1, s2);
+    }
+}
 #endif
 
 #include <atomic>

@@ -477,6 +477,15 @@ struct llama_moe_cache::impl {
     bool no_alloc = false;
     bool overlap_enabled = true;
     bool nemo_single_pass = false;
+    bool nemo_mt_overlap = false;
+    bool nemo_verify_active = false;
+    int32_t nemo_vp = 0;
+    int32_t nemo_lt_budget = -1;
+    int32_t nemo_lt_min_prefix = 1;
+    int32_t nemo_lt_host_budget = -1;
+    uint64_t nemo_lt_rounds = 0;
+    uint64_t nemo_lt_orig = 0;
+    uint64_t nemo_lt_kept = 0;
     bool nemo_batch = false;
     bool fixed_layout = false;
     bool split_banks = false;
@@ -1517,6 +1526,17 @@ struct llama_moe_cache::impl {
                 nemo_single_pass = single && std::atoi(single) != 0;
                 if (pager->n29 && (!nemo_single_pass || !overlap_enabled)) {
                     throw std::runtime_error("N29 requires single-pass overlap");
+                }
+                const char * mto = std::getenv("BEL_NEMO_MT_OVERLAP");
+                nemo_mt_overlap = nemo_single_pass && pager->n35_mt && (!mto || std::atoi(mto) != 0);
+                if (const char * ltb = std::getenv("BEL_NEMO_LAZY_TAIL_BUDGET"); ltb && *ltb) {
+                    nemo_lt_budget = std::atoi(ltb);
+                }
+                if (const char * ltm = std::getenv("BEL_NEMO_LAZY_TAIL_MIN_PREFIX"); ltm && *ltm) {
+                    nemo_lt_min_prefix = std::max(1, std::atoi(ltm));
+                }
+                if (const char * lth = std::getenv("BEL_NEMO_LAZY_TAIL_HOST_BUDGET"); lth && *lth) {
+                    nemo_lt_host_budget = std::atoi(lth);
                 }
                 if (const char * e = std::getenv("BEL_NEMO_NB35_GROUPS"); e && std::atoi(e)) {
                     const auto & dev = devices.front();
@@ -2846,8 +2866,64 @@ struct llama_moe_cache::impl {
         ) {
             nemo_old_keys = g.lru.key_of;
         }
+        int64_t plan_tokens = n_tokens;
+        bool truncated_layer = false;
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+        if (nemo_verify_active && (nemo_lt_budget >= 0 || nemo_lt_host_budget >= 0) &&
+                n_tokens >= 2 && n_tokens <= 16 && pager && g.lru.n_filled == g.lru.n_slots) {
+            const int32_t cap = std::min<int32_t>((int32_t) n_tokens, nemo_vp);
+            uint8_t seen_lt[512] = {};
+            int32_t spec_ssd = 0;
+            int32_t spec_host = 0;
+            int32_t keep = 0;
+            for (int32_t t = 0; t < cap; ++t) {
+                int32_t new_ssd = 0;
+                int32_t new_host = 0;
+                for (int32_t c = 0; c < n_used; ++c) {
+                    const int32_t e = ids_ptr[t * n_used + c];
+                    if (e < 0 || e >= 512 || seen_lt[e]) {
+                        continue;
+                    }
+                    if (g.lru.slot_map[il][e] < g.lru.n_slots) {
+                        continue;
+                    }
+                    const int32_t key = g.lru.make_key(il, e);
+                    if (pager->directory[key] >= 0) {
+                        new_host++;
+                    } else {
+                        new_ssd++;
+                    }
+                }
+                if (t >= nemo_lt_min_prefix &&
+                        ((nemo_lt_budget >= 0 && new_ssd > 0 && spec_ssd + new_ssd > nemo_lt_budget) ||
+                         (nemo_lt_host_budget >= 0 && new_host > 0 && spec_host + new_host > nemo_lt_host_budget))) {
+                    break;
+                }
+                for (int32_t c = 0; c < n_used; ++c) {
+                    const int32_t e = ids_ptr[t * n_used + c];
+                    if (e >= 0 && e < 512) {
+                        seen_lt[e] = 1;
+                    }
+                }
+                if (t >= 1) {
+                    spec_ssd += new_ssd;
+                    spec_host += new_host;
+                }
+                keep = t + 1;
+            }
+            if (keep < 1) {
+                keep = 1;
+            }
+            if (keep < nemo_vp) {
+                nemo_vp = keep;
+            }
+            plan_tokens = nemo_vp;
+            truncated_layer = (plan_tokens < n_tokens);
+        }
+#endif
+        const size_t plan_elem = (size_t) plan_tokens * (size_t) n_used;
         size_t n_hit = 0;
-        if (!g.lru.plan(il, ids_ptr, (size_t) n_elem, n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+        if (!g.lru.plan(il, ids_ptr, plan_elem, plan_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         const uint64_t nemo_t_plan = nemo_obs ? now_ns() : 0;
@@ -2892,7 +2968,8 @@ struct llama_moe_cache::impl {
         size_t bytes;
 #if defined(__linux__) && defined(GGML_USE_CUDA)
         if (pager) {
-            pager->start(il, g.lru, fills, nemo_old_keys, overlap, n_tokens == 1);
+            const bool keep_compact = n_tokens == 1 || (pager->n35_mt && n_tokens <= 16);
+            pager->start(il, g.lru, fills, nemo_old_keys, overlap, n_tokens == 1, keep_compact, (int) plan_tokens);
             if (nemo_groups && n_tokens == 1) {
                 GGML_ASSERT(n_used == 10);
                 nemo_groups->plan(*pager, g.lru.slot_map[il], ids_ptr, fills);
@@ -3033,7 +3110,7 @@ struct llama_moe_cache::impl {
         }
 
         const size_t n_exp = (size_t) l.slot_map->ne[1];
-        if (overlap && nemo_single_pass && n_tokens == 1) {
+        if (overlap && nemo_single_pass && (n_tokens == 1 || (nemo_mt_overlap && n_tokens <= 16))) {
 #if defined(__linux__) && defined(GGML_USE_CUDA)
             if (n28_m1_active) {
                 for (const auto & f : fills) {
@@ -3088,6 +3165,14 @@ struct llama_moe_cache::impl {
 #endif
             {
                 std::memcpy(l.slot_map_fill->data, g.lru.slot_map[il], ggml_nbytes(l.slot_map_fill));
+                if (truncated_layer) {
+                    int32_t * fm = (int32_t *) l.slot_map_fill->data;
+                    for (size_t e = 0; e < n_exp; ++e) {
+                        if (fm[e] >= g.n_slots) {
+                            fm[e] = -1;
+                        }
+                    }
+                }
                 l.fill_dirty = true;
                 ggml_backend_tensor_set_async(backend, dst, l.slot_map_fill->data, 0, ggml_nbytes(l.slot_map_fill));
             }
@@ -3138,6 +3223,14 @@ struct llama_moe_cache::impl {
             ggml_backend_tensor_set_async(backend, dst, dst_slots, 0, ggml_nbytes(l.slot_map));
         } else {
             std::memcpy(l.slot_map->data, g.lru.slot_map[il], ggml_nbytes(l.slot_map));
+            if (truncated_layer) {
+                int32_t * dm = (int32_t *) l.slot_map->data;
+                for (size_t e = 0; e < n_exp; ++e) {
+                    if (dm[e] >= g.n_slots) {
+                        dm[e] = -1;
+                    }
+                }
+            }
             ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
         }
 
@@ -3795,6 +3888,11 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     } else if (max_overlap > 0) {
         max_overlap = 1;
     }
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    if (pimpl->nemo_mt_overlap && pimpl->nemo_single_pass && pimpl->pager && pimpl->pager->n35_mt && max_overlap > 0) {
+        max_overlap = 16;
+    }
+#endif
     pimpl->layers[il].overlap_max_tokens = max_overlap;
     if (selected_experts->ne[1] <= max_overlap && pimpl->layers[il].slot_map_fill != nullptr) {
         ggml_tensor * fslots = ggml_get_rows(ctx0, pimpl->layers[il].slot_map_fill, ids);
@@ -3847,7 +3945,7 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
         return ggml_get_rows(g.ctx0, n.out, lookup.fill_slots);
     }
 #endif
-    if (pimpl->nemo_single_pass && selected_experts->ne[1] == 1 && lookup.fill_slots) {
+    if (pimpl->nemo_single_pass && (selected_experts->ne[1] == 1 || (pimpl->nemo_mt_overlap && selected_experts->ne[1] <= 16)) && lookup.fill_slots) {
         // Launch the mixer and shared FFN before the fence, then evaluate all routed experts together.
         if (extra_overlap) {
             ggml_build_forward_expand(g.gf, extra_overlap);
@@ -4156,6 +4254,26 @@ void llama_moe_cache::nemo_begin_ubatch(const int32_t * tokens, int32_t n_tokens
 #endif
 }
 
+void llama_moe_cache::nemo_begin_verify(int32_t n_tokens) {
+    pimpl->nemo_verify_active = (n_tokens >= 2 && n_tokens <= 16);
+    pimpl->nemo_vp = n_tokens;
+    if (pimpl->nemo_verify_active && (pimpl->nemo_lt_budget >= 0 || pimpl->nemo_lt_host_budget >= 0)) {
+        pimpl->nemo_lt_rounds++;
+        pimpl->nemo_lt_orig += (uint64_t) n_tokens;
+    }
+}
+
+void llama_moe_cache::nemo_end_verify() {
+    if (pimpl->nemo_verify_active && (pimpl->nemo_lt_budget >= 0 || pimpl->nemo_lt_host_budget >= 0)) {
+        pimpl->nemo_lt_kept += (uint64_t) pimpl->nemo_vp;
+    }
+    pimpl->nemo_verify_active = false;
+}
+
+int32_t llama_moe_cache::nemo_valid_prefix() const {
+    return pimpl->nemo_vp;
+}
+
 bool llama_moe_cache::nemo_pager_borrow(nemo_borrow_info & out) const {
 #if defined(__linux__) && defined(GGML_USE_CUDA)
     if (!pimpl->pager || pimpl->groups.empty()) return false;
@@ -4453,15 +4571,38 @@ void llama_moe_cache::nemo_pager_log_io_stats(const char * tag) const {
 #if defined(__linux__) && defined(GGML_USE_CUDA)
     if (!pimpl->pager) return;
     const auto & p = *pimpl->pager;
-    fprintf(stderr, "fluxaeros-expert[%s]: ssd_read=%.2f MB completed=%llu host_hits=%zu saves=%zu pf_sub=%llu pf_hit=%llu pf_ot=%llu pf_waste=%llu\n",
+    fprintf(stderr, "fluxaeros-expert[%s]: ssd_read=%.2f MB completed=%llu host_hits=%zu saves=%zu tot_host=%llu tot_saves=%llu tot_ssd=%llu pf_sub=%llu pf_hit=%llu pf_ot=%llu pf_waste=%llu\n",
         tag ? tag : "summary",
         p.completed_bytes / 1e6,
         (unsigned long long) p.completed_reads,
         p.host_hits, p.saves,
+        (unsigned long long) p.tot_host_hits,
+        (unsigned long long) p.tot_saves,
+        (unsigned long long) p.tot_ssd_fills,
         (unsigned long long) p.pf_submitted,
         (unsigned long long) p.pf_hits,
         (unsigned long long) p.pf_ontime,
         (unsigned long long) p.pf_wasted);
+    for (int nt = 1; nt <= 16; ++nt) {
+        const auto & b = p.mt_union[nt];
+        if (!b.calls) continue;
+        fprintf(stderr, "fluxaeros-union[nt=%d]: calls=%llu sel=%.1f uniq=%.1f gpu=%.1f host=%.1f ssd=%.1f ssd_mb=%.2f\n",
+            nt, (unsigned long long) b.calls,
+            double(b.total_sel) / b.calls,
+            double(b.uniq_sel) / b.calls,
+            double(b.gpu_hit) / b.calls,
+            double(b.host_fill) / b.calls,
+            double(b.ssd_fill) / b.calls,
+            b.read_bytes / 1e6);
+    }
+    if (pimpl->nemo_lt_rounds > 0) {
+        fprintf(stderr, "fluxaeros-lazy-tail[%s]: rounds=%llu avg_orig=%.2f avg_kept=%.2f budget=%d host_budget=%d min_prefix=%d\n",
+            tag ? tag : "summary",
+            (unsigned long long) pimpl->nemo_lt_rounds,
+            double(pimpl->nemo_lt_orig) / pimpl->nemo_lt_rounds,
+            double(pimpl->nemo_lt_kept) / pimpl->nemo_lt_rounds,
+            pimpl->nemo_lt_budget, pimpl->nemo_lt_host_budget, pimpl->nemo_lt_min_prefix);
+    }
     if (p.sched) p.sched->log_summary(tag);
     fflush(stderr);
 #else
