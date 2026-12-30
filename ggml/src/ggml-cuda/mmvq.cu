@@ -20,6 +20,27 @@ static __device__ __forceinline__ float n35_dot(const void * bank, const block_q
     const float d = ggml_cuda_e8m0_to_fp32(e) * 0.5f * __low2float(y->ds);
     return d * sumi;
 }
+
+static __global__ void n35_up_mv(const void * bank, const block_q8_1 * activation, const int32_t * ids, float * dst) {
+    constexpr int width = ggml_cuda_get_physical_warp_size() / 2;
+    const int rank = blockIdx.y;
+    const int slot = ids[rank];
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / width;
+    const int lane = threadIdx.x % width;
+    const int i = lane / 2;
+    const int iqs = 2 * (lane & 1);
+    float sum = 0.0f;
+    if (slot >= 0) {
+        // Match the MMVQ inter-warp add before its first XOR shuffle. Do not contract these products into FMAs.
+        const float a = n35_dot(bank, activation + i, slot, row * 24 + i, iqs, true);
+        const float b = n35_dot(bank, activation + i + 16, slot, row * 24 + i + 16, iqs, true);
+        const float c = n35_dot(bank, activation + i + 8, slot, row * 24 + i + 8, iqs, true);
+        sum = warp_reduce_sum<width>(__fadd_rn(__fadd_rn(a, b), c));
+    }
+    if (lane == 0) {
+        dst[rank * 4096 + row] = sum;
+    }
+}
 #endif
 
 #include <atomic>
@@ -2122,6 +2143,11 @@ void ggml_cuda_mul_mat_vec_q(
     const bool compact = compact_up && (src0->data == compact_up || src0->data == n29_bank.load());
     if (compact && ncols_dst == 1) {
         GGML_ASSERT(ids && !fusion && ne03 == 1 && ne3 == 1 && nchannels_dst == 10 && src0->type == GGML_TYPE_MXFP4);
+        if (src0->data == compact_up && ne00 == 768 && ne01 == 4096 && ne10 == 768 && nchannels_y == 1 &&
+                s01 == 24 && s02 == 98304 && stride_channel_dst == 4096 && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_AMPERE_GA10X) {
+            n35_up_mv<<<dim3(512, 10), 128, 0, stream>>>(src0->data, (const block_q8_1 *) src1_q8_1.get(), ids_d, dst_d);
+            return;
+        }
     }
     if (!compact && src0->data == n29_bank.load() && ids && ncols_dst == 1) {
         GGML_ASSERT(ne00 == 4096 && ne01 == 768 && nchannels_y == 10 && nchannels_dst == 10 && ne3 == 1 && s11 == 128 && src0->type == GGML_TYPE_MXFP4);
