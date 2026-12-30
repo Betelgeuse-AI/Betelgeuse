@@ -924,7 +924,15 @@ struct server_slot {
     int32_t spec_round_w = 0;
     int64_t spec_round_t_draft_us = 0;
     int64_t spec_round_t_after_draft_us = 0;
-    std::array<uint32_t, 8> spec_width_counts = {};
+    std::array<uint32_t, 16> spec_width_counts = {};
+    std::vector<llama_token> spec_draft_cache;
+    std::vector<float>       spec_draft_conf_cache;
+    std::vector<std::vector<llama_token_data>> spec_draft_q_cache;
+    llama_token spec_draft_cache_anchor = LLAMA_TOKEN_NULL;
+    std::array<double, 15> spec_pos_hit = {};
+    std::array<double, 15> spec_pos_try = {};
+    int32_t spec_fb_probe_cnt = 0;
+    uint32_t spec_draft_reused = 0;
     uint32_t spec_pre_fallback = 0;
     uint32_t spec_post_fallback = 0;
     int64_t spec_adapt_draft_us_sum = 0;
@@ -1108,6 +1116,14 @@ struct server_slot {
         spec_round_t_draft_us = 0;
         spec_round_t_after_draft_us = 0;
         spec_width_counts.fill(0);
+        spec_draft_cache.clear();
+        spec_draft_conf_cache.clear();
+        spec_draft_q_cache.clear();
+        spec_draft_cache_anchor = LLAMA_TOKEN_NULL;
+        spec_pos_hit.fill(0.0);
+        spec_pos_try.fill(0.0);
+        spec_fb_probe_cnt = 0;
+        spec_draft_reused = 0;
         spec_pre_fallback = 0;
         spec_post_fallback = 0;
         spec_adapt_draft_us_sum = 0;
@@ -1496,6 +1512,11 @@ struct server_slot {
             SLT_INF(*this,
                     "draft acceptance = %0.5f (%5d accepted / %5d generated), mean len = %5.2f\n",
                     draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len);
+            if (!acceptance_rates_per_pos.empty()) {
+                fprintf(stderr, "n39-acc[slot=%d]: rounds=%d acc=%d gen=%d mean=%.3f pos=[%s]\n",
+                        id, n_draft_verif_steps, n_draft_accepted, n_draft_total, mean_acc_len,
+                        acceptance_rates_per_pos.c_str());
+            }
             SLT_TRC(*this,
                     "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
         }
@@ -1505,11 +1526,18 @@ struct server_slot {
             w_sum += c;
         }
         if (w_sum > 0) {
+            std::string wc_str;
+            for (size_t i = 0; i < spec_width_counts.size(); ++i) {
+                if (spec_width_counts[i] > 0) {
+                    if (!wc_str.empty()) {
+                        wc_str += ",";
+                    }
+                    wc_str += string_format("%zu:%u", i, spec_width_counts[i]);
+                }
+            }
             SLT_INF(*this,
-                    "adaptive dflash2 = rounds=%u widths=[%u,%u,%u,%u,%u,%u,%u,%u] pre_fb=%u post_fb=%u draft_ms=%.2f rem_ms=%.2f\n",
-                    w_sum,
-                    spec_width_counts[0], spec_width_counts[1], spec_width_counts[2], spec_width_counts[3],
-                    spec_width_counts[4], spec_width_counts[5], spec_width_counts[6], spec_width_counts[7],
+                    "adaptive dflash2 = rounds=%u reused=%u widths=[%s] pre_fb=%u post_fb=%u draft_ms=%.2f rem_ms=%.2f\n",
+                    w_sum, spec_draft_reused, wc_str.c_str(),
                     spec_pre_fallback, spec_post_fallback,
                     (double) spec_adapt_draft_us_sum / (1000.0 * w_sum),
                     (double) spec_adapt_rem_us_sum / (1000.0 * w_sum));
@@ -1834,15 +1862,26 @@ private:
     bool spec_dflash2_serial = false;
     bool spec_dflash2_batch = false;
     bool spec_dflash2_adaptive = false;
+    int32_t last_verify_valid_prefix = 0;
 
     struct dflash2_adaptive_cost {
-        double draft_ms  = 3.45;
-        double switch_ms = 5.00;
+        bool   is_nemo     = false;
+        bool   reuse_draft = false;
+        int    probe_every = 8;
+        double draft_ms    = 3.45;
+        double switch_ms   = 5.00;
         double switch_amort = 0.80;
-        double rem_ms[8] = {15.86, 20.18, 23.54, 26.51, 29.67, 32.54, 35.05, 37.63};
-        static constexpr double rem_init[8] = {15.86, 20.18, 23.54, 26.51, 29.67, 32.54, 35.05, 37.63};
+        double rem_ms[16]  = {15.86, 20.18, 23.54, 26.51, 29.67, 32.54, 35.05, 37.63,
+                              40.0, 42.5, 45.0, 47.5, 50.0, 52.5, 55.0, 57.5};
+        double rem_init[16] = {15.86, 20.18, 23.54, 26.51, 29.67, 32.54, 35.05, 37.63,
+                               40.0, 42.5, 45.0, 47.5, 50.0, 52.5, 55.0, 57.5};
+        static constexpr double nemo_rem_init[16] = {
+            94.0, 175.0, 235.0, 290.0, 335.0, 385.0, 430.0, 480.0,
+            525.0, 580.0, 635.0, 690.0, 740.0, 790.0, 840.0, 890.0
+        };
         // held-out causal survival calibration across depths 1..7 from Q2.3F
         static constexpr double cal_shrink[7] = {1.000, 0.995, 0.985, 0.970, 0.960, 0.950, 0.940};
+        std::vector<int> cand_widths;
 
         int32_t cooldown_streak     = 0;
         int32_t cooldown_len        = 0;
@@ -1850,24 +1889,68 @@ private:
         bool    allow_post_fallback = true;
         int     trace_level         = 0;
 
-        void init() {
+        void init(bool nemo = false) {
+            is_nemo = nemo;
+            if (is_nemo) {
+                draft_ms = 8.0;
+                switch_ms = 0.0;
+                switch_amort = 0.0;
+                reuse_draft = false;
+                for (int i = 0; i < 16; ++i) {
+                    rem_init[i] = nemo_rem_init[i];
+                    rem_ms[i]   = nemo_rem_init[i];
+                }
+                cand_widths = { 1, 2, 3, 4, 6, 8, 12, 15 };
+            } else {
+                cand_widths = { 1, 2, 3, 4, 5, 6, 7 };
+            }
             if (const char * e = std::getenv("BEL_DFLASH2_COOLDOWN_STREAK")) { cooldown_streak = std::max(0, std::atoi(e)); }
             if (const char * e = std::getenv("BEL_DFLASH2_COOLDOWN_LEN"))    { cooldown_len    = std::max(0, std::atoi(e)); }
             if (const char * e = std::getenv("BEL_DFLASH2_PRE_FALLBACK"))    { allow_pre_fallback  = std::atoi(e) != 0; }
             if (const char * e = std::getenv("BEL_DFLASH2_POST_FALLBACK"))   { allow_post_fallback = std::atoi(e) != 0; }
             if (const char * e = std::getenv("BEL_DFLASH2_SWITCH_MS"))       { switch_ms = std::clamp(std::atof(e), 0.0, 12.0); }
             if (const char * e = std::getenv("BEL_DFLASH2_SWITCH_AMORT"))    { switch_amort = std::clamp(std::atof(e), 0.0, 1.0); }
+            if (const char * e = std::getenv("BEL_DFLASH2_REUSE_DRAFT"))     { reuse_draft = std::atoi(e) != 0; }
+            if (const char * e = std::getenv("BEL_DFLASH2_PROBE_EVERY"))     { probe_every = std::max(1, std::atoi(e)); }
+            if (const char * e = std::getenv("BEL_DFLASH2_CAND_WIDTHS"); e && *e) {
+                cand_widths.clear();
+                const char * p = e;
+                while (*p) {
+                    char * end = nullptr;
+                    long v = std::strtol(p, &end, 10);
+                    if (end == p) {
+                        break;
+                    }
+                    if (v >= 1 && v <= 15) {
+                        cand_widths.push_back((int) v);
+                    }
+                    p = (*end == ',') ? end + 1 : end;
+                }
+                if (cand_widths.empty()) {
+                    cand_widths = { 1, 2, 3, 4, 6, 8 };
+                }
+            }
             if (const char * e = std::getenv("BEL_ADAPTIVE_TRACE"))          { trace_level = std::atoi(e); }
         }
 
         void update_draft(double ms) {
-            if (ms >= 1.0 && ms <= 12.0) {
-                draft_ms = 0.95 * draft_ms + 0.05 * ms;
+            const double hi = is_nemo ? 50.0 : 12.0;
+            const double alpha = is_nemo ? 0.15 : 0.05;
+            if (ms >= 1.0 && ms <= hi) {
+                draft_ms = (1.0 - alpha) * draft_ms + alpha * ms;
             }
         }
 
         void update_rem(int w, int prev_w, double ms) {
-            if (w < 0 || w > 7) {
+            const int w_max = is_nemo ? 15 : 7;
+            if (w < 0 || w > w_max) {
+                return;
+            }
+            if (is_nemo) {
+                if (ms < 15.0 || ms > 2500.0) {
+                    return;
+                }
+                rem_ms[w] = 0.75 * rem_ms[w] + 0.25 * ms;
                 return;
             }
             const double lo = 0.70 * rem_init[w];
@@ -1892,9 +1975,15 @@ private:
             return 1.0 / (rem_ms[0] + sw0);
         }
 
-        bool should_pre_fallback(const server_slot & slot) const {
+        bool should_pre_fallback(server_slot & slot) const {
             if (!allow_pre_fallback) {
                 return false;
+            }
+            if (is_nemo && slot.spec_last_w == 0) {
+                if (++slot.spec_fb_probe_cnt >= probe_every) {
+                    slot.spec_fb_probe_cnt = 0;
+                    return false;
+                }
             }
             if (slot.spec_cooldown_left > 0) {
                 return true;
@@ -1908,18 +1997,29 @@ private:
             return false;
         }
 
-        int select_width(const server_slot & slot, int n_min_cand, int n_draft) const {
+        int select_width(const server_slot & slot, int n_min_cand, int n_draft, bool reused = false) const {
             if (n_draft <= 0 || (int) slot.spec_draft_conf.size() < n_draft) {
                 return n_draft;
             }
             const int prev_w = slot.spec_last_w;
-            double exp_comm[8] = {1.0, 0, 0, 0, 0, 0, 0, 0};
+            const int lim = std::min(is_nemo ? 15 : 7, n_draft);
+            double exp_comm[16] = {};
+            exp_comm[0] = 1.0;
             double prod = 1.0;
-            const int lim = std::min(7, n_draft);
             for (int k = 1; k <= lim; ++k) {
-                prod *= (double) slot.spec_draft_conf[k - 1];
-                const double p_surv = std::clamp(prod * cal_shrink[k - 1], 0.0, 1.0);
-                exp_comm[k] = exp_comm[k - 1] + p_surv;
+                double pk = (double) slot.spec_draft_conf[k - 1];
+                if (is_nemo) {
+                    const double emp = slot.spec_pos_try[k - 1] >= 2.0
+                            ? (slot.spec_pos_hit[k - 1] / slot.spec_pos_try[k - 1])
+                            : pk;
+                    pk = std::clamp(0.55 * pk + 0.45 * emp, 0.02, 0.995);
+                    prod *= pk;
+                    exp_comm[k] = exp_comm[k - 1] + prod;
+                } else {
+                    prod *= pk;
+                    const double p_surv = std::clamp(prod * cal_shrink[k - 1], 0.0, 1.0);
+                    exp_comm[k] = exp_comm[k - 1] + p_surv;
+                }
             }
             int best_w = 0;
             double best_rate = -1.0;
@@ -1927,13 +2027,21 @@ private:
                 best_rate = ord_rate_for(prev_w);
                 best_w = 0;
             }
-            for (int w = std::max(1, n_min_cand); w <= lim; ++w) {
+            const int w_min = std::max(1, n_min_cand);
+            for (int w : cand_widths) {
+                if (w < w_min || w > lim) {
+                    continue;
+                }
                 const double sw = (prev_w >= 0 && prev_w != w) ? eff_switch_ms() : 0.0;
-                const double rate = exp_comm[w] / (rem_ms[w] + sw);
+                const double d_cost = (is_nemo && reused) ? 0.0 : (is_nemo ? draft_ms * 0.5 : 0.0);
+                const double rate = exp_comm[w] / (d_cost + rem_ms[w] + sw);
                 if (rate > best_rate) {
                     best_rate = rate;
                     best_w = w;
                 }
+            }
+            if (best_w == 0 && !allow_post_fallback) {
+                best_w = w_min;
             }
             return best_w;
         }
@@ -3051,7 +3159,7 @@ public:
             spec_dflash2_adaptive = spec_dflash2_batch && params_base.speculative.dflash2_adaptive &&
                     params_base.speculative.draft.n_max > params_base.speculative.draft.n_min &&
                     (!env_adapt || std::atoi(env_adapt) != 0);
-            dflash2_cost.init();
+            dflash2_cost.init(std::string_view(target_arch) == "nemochonk");
             if (spec_dflash2_adaptive) {
                 SRV_INF("%s (n_min=%d, n_max=%d, switch_ms=%.2f, cooldown=%d/%d)\n",
                         "Qwen4 DFlash2 uses confidence-driven adaptive verification",
@@ -6222,6 +6330,55 @@ public:
                     } else {
                         GGML_ASSERT(slot.spec_i_batch.empty());
 
+                        if (spec_dflash2_adaptive && dflash2_cost.reuse_draft &&
+                                !slot.spec_draft_cache.empty() && slot.sampled == slot.spec_draft_cache_anchor) {
+                            slot.spec_draft = std::move(slot.spec_draft_cache);
+                            slot.spec_draft_conf = std::move(slot.spec_draft_conf_cache);
+                            slot.spec_draft_q = std::move(slot.spec_draft_q_cache);
+                            slot.spec_draft_cache.clear();
+                            slot.spec_draft_conf_cache.clear();
+                            slot.spec_draft_q_cache.clear();
+                            slot.spec_draft_cache_anchor = LLAMA_TOKEN_NULL;
+                            const int w_pick = dflash2_cost.select_width(
+                                    slot, params_base.speculative.draft.n_min, (int) slot.spec_draft.size(), true);
+                            if (w_pick > 0 && w_pick < (int) slot.spec_draft.size()) {
+                                if (w_pick + 1 < (int) slot.spec_draft.size()) {
+                                    slot.spec_draft_cache_anchor = slot.spec_draft[w_pick];
+                                    slot.spec_draft_cache.assign(slot.spec_draft.begin() + w_pick + 1, slot.spec_draft.end());
+                                    if (slot.spec_draft_conf.size() > (size_t) (w_pick + 1)) {
+                                        slot.spec_draft_conf_cache.assign(slot.spec_draft_conf.begin() + w_pick + 1, slot.spec_draft_conf.end());
+                                    }
+                                    if (slot.spec_draft_q.size() > (size_t) (w_pick + 1)) {
+                                        slot.spec_draft_q_cache.assign(slot.spec_draft_q.begin() + w_pick + 1, slot.spec_draft_q.end());
+                                    }
+                                }
+                                slot.spec_draft.resize(w_pick);
+                                if (slot.spec_draft_conf.size() > (size_t) w_pick) {
+                                    slot.spec_draft_conf.resize(w_pick);
+                                }
+                                if (slot.spec_draft_q.size() > (size_t) w_pick) {
+                                    slot.spec_draft_q.resize(w_pick);
+                                }
+                            }
+                            slot.spec_draft_reused++;
+                            slot.spec_width_counts[std::clamp(w_pick, 0, 15)]++;
+                            slot.spec_round_drafted = false;
+                            slot.spec_round_active = true;
+                            slot.spec_round_w = w_pick;
+                            slot.spec_round_t_draft_us = 0;
+                            if (w_pick == 0) {
+                                slot.spec_post_fallback++;
+                                slot.spec_draft.clear();
+                                slot.spec_draft_q.clear();
+                            }
+                            slot.stats.n_draft_tokens += slot.spec_draft.size();
+                            return;
+                        }
+                        slot.spec_draft_cache.clear();
+                        slot.spec_draft_conf_cache.clear();
+                        slot.spec_draft_q_cache.clear();
+                        slot.spec_draft_cache_anchor = LLAMA_TOKEN_NULL;
+
                         if (spec_dflash2_adaptive && dflash2_cost.should_pre_fallback(slot)) {
                             if (slot.spec_cooldown_left > 0) {
                                 --slot.spec_cooldown_left;
@@ -6310,7 +6467,7 @@ public:
 
             if (spec_dflash2_adaptive && !spec_dflash2_serial && !draft.empty()) {
                 const int w_pick = dflash2_cost.select_width(slot, params_base.speculative.draft.n_min, (int) draft.size());
-                slot.spec_width_counts[w_pick]++;
+                slot.spec_width_counts[std::clamp(w_pick, 0, 15)]++;
                 slot.spec_round_drafted = true;
                 slot.spec_round_active = true;
                 slot.spec_round_w = w_pick;
@@ -6320,6 +6477,16 @@ public:
                     draft.clear();
                     slot.spec_draft_q.clear();
                 } else if (w_pick < (int) draft.size()) {
+                    if (dflash2_cost.reuse_draft && w_pick + 1 < (int) draft.size()) {
+                        slot.spec_draft_cache_anchor = draft[w_pick];
+                        slot.spec_draft_cache.assign(draft.begin() + w_pick + 1, draft.end());
+                        if (slot.spec_draft_conf.size() > (size_t) (w_pick + 1)) {
+                            slot.spec_draft_conf_cache.assign(slot.spec_draft_conf.begin() + w_pick + 1, slot.spec_draft_conf.end());
+                        }
+                        if (slot.spec_draft_q.size() > (size_t) (w_pick + 1)) {
+                            slot.spec_draft_q_cache.assign(slot.spec_draft_q.begin() + w_pick + 1, slot.spec_draft_q.end());
+                        }
+                    }
                     draft.resize(w_pick);
                     if (!slot.spec_draft_q.empty()) {
                         slot.spec_draft_q.resize(w_pick);
@@ -7306,6 +7473,12 @@ public:
                 return;
             }
             ret = llama_process(ctx_tgt, process_type, batch.view.get());
+            if (ret == 0 && process_type == LLAMA_PROCESS_TYPE_VERIFY && n_view >= 2 && n_view <= 16) {
+                const int32_t vp = llama_nemo_valid_prefix(ctx_tgt);
+                last_verify_valid_prefix = (vp >= 1 && vp <= n_view) ? vp : n_view;
+            } else {
+                last_verify_valid_prefix = n_view;
+            }
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
@@ -7370,7 +7543,17 @@ public:
         if (spec) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
-                ok = common_speculative_process(spec.get(), batch.view);
+                if (process_type == LLAMA_PROCESS_TYPE_VERIFY && last_verify_valid_prefix >= 1 &&
+                        last_verify_valid_prefix < n_view && !batch.has_embd()) {
+                    common_batch valid_view(ctx_tgt);
+                    for (int32_t i = 0; i < last_verify_valid_prefix; ++i) {
+                        const auto & tk = batch.tokens[off + i];
+                        valid_view.add(tk.token, tk.pos[0], tk.id_slot, false);
+                    }
+                    ok = common_speculative_process(spec.get(), valid_view);
+                } else {
+                    ok = common_speculative_process(spec.get(), batch.view);
+                }
             });
 
             if (!ok) {
@@ -7649,12 +7832,24 @@ public:
             }
 
             // save the original draft size
-            const size_t n_draft = slot.spec_draft.size();
+            const size_t n_draft_orig = slot.spec_draft.size();
 
-            GGML_ASSERT(n_draft > 0);
+            GGML_ASSERT(n_draft_orig > 0);
 
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
+
+            const size_t eff_prefix = (last_verify_valid_prefix >= 1 && (size_t) last_verify_valid_prefix < spec_i_batch.size())
+                    ? (size_t) last_verify_valid_prefix : spec_i_batch.size();
+            const size_t eff_draft = eff_prefix - 1;
+            if (eff_prefix < spec_i_batch.size()) {
+                spec_i_batch.resize(eff_prefix);
+                slot.spec_draft.resize(eff_draft);
+                if (!slot.spec_draft_q.empty() && slot.spec_draft_q.size() > eff_draft) {
+                    slot.spec_draft_q.resize(eff_draft);
+                }
+            }
+            const size_t n_draft = slot.spec_draft.size();
 
             // Bounded replay trims the state in place and keeps the accepted sampler history.
             const bool use_ckpt_tgt =
@@ -7722,7 +7917,7 @@ public:
                 }
 
                 if (trace > 0) {
-                    SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
+                    SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft_orig);
                 }
 
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
@@ -7753,7 +7948,7 @@ public:
             }
 
             // add accepted tokens to the prompt
-            slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
+            slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft_orig);
             slot.prompt.tokens.insert({ids.begin(), ids.end() - 1});
 
             slot.sampled = ids.back(); // last accepted token
@@ -7762,6 +7957,19 @@ public:
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
 
             if (spec_dflash2_adaptive && slot.spec_round_active) {
+                for (size_t i = 0; i < n_draft && i < slot.spec_pos_try.size(); ++i) {
+                    if (i > n_accepted) {
+                        break;
+                    }
+                    slot.spec_pos_try[i] = 0.90 * slot.spec_pos_try[i] + 1.0;
+                    slot.spec_pos_hit[i] = 0.90 * slot.spec_pos_hit[i] + ((i < n_accepted) ? 1.0 : 0.0);
+                }
+                if (n_accepted < n_draft) {
+                    slot.spec_draft_cache.clear();
+                    slot.spec_draft_conf_cache.clear();
+                    slot.spec_draft_q_cache.clear();
+                    slot.spec_draft_cache_anchor = LLAMA_TOKEN_NULL;
+                }
                 const int64_t t_now = ggml_time_us();
                 const int64_t rem_us = t_now - slot.spec_round_t_after_draft_us;
                 dflash2_cost.update_rem(slot.spec_round_w, slot.spec_last_w, (double) rem_us / 1000.0);
