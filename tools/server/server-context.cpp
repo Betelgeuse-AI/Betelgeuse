@@ -7062,9 +7062,15 @@ public:
                         // a misaligned replay can flip near-tie greedy tokens
                         // even though the restored state is equivalent.
                         const int32_t ub = std::max<int32_t>(1, (int32_t) llama_n_ubatch(ctx_tgt));
+                        // a snapshot is kept by position. the tokens of an image share positions, so the number of
+                        // tokens before it is another number, and a snapshot from inside an image has none
+                        const auto n_tokens_at = [&](llama_pos pos) -> int64_t {
+                            const size_t n = slot.prompt.tokens.size_up_to_pos(pos);
+                            return slot.prompt.tokens.pos_next((int64_t) n) == pos ? (int64_t) n : -1;
+                        };
                         auto snap_it = slot.recr_snaps.rend();
                         for (auto it = slot.recr_snaps.rbegin(); it != slot.recr_snaps.rend(); ++it) {
-                            if (it->first > p0) {
+                            if (it->first > p0 || n_tokens_at(it->first) < 0) {
                                 continue;
                             }
                             if (snap_it == slot.recr_snaps.rend()) {
@@ -7078,6 +7084,7 @@ public:
                         if (snap_it != slot.recr_snaps.rend()) {
                             auto it = snap_it;
                             const llama_pos snap_pos = it->first;
+                            const int64_t   n_keep   = n_tokens_at(snap_pos);
                             const bool attn_ok = llama_attn_seq_rm(ctx_tgt, slot.id, snap_pos, -1);
                             const bool set_ok = attn_ok && llama_recurrent_snapshot_set(ctx_tgt, slot.id, it->second.data(), it->second.size());
                             if (attn_ok && set_ok) {
@@ -7086,8 +7093,8 @@ public:
                                 }
                                 SLT_WRN(slot, "partial truncate at [%d, end) restored from recurrent snapshot at %d (replay %d tokens)\n",
                                         (int) p0, (int) snap_pos, (int) (p0 - snap_pos));
-                                slot.prompt.tokens.keep_first(snap_pos);
-                                slot.stats.n_prompt_cached = snap_pos;
+                                slot.prompt.tokens.keep_first((size_t) n_keep);
+                                slot.stats.n_prompt_cached = n_keep;
                                 while (!slot.recr_snaps.empty() && slot.recr_snaps.back().first > snap_pos) {
                                     slot.recr_snaps.pop_back();
                                 }
@@ -7290,7 +7297,7 @@ public:
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
                         slot.state = SLOT_STATE_DONE_PROMPT;
-                        slot.recr_prompt_end = slot.task->n_tokens();
+                        slot.recr_prompt_end = slot.task->tokens.pos_next(); // a position: with images less than the number of tokens
 
                         GGML_ASSERT(batch.size() > 0);
 
@@ -7622,7 +7629,7 @@ public:
         // capture at the largest ubatch-aligned position not past the prompt
         // end: replaying from there reproduces the original batch grid
         const int32_t ub = std::max<int32_t>(1, (int32_t) llama_n_ubatch(ctx_tgt));
-        const llama_pos prompt_total = slot.task->n_tokens();
+        const llama_pos prompt_total = slot.task->tokens.pos_next();
         const llama_pos aligned_target = prompt_total > 0 ? (prompt_total / ub) * ub : -1;
         const bool at_aligned = aligned_target > 0 && pnext >= aligned_target && last < aligned_target;
         if (!force && !crossed && !at_prompt_end && !at_aligned) {
