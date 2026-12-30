@@ -1,0 +1,100 @@
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -2523,7 +2523,9 @@
+ #if defined(__linux__) && defined(GGML_USE_CUDA)
+             if (pager && l.has_fills) {
+                 const auto start = now_ns();
++                pager->n41('F', it_fill->second);
+                 pager->finish(d.wait_event, backend);
++                pager->n41('J', it_fill->second);
+                 nemo_sum_wait_ns += now_ns() - start;
+             }
+             if (pager && nemo_cpu_oracle) {
+@@ -2663,6 +2665,7 @@
+         const uint64_t nemo_between = (nemo_obs && nemo_last_copy_end_ns > 0 && nemo_t0 > nemo_last_copy_end_ns) ? (nemo_t0 - nemo_last_copy_end_ns) : 0;
+         ggml_backend_synchronize(backend);
+         const uint64_t nemo_t_sync = nemo_obs ? now_ns() : 0;
++        if (pager && n_tokens == 1) pager->n41('R', il);
+ #if defined(__linux__) && defined(GGML_USE_CUDA)
+         if (nemo_nm_copied) {
+             pager->reuse->observe_logits(il, g.lru.clock[il] + 1, nm_pin, 512);
+@@ -2822,6 +2825,23 @@
+         ) {
+             nemo_old_keys = g.lru.key_of;
+         }
++#if defined(__linux__) && defined(GGML_USE_CUDA)
++        if (il == 3 && pager && pager->n29 && pager->n29->compact && n_tokens == 1) {
++            static FILE * fp = getenv("N40_SEED") ? fopen(getenv("N40_SEED"), "wbx") : nullptr;
++            if (fp) {
++                uint8_t mask[28*512]{};
++                for (int block = 0; block < 40; ++block) {
++                    const int ord = pager->nss_moe_idx[block];
++                    if (ord < 0 || ord >= 28) continue;
++                    for (int e = 0; e < 512; ++e) {
++                        mask[ord*512 + e] = g.lru.slot_map[block][e] < g.lru.n_slots ||
++                            pager->directory[g.lru.make_key(block, e)] >= 0;
++                    }
++                }
++                if (fwrite(mask, 1, sizeof(mask), fp) != sizeof(mask)) abort();
++            }
++        }
++#endif
+         size_t n_hit = 0;
+         if (!g.lru.plan(il, ids_ptr, (size_t) n_elem, n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+@@ -2869,6 +2889,7 @@
+ #if defined(__linux__) && defined(GGML_USE_CUDA)
+         if (pager) {
+             pager->start(il, g.lru, fills, nemo_old_keys, overlap, n_tokens == 1);
++            pager->n41('P', il, fills.size());
+             if (nemo_cpu_oracle) {
+                 nemo_cpu_oracle->dma_busy.store(pager->host_hits + pager->saves >= 3, std::memory_order_relaxed);
+             }
+--- a/src/llama-nemo-pager.h
++++ b/src/llama-nemo-pager.h
+@@ -26,6 +26,14 @@
+
+ // One pager per CUDA context. The scheduler fences the previous layer before plan().
+ struct llama_nemo_pager {
++    static void n41(char event, int value, int extra = 0) {
++        static FILE * fp = getenv("N41_WATCH") ? fopen(getenv("N41_WATCH"), "wx") : nullptr;
++        if (!fp) return;
++        timespec ts{};
++        clock_gettime(CLOCK_REALTIME, &ts);
++        std::fprintf(fp, "%lld %c %d %d\n", (long long) ts.tv_sec * 1000000000 + ts.tv_nsec, event, value, extra);
++    }
++
+     static constexpr size_t projection = BEL_NEMO_EXPERT_BYTES / 2;
+     static constexpr size_t page = 4096;
+     static constexpr size_t stride = projection + page;
+@@ -1565,6 +1573,7 @@
+         if (cqe->res != int(t.length)) GGML_ABORT("Nemo short read: %d / %u", cqe->res, t.length);
+         ++completed_reads;
+         completed_bytes += cqe->res;
++        n41('C', t.slot, tag);
+         upload_demand(t);
+         io_uring_cqe_seen(&ring, cqe);
+         --pending;
+@@ -1845,11 +1854,14 @@
+                         const auto & f = fills[fi];
+                         char * stage = nss_stage(pending);
+                         const unsigned len = unsigned(nss_stride);
++                        n41('D', f.slot, f.expert);
+                         enqueue_nss_sqe_sync(nss_offset(layer, f.expert), len, stage, nullptr, true, f.slot);
+                         read_bytes += len;
+                     }
+                     cur_seg_qd_cap = -1;
++                    n41('S', layer, pending);
+                     submit();
++                    n41('E', layer, pending);
+                 }
+             }
+         }
+@@ -1905,6 +1917,7 @@
+                 }
+             }
+             if (src >= 0 && n29) {
++                n41('H', f.slot, f.expert);
+                 n29->load(f.slot, src, host(src, 0), borrow);
+             } else if (src >= 0) {
+                 if (!n28_gpu_is_col.empty() && !n28_host_is_col.empty()) {

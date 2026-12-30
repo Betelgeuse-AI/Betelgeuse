@@ -96,6 +96,10 @@ def run(args, name: str, prompt: str, length: int = 0) -> None:
     monitor.start()
     try:
         n19.wait_health(PORT, proc, timeout=240)
+        if name == 'agent':
+            import n41_session
+            n41_session.run(args.out, PORT)
+            return
         for domain, value in [(name, build_prompt_tokens(PORT, length, 'analysis') if length else prompt)] + ([('warm', WARM)] if name == 'transition' else []):
             result = complete(value)
             print(domain, {k: v for k, v in result.items() if k not in ('times', 'sectors')}, flush=True)
@@ -120,7 +124,9 @@ def main() -> None:
     args.out.mkdir(parents=True, exist_ok=True)
     print(args, flush=True)
     for name in args.cases:
-        if name in ('64k', '128k'):
+        if name == 'agent':
+            run(args, name, '')
+        elif name in ('64k', '128k'):
             run(args, name, '', int(name[:-1]) * 1024)
         else:
             run(args, name, dict(SHORT_PROMPTS)[name])
