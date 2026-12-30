@@ -3535,7 +3535,9 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
                 (custom.compute && !custom_graph_safe) ||
                 (iop_id && (std::strcmp(iop_id, "nemo_basinkv_mqa") == 0 ||
                             std::strcmp(iop_id, "nemo_basinkv_mqa_zc") == 0 ||
-                            std::strcmp(iop_id, "nemo_basinkv_mqa_sub_zc") == 0))) {
+                            std::strcmp(iop_id, "nemo_basinkv_mqa_sub_zc") == 0 ||
+                            std::strcmp(iop_id, "nemo_basinkv_mqa_sub_zc_mt") == 0 ||
+                            std::strcmp(iop_id, "nemo_idx_inf_topk") == 0))) {
             use_cuda_graph = false;
         }
         if ((node->op == GGML_OP_MOE_SLOT_RESOLVE_KICK || node->op == GGML_OP_MOE_SLOT_RESOLVE_WAIT ||

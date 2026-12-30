@@ -2484,6 +2484,241 @@ int32_t llama_basinkv::decode_append_gather_sub_zc_cb(
     return out_n;
 }
 
+const llama_basinkv::sub_zc_mt_cbs * llama_basinkv::get_sub_zc_mt_cbs() {
+    static const sub_zc_mt_cbs cbs = {
+        &llama_basinkv::decode_append_gather_sub_zc_mt_cb,
+        &llama_basinkv::decode_append_gather_sub_zc_cb,
+    };
+    return &cbs;
+}
+
+int32_t llama_basinkv::decode_append_gather_sub_zc_mt_cb(
+        void * self_void, int32_t il, int32_t n_tok, const int32_t * slots_in, int32_t n_kv,
+        const float * k_cur_f32, const float * v_cur_f32,
+        const int32_t * idxs, int32_t n_idxs, const uint16_t * mask_f16, int32_t mask_indexed,
+        int32_t * out_n_rows, const uint32_t ** out_k_refs, const uint32_t ** out_v_refs,
+        uint64_t * out_pool_dev_base, void ** out_ev_slot) {
+    auto * self = static_cast<llama_basinkv *>(self_void);
+    if (!self || !self->sub_zc_enabled || n_tok <= 0 || n_tok > 16 || !slots_in ||
+        !k_cur_f32 || !v_cur_f32 || !out_n_rows || !out_k_refs || !out_v_refs || !out_pool_dev_base) return -1;
+    {
+        std::lock_guard<std::mutex> lk(self->mu);
+        self->release_deferred_pins();
+    }
+    uint16_t k16[HEAD_DIM], v16[HEAD_DIM];
+    for (int32_t t = 0; t < n_tok; ++t) {
+        for (int32_t d = 0; d < HEAD_DIM; ++d) {
+            k16[d] = bkv_f32_to_f16(k_cur_f32[size_t(t) * HEAD_DIM + d]);
+            v16[d] = bkv_f32_to_f16(v_cur_f32[size_t(t) * HEAD_DIM + d]);
+        }
+        if (!self->append_row(il, slots_in[t], k16, v16)) return -1;
+    }
+
+    const double t0 = bkv_now_ms();
+    std::lock_guard<std::mutex> lk(self->mu);
+    const int32_t mi = self->layer_index(il);
+    if (mi < 0 || n_kv <= 0) return -1;
+    const int32_t count = idxs ? std::min(n_idxs, n_kv) : std::min(n_kv, self->topk_cap);
+    if (count > self->topk_cap) return -1;
+
+    const size_t total_elems = size_t(n_tok) * size_t(count);
+    const size_t cap_elems = size_t(n_tok) * size_t(self->topk_cap);
+    if (self->h_sub_refs_k_mt.size() < cap_elems) {
+        self->h_sub_refs_k_mt.resize(cap_elems);
+        self->h_sub_refs_v_mt.resize(cap_elems);
+    }
+
+    self->scratch_pinned.clear();
+    self->scratch_sub_reqs.clear();
+    self->scratch_k_slots.resize(total_elems);
+    self->scratch_v_slots.resize(total_elems);
+
+    auto unpin_all = [&]() {
+        for (int32_t ps : self->scratch_pinned) self->sub_slots[size_t(ps)].set_pinned(false);
+        self->scratch_pinned.clear();
+    };
+    auto pin_existing = [&](int32_t s) {
+        if (!self->sub_slots[size_t(s)].pinned()) {
+            self->sub_slots[size_t(s)].set_pinned(true);
+            self->sub_slots[size_t(s)].touch();
+            self->scratch_pinned.push_back(s);
+        }
+    };
+    auto idx_at = [&](int32_t t, int32_t i) -> int32_t {
+        return idxs ? idxs[size_t(t) * size_t(n_idxs) + size_t(i)] : i;
+    };
+    auto mask_at = [&](int32_t t, int32_t i, int32_t p) -> uint16_t {
+        if (!mask_f16) return uint16_t(0);
+        return mask_indexed
+            ? mask_f16[size_t(t) * size_t(n_idxs) + size_t(i)]
+            : mask_f16[size_t(t) * size_t(n_kv) + size_t(p)];
+    };
+
+    // Pass 1: pin all union-resident sub-pages before any eviction can occur.
+    for (int32_t t = 0; t < n_tok; ++t) {
+        for (int32_t i = 0; i < count; ++i) {
+            const size_t flat = size_t(t) * size_t(count) + size_t(i);
+            const int32_t p = idx_at(t, i);
+            if (p < 0 || p >= n_kv || p >= self->ctx_cap) {
+                self->scratch_k_slots[flat] = -1;
+                self->scratch_v_slots[flat] = -1;
+                continue;
+            }
+            const uint16_t m = mask_at(t, i, p);
+            if (!bkv_f16_is_finite(m)) {
+                self->scratch_k_slots[flat] = -1;
+                self->scratch_v_slots[flat] = -1;
+                continue;
+            }
+            if (!bkv_f16_is_zero(m)) {
+                unpin_all();
+                LLAMA_LOG_ERROR("basinkv: non-zero finite attention bias unsupported in sub_zc_mt\n");
+                return -1;
+            }
+            if (self->kv1k_mode || self->kv4k_mode) {
+                const uint32_t key = self->kv1k_mode ? self->make_kv1k_key(mi, p) : self->make_kv4k_key(mi, p >> 2);
+                const int32_t s = self->sub_dir[size_t(key)];
+                self->scratch_k_slots[flat] = s;
+                if (s >= 0) { pin_existing(s); self->st.row_hits++; }
+                else { self->st.row_misses++; }
+            } else {
+                const int32_t row_sp = p >> 3;
+                const int32_t ks = self->sub_dir[size_t(self->make_sub_key(mi, row_sp, 0))];
+                const int32_t vs = self->sub_dir[size_t(self->make_sub_key(mi, row_sp, 1))];
+                self->scratch_k_slots[flat] = ks;
+                self->scratch_v_slots[flat] = vs;
+                if (ks >= 0) pin_existing(ks);
+                if (vs >= 0) pin_existing(vs);
+                if (ks >= 0 && vs >= 0) self->st.row_hits++;
+                else self->st.row_misses++;
+            }
+        }
+    }
+
+    // Pass 2: allocate missing union sub-pages once and queue deduplicated SSD reads.
+    const size_t slot_bytes = self->kv1k_mode ? 1024 : SUBPAGE_BYTES;
+    for (int32_t t = 0; t < n_tok; ++t) {
+        for (int32_t i = 0; i < count; ++i) {
+            const size_t flat = size_t(t) * size_t(count) + size_t(i);
+            const int32_t p = idx_at(t, i);
+            if (p < 0 || p >= n_kv || p >= self->ctx_cap) continue;
+            if (mask_f16 && !bkv_f16_is_finite(mask_at(t, i, p))) continue;
+            if (self->kv1k_mode || self->kv4k_mode) {
+                int32_t s = self->scratch_k_slots[flat];
+                if (s < 0) {
+                    const uint32_t key = self->kv1k_mode ? self->make_kv1k_key(mi, p) : self->make_kv4k_key(mi, p >> 2);
+                    s = self->sub_dir[size_t(key)];
+                    if (s < 0) {
+                        self->st.ram_misses++;
+                        s = self->alloc_sub_slot(key);
+                        if (s < 0) { unpin_all(); return -2; }
+                        self->sub_slots[size_t(s)].set_pinned(true);
+                        self->scratch_pinned.push_back(s);
+                        if (self->sub_written[size_t(key)]) {
+                            const uint64_t foff = self->kv1k_mode ? self->kv1k_file_off(key) : self->kv4k_file_off(key);
+                            self->scratch_sub_reqs.push_back({ foff, s, key });
+                        } else {
+                            std::memset(self->sub_slot_ptr(s), 0, slot_bytes);
+                        }
+                    }
+                    self->scratch_k_slots[flat] = s;
+                } else {
+                    self->st.ram_hits++;
+                }
+            } else {
+                const int32_t row_sp = p >> 3;
+                const uint32_t kk = self->make_sub_key(mi, row_sp, 0);
+                const uint32_t vk = self->make_sub_key(mi, row_sp, 1);
+                int32_t ks = self->scratch_k_slots[flat];
+                int32_t vs = self->scratch_v_slots[flat];
+                if (ks < 0) {
+                    ks = self->sub_dir[size_t(kk)];
+                    if (ks < 0) {
+                        self->st.ram_misses++;
+                        ks = self->alloc_sub_slot(kk);
+                        if (ks < 0) { unpin_all(); return -2; }
+                        self->sub_slots[size_t(ks)].set_pinned(true);
+                        self->scratch_pinned.push_back(ks);
+                        if (self->sub_written[size_t(kk)]) self->scratch_sub_reqs.push_back({ self->sub_file_off(kk), ks, kk });
+                        else std::memset(self->sub_slot_ptr(ks), 0, SUBPAGE_BYTES);
+                    }
+                    self->scratch_k_slots[flat] = ks;
+                } else { self->st.ram_hits++; }
+                if (vs < 0) {
+                    vs = self->sub_dir[size_t(vk)];
+                    if (vs < 0) {
+                        self->st.ram_misses++;
+                        vs = self->alloc_sub_slot(vk);
+                        if (vs < 0) { unpin_all(); return -2; }
+                        self->sub_slots[size_t(vs)].set_pinned(true);
+                        self->scratch_pinned.push_back(vs);
+                        if (self->sub_written[size_t(vk)]) self->scratch_sub_reqs.push_back({ self->sub_file_off(vk), vs, vk });
+                        else std::memset(self->sub_slot_ptr(vs), 0, SUBPAGE_BYTES);
+                    }
+                    self->scratch_v_slots[flat] = vs;
+                } else { self->st.ram_hits++; }
+            }
+        }
+    }
+
+    if (!self->scratch_sub_reqs.empty()) {
+        if (!self->load_sub_slots_batch(il, self->scratch_sub_reqs)) {
+            unpin_all();
+            return -1;
+        }
+    } else if (self->kv_ev_cb) {
+        self->kv_ev_cb(self->io_cb_user, il, 3);
+    }
+
+    const double tc0 = bkv_now_ms();
+    int32_t tot_out = 0;
+    for (int32_t t = 0; t < n_tok; ++t) {
+        int32_t out_n = 0;
+        const size_t base = size_t(t) * size_t(self->topk_cap);
+        for (int32_t i = 0; i < count; ++i) {
+            const size_t flat = size_t(t) * size_t(count) + size_t(i);
+            const int32_t p = idx_at(t, i);
+            if (self->kv1k_mode) {
+                const int32_t s = self->scratch_k_slots[flat];
+                if (s < 0) continue;
+                self->h_sub_refs_k_mt[base + size_t(out_n)] = uint32_t(s) << 1;
+                self->h_sub_refs_v_mt[base + size_t(out_n)] = (uint32_t(s) << 1) | 1u;
+            } else if (self->kv4k_mode) {
+                const int32_t s = self->scratch_k_slots[flat];
+                if (s < 0) continue;
+                const uint32_t r2 = uint32_t((p & 3) * 2);
+                self->h_sub_refs_k_mt[base + size_t(out_n)] = (uint32_t(s) << 3) | r2;
+                self->h_sub_refs_v_mt[base + size_t(out_n)] = (uint32_t(s) << 3) | (r2 + 1u);
+            } else {
+                const int32_t ks = self->scratch_k_slots[flat];
+                const int32_t vs = self->scratch_v_slots[flat];
+                if (ks < 0 || vs < 0) continue;
+                const uint32_t off = uint32_t(p & 7);
+                self->h_sub_refs_k_mt[base + size_t(out_n)] = (uint32_t(ks) << 3) | off;
+                self->h_sub_refs_v_mt[base + size_t(out_n)] = (uint32_t(vs) << 3) | off;
+            }
+            out_n++;
+        }
+        out_n_rows[t] = out_n;
+        tot_out += out_n;
+    }
+    self->st.cpu_copy_ms += bkv_now_ms() - tc0;
+    if (tot_out == 0) {
+        unpin_all();
+        self->deferred_pinned.clear();
+        if (out_ev_slot) { self->sub_zc_ev_pending = false; *out_ev_slot = nullptr; }
+    } else {
+        self->deferred_pinned.swap(self->scratch_pinned);
+        if (out_ev_slot) { self->sub_zc_ev_pending = true; *out_ev_slot = &self->sub_zc_ev; }
+    }
+    self->st.rows_gathered += uint64_t(tot_out);
+    self->st.gather_ms += bkv_now_ms() - t0;
+    *out_k_refs = self->h_sub_refs_k_mt.data();
+    *out_v_refs = self->h_sub_refs_v_mt.data();
+    *out_pool_dev_base = reinterpret_cast<uint64_t>(self->pool_dev_base);
+    return 0;
+}
+
 int32_t llama_basinkv::decode_append_gather_cb(
         void * self_void, int32_t il, int32_t slot, int32_t n_kv,
         const float * k_cur_f32, const float * v_cur_f32,

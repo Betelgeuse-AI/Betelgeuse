@@ -829,14 +829,174 @@ __global__ void idx_split_stage2_k(
 bool nemo_idx_inf_topk_supported(const ggml_tensor * op);
 void nemo_idx_inf_topk_forward(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+// Multi-token Stage 1: scans 6-bit keys once for a tile of QT<=4 queries (cuts PCIe reads up to 4x).
+template <bool USE_SUBSET_CS, int QT>
+__global__ __launch_bounds__(256, 2) void idx_inf_stage1_mt_kernel(
+        const float * __restrict__ q,
+        const float * __restrict__ w,
+        const float * __restrict__ mu,
+        const __half * __restrict__ mask_f16,
+        size_t mask_stride,
+        const uint32_t * __restrict__ d_c1,
+        const uint32_t * __restrict__ d_m1,
+        const uint32_t * __restrict__ h_c1,
+        const uint32_t * __restrict__ h_m1,
+        float * __restrict__ out_lb,
+        float * __restrict__ out_ub,
+        int32_t gpu_rows,
+        int32_t n_kv,
+        int32_t n_q) {
+    __shared__ float4 sq[QT][IDX_INF_D];
+    __shared__ float  sw[QT][IDX_INF_H];
+    __shared__ float  sqn[QT][IDX_INF_H];
+    __shared__ float  smu_dot[QT][IDX_INF_H];
+    __shared__ float  smn[QT][16];
+    __shared__ float  smu_norm;
+
+    const int tid = threadIdx.x;
+    for (int t = 0; t < QT; ++t) {
+        if (t < n_q) {
+            const float * qt = q + size_t(t) * IDX_INF_H * IDX_INF_D;
+            for (int d = tid; d < IDX_INF_D; d += blockDim.x) {
+                sq[t][d] = make_float4(qt[0 * IDX_INF_D + d], qt[1 * IDX_INF_D + d], qt[2 * IDX_INF_D + d], qt[3 * IDX_INF_D + d]);
+            }
+            if (tid < IDX_INF_H) sw[t][tid] = w[size_t(t) * IDX_INF_H + tid];
+        }
+    }
+    __syncthreads();
+    for (int t = 0; t < QT; ++t) {
+        if (t < n_q) {
+            if (tid < IDX_INF_H) {
+                float n2 = 0.0f, md = 0.0f;
+                for (int d = 0; d < IDX_INF_D; ++d) {
+                    const float4 q4 = sq[t][d];
+                    const float qv = (tid == 0) ? q4.x : (tid == 1) ? q4.y : (tid == 2) ? q4.z : q4.w;
+                    n2 = fmaf(qv, qv, n2);
+                    md = fmaf(qv, mu[d], md);
+                }
+                sqn[t][tid] = sqrtf(n2);
+                smu_dot[t][tid] = md;
+            }
+            if (USE_SUBSET_CS && tid < 16) {
+                float n2 = 0.0f;
+                for (int d = 0; d < IDX_INF_D; ++d) {
+                    const float4 q4 = sq[t][d];
+                    const float s = ((tid & 1) ? sw[t][0] * q4.x : 0.0f) + ((tid & 2) ? sw[t][1] * q4.y : 0.0f) +
+                                    ((tid & 4) ? sw[t][2] * q4.z : 0.0f) + ((tid & 8) ? sw[t][3] * q4.w : 0.0f);
+                    n2 = fmaf(s, s, n2);
+                }
+                smn[t][tid] = sqrtf(n2) * 1.0001f;
+            }
+        }
+    }
+    if (tid == 0) {
+        float mn2 = 0.0f;
+        for (int d = 0; d < IDX_INF_D; ++d) mn2 = fmaf(mu[d], mu[d], mn2);
+        smu_norm = sqrtf(mn2);
+    }
+    __syncthreads();
+
+    const int32_t stride = gridDim.x * blockDim.x;
+    const float eps_c = 5e-5f * (smu_norm + 16.0f);
+    for (int32_t j = int32_t(blockIdx.x * blockDim.x) + tid; j < n_kv; j += stride) {
+        bool any_fin = false;
+        float mv[QT];
+#pragma unroll
+        for (int t = 0; t < QT; ++t) {
+            mv[t] = (t < n_q) ? __half2float(mask_f16[size_t(t) * mask_stride + size_t(j)]) : -INFINITY;
+            if (isfinite(mv[t])) any_fin = true;
+            else {
+                if (t < n_q) {
+                    out_lb[size_t(t) * n_kv + j] = -INFINITY;
+                    out_ub[size_t(t) * n_kv + j] = -INFINITY;
+                }
+            }
+        }
+        if (!any_fin) continue;
+        const uint32_t * cbase = nullptr;
+        uint32_t meta = 0;
+        if (j < gpu_rows) {
+            cbase = d_c1 + size_t(j >> 5) * IDX_INF_WORDS * 32ULL + size_t(j & 31);
+            meta = d_m1[j];
+        } else {
+            const int32_t hj = j - gpu_rows;
+            cbase = h_c1 + size_t(hj >> 5) * IDX_INF_WORDS * 32ULL + size_t(hj & 31);
+            meta = h_m1[hj];
+        }
+        const float sc1 = __half2float(__ushort_as_half(uint16_t(meta & 0xffffu)));
+        const float err1 = __half2float(__ushort_as_half(uint16_t(meta >> 16)));
+        if (!isfinite(err1) || !isfinite(sc1) || sc1 <= 0.0f) {
+#pragma unroll
+            for (int t = 0; t < QT; ++t) {
+                if (t < n_q && isfinite(mv[t])) {
+                    out_lb[size_t(t) * n_kv + j] = -INFINITY;
+                    out_ub[size_t(t) * n_kv + j] = INFINITY;
+                }
+            }
+            continue;
+        }
+        float dot[QT][4];
+#pragma unroll
+        for (int t = 0; t < QT; ++t) { dot[t][0] = dot[t][1] = dot[t][2] = dot[t][3] = 0.0f; }
+        for (int blk = 0; blk < 8; ++blk) {
+            const uint32_t a = cbase[size_t(blk * 3 + 0) * 32ULL];
+            const uint32_t b = cbase[size_t(blk * 3 + 1) * 32ULL];
+            const uint32_t c = cbase[size_t(blk * 3 + 2) * 32ULL];
+            const uint32_t gs[4] = {
+                a & 0xffffffu,
+                (a >> 24) | ((b & 0xffffu) << 8),
+                (b >> 16) | ((c & 0xffu) << 16),
+                c >> 8
+            };
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const uint32_t w24 = gs[g];
+                const int d = blk * 16 + g * 4;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float v = float(int((w24 >> (k * 6)) & 0x3fu) - 31);
+#pragma unroll
+                    for (int t = 0; t < QT; ++t) {
+                        if (t < n_q && isfinite(mv[t])) {
+                            const float4 qv = sq[t][d + k];
+                            dot[t][0] = fmaf(qv.x, v, dot[t][0]);
+                            dot[t][1] = fmaf(qv.y, v, dot[t][1]);
+                            dot[t][2] = fmaf(qv.z, v, dot[t][2]);
+                            dot[t][3] = fmaf(qv.w, v, dot[t][3]);
+                        }
+                    }
+                }
+            }
+        }
+        const float r_base = 1.0002f * err1 + eps_c;
+#pragma unroll
+        for (int t = 0; t < QT; ++t) {
+            if (t < n_q && isfinite(mv[t])) {
+                const float de0 = fmaf(dot[t][0], sc1, smu_dot[t][0]);
+                const float de1 = fmaf(dot[t][1], sc1, smu_dot[t][1]);
+                const float de2 = fmaf(dot[t][2], sc1, smu_dot[t][2]);
+                const float de3 = fmaf(dot[t][3], sc1, smu_dot[t][3]);
+                float lb, ub;
+                idx_compute_bounds(mv[t], r_base, de0, de1, de2, de3,
+                                   sw[t][0], sw[t][1], sw[t][2], sw[t][3],
+                                   sqn[t][0], sqn[t][1], sqn[t][2], sqn[t][3],
+                                   smn[t], USE_SUBSET_CS, lb, ub);
+                out_lb[size_t(t) * n_kv + j] = lb;
+                out_ub[size_t(t) * n_kv + j] = ub;
+            }
+        }
+    }
+}
+
 bool nemo_idx_inf_topk_supported(const ggml_tensor * op) {
-    if (op->type != GGML_TYPE_I32 || op->ne[1] != 1 || op->ne[2] != 1 || op->ne[3] != 1) return false;
+    const int64_t B = op->ne[1];
+    if (op->type != GGML_TYPE_I32 || B < 1 || B > 16 || op->ne[2] != 1 || op->ne[3] != 1) return false;
     if (!op->src[0] || !op->src[1] || !op->src[2] || !op->src[3] || !op->src[4]) return false;
-    if (op->src[0]->type != GGML_TYPE_F32 || op->src[0]->ne[0] != IDX_INF_D || op->src[0]->ne[1] != IDX_INF_H) return false;
-    if (op->src[1]->type != GGML_TYPE_F32 || op->src[1]->ne[0] != IDX_INF_H) return false;
-    if (op->src[2]->type != GGML_TYPE_F32 || op->src[2]->ne[0] != IDX_INF_D) return false;
-    if (op->src[3]->type != GGML_TYPE_I64) return false;
-    if (op->src[4]->type != GGML_TYPE_F16) return false;
+    if (op->src[0]->type != GGML_TYPE_F32 || op->src[0]->ne[0] != IDX_INF_D || op->src[0]->ne[1] != IDX_INF_H || op->src[0]->ne[2] != B) return false;
+    if (op->src[1]->type != GGML_TYPE_F32 || op->src[1]->ne[0] != IDX_INF_H || op->src[1]->ne[1] != B) return false;
+    if (op->src[2]->type != GGML_TYPE_F32 || op->src[2]->ne[0] != IDX_INF_D || op->src[2]->ne[1] != B) return false;
+    if (op->src[3]->type != GGML_TYPE_I64 || op->src[3]->ne[0] != B) return false;
+    if (op->src[4]->type != GGML_TYPE_F16 || op->src[4]->ne[1] != B) return false;
     return true;
 }
 
@@ -879,17 +1039,20 @@ void nemo_idx_inf_topk_forward(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     static float   * h_cert_s = nullptr;
 
     const bool need_select = (n_kv > topk);
+    const int32_t B = (int32_t) dst->ne[1];
+    constexpr int32_t MT_QT = 4;
     if (!h_qw_ik) {
-        CUDA_CHECK(cudaHostAlloc(&h_qw_ik, (IDX_INF_H * IDX_INF_D + IDX_INF_H + IDX_INF_D) * sizeof(float), cudaHostAllocDefault));
-        CUDA_CHECK(cudaHostAlloc(&h_slot, sizeof(int64_t), cudaHostAllocDefault));
+        CUDA_CHECK(cudaHostAlloc(&h_qw_ik, 16 * (IDX_INF_H * IDX_INF_D + IDX_INF_H + IDX_INF_D) * sizeof(float), cudaHostAllocDefault));
+        CUDA_CHECK(cudaHostAlloc(&h_slot, 16 * sizeof(int64_t), cudaHostAllocDefault));
         CUDA_CHECK(cudaHostAlloc(&h_cnt, 4 * sizeof(int32_t), cudaHostAllocDefault));
     }
     if (need_select) {
-        if (n_kv > d_kv_cap) {
+        const int32_t lb_mult = (B > 1) ? MT_QT : 1;
+        if (n_kv * lb_mult > d_kv_cap) {
             if (d_lb1) { cudaFree(d_lb1); cudaFree(d_ub1); }
-            CUDA_CHECK(cudaMalloc(&d_lb1, size_t(n_kv) * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_ub1, size_t(n_kv) * sizeof(float)));
-            d_kv_cap = n_kv;
+            CUDA_CHECK(cudaMalloc(&d_lb1, size_t(n_kv) * size_t(lb_mult) * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_ub1, size_t(n_kv) * size_t(lb_mult) * sizeof(float)));
+            d_kv_cap = n_kv * lb_mult;
         }
         const int32_t want_cand = std::min(n_kv, std::max(topk * 64, 262144));
         if (want_cand > d_cand_cap) {
@@ -937,36 +1100,183 @@ void nemo_idx_inf_topk_forward(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     };
 
     float * h_q = h_qw_ik;
-    float * h_w = h_qw_ik + IDX_INF_H * IDX_INF_D;
-    float * h_ik = h_w + IDX_INF_H;
-    CUDA_CHECK(cudaMemcpyAsync(h_ik, dst->src[2]->data, IDX_INF_D * sizeof(float), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaMemcpyAsync(h_slot, dst->src[3]->data, sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+    float * h_w = h_qw_ik + size_t(B) * IDX_INF_H * IDX_INF_D;
+    float * h_ik = h_w + size_t(B) * IDX_INF_H;
+    CUDA_CHECK(cudaMemcpyAsync(h_ik, dst->src[2]->data, size_t(B) * IDX_INF_D * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(h_slot, dst->src[3]->data, size_t(B) * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
     if (need_select) {
-        CUDA_CHECK(cudaMemcpyAsync(h_q, dst->src[0]->data, IDX_INF_H * IDX_INF_D * sizeof(float), cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(h_w, dst->src[1]->data, IDX_INF_H * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(h_q, dst->src[0]->data, size_t(B) * IDX_INF_H * IDX_INF_D * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(h_w, dst->src[1]->data, size_t(B) * IDX_INF_H * sizeof(float), cudaMemcpyDeviceToHost, stream));
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const double t_h2d_ms = ms_since(t0_wall);
 
-    GGML_ASSERT(h_slot[0] >= 0 && h_slot[0] <= INT32_MAX);
     const float * d_mu = nullptr;
     const uint32_t * d_c1 = nullptr, * d_m1 = nullptr, * h_c1 = nullptr, * h_m1 = nullptr, * h_c2 = nullptr;
     const uint16_t * h_e2 = nullptr;
     int32_t gpu_rows = 0, ctx_cap = 0, s2_bits = 6;
-    const int32_t app_rc = app_cb(self, il, int32_t(h_slot[0]), h_ik, &d_mu, &d_c1, &d_m1, &h_c1, &h_m1, &h_c2, &h_e2, &gpu_rows, &ctx_cap, &s2_bits);
-    GGML_ASSERT(app_rc == 0);
+    for (int32_t t = 0; t < B; ++t) {
+        GGML_ASSERT(h_slot[t] >= 0 && h_slot[t] <= INT32_MAX);
+        const int32_t app_rc = app_cb(self, il, int32_t(h_slot[t]), h_ik + size_t(t) * IDX_INF_D,
+                &d_mu, &d_c1, &d_m1, &h_c1, &h_m1, &h_c2, &h_e2, &gpu_rows, &ctx_cap, &s2_bits);
+        GGML_ASSERT(app_rc == 0);
+    }
 
     if (!need_select) {
         return;
     }
 
-    const float * q_d = (const float *) dst->src[0]->data;
-    const float * w_d = (const float *) dst->src[1]->data;
-    const __half * mask_d = (const __half *) dst->src[4]->data;
+    const float * q_d0 = (const float *) dst->src[0]->data;
+    const float * w_d0 = (const float *) dst->src[1]->data;
+    const __half * mask_d0 = (const __half *) dst->src[4]->data;
+    const size_t mask_stride = dst->src[4]->nb[1] / sizeof(__half);
+    const int32_t s1_blocks = (n_kv > gpu_rows) ? std::min(112, (n_kv + 255) / 256) : std::min(512, (n_kv + 255) / 256);
+
+    if (B > 1) {
+        // Multi-token verify: tile up to MT_QT=4 queries per Stage-1 scan to amortize PCIe 6-bit reads.
+        for (int32_t t0 = 0; t0 < B; t0 += MT_QT) {
+            const int32_t tc = std::min(MT_QT, B - t0);
+            const auto ts1 = std::chrono::steady_clock::now();
+            const float * qt_d = q_d0 + size_t(t0) * IDX_INF_H * IDX_INF_D;
+            const float * wt_d = w_d0 + size_t(t0) * IDX_INF_H;
+            const __half * mt_d = mask_d0 + size_t(t0) * mask_stride;
+            if (use_subset_cs) {
+                idx_inf_stage1_mt_kernel<true, MT_QT><<<s1_blocks, 256, 0, stream>>>(
+                    qt_d, wt_d, d_mu, mt_d, mask_stride, d_c1, d_m1, h_c1, h_m1, d_lb1, d_ub1, gpu_rows, n_kv, tc);
+            } else {
+                idx_inf_stage1_mt_kernel<false, MT_QT><<<s1_blocks, 256, 0, stream>>>(
+                    qt_d, wt_d, d_mu, mt_d, mask_stride, d_c1, d_m1, h_c1, h_m1, d_lb1, d_ub1, gpu_rows, n_kv, tc);
+            }
+            const double t_s1_launch_ms = ms_since(ts1);
+            for (int32_t ti = 0; ti < tc; ++ti) {
+                const int32_t t = t0 + ti;
+                const float * q_d = q_d0 + size_t(t) * IDX_INF_H * IDX_INF_D;
+                const float * w_d = w_d0 + size_t(t) * IDX_INF_H;
+                const __half * mask_d = mask_d0 + size_t(t) * mask_stride;
+                float * lb1_t = d_lb1 + size_t(ti) * size_t(n_kv);
+                float * ub1_t = d_ub1 + size_t(ti) * size_t(n_kv);
+                int32_t * dst_t = (int32_t *) dst->data + size_t(t) * size_t(topk);
+
+                idx_select_kth_largest(lb1_t, n_kv, topk, d_rstate, d_rhists, d_tau1, stream);
+                CUDA_CHECK(cudaMemsetAsync(d_cnt, 0, 4 * sizeof(int32_t), stream));
+                idx_compact_stage1_k<<<std::min(256, (n_kv + 255) / 256), 256, 0, stream>>>(
+                    lb1_t, ub1_t, mask_d, d_tau1, d_cand, d_cnt + 0, d_cand_cap, n_kv);
+                CUDA_CHECK(cudaMemcpyAsync(h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                const auto ts1w = std::chrono::steady_clock::now();
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                const double t_s1_sync_ms = ms_since(ts1w);
+
+                int32_t n_cands = h_cnt[0];
+                int32_t is_fallback = 0;
+                if (n_cands > d_cand_cap) {
+                    is_fallback = 1;
+                    if (n_kv > d_cand_cap) {
+                        cudaFree(d_cand); cudaFree(d_lb2); cudaFree(d_ub2);
+                        CUDA_CHECK(cudaMalloc(&d_cand, size_t(n_kv) * sizeof(int32_t)));
+                        CUDA_CHECK(cudaMalloc(&d_lb2, size_t(n_kv) * sizeof(float)));
+                        CUDA_CHECK(cudaMalloc(&d_ub2, size_t(n_kv) * sizeof(float)));
+                        d_cand_cap = n_kv;
+                    }
+                    CUDA_CHECK(cudaMemsetAsync(d_cnt, 0, sizeof(int32_t), stream));
+                    idx_compact_all_unmasked_k<<<std::min(256, (n_kv + 255) / 256), 256, 0, stream>>>(
+                        mask_d, d_cand, d_cnt + 0, d_cand_cap, n_kv);
+                    CUDA_CHECK(cudaMemcpyAsync(h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    n_cands = h_cnt[0];
+                }
+                if (n_cands <= topk) {
+                    if (n_cands > 0) {
+                        CUDA_CHECK(cudaMemcpyAsync(h_bnd, d_cand, size_t(n_cands) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                    }
+                    for (int32_t i = 0; i < n_cands && i < topk; ++i) h_out[i] = h_bnd[i];
+                    for (int32_t i = n_cands; i < topk; ++i) h_out[i] = -1;
+                    CUDA_CHECK(cudaMemcpyAsync(dst_t, h_out, size_t(topk) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+                    if (st_cb) st_cb(self, is_fallback, n_cands, 0, n_cands, ms_since(t0_wall), (t == 0 ? t_h2d_ms : 0.0), (ti == 0 ? t_s1_launch_ms : 0.0), t_s1_sync_ms, 0.0, 0.0, 0.0);
+                    continue;
+                }
+                const auto ts2 = std::chrono::steady_clock::now();
+                const int32_t s2_blocks = std::min(112, std::max(1, (n_cands + 255) / 256));
+                if (s2_bits == 16 || s2_bits == 12 || s2_bits == 8) {
+                    auto launch = [&](auto bits, auto subset) {
+                        constexpr int width = decltype(bits)::value;
+                        constexpr int rows = width == 8 ? 32 : 16;
+                        const int blocks = std::min(224, (n_cands + rows - 1) / rows);
+                        idx_inf_stage2_coop_kernel<decltype(subset)::value, width><<<blocks, 256, 0, stream>>>(
+                            q_d, w_d, d_mu, mask_d, d_cand, n_cands, d_c1, d_m1, h_c1, h_m1, h_c2, h_e2, d_lb2, d_ub2, gpu_rows);
+                    };
+                    auto refine = [&](auto bits) {
+                        if (use_subset_cs) launch(bits, std::true_type{});
+                        else               launch(bits, std::false_type{});
+                    };
+                    if (s2_bits == 16)      refine(std::integral_constant<int, 16>{});
+                    else if (s2_bits == 12) refine(std::integral_constant<int, 12>{});
+                    else                    refine(std::integral_constant<int, 8>{});
+                } else {
+                    if (use_subset_cs) {
+                        idx_inf_stage2_kernel<true, 6><<<s2_blocks, 256, 0, stream>>>(
+                            q_d, w_d, d_mu, mask_d, d_cand, n_cands, d_c1, d_m1, h_c1, h_m1, h_c2, h_e2, d_lb2, d_ub2, gpu_rows);
+                    } else {
+                        idx_inf_stage2_kernel<false, 6><<<s2_blocks, 256, 0, stream>>>(
+                            q_d, w_d, d_mu, mask_d, d_cand, n_cands, d_c1, d_m1, h_c1, h_m1, h_c2, h_e2, d_lb2, d_ub2, gpu_rows);
+                    }
+                }
+                idx_select_kth_largest(d_lb2, n_cands, topk, d_rstate, d_rhists, d_tau2_lb, stream);
+                idx_select_kth_largest(d_ub2, n_cands, topk, d_rstate, d_rhists, d_tau2_ub, stream);
+                CUDA_CHECK(cudaMemsetAsync(d_cnt + 1, 0, 2 * sizeof(int32_t), stream));
+                idx_split_stage2_k<<<s2_blocks, 256, 0, stream>>>(
+                    d_cand, d_lb2, d_ub2, n_cands, d_tau2_lb, d_tau2_ub,
+                    d_cert, d_cert_s, d_cnt + 1, d_cert_cap, d_bnd, d_cnt + 2, d_bnd_cap);
+                CUDA_CHECK(cudaMemcpyAsync(h_cnt + 1, d_cnt + 1, 2 * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                const double t_s2_launch_ms = ms_since(ts2);
+                const auto ts2w = std::chrono::steady_clock::now();
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                const double t_s2_sync_ms = ms_since(ts2w);
+                const int32_t n_cert = h_cnt[1];
+                const int32_t n_bnd  = h_cnt[2];
+                GGML_ASSERT(n_cert <= topk);
+                if (n_bnd > d_bnd_cap) {
+                    is_fallback = 1;
+                    cudaFree(d_bnd); cudaFreeHost(h_bnd);
+                    CUDA_CHECK(cudaMalloc(&d_bnd, size_t(n_bnd) * sizeof(int32_t)));
+                    CUDA_CHECK(cudaHostAlloc(&h_bnd, size_t(n_bnd) * sizeof(int32_t), cudaHostAllocDefault));
+                    d_bnd_cap = n_bnd;
+                    CUDA_CHECK(cudaMemsetAsync(d_cnt + 1, 0, 2 * sizeof(int32_t), stream));
+                    idx_split_stage2_k<<<s2_blocks, 256, 0, stream>>>(
+                        d_cand, d_lb2, d_ub2, n_cands, d_tau2_lb, d_tau2_ub,
+                        d_cert, d_cert_s, d_cnt + 1, d_cert_cap, d_bnd, d_cnt + 2, d_bnd_cap);
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                }
+                const auto td2h = std::chrono::steady_clock::now();
+                if (n_cert > 0) {
+                    CUDA_CHECK(cudaMemcpyAsync(h_cert, d_cert, size_t(n_cert) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(h_cert_s, d_cert_s, size_t(n_cert) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                }
+                if (n_bnd > 0) {
+                    CUDA_CHECK(cudaMemcpyAsync(h_bnd, d_bnd, size_t(n_bnd) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                }
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                const double t_d2h_ms = ms_since(td2h);
+                const int32_t vrc = ver_cb(self, il, n_kv, topk,
+                        h_q + size_t(t) * IDX_INF_H * IDX_INF_D, h_w + size_t(t) * IDX_INF_H,
+                        h_cert, h_cert_s, n_cert, h_bnd, n_bnd, h_out);
+                GGML_ASSERT(vrc == 0);
+                CUDA_CHECK(cudaMemcpyAsync(dst_t, h_out, size_t(topk) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+                if (st_cb) {
+                    st_cb(self, is_fallback, n_cands, n_cert, n_bnd, (t == B - 1 ? ms_since(t0_wall) : 0.0),
+                          (t == 0 ? t_h2d_ms : 0.0), (ti == 0 ? t_s1_launch_ms : 0.0), t_s1_sync_ms, t_s2_launch_ms, t_s2_sync_ms, t_d2h_ms);
+                }
+            }
+        }
+        return;
+    }
+
+    const float * q_d = q_d0;
+    const float * w_d = w_d0;
+    const __half * mask_d = mask_d0;
 
     // Stage 1: scan all [0, n_kv) with centered 6b bounds (zero-spill float4 + optional subsetCS).
     const auto ts1 = std::chrono::steady_clock::now();
-    const int32_t s1_blocks = (n_kv > gpu_rows) ? std::min(112, (n_kv + 255) / 256) : std::min(512, (n_kv + 255) / 256);
     if (use_subset_cs) {
         idx_inf_stage1_kernel<true><<<s1_blocks, 256, 0, stream>>>(
             q_d, w_d, d_mu, mask_d, d_c1, d_m1, h_c1, h_m1, d_lb1, d_ub1, gpu_rows, n_kv);

@@ -4124,8 +4124,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify, llama_
         return -1;
     }
 
-    // BasinKV has a one-cell placeholder in the graph. Only the dedicated prefill path above can process multiple rows at once.
-    const uint32_t graph_ubatch = nemo_basinkv ? 1u : cparams.n_ubatch;
+    // BasinKV has a one-cell placeholder in the graph. Only prefill above or causal MT verify (2..16) can process multiple rows at once.
+    const bool bkv_mt_verify = nemo_basinkv && verify && cparams.causal_attn &&
+            n_tokens_all >= 2 && n_tokens_all <= 16 &&
+            (nemo_basinkv->is_zc_enabled() || nemo_basinkv->is_sub_zc_enabled());
+    const uint32_t graph_ubatch = (nemo_basinkv && !bkv_mt_verify) ? 1u : cparams.n_ubatch;
     if (nemo_basinkv && !cparams.causal_attn && n_tokens_all > graph_ubatch) {
         LLAMA_LOG_ERROR("%s: BasinKV requires causal attention for multi-token batches\n", __func__);
         return -1;

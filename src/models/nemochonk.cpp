@@ -348,12 +348,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     auto * k = ggml_reshape_3d(ctx0, mm_bf16win(l.wk, x), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
     auto * v = ggml_reshape_3d(ctx0, mm_bf16win(l.wv, x), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
     const auto * hyb_ctx = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx);
-    if (hyb_ctx && hyb_ctx->has_dummy_attn() && (!nemo_basinkv || n_tokens != 1)) {
+    const bool bkv_mt_ok = nemo_basinkv && n_tokens >= 2 && n_tokens <= 16 &&
+            (nemo_basinkv->zc_layer_dev_ptr(il) != 0 || nemo_basinkv->is_sub_zc_enabled());
+    if (hyb_ctx && hyb_ctx->has_dummy_attn() && !(nemo_basinkv && (n_tokens == 1 || bkv_mt_ok))) {
         // Reserve/no_alloc graph path or multi-token fallback: do not view 1-cell dummy KV storage.
         auto * out = ggml_reshape_2d(ctx0, ggml_cont(ctx0, q), n_embd_head_v * n_head, n_tokens);
         return mm_bf16win(l.wo, out);
     }
-    if (nemo_basinkv && n_tokens == 1 && nemo_basinkv->is_layer_managed(il)) {
+    if (nemo_basinkv && (n_tokens == 1 || bkv_mt_ok) && nemo_basinkv->is_layer_managed(il)) {
         const auto * idx_cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
         const auto * attn = inp->get_attn();
         GGML_ASSERT(idx_cache && hyb_ctx && hyb_ctx->get_n_stream() == 1);
@@ -372,13 +374,19 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
         ggml_tensor * indices = nullptr;
         if (nemo_idx_inf && nemo_idx_inf->is_layer_managed(il)) {
             auto * iq = build_norm(x, l.indexer_q_norm, l.indexer_q_norm_b, LLM_NORM, il);
-            iq = ggml_reshape_2d(ctx0, build_lora_mm(l.indexer_attn_q_b, iq), dim, heads);
+            iq = n_tokens == 1
+                ? ggml_reshape_2d(ctx0, build_lora_mm(l.indexer_attn_q_b, iq), dim, heads)
+                : ggml_reshape_3d(ctx0, build_lora_mm(l.indexer_attn_q_b, iq), dim, heads, n_tokens);
             auto * weights = ggml_scale(ctx0, build_lora_mm(l.indexer_proj, x), 1.0f / sqrtf(float(dim * heads)));
-            weights = ggml_reshape_1d(ctx0, weights, heads);
-            auto * ik1 = ggml_reshape_1d(ctx0, ggml_cont(ctx0, ik), dim);
+            weights = n_tokens == 1
+                ? ggml_reshape_1d(ctx0, weights, heads)
+                : ggml_reshape_2d(ctx0, weights, heads, n_tokens);
+            auto * ik1 = n_tokens == 1
+                ? ggml_reshape_1d(ctx0, ggml_cont(ctx0, ik), dim)
+                : ggml_reshape_2d(ctx0, ggml_cont(ctx0, ik), dim, n_tokens);
             ggml_tensor * idx_args[5] = { ggml_cont(ctx0, iq), ggml_cont(ctx0, weights), ik1, k_idxs, mask_f16 };
             static char idx_inf_op_id[] = "nemo_idx_inf_topk";
-            indices = ggml_custom_4d(ctx0, GGML_TYPE_I32, topk, 1, 1, 1, idx_args, 5, nullptr, 1, idx_inf_op_id);
+            indices = ggml_custom_4d(ctx0, GGML_TYPE_I32, topk, n_tokens, 1, 1, idx_args, 5, nullptr, 1, idx_inf_op_id);
             int32_t * ip = indices->op_params + GGML_INTERNAL_OP_PARAMS;
             uint64_t cbs_u  = reinterpret_cast<uint64_t>(llama_idx_infinity::get_op_cbs());
             uint64_t self_u = reinterpret_cast<uint64_t>(nemo_idx_inf);
@@ -417,7 +425,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
         ggml_tensor * out = nullptr;
         if (zc_layer_ptr != 0) {
             static char bkv_zc_op_id[] = "nemo_basinkv_mqa_zc";
-            out = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd_head_v, n_head, 1, 1, args, n_args, nullptr, 1, bkv_zc_op_id);
+            out = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd_head_v, n_head, n_tokens, 1, args, n_args, nullptr, 1, bkv_zc_op_id);
             int32_t * p = out->op_params + GGML_INTERNAL_OP_PARAMS;
             std::memcpy(p + 0, &zc_layer_ptr, sizeof(uint64_t));
             p[2] = n_kv;
@@ -425,16 +433,30 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
             p[4] = nemo_basinkv->n_pages_per_layer();
             p[5] = nemo_basinkv->n_ctx();
         } else if (nemo_basinkv->is_sub_zc_enabled()) {
-            static char bkv_sub_zc_op_id[] = "nemo_basinkv_mqa_sub_zc";
-            out = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd_head_v, n_head, 1, 1, args, n_args, nullptr, 1, bkv_sub_zc_op_id);
-            int32_t * p = out->op_params + GGML_INTERNAL_OP_PARAMS;
-            uint64_t fn_u = reinterpret_cast<uint64_t>(&llama_basinkv::decode_append_gather_sub_zc_cb);
-            uint64_t ctx_u = reinterpret_cast<uint64_t>(nemo_basinkv);
-            std::memcpy(p + 0, &fn_u, sizeof(uint64_t));
-            std::memcpy(p + 2, &ctx_u, sizeof(uint64_t));
-            p[4] = il;
-            p[5] = n_kv;
-            p[6] = topk;
+            if (n_tokens == 1) {
+                static char bkv_sub_zc_op_id[] = "nemo_basinkv_mqa_sub_zc";
+                out = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd_head_v, n_head, 1, 1, args, n_args, nullptr, 1, bkv_sub_zc_op_id);
+                int32_t * p = out->op_params + GGML_INTERNAL_OP_PARAMS;
+                uint64_t fn_u = reinterpret_cast<uint64_t>(&llama_basinkv::decode_append_gather_sub_zc_cb);
+                uint64_t ctx_u = reinterpret_cast<uint64_t>(nemo_basinkv);
+                std::memcpy(p + 0, &fn_u, sizeof(uint64_t));
+                std::memcpy(p + 2, &ctx_u, sizeof(uint64_t));
+                p[4] = il;
+                p[5] = n_kv;
+                p[6] = topk;
+            } else {
+                static char bkv_sub_zc_mt_op_id[] = "nemo_basinkv_mqa_sub_zc_mt";
+                out = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd_head_v, n_head, n_tokens, 1, args, n_args, nullptr, 1, bkv_sub_zc_mt_op_id);
+                int32_t * p = out->op_params + GGML_INTERNAL_OP_PARAMS;
+                uint64_t cbs_u = reinterpret_cast<uint64_t>(llama_basinkv::get_sub_zc_mt_cbs());
+                uint64_t ctx_u = reinterpret_cast<uint64_t>(nemo_basinkv);
+                std::memcpy(p + 0, &cbs_u, sizeof(uint64_t));
+                std::memcpy(p + 2, &ctx_u, sizeof(uint64_t));
+                p[4] = il;
+                p[5] = n_kv;
+                p[6] = topk;
+                p[7] = (int32_t) n_tokens;
+            }
         } else {
             static char bkv_op_id[] = "nemo_basinkv_mqa";
             out = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd_head_v, n_head, 1, 1, args, n_args, nullptr, 1, bkv_op_id);
@@ -447,7 +469,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
             p[5] = n_kv;
             p[6] = topk;
         }
-        out = ggml_reshape_2d(ctx0, out, n_embd_head_v * n_head, 1);
+        out = ggml_reshape_2d(ctx0, out, n_embd_head_v * n_head, n_tokens);
         return mm_bf16win(l.wo, out);
     }
     auto * mask = build_indexer_mask(inp, x, il);

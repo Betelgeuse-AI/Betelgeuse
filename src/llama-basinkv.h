@@ -168,6 +168,30 @@ public:
             const uint32_t ** out_k_refs, const uint32_t ** out_v_refs,
             uint64_t * out_pool_dev_base, void ** out_ev_slot);
 
+    // Multi-token union pin + coalesced SSD load across B<=16 verify tokens.
+    // Returns 0 on success, -2 if union exceeds pool capacity (caller falls back per token), -1 on error.
+    static int32_t decode_append_gather_sub_zc_mt_cb(
+            void * self_void, int32_t il, int32_t n_tok, const int32_t * slots_in, int32_t n_kv,
+            const float * k_cur_f32, const float * v_cur_f32,
+            const int32_t * idxs, int32_t n_idxs, const uint16_t * mask_f16, int32_t mask_indexed,
+            int32_t * out_n_rows, const uint32_t ** out_k_refs, const uint32_t ** out_v_refs,
+            uint64_t * out_pool_dev_base, void ** out_ev_slot);
+
+    struct sub_zc_mt_cbs {
+        int32_t (*mt)(void * self_void, int32_t il, int32_t n_tok, const int32_t * slots_in, int32_t n_kv,
+                      const float * k_cur_f32, const float * v_cur_f32,
+                      const int32_t * idxs, int32_t n_idxs, const uint16_t * mask_f16, int32_t mask_indexed,
+                      int32_t * out_n_rows, const uint32_t ** out_k_refs, const uint32_t ** out_v_refs,
+                      uint64_t * out_pool_dev_base, void ** out_ev_slot);
+        int32_t (*single)(void * self_void, int32_t il, int32_t slot, int32_t n_kv,
+                          const float * k_cur_f32, const float * v_cur_f32,
+                          const int32_t * idxs, int32_t n_idxs, const uint16_t * mask_f16, int32_t mask_indexed,
+                          const uint32_t ** out_k_refs, const uint32_t ** out_v_refs,
+                          uint64_t * out_pool_dev_base, void ** out_ev_slot);
+    };
+
+    static const sub_zc_mt_cbs * get_sub_zc_mt_cbs();
+
     // Wait for prior GPU sub4k-ZC kernel (if any) and unpin its referenced slots.
     void release_deferred_pins();
     void record_sub_zc_event(void * cuda_event_ptr);
@@ -349,6 +373,8 @@ private:
     bool    sub_zc_ev_pending = false;
     uint32_t * h_sub_refs_k = nullptr;
     uint32_t * h_sub_refs_v = nullptr;
+    std::vector<uint32_t> h_sub_refs_k_mt;
+    std::vector<uint32_t> h_sub_refs_v_mt;
     std::vector<int32_t> deferred_pinned;
     int     ssd_fd = -1;
     std::string backing_path;
