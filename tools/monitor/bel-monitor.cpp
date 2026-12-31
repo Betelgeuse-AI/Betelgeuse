@@ -31,7 +31,7 @@
 #endif
 
 #ifndef BETELGEUSE_VERSION
-#define BETELGEUSE_VERSION "0.10.1"
+#define BETELGEUSE_VERSION "0.10.2"
 #endif
 
 using json = common_json;

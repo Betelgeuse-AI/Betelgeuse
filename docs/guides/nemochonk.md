@@ -2,6 +2,61 @@
 
 The reference edition is `NemoChonk-Nano-95B-A7B.gguf` (MXFP4 routed experts, BF16 trunk). The performance target is the [ISTA-DASLab GSQ-RCO IQ2_XXS allocation](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/tree/e91443894077fb5c48c426c242fe05e277bf9137/tensor-allocation). The locally encoded edition is **RCO-IQ2_XXS-local**, not the authors' GSQ checkpoint. This is a text-only procedure. Obtain the native checkpoint separately under the applicable Mistral license. Do not package weights or calibration data with the binaries.
 
+## v0.10.2 Linux quick start
+
+Use Linux x86-64 with an SM86 GPU, NVIDIA driver 580+, local NVMe and Python 3.10+ for the optional launcher. The reference system has an RTX 3060 12 GB, i5-12400 and 16 GB single-channel DDR4. This version has no Windows or macOS package. Check the [release page](https://github.com/Betelgeuse-AI/Betelgeuse/releases) for publication before installing. Older packages lack the new flags. Once published, download `install.sh` from v0.10.2 and run `sh install.sh --version 0.10.2`. Add `$HOME/.local/opt/betelgeuse/bin` to PATH. No weights are included.
+
+**Choose the right file.** [Official IQ2_XXS repository and download](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF/tree/main): follow the model card and download all required GGUF parts. Official GSQ-RCO execution is not certified here. Do not rename that file as the local reproduction. For the measured 28.14 GB model, follow the allocation download and calibration procedure below with your licensed native GGUF. The local SHA-256 is `b336b0b4dec969e1bcb53b7b3891fe3ce6c04d2b5093ef03f67e0a591a2f9136`. Matching tensor formats do not establish numerical equivalence.
+
+Put `NemoChonk-Nano-95B-A7B-RCO-IQ2_XXS-local.gguf` in `~/Models` for the `nemochonk` alias. `betelgeuse models` lists it; choose 6 in `betelgeuse launch` for chat or API. Other local filenames can be passed instead of the alias with `--nemo-profile auto`. Run only one command at a time:
+
+```sh
+betelgeuse run nemochonk --nemo-profile short
+betelgeuse serve nemochonk --nemo-profile long --context 16384 --port 8080
+bel-server -m ~/Models/NemoChonk-Nano-95B-A7B-RCO-IQ2_XXS-local.gguf -c 131072 --nemo-profile auto --host 127.0.0.1 --port 8080
+bel-server -m ~/Models/NemoChonk-Nano-95B-A7B.gguf -c 4096 --nemo-profile native --port 8080
+```
+
+The third command passed a startup and short API test, **not** a 128K fill. The native MXFP4 command is a reference smoke test, not the 55 tok/s configuration. No launch script, draft weights or environment flags are needed. Tests ran in an exclusive 14 GiB, zero-swap systemd scope. The CLI does not impose a system-wide memory or GPU lock. Keep the service local.
+
+| Profile | Default behavior |
+|---|---|
+| `auto` | Read local GGUF metadata. Use RAM through 8192 positions, SSD above. Mixed prompts use 128 rows, 64 beyond 32K. |
+| `short` | Mixed weights, RAM, 4096 positions by default, at most 8192. Use 16 rows to favor decode. |
+| `long` | Mixed weights, SSD enabled, 131072 positions by default. Set `-c` to the capacity actually needed. |
+| `native` | Original MXFP4 experts, up to 3072 MiB GPU cache and 16 rows. Not a converter. |
+
+One slot, F16 KV, early authoritative routing and the existing BasinKV store. Mixed prefill above 16 rows processes expert unions; decode keeps its ordinary cache path. No speculative decoder is selected. The allocator reserves space for the trunk and workspace before assigning up to 8960 MiB GPU and 10240 MiB available host memory to mixed experts. `--moe-cache-mib`, `--nemo-host-mib`, `--nemo-kv-mib`, `--nemo-index-mib`, `--nemo-ssd-dir` and `-ub` override those choices. The launcher uses `--context` instead of `-c`. SSD runs allocate up to 512 MiB of KV RAM at 8 KiB per position, independent of the 96 MiB first-stage index cap. Mapped F16 exact selection through 32K gives way to bounds with exact refinement above it. Do not shrink KV to 24 MiB at 4K: N48 measured 10.09 tok/s there.
+
+If startup fails, close other GPU clients, lower expert budgets or reduce context. Use local NVMe with free space and permissions for private scratch directories (default `~/.cache/betelgeuse/nemo-*`). After a crash remove only abandoned scratch directories. Avoid inherited research `BEL_*` variables. A slow first request is expected: empty caches fault routed experts from disk. CPU expert placement, DFlash2 and SpanCast are not release accelerators.
+
+### OpenAI API and Pi
+
+Send a POST to `http://127.0.0.1:8080/v1/chat/completions` with JSON `{"model":"nemochonk","messages":[{"role":"user","content":"Hi"}],"max_tokens":128,"stream":true}`. For Pi add a provider in `~/.pi/agent/models.json` (merge, do not replace other providers):
+
+```json
+{"providers":{"betelgeuse":{"baseUrl":"http://127.0.0.1:8080/v1","api":"openai-completions","apiKey":"local","models":[{"id":"nemochonk","name":"NemoChonk Nano 95B-A7B","contextWindow":16384,"maxTokens":1024}]}}}
+```
+
+Match `contextWindow` to your server. Pick `betelgeuse/nemochonk` in Pi. For short code-only replies the demo used `--reasoning-budget 0`, `reasoning_effort: low` and a 1600-token request ceiling. Pi 1.11.0 otherwise requested only one output token in our isolated 4K setup. See the [capture and renderer](../../media/releases/v0.10.2/README.md).
+
+### Populated Continuum results
+
+N48 engine, same local SHA, 8960/10240 MiB expert banks, 128 rows. One incremental session through 16K, then checksummed continuation to 32K. KV pools were 128 and 256 MiB respectively, leaving SSD backing enabled without forcing every active row off RAM. Mapped F16 exact index, 96 MiB first-stage cap. Each rung saves the populated prefix, extends it by a newline, generates 64 greedy IDs and checks them again after restore. Hits count archive codes present, not full answer quality. Percentages compare to this run's cold 4K baseline. A warm extension can outpace a cold fill.
+
+| Populated | Incremental pp/s | Decode tok/s | Rolling 16 p10 | Hits | Replay | Peak RAM / VRAM MiB | NVMe prefill R/W MB | NVMe query R/W MB |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4096 | 117.03 (100%) | 44.82 (100%) | 42.07 | 3/3 | 64/64 | 12671 / 11551 | 22357 / 17 | 156 / 0.04 |
+| 8192 | 135.23 (116%) | 33.54 (75%) | 32.11 | 0/3 | 64/64 | 12671 / 11551 | 4747 / 139 | 742 / 9 |
+| 16384 | 124.54 (106%) | 35.84 (80%) | 34.62 | 1/3 | 64/64 | 12671 / 11551 | 8465 / 37 | 127 / 0 |
+| 32768 | 95.22 (81%) | 38.28 (85%) | 39.10 | 3/3 | 64/64 | 13114 / 11573 | 51182 / 318 | 205 / 0 |
+
+RAM is cumulative cgroup high-water including file cache, VRAM sampled device-wide, zero swap. Physical disk counters include other processes and exclude the separate checkpoint save/restore steps. Replay parity does not imply reliable retrieval. 64K and 128K are outstanding. See [N48](../../research/nemochonk/N48.md) for the separate 4K SSD and RAM tests.
+
+## Research and reproduction appendix
+
+The remaining historical commands are for reproducing development results, not normal launch instructions. Use the production profiles above for daily use.
+
 ## Build
 
 Use Linux x86-64, NVIDIA SM86, CUDA, Ninja, ccache, liburing and Python with the repository's `gguf-py` dependencies. The server also needs the existing Glimmer BasinKV integration (tested checkout `b57cbb9` at `$HOME/basinkv`). Use the production packaging workflow for separate Inkling binaries. Run from the repository root in Bash. Serialize GPU work with the existing locks. The memory limit is a ceiling, not a reservation.

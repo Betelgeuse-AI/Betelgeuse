@@ -62,7 +62,9 @@ jobs:
             --version '${{ inputs.version }}' --commit '${{ github.sha }}' \
             --basinkv-license "$GITHUB_WORKSPACE/basinkv/LICENSE"
           install -m 0644 scripts/release/install.sh release/install.sh
-          install -m 0644 scripts/release/install.ps1 release/install.ps1
+          if [ '${{ inputs.version }}' != '0.10.2' ]; then
+            install -m 0644 scripts/release/install.ps1 release/install.ps1
+          fi
           python3 scripts/release/manifests.py --release-dir release \
             --version '${{ inputs.version }}' --commit '${{ github.sha }}'
 
@@ -73,7 +75,12 @@ jobs:
           cd ..
           mkdir -p /tmp/betelgeuse-extract
           tar -xzf release/betelgeuse-${{ inputs.version }}-linux-x86_64-cuda13.tar.gz -C /tmp/betelgeuse-extract
-          /tmp/betelgeuse-extract/bin/bel-server --version
+          export LD_LIBRARY_PATH="/tmp/betelgeuse-extract/lib:$LD_LIBRARY_PATH"
+          /tmp/betelgeuse-extract/bin/bel-server --version 2>&1 | grep -F 'version: ${{ inputs.version }} '
+          /tmp/betelgeuse-extract/bin/bel-cli --version 2>&1 | grep -F 'version: ${{ inputs.version }} '
+          /tmp/betelgeuse-extract/bin/betelgeuse models | grep -F nemochonk
+          test -s /tmp/betelgeuse-extract/docs/guides/nemochonk.md
+          test -s /tmp/betelgeuse-extract/LICENSE.BasinKV
           ldd /tmp/betelgeuse-extract/bin/bel-server | tee /tmp/betelgeuse-ldd.txt
           ! grep -q 'not found' /tmp/betelgeuse-ldd.txt
 

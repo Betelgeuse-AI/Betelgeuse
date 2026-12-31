@@ -123,6 +123,10 @@ def main() -> int:
         copy_runtime_libraries(stage, build_bin)
         shutil.copy2(root / "README.md", stage / "README.md")
         shutil.copy2(root / "LICENSE", stage / "LICENSE")
+        shutil.copy2(root / "AUTHORS", stage / "AUTHORS")
+        shutil.copy2(root / "scripts/release/install.sh", stage / "install.sh")
+        (stage / "docs/guides").mkdir(parents=True)
+        shutil.copy2(root / "docs/guides/nemochonk.md", stage / "docs/guides/nemochonk.md")
         versioned_notes = root / f"RELEASE_NOTES-{args.version}.md"
         legacy_notes = root / "RELEASE_NOTES-0.9.0.md"
         release_notes = versioned_notes if versioned_notes.exists() else (legacy_notes if legacy_notes.exists() else root / "RELEASE_NOTES.md")

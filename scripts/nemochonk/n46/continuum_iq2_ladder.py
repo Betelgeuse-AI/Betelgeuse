@@ -151,12 +151,12 @@ def main():
     p.add_argument('--gpu', type=int, default=8192)
     p.add_argument('--host', type=int, default=8192)
     p.add_argument('--idx-mib', type=int, choices=(64, 96, 128, 256), help='Cap the stage-1 indexer VRAM budget')
-    p.add_argument('--kv-mib', type=int, choices=(24, 36, 64, 128), default=24)
+    p.add_argument('--kv-mib', type=int, choices=(24, 36, 64, 128, 256, 512), default=24)
     p.add_argument('--ubatch', type=int, choices=(16, 32, 64, 128, 256, 512), default=16)
-    p.add_argument('--exact-4k', action='store_true', help='Use mapped F16 index keys and GPU selection for the 4K diagnostic only')
+    p.add_argument('--exact-f16', '--exact-4k', action='store_true', help='Use mapped F16 index keys and exact GPU selection through 128K')
     args = p.parse_args()
-    if args.exact_4k and args.until != 4096:
-        p.error('--exact-4k retains F16 keys and is limited to the first rung')
+    if args.exact_f16 and args.until > 131072:
+        p.error('--exact-f16 retains F16 keys and is limited to 128K')
     if not 18 <= args.gen <= 512:
         p.error('Choose 18..512 generated tokens')
     if counter('memory.max') != 14*1024**3 or counter('memory.swap.max') != 0:
@@ -181,7 +181,7 @@ def main():
         env['BEL_NEMO_IDX_VRAM_MIB'] = str(args.idx_mib)
     if args.ubatch > 16:
         env['BEL_NEMO_IQ2_SCALABLE_PREFILL'] = '1'
-    if args.exact_4k:
+    if args.exact_f16:
         env.update(BEL_NEMO_IDX_S2_BITS='16', BEL_NEMO_IDX_GPU_EXACT='1')
     cmd = [str(args.binary), '-m', str(MODEL), '-ngl', '99', '--cpu-moe', '--moe-cache-mib', str(args.gpu),
            '-c', str(args.until+1024), '-b', '512', '-ub', str(args.ubatch), '-np', '1', '-t', '6', '-ctk', 'f16', '-ctv', 'f16',

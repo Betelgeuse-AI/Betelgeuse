@@ -20,8 +20,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.10.1"
-TAG = "v0.10.1"
+VERSION = "0.10.2"
+TAG = "v0.10.2"
 REPO = "Betelgeuse-AI/Betelgeuse"
 MODEL_REPO = "thinkingmachines/Inkling-2-Mini"
 ORACLE_REPO = "Betelgeuse-AI/Inkling-2-Mini-Routing-Oracle"
@@ -60,6 +60,8 @@ SAGITTARIUS_SIZE = 221253280
 SAGITTARIUS_SHA256 = "98f618f2a6a0483f091bf52c821af20cecca4f6077b85152c9fc5141f96dff68"
 QWEN4_SHARD1 = "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
 QWEN4_SHARD2 = "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
+NEMO_ALIASES = {"nemochonk", "nemochonk-nano-95b-a7b"}
+NEMO_FILE = "NemoChonk-Nano-95B-A7B-RCO-IQ2_XXS-local.gguf"
 QWEN4_ALIASES = {"qwen4-35b-a3b", "qwen4", "qwen4-35b"}
 QWEN4_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
 QWEN4_REPO_FILES = [
@@ -653,9 +655,30 @@ def download_gguf_repo(repo: str, revision: str, dest: Path) -> Path:
     return downloaded[0]
 
 
+def find_nemochonk() -> Path | None:
+    for root in (data_home() / "models" / "nemochonk", Path.home() / "Models"):
+        if (root / NEMO_FILE).is_file():
+            return root / NEMO_FILE
+    return None
+
+
+def nemo_profile(args: argparse.Namespace, model: Path) -> str | None:
+    profile = getattr(args, "nemo_profile", None)
+    if profile:
+        return profile
+    if model.name.lower().startswith("nemochonk-nano-95b-a7b") and "dflash" not in model.name.lower():
+        return "auto"
+    return None
+
+
 def resolve_target(what: str, config: dict, path_arg: str | None = None) -> tuple[str, Path, Path | None]:
     """Resolve a model argument to (kind, model_path, draft_path)."""
     name = (what or "").strip()
+    if name.lower() in NEMO_ALIASES:
+        model = find_nemochonk()
+        if not model:
+            fail(f"Place {NEMO_FILE} in ~/Models or pass a local GGUF with --nemo-profile auto", 5)
+        return ("nemochonk", model, None)
     if name.lower() in INKLING_ALIASES:
         model = find_model(path_arg, config)
         if model is None:
@@ -772,6 +795,7 @@ def cmd_pull(args: argparse.Namespace) -> None:
 
 
 def cmd_list(args: argparse.Namespace) -> None:
+    say(f"  nemochonk         Nano 95B-A7B RCO IQ2_XXS  {find_nemochonk() or 'not installed - see docs/guides/nemochonk.md'}")
     config = load_config()
     model = find_model(args.path, config)
     say("Models")
@@ -793,6 +817,10 @@ def cmd_list(args: argparse.Namespace) -> None:
 
 
 def cmd_info(args: argparse.Namespace) -> None:
+    if args.what.lower() in NEMO_ALIASES:
+        say(f"NemoChonk Nano 95B-A7B | RCO IQ2_XXS local | {find_nemochonk() or 'not installed'}")
+        say("Linux CUDA SM86, 12 GiB VRAM, 16 GiB RAM, NVMe. Profiles: auto, short, long, native (MXFP4 GGUF).")
+        return
     if (args.what or "").lower() in QWEN4_ALIASES:
         hw = hardware()
         shard = find_qwen4_shard()
@@ -960,6 +988,7 @@ def cmd_serve(args: argparse.Namespace, config: dict, hw: dict, use_oracle: bool
 def cmd_models(args: argparse.Namespace) -> None:
     config = load_config()
     say("Supported models")
+    say(f"  nemochonk         Nano 95B-A7B RCO IQ2_XXS  {find_nemochonk() or 'not installed - see docs/guides/nemochonk.md'}")
     model = find_model(None, config)
     say(f"  inkling-2-mini    native safetensors (bel-inkling2/bel-cli)  {'installed: ' + str(model) if model else 'not installed - betelgeuse pull inkling-2-mini'}")
     shard = find_qwen4_shard()
@@ -985,11 +1014,17 @@ def gguf_extra_args(model: Path, draft: Path | None, qwen4: bool) -> list[str]:
 
 
 def cmd_run_gguf(args: argparse.Namespace, hw: dict, model: Path, draft: Path | None, qwen4: bool) -> None:
+    profile = nemo_profile(args, model)
     plan = auto_config(hw, model)
-    ctx = args.context or plan["context"]
+    default_ctx = (131072 if profile == "long" else 4096) if profile else plan["context"]
+    ctx = args.context or default_ctx
     threads = choose_threads(hw, args.threads or 0)
-    argv = [str(find_binary("bel-cli")), "-m", str(model), "-c", str(ctx), "-t", str(threads),
-            "-fa", "on", "-ctk", "q4_0", "-ctv", "q4_0"]
+    argv = [str(find_binary("bel-cli")), "-m", str(model), "-c", str(ctx), "-t", str(threads)]
+    if profile:
+        qwen4, draft = False, None
+        argv += ["--nemo-profile", profile]
+    else:
+        argv += ["-fa", "on", "-ctk", "q4_0", "-ctv", "q4_0"]
     if qwen4:
         # best measured legacy profile (no BasinKV): large expert cache + phase ubatch 4096
         argv += ["-b", "512", "-ub", "512", "--moe-cache-mib", str(plan["expert_cache_mib"]),
@@ -1012,13 +1047,20 @@ def cmd_run_gguf(args: argparse.Namespace, hw: dict, model: Path, draft: Path | 
 
 
 def cmd_serve_gguf(args: argparse.Namespace, hw: dict, model: Path, draft: Path | None, qwen4: bool, config: dict) -> None:
+    profile = nemo_profile(args, model)
     plan = auto_config(hw, model)
-    ctx = args.context or (4096 if qwen4 else 8192)
+    default_ctx = (131072 if profile == "long" else 4096) if profile else (4096 if qwen4 else 8192)
+    ctx = args.context or default_ctx
     threads = choose_threads(hw, args.threads or 0)
     host = getattr(args, "host", None) or config.get("host", "127.0.0.1")
     port = getattr(args, "port", 0) or config.get("port", 8080)
     argv = [str(find_binary("bel-server")), "-m", str(model), "-c", str(ctx), "-t", str(threads),
-            "--host", host, "--port", str(port), "-fa", "on", "-ctk", "q4_0", "-ctv", "q4_0"]
+            "--host", host, "--port", str(port)]
+    if profile:
+        qwen4, draft = False, None
+        argv += ["--nemo-profile", profile]
+    else:
+        argv += ["-fa", "on", "-ctk", "q4_0", "-ctv", "q4_0"]
     if qwen4:
         # best measured legacy profile (no BasinKV); see betelgeuse -dev for the 512K BasinKV launch
         argv += ["-b", "512", "-ub", "512", "--moe-cache-mib", str(plan["expert_cache_mib"]),
@@ -1063,6 +1105,7 @@ def cmd_launch(args: argparse.Namespace) -> None:
     say("  3  Browse downloaded models")
     say("  4  Load a local GGUF")
     say("  5  Load from Hugging Face")
+    say("  6  NemoChonk Nano 95B-A7B   (local RCO IQ2_XXS)")
     choice = ask("> ")
     what = ""
     if choice == "1":
@@ -1092,6 +1135,8 @@ def cmd_launch(args: argparse.Namespace) -> None:
         p = ask("Local GGUF path> ")
         kind, model_path, draft_path = resolve_target(p, config)
         what = p
+    elif choice == "6":
+        kind, model_path, draft_path = resolve_target("nemochonk", config)
     elif choice == "5":
         repo = ask("Hugging Face repository (org/name)> ")
         kind, model_path, draft_path = resolve_target(repo, config)
@@ -1191,6 +1236,9 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--no-webui", action="store_true")
     serve.add_argument("--set", dest="set_values", action="append", default=[], metavar="KEY=VALUE")
     serve.set_defaults(func=cmd_serve)
+
+    for command in (run, serve):
+        command.add_argument("--nemo-profile", choices=("auto", "short", "long", "native"), help="NemoChonk GGUF allocation profile")
 
     models = sub.add_parser("models", help="list supported models and installed status")
     models.add_argument("--path", help="check a specific model directory")

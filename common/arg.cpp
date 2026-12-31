@@ -1,4 +1,5 @@
 #include "arg.h"
+#include "ggml-cpp.h"
 
 #include "build-info.h"
 #include "chat.h"
@@ -792,6 +793,135 @@ static void common_params_apply_system_config(common_params & params, llama_exam
     }
 }
 
+static void apply_nemo_profile(common_params & p) {
+    if (p.nemo_profile.empty()) {
+        if (p.nemo_host_mib >= 0 || p.nemo_kv_mib || !p.nemo_ssd_dir.empty() || p.nemo_index_mib != 96) {
+            throw std::invalid_argument("NemoChonk overrides require --nemo-profile");
+        }
+        return;
+    }
+#if defined(__linux__)
+    gguf_context_ptr meta(gguf_init_from_file(p.model.path.c_str(), {true, nullptr}));
+    const auto arch = meta ? gguf_find_key(meta.get(), "general.architecture") : -1;
+    if (arch < 0 || gguf_get_kv_type(meta.get(), arch) != GGUF_TYPE_STRING ||
+            std::string(gguf_get_val_str(meta.get(), arch)) != "nemochonk") {
+        throw std::invalid_argument("--nemo-profile requires a local NemoChonk GGUF (-m)");
+    }
+    bool native = false;
+    for (int64_t i = 0; i < gguf_get_n_tensors(meta.get()); ++i) {
+        if (std::string(gguf_get_tensor_name(meta.get(), i)).find("_exps.weight") != std::string::npos) {
+            native = gguf_get_tensor_type(meta.get(), i) == GGML_TYPE_MXFP4;
+            break;
+        }
+    }
+    if (p.nemo_profile != "auto" && native != (p.nemo_profile == "native")) {
+        throw std::invalid_argument("profile does not match the expert format; use --nemo-profile auto");
+    }
+    if (p.n_parallel > 1 || p.moe_cache_cpu_share != 0 || !p.tensor_buft_overrides.empty() || p.speculative.has_dft()) {
+        throw std::invalid_argument("NemoChonk profiles own one slot and expert placement; omit draft and placement flags");
+    }
+    if (!p.n_ctx) {
+        p.n_ctx = p.nemo_profile == "long" ? 131072 : 4096;
+    }
+    const bool ssd = p.nemo_profile == "long" || p.n_ctx > 8192 || !p.nemo_ssd_dir.empty();
+    if (p.n_ctx < 1 || p.n_ctx > 131072 || (p.nemo_profile == "short" && ssd)) {
+        throw std::invalid_argument("use 1..8192 tokens for short or up to 131072 for auto/long");
+    }
+    ggml_backend_load_all();
+    auto dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    size_t free = 0, total = 0;
+    if (dev) {
+        ggml_backend_dev_memory(dev, &free, &total);
+    }
+    constexpr size_t mib = 1024*1024;
+    const int reserve = (native ? 5632 : 2816) + std::max(0, p.nemo_index_mib - 96);
+    const int available = int(free / mib) - reserve;
+    if (available < 1024 || p.moe_cache_size / mib > size_t(available)) {
+        throw std::invalid_argument("insufficient free VRAM for expert cache and working buffers");
+    }
+    if (!p.moe_cache_size) {
+        p.moe_cache_size = std::min(native ? 3072 : 8960, available / 128 * 128) * mib;
+    }
+    // Each position has eight 1 KiB F16 KV rows. Keep room for the index and file cache.
+    const int kv = p.nemo_kv_mib ? p.nemo_kv_mib : std::min(512, (p.n_ctx + 127) / 128);
+    if (!ssd && kv * 128 < p.n_ctx) {
+        throw std::invalid_argument("use --nemo-profile long to spill KV to SSD");
+    }
+    if (p.nemo_host_mib < 0) {
+        std::ifstream mem("/proc/meminfo");
+        std::string key, unit;
+        int64_t kib;
+        p.nemo_host_mib = 0;
+        while (mem >> key >> kib >> unit) {
+            if (key == "MemAvailable:") {
+                p.nemo_host_mib = std::clamp((int(kib / 1024) - 3072 - kv - p.n_ctx / 512) / 128 * 128, 0, 10240);
+                break;
+            }
+        }
+    }
+    p.n_parallel = 1;
+    p.n_gpu_layers = 99;
+    p.fit_params = false;
+    p.n_ctx_checkpoints = 0;
+    p.warmup = false;
+    p.n_batch = 512;
+    if (!p.ubatch_explicit) {
+        p.n_ubatch = native || p.nemo_profile == "short" ? 16 : (p.n_ctx > 32768 ? 64 : 128);
+    }
+    if (p.n_ubatch < 1 || p.n_ubatch > (native ? 16 : 512)) {
+        throw std::invalid_argument("invalid NemoChonk ubatch (1..512 mixed, 1..16 native)");
+    }
+    p.cache_type_k = p.cache_type_v = GGML_TYPE_F16;
+    p.tensor_buft_overrides.push_back(llm_ffn_exps_cpu_override());
+    p.prefill_min_tokens = 2097152;
+    common_set_env("BEL_PHASE_PREFILL", "0");
+    common_set_env("BEL_NEMO_EARLY_ROUTE", "1");
+    common_set_env("BEL_NEMO_LAYER_PREFILL", "0");
+    common_set_env("BEL_NEMO_STABLE_INDEXER", "1");
+    common_set_env("BEL_NEMO_BASINKV", "1");
+    common_set_env("BEL_NEMO_VICTIM_MIB", std::to_string(p.nemo_host_mib));
+    common_set_env("BEL_NEMO_BKV_PROMPT_MT", p.n_ubatch > 16 ? "1" : "0");
+    common_set_env("BEL_NEMO_IQ2_SCALABLE_PREFILL", p.n_ubatch > 16 ? "1" : "0");
+    common_set_env("BEL_NEMO_BASINKV_RAM_MIB", std::to_string(kv));
+    common_set_env("BEL_NEMO_IDX_INFINITY", ssd ? "1" : "0");
+    common_set_env("BEL_NEMO_IDX_VRAM_MIB", std::to_string(p.nemo_index_mib));
+    common_set_env("BEL_NEMO_IDX_S2_BITS", p.n_ctx <= 32768 ? "16" : "6");
+    common_set_env("BEL_NEMO_IDX_GPU_EXACT", p.n_ctx <= 32768 ? "1" : "0");
+    if (ssd) {
+        std::string root = p.nemo_ssd_dir;
+        if (root.empty()) {
+            const char * home = std::getenv("HOME");
+            if (!home) {
+                throw std::invalid_argument("specify --nemo-ssd-dir when HOME is unset");
+            }
+            root = std::string(home) + "/.cache/betelgeuse";
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(root, ec);
+        std::string dir = root + "/nemo-XXXXXX";
+        if (ec || !mkdtemp(dir.data())) {
+            throw std::invalid_argument("cannot create private NemoChonk scratch directory in " + root);
+        }
+        struct scratch_files {
+            std::string path;
+            ~scratch_files() {
+                std::error_code ignored;
+                std::filesystem::remove(path + "/kv", ignored);
+                std::filesystem::remove(path + "/idx", ignored);
+                std::filesystem::remove(path, ignored);
+            }
+        };
+        static const scratch_files scratch{dir};
+        common_set_env("BEL_NEMO_BASINKV_SSD", dir + "/kv");
+        common_set_env("BEL_NEMO_IDX_SSD", dir + "/idx");
+    }
+    LOG_INF("NemoChonk: %s %s GPU=%zu host=%d KV=%d index cap=%d MiB ubatch=%d %s\n", p.nemo_profile.c_str(),
+            native ? "MXFP4" : "mixed", p.moe_cache_size / mib, p.nemo_host_mib, kv, p.nemo_index_mib, p.n_ubatch, ssd ? "SSD" : "RAM");
+#else
+    throw std::invalid_argument("NemoChonk profiles require Linux");
+#endif
+}
+
 static bool common_params_parse_ex(int argc, char ** argv, common_params_context & ctx_arg) {
     common_params & params = ctx_arg.params;
 
@@ -972,6 +1102,10 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     if ((!params.server_tools.empty() || mcp_enabled || params.ui_mcp_proxy) && !params.cors_origins_explicit) {
         LOG_WRN("server tools, MCP servers or MCP proxy are enabled, using localhost as default CORS origin (change via --cors-origins)\n");
         params.cors_origins = "localhost";
+    }
+
+    if (!params.usage && !params.completion) {
+        apply_nemo_profile(params);
     }
 
     // pad tensor_buft_overrides for llama_params_fit:
@@ -1700,6 +1834,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("physical maximum batch size (default: %d)", params.n_ubatch),
         [](common_params & params, int value) {
             params.n_ubatch = value;
+            params.ubatch_explicit = true;
         }
     ).set_env("LLAMA_ARG_UBATCH"));
     add_opt(common_arg(
@@ -2874,6 +3009,43 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             llm_add_n_cpu_ffn_overrides(value, LLM_FFN_EXPS_REGEX, params.tensor_buft_overrides);
         }
     ).set_env("LLAMA_ARG_N_CPU_MOE"));
+    add_opt(common_arg(
+        {"--nemo-profile"}, "MODE", "NemoChonk local GGUF policy: auto, short, long (SSD), native (MXFP4)",
+        [](common_params & p, const std::string & value) {
+            if (value != "auto" && value != "short" && value != "long" && value != "native") {
+                throw std::invalid_argument("expected auto, short, long or native");
+            }
+            p.nemo_profile = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--nemo-host-mib"}, "N", "NemoChonk host victim cache MiB (0 disables)",
+        [](common_params & p, int n) {
+            if (n < 0 || n > 65536) { throw std::invalid_argument("expected 0..65536 MiB"); }
+            p.nemo_host_mib = n;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--nemo-kv-mib"}, "N", "NemoChonk BasinKV RAM budget MiB",
+        [](common_params & p, int n) {
+            if (n < 1 || n > 8192) { throw std::invalid_argument("expected 1..8192 MiB"); }
+            p.nemo_kv_mib = n;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--nemo-index-mib"}, "N", "NemoChonk SSD index GPU budget MiB (default: 96)",
+        [](common_params & p, int n) {
+            if (n < 1 || n > 4096) { throw std::invalid_argument("expected 1..4096 MiB"); }
+            p.nemo_index_mib = n;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
+        {"--nemo-ssd-dir"}, "DIR", "Parent directory for private NemoChonk KV and index scratch files",
+        [](common_params & p, const std::string & dir) {
+            if (dir.empty()) { throw std::invalid_argument("expected a directory"); }
+            p.nemo_ssd_dir = dir;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
         {"--moe-cache-mib"}, "N",
         "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",

@@ -935,7 +935,7 @@ int llama_server(int argc, char ** argv) {
     for (int i = 1; i < argc; ++i) {
         explicit_spec_type = explicit_spec_type || std::string(argv[i]) == "--spec-type";
     }
-    if (!explicit_spec_type && !params.speculative.has_dft()) {
+    if (params.nemo_profile.empty() && !explicit_spec_type && !params.speculative.has_dft()) {
         const auto profile_method = betelgeuse_profile::read_method(params.model.path);
         if (profile_method) {
             try {
@@ -968,7 +968,7 @@ int llama_server(common_params & params, int argc, char ** argv) {
     for (int i = 1; i < argc; ++i) {
         explicit_spec_type = explicit_spec_type || std::string(argv[i]) == "--spec-type";
     }
-    if (!explicit_spec_type && !params.speculative.has_dft()) {
+    if (params.nemo_profile.empty() && !explicit_spec_type && !params.speculative.has_dft()) {
         const auto profile_method = betelgeuse_profile::read_method(params.model.path);
         if (profile_method) {
             try {

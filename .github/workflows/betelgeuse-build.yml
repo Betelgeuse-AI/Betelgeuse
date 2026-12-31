@@ -18,6 +18,9 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     container: nvidia/cuda:13.3.0-devel-ubuntu24.04
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPILERCHECK: content
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -26,7 +29,7 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential ccache cmake git libssl-dev liburing-dev python3 python3-venv
+            build-essential ccache cmake git libssl-dev liburing-dev python3 python3-venv zstd
           ccache --set-config=max_size=8G
 
       # Packed Glimmer engine (SM86 Linux release only) needs the pinned BasinKV
@@ -38,15 +41,20 @@ jobs:
           git -C basinkv checkout --quiet b57cbb9e32d259c71356d2ab4ae47db08f2a8854
           test -f basinkv/LICENSE
 
+      - name: Identify the host and CUDA compilers
+        id: compiler
+        run: |
+          echo "id=$( { c++ --version; nvcc --version; ccache --version; } | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
       - name: Restore CUDA compiler cache
         uses: actions/cache@v4
         with:
-          path: ~/.cache/ccache
+          path: ${{ env.CCACHE_DIR }}
           # Stable arch/toolchain prefix + source hash (not commit-sha-only), so
           # compatible entries restore across releases via the prefix below.
-          key: betelgeuse-linux-cuda13-a${{ inputs.cuda_arch }}-${{ hashFiles('src/**/*.cpp', 'src/**/*.cu', 'src/**/*.h', 'src/**/*.cuh', 'common/**/*.cpp', 'common/**/*.h', 'ggml/src/**/*.cpp', 'ggml/src/**/*.cu', 'ggml/src/**/*.cuh', 'ggml/src/**/*.h', 'tools/server/**/*.cpp', 'tools/qsa-host/**', 'tools/monitor/**', 'CMakeLists.txt', 'ggml/CMakeLists.txt') }}
+          key: betelgeuse-linux-${{ steps.compiler.outputs.id }}-a${{ inputs.cuda_arch }}-${{ hashFiles('src/**/*.cpp', 'src/**/*.cu', 'src/**/*.h', 'src/**/*.cuh', 'common/**/*.cpp', 'common/**/*.h', 'ggml/src/**/*.cpp', 'ggml/src/**/*.cu', 'ggml/src/**/*.cuh', 'ggml/src/**/*.h', 'tools/server/**/*.cpp', 'tools/qsa-host/**', 'tools/monitor/**', 'CMakeLists.txt', 'ggml/CMakeLists.txt') }}
           restore-keys: |
-            betelgeuse-linux-cuda13-a${{ inputs.cuda_arch }}-
+            betelgeuse-linux-${{ steps.compiler.outputs.id }}-a${{ inputs.cuda_arch }}-
 
       - name: Show restored ccache stats
         run: ccache --show-stats
@@ -61,7 +69,7 @@ jobs:
           ln -sf libcuda.so "$stub_dir/libcuda.so.1"
           echo "LDFLAGS=-Wl,-rpath-link,$stub_dir ${LDFLAGS:-}" >> "$GITHUB_ENV"
 
-      - name: Configure SM86 release build
+      - name: Configure CUDA release build
         run: |
           BASIN_ARG=""
           if [ "${{ inputs.cuda_arch }}" = "86" ]; then
@@ -96,7 +104,8 @@ jobs:
 
       - name: Compile Betelgeuse binaries and focused tests
         run: |
-          cmake --build build --config Release --parallel 2 --target \
+          jobs=$(awk '/MemTotal/ {j=int($2/3500000); print j<1?1:(j>3?3:j)}' /proc/meminfo)
+          cmake --build build --config Release --parallel "$jobs" --target \
             bel-server bel-cli bel-monitor llama-ink2 llama-bench test-arg-parser test-ink2-ngram
           ccache --show-stats
           if [ "${{ inputs.cuda_arch }}" = "86" ]; then

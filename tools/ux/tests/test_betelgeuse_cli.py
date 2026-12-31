@@ -216,6 +216,21 @@ class HardwareProbeTest(unittest.TestCase):
 
 
 class CommandMappingTest(unittest.TestCase):
+    def test_nemo_launch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "Models").mkdir()
+            (root / "Models" / module.NEMO_FILE).touch()
+            for command, binary in (("run", "bel-cli"), ("serve", "bel-server")):
+                target = root / binary
+                target.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+                target.chmod(0o755)
+                env = dict(os.environ, HOME=folder, XDG_DATA_HOME=folder, BETELGEUSE_BIN=folder)
+                out = subprocess.check_output([sys.executable, str(CLI), command, "nemochonk"], env=env, text=True)
+                self.assertIn("--nemo-profile\nauto", out)
+                self.assertNotIn("q4_0", out)
+                self.assertNotIn("draft-dflash2", out)
+
     def test_run_maps_to_bel_cli(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

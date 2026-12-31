@@ -33,7 +33,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
         "$INSTALL_DIR/README.md" "$INSTALL_DIR/LICENSE" "$INSTALL_DIR/RELEASE_NOTES.md" \
         "$INSTALL_DIR/THIRD_PARTY_LICENSES" "$INSTALL_DIR/LICENSE.Strata" "$INSTALL_DIR/licenses" \
         "$INSTALL_DIR/CONTRIBUTING-Inkling.md" "$INSTALL_DIR/NVIDIA-EULA.txt" "$INSTALL_DIR/NVIDIA-LICENSE" \
-        "$INSTALL_DIR/LICENSE.cpp-httplib" "$INSTALL_DIR/LICENSE.jsonhpp"
+        "$INSTALL_DIR/LICENSE.cpp-httplib" "$INSTALL_DIR/LICENSE.jsonhpp" "$INSTALL_DIR/LICENSE.BasinKV" "$INSTALL_DIR/AUTHORS" "$INSTALL_DIR/install.sh" "$INSTALL_DIR/docs/guides/nemochonk.md"
     echo "Removed Betelgeuse binaries from $INSTALL_DIR. User data was left untouched."
     exit 0
 fi
@@ -85,7 +85,8 @@ fi
 [ "$ACTUAL" = "$EXPECTED" ] || { echo "SHA-256 verification failed for $ARTIFACT" >&2; exit 6; }
 mkdir -p "$TMP/unpacked" "$INSTALL_DIR"
 case "$ARTIFACT" in *.tar.gz) tar -xzf "$TMP/$ARTIFACT" -C "$TMP/unpacked" ;; *.zip) unzip -q "$TMP/$ARTIFACT" -d "$TMP/unpacked" ;; *) echo "Unsupported archive: $ARTIFACT" >&2; exit 7 ;; esac
-for item in bin lib licenses build-info.json README.md LICENSE RELEASE_NOTES.md THIRD_PARTY_LICENSES LICENSE.Strata CONTRIBUTING-Inkling.md NVIDIA-EULA.txt NVIDIA-LICENSE LICENSE.cpp-httplib LICENSE.jsonhpp; do
+mkdir -p "$INSTALL_DIR/docs/guides"
+for item in bin lib licenses AUTHORS install.sh docs/guides/nemochonk.md LICENSE.BasinKV build-info.json README.md LICENSE RELEASE_NOTES.md THIRD_PARTY_LICENSES LICENSE.Strata CONTRIBUTING-Inkling.md NVIDIA-EULA.txt NVIDIA-LICENSE LICENSE.cpp-httplib LICENSE.jsonhpp; do
     if [ -e "$TMP/unpacked/$item" ]; then
         rm -rf "$INSTALL_DIR/$item"
         cp -a "$TMP/unpacked/$item" "$INSTALL_DIR/$item"

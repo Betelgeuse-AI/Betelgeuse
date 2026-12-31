@@ -680,6 +680,12 @@ struct common_params {
     std::string glimmer_mmproj_mode;      // --glimmer-mmproj-mode: "" (legacy) | "cpu" | "gpu" | "dynamic" | "auto"
     bool    bel_env_resolved       = false;
 
+    std::string nemo_profile;
+    std::string nemo_ssd_dir;
+    int32_t nemo_host_mib = -1;
+    int32_t nemo_kv_mib = 0;
+    int32_t nemo_index_mib = 96;
+    bool ubatch_explicit = false;
     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
 

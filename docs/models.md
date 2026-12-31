@@ -4,6 +4,12 @@ Betelgeuse is model-agnostic at the CLI (`betelgeuse run|serve <alias|path|hf-re
 but validated end-to-end only for the three model families below. Other GGUF models load
 through the standard llama.cpp path without Betelgeuse acceleration guarantees.
 
+## NemoChonk Nano 95B-A7B
+
+<img src="https://cdn-avatars.huggingface.co/v1/production/uploads/634c17653d11eaedd88b314d/9OgyfKstSZtbmsmuG8MbU.png" width="48" alt="NemoChonk">
+
+`nemochonk` selects the local 28.14 GB RCO IQ2_XXS GGUF in `~/Models`. Use `betelgeuse launch` option 6 or `betelgeuse run nemochonk --nemo-profile short`. The separate MXFP4 GGUF uses `native`. Official GSQ equivalence is unverified. [Linux setup, local GGUF, SSD profiles and measurements](guides/nemochonk.md).
+
 ## Muse-Glimmer-1.5-30B (GGUF, FQ4_G256 / MT12)
 
 | Artifact | Source | Size | Status |

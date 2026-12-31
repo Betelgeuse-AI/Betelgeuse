@@ -25,49 +25,24 @@ High-performance local inference on the hardware you already own.</p>
 
 <p align="center"><sub><b>English</b> · <a href="docs/lang/README.zh-CN.md">简体中文</a> · <a href="docs/lang/README.ja.md">日本語</a> · <a href="docs/lang/README.de.md">Deutsch</a> · <a href="docs/lang/README.fr.md">Français</a> · <a href="docs/lang/README.es.md">Español</a> · <a href="docs/lang/README.pt-BR.md">Português</a> · <a href="docs/lang/README.pl.md">Polski</a></sub></p>
 
-Betelgeuse is a C++ inference engine based on llama.cpp, tuned to squeeze real throughput and very long context out of consumer GPUs. It runs Qwen4 GGUF models with host-backed NVFP4 KV cache (BasinKV) at up to 512K context on a 12 GB card, Muse Glimmer 1.5 30B INT4 with packed MT12 weights and DFlash-2 / SoloSpec decoding at up to 1,056,768 positions of context capacity, and Inkling 2 Mini natively from its original safetensors checkpoint — no conversion, no extra quantisation of target weights.
+Betelgeuse is a C++ inference engine based on llama.cpp, tuned to squeeze real throughput and very long context out of consumer GPUs. It runs NemoChonk Nano 95B-A7B with tiered expert caching, Qwen4 GGUF models with host-backed NVFP4 KV cache (BasinKV) at up to 512K context on a 12 GB card, Muse Glimmer 1.5 30B INT4 with packed MT12 weights and DFlash-2 / SoloSpec decoding at up to 1,056,768 positions of context capacity, and Inkling 2 Mini natively from its original safetensors checkpoint — no conversion, no extra quantisation of target weights.
 
 ## Models
 
 <details>
 <summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/634c17653d11eaedd88b314d/9OgyfKstSZtbmsmuG8MbU.png" width="20" alt="" align="middle"> &nbsp;<b>NemoChonk Nano 95B-A7B</b> (GGUF, mixed IQ2 / native MXFP4)</summary>
 
-The native MXFP4 + BF16 reference remains supported. The **RCO-IQ2_XXS-local** performance profile uses the [GSQ-RCO IQ2_XXS tensor allocation](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) with local importance-weighted encoding. It is not the published GSQ checkpoint or the larger IQ2_S edition. The 28.14 GB target keeps all ten routed experts per MoE block. CUDA reads packed IQ1/IQ2/IQ3 records; the cache uses the model itself as SSD backing.
+**Linux v0.10.2** adds the native Nano profiles. On an RTX 3060 12 GB with an i5-12400, 16 GB single-channel DDR4 and NVMe, the local 28.14 GB RCO IQ2_XXS reproduction averaged **54.69 tok/s** on warm ordinary decode. It uses the official allocation with local calibration, not the certified GSQ weights. First structured decode was 29.01 tok/s. The [N48 benchmark](research/nemochonk/N48.md) used 160 greedy IDs per workload, two passes, no prompt reuse or draft. Warm structured / coding / reasoning / prose: 54.70 / 55.32 / 53.91 / 54.83. No controlled upstream or Strata speedup claim.
 
-[Build, allocation download, local quantisation and draft preparation](docs/guides/nemochonk.md) | [N48 measurements and limits](research/nemochonk/N48.md) | [SpanCast probe and attribution](docs/spancast.md)
+[Install](#install) and put `NemoChonk-Nano-95B-A7B-RCO-IQ2_XXS-local.gguf` in `~/Models`. Choose `6` in `betelgeuse launch` or start **one** of these:
 
-Linux SM86 starting profile: 12 GiB RTX 3060, 16 GiB system RAM, NVMe, one slot. Leave headroom for the desktop, CUDA workspace and KV. Use a clean environment without native NB35, BF16-window, CPU placement or layer-major prefill overrides. Run the build guide's `run` helper to apply both locks and the 14 GiB/no-swap scope.
-
-```bash
-N=$HOME/Models/NemoChonk-Nano-95B-A7B
-Q=$N-RCO-IQ2_XXS-local.gguf
-nano=(env BEL_NEMO_VICTIM_MIB=10240 BEL_NEMO_EARLY_ROUTE=1 BEL_NEMO_BASINKV=1 BEL_NEMO_STABLE_INDEXER=1 BEL_NEMO_LAYER_PREFILL=0 BEL_PHASE_PREFILL=0 BEL_PREFILL_MIN_TOKENS=2097152)
-server=("$B/bin/bel-server" -m "$Q" -ngl 99 --cpu-moe --moe-cache-mib 8960 -c 4096 -b 512 -ub 16 -ctk f16 -ctv f16 -np 1 -t 6 --no-webui --no-warmup --ctx-checkpoints 0 --host 127.0.0.1 --port 18437)
-run "${nano[@]}" "${server[@]}"
+```sh
+betelgeuse run nemochonk --nemo-profile short
+betelgeuse serve nemochonk --nemo-profile long --context 16384 --port 8080
+bel-server -m ~/Models/NemoChonk-Nano-95B-A7B-RCO-IQ2_XXS-local.gguf -c 131072 --nemo-profile auto --host 127.0.0.1 --port 8080
 ```
 
-**DFlash2 remains off by default.** The mixed-IQ verifier matched four 160-token greedy continuations and the 160 structured target logit vectors on valid prefixes. Adaptive verification averaged 43.63 committed tok/s warm, slower than ordinary (54.69). No server stochastic certification. Stop the ordinary server first. The following diagnostic reserves extra draft space by reducing the expert cache.
-
-```bash
-run "${nano[@]}" BEL_NEMO_VICTIM_MIB=9216 BEL_DFLASH2_ADAPTIVE=1 BEL_DFLASH2_REUSE_DRAFT=0 \
-    "$B/bin/bel-server" -m "$Q" -ngl 99 --cpu-moe --moe-cache-mib 7424 -c 4096 -b 512 -ub 8 -ctk f16 -ctv f16 -np 1 -t 6 \
-    --no-webui --no-warmup --ctx-checkpoints 0 --host 127.0.0.1 --port 18437 \
-    --model-draft "$N-DFlash2-Q4_K.gguf" -ngld 99 --spec-type draft-dflash2 --spec-verify batched \
-    --spec-draft-n-min 1 --spec-draft-n-max 4 -ctkd f16 -ctvd f16
-```
-
-[N48 Fish commands and Continuum handoff](docs/guides/nemochonk.md#n48-sm86-execution-fish): opt-in layer-major mixed prefill ran 16 through 512 rows. At populated 4K the 24 MiB SSD-backed and 64 MiB RAM-budget tests both retrieved 3/3 codes and replayed 64/64 IDs after restore. A 36 MiB SSD-backed run reached 44.37 tok/s and the RAM run reached 45.63, not the short-context rate. Larger capacities are allocation diagnostics only. Do not cross-restore [native](research/nemochonk/N43.md) checkpoints. SpanCast is a standalone research probe; no trained-weight acceptance or throughput claim.
-
-Ordinary generation on the local mixed model, RTX 3060, 160 greedy output tokens per request. Same server, first pass through each workload followed by an immediate repeat with prompt caching disabled. Only the first structured request started with empty expert caches. Rates are first-to-last streamed tokens, not server startup or end-to-end request rates. Sustained is after token 80; p10 uses rolling 16-token intervals. SSD is whole-device physical MB per generated interval. No draft, replay or restored state.
-
-| Workload | First tok/s | Repeat tok/s | Repeat sustained | Repeat p10 | SSD MB/token first / repeat | Prefill tok/s first / repeat |
-|---|---:|---:|---:|---:|---:|---:|
-| structured | 30.57 | 52.57 | 52.47 | 51.65 | 27.47 / 0.60 | 11.56 / 50.08 |
-| code | 42.34 | 54.06 | 56.30 | 51.18 | 9.11 / 0.35 | 31.34 / 50.03 |
-| reasoning | 42.96 | 52.43 | 53.02 | 51.35 | 7.40 / 0.42 | 33.41 / 50.62 |
-| prose | 46.96 | 53.56 | 53.57 | 52.11 | 4.05 / 0.37 | 35.84 / 50.79 |
-
-Peak cgroup memory 11,417 MiB (includes file cache), sampled total VRAM 11,441 MiB, zero scope swap. Allow extra headroom on a busy machine. The 50 tok/s milestone is workload- and cache-dependent, not a cold or general guarantee. Short prefill missed the target. These are short output checks, not a quality certification.
+131072 is capacity, not a validated fill. The incremental ladder reached 32768 populated positions at 38.28 tok/s. Retrieval varied from 0/3 to 3/3 despite exact replay at all four rungs. [Download, hardware allocation, native MXFP4, Pi and results](docs/guides/nemochonk.md) | [Video and timing data](media/releases/v0.10.2/README.md)
 
 </details>
 
@@ -147,12 +122,12 @@ Linux (x86-64, NVIDIA SM86, driver 580+). No sudo needed; models and config live
 curl -fsSL https://github.com/Betelgeuse-AI/Betelgeuse/releases/latest/download/install.sh -o install.sh && sh install.sh
 ```
 
-Pin a version instead: replace `latest` with a tag, e.g. `releases/download/v0.10.1/install.sh`, or pass `--version 0.10.1` to the installer. Then add the bin directory to your PATH (the installer prints the exact line for your shell):
+For the Linux-only Nano build, wait for v0.10.2 assets and use `--version 0.10.2`. Pin a previous version instead: replace `latest` with a tag, e.g. `releases/download/v0.10.1/install.sh`, or pass `--version 0.10.1` to the installer. Then add the bin directory to your PATH (the installer prints the exact line for your shell):
 
 - bash/zsh: `export PATH="$HOME/.local/opt/betelgeuse/bin:$PATH"`
 - fish: `fish_add_path $HOME/.local/opt/betelgeuse/bin`
 
-Windows: GGUF packages via `install.ps1` from the release page (native Inkling execution is Linux-only). Source builds: [Building from source](docs/build.md).
+Windows: use earlier releases for GGUF packages via `install.ps1` from the release page (native Inkling execution is Linux-only). Source builds: [Building from source](docs/build.md).
 
 ## Running and serving models
 
