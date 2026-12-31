@@ -1,4 +1,5 @@
 #include "custom-dispatch.h"
+#include "ggml-moe-policy.h"
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -2669,6 +2670,37 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     return false;
 }
 
+// Keep one recurrent snapshot batch and one expert union. Only the projection reductions use decode geometry.
+static bool ggml_cuda_verify_projection(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const bool indexed = dst->op == GGML_OP_MUL_MAT_ID;
+    const int dim = indexed ? 2 : 1;
+    const auto * x = dst->src[1];
+    const int64_t rows = dst->ne[dim];
+    if (rows <= 1 || rows > 16 || dst->ne[3] != 1 || (!indexed && dst->ne[2] != 1) ||
+            x->ne[dim] != rows || ggml_get_src_scale(dst, 0) != nullptr || ggml_get_src_scale(dst, 1) != nullptr) {
+        return false;
+    }
+    for (int64_t t = 0; t < rows; ++t) {
+        ggml_tensor in = *x;
+        ggml_tensor out = *dst;
+        in.ne[dim] = out.ne[dim] = 1;
+        in.data = (char *) x->data + t * x->nb[dim];
+        out.data = (char *) dst->data + t * dst->nb[dim];
+        out.src[1] = &in;
+        if (indexed) {
+            ggml_tensor ids = *dst->src[2];
+            ids.ne[1] = 1;
+            ids.data = (char *) ids.data + t * ids.nb[1];
+            out.src[2] = &ids;
+            ggml_cuda_mul_mat_id(ctx, &out);
+        } else {
+            ggml_cuda_mul_mat(ctx, dst->src[0], &in, &out);
+        }
+    }
+    return true;
+}
+
+
 // epilogue for a scaled MUL_MAT/MUL_MAT_ID (weight scale in src[2] dense / src[3] id)
 #define CUDA_MUL_MAT_SCALE_BLOCK_SIZE 256
 static __global__ void mul_mat_scale_dense(float * dst, const float * scale,
@@ -3088,12 +3120,14 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_rms_norm_back(ctx, dst);
             break;
         case GGML_OP_MUL_MAT: {
+                if (ggml_moe_verify_rows(dst) && ggml_cuda_verify_projection(ctx, dst)) break;
                 const bool scale_folded = ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst);
                 if (ggml_get_src_scale(dst, 0) != NULL && !scale_folded) {
                     ggml_cuda_op_mul_mat_scale(ctx, dst);
                 }
             } break;
         case GGML_OP_MUL_MAT_ID: {
+                if (ggml_moe_verify_rows(dst) && ggml_cuda_verify_projection(ctx, dst)) break;
                 const bool scale_folded = ggml_cuda_mul_mat_id(ctx, dst);
                 if (ggml_get_src_scale(dst, 0) != NULL && !scale_folded) {
                     ggml_cuda_op_mul_mat_scale(ctx, dst);

@@ -169,6 +169,18 @@ struct moe_cache_lru {
         last_use[key] = clock[il];
     }
 
+    // Account for prompt demand in token order, independent of the number of physical fills.
+    void observe_prompt(int32_t il, const int32_t * ids, int64_t rows, int32_t width) {
+        for (int64_t t = 0; t < rows; ++t) {
+            for (int32_t k = 0; k < width; ++k) {
+                const int32_t e = ids[t * width + k];
+                GGML_ASSERT(e >= 0 && e < n_expert);
+                use(il, make_key(il, e));
+            }
+            ++clock[il];
+        }
+    }
+
     bool is_selected(int32_t il, int32_t key) const {
         if (key < 0) {
             return false;
@@ -263,7 +275,7 @@ struct moe_cache_lru {
 
     template <typename F>
     bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
-            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit) {
+            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit, bool observed = false) {
         seed_active_now = seed_protect && n_tokens == 1;
         fills.clear();
         cpu.clear();
@@ -292,7 +304,7 @@ struct moe_cache_lru {
         size_t n_dyn_hits = 0;
         for (int32_t e : uniq) {
             const int32_t key = make_key(il, e);
-            use(il, key);
+            if (!observed) use(il, key);
             if (seed_protect && n_tokens > 1) {
                 if (++pf_count[key] >= seed_min_count) {
                     seed_until[key] = clock[il] + n_tokens + seed_window;
@@ -388,7 +400,7 @@ struct moe_cache_lru {
             move(s, class_of(key));
             fills.push_back({ e, s });
         }
-        clock[il] += n_tokens;
+        if (!observed) clock[il] += n_tokens;
         seed_active_now = false;
         return true;
     }

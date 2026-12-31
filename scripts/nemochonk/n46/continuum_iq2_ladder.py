@@ -150,7 +150,13 @@ def main():
     p.add_argument('--gen', type=int, default=64)
     p.add_argument('--gpu', type=int, default=8192)
     p.add_argument('--host', type=int, default=8192)
+    p.add_argument('--idx-mib', type=int, choices=(64, 96, 128, 256), help='Cap the stage-1 indexer VRAM budget')
+    p.add_argument('--kv-mib', type=int, choices=(24, 36, 64, 128), default=24)
+    p.add_argument('--ubatch', type=int, choices=(16, 32, 64, 128, 256, 512), default=16)
+    p.add_argument('--exact-4k', action='store_true', help='Use mapped F16 index keys and GPU selection for the 4K diagnostic only')
     args = p.parse_args()
+    if args.exact_4k and args.until != 4096:
+        p.error('--exact-4k retains F16 keys and is limited to the first rung')
     if not 18 <= args.gen <= 512:
         p.error('Choose 18..512 generated tokens')
     if counter('memory.max') != 14*1024**3 or counter('memory.swap.max') != 0:
@@ -167,12 +173,18 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     env = {k:v for k,v in os.environ.items() if not k.startswith(('BEL_', 'LLAMA_ARG_'))}
     env.update(BEL_PHASE_PREFILL='0', BEL_PREFILL_MIN_TOKENS='2097152', BEL_CONTINUUM_DIR=str(out/'store'),
-               BEL_NEMO_BASINKV='1', BEL_NEMO_BASINKV_RAM_MIB='24', BEL_NEMO_BASINKV_SSD=str(out/'kv'),
+               BEL_NEMO_BASINKV='1', BEL_NEMO_BASINKV_RAM_MIB=str(args.kv_mib), BEL_NEMO_BASINKV_SSD=str(out/'kv'),
                BEL_NEMO_IDX_INFINITY='1', BEL_NEMO_IDX_SSD=str(out/'idx'), BEL_NEMO_STABLE_INDEXER='1',
                BEL_NEMO_LAYER_PREFILL='0', BEL_NEMO_EARLY_ROUTE='1', BEL_NEMO_BKV_PROMPT_MT='1',
                BEL_NEMO_VICTIM_MIB=str(args.host))
+    if args.idx_mib is not None:
+        env['BEL_NEMO_IDX_VRAM_MIB'] = str(args.idx_mib)
+    if args.ubatch > 16:
+        env['BEL_NEMO_IQ2_SCALABLE_PREFILL'] = '1'
+    if args.exact_4k:
+        env.update(BEL_NEMO_IDX_S2_BITS='16', BEL_NEMO_IDX_GPU_EXACT='1')
     cmd = [str(args.binary), '-m', str(MODEL), '-ngl', '99', '--cpu-moe', '--moe-cache-mib', str(args.gpu),
-           '-c', str(args.until+1024), '-b', '512', '-ub', '16', '-np', '1', '-t', '6', '-ctk', 'f16', '-ctv', 'f16',
+           '-c', str(args.until+1024), '-b', '512', '-ub', str(args.ubatch), '-np', '1', '-t', '6', '-ctk', 'f16', '-ctv', 'f16',
            '--no-webui', '--no-warmup', '--ctx-checkpoints', '0', '--port', str(PORT)]
     with (out/'server.log').open('a') as log:
         proc = subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT)

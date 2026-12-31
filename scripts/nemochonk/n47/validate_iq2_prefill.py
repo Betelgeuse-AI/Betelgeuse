@@ -93,7 +93,7 @@ def run_server(binary, env_extra, ctx, ub, b, prompt_toks, n_gen, out_dir, label
                     1000.0 * timing['prompt_n'] / timing['prompt_ms'] if timing and timing.get('prompt_ms', 0) > 0 else 0.0
                 )
                 tok_s = (len(ids) - 1) / (times[-1] - times[0]) if len(ids) > 1 and times[-1] > times[0] else 0.0
-                read_mb = (nv1[0] - nv0[0]) * 512 / 1e6
+                read_mb = (nv1[0] - nv0[0]) / 1e6
                 res[pname] = dict(
                     pp_s=round(pp_s, 2),
                     prompt_ms=round(timing['prompt_ms'], 2),

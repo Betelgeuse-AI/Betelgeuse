@@ -83,6 +83,7 @@ public:
     int32_t n_layers() const { return n_mqa; }
     int32_t n_ctx() const { return ctx_cap; }
     int32_t top_k() const { return topk_cap; }
+    bool has_f16_keys() const { return s2_bits == 16; }
     int32_t gpu_rows_per_layer() const { return gpu_rows; }
     size_t  vram_bytes() const { return total_vram_bytes; }
     size_t  host_ram_bytes() const { return total_host_bytes; }

@@ -1,4 +1,5 @@
 #include "common.cuh"
+#include "ggml-moe-policy.h"
 #include "mmq.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
@@ -383,7 +384,14 @@ void ggml_cuda_mul_mat_q(
 
     // gate/up activations are broadcast across experts (ne11 == 1): quantize each token once and
     // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
-    const bool dedup_bcast = ne11 == 1 && n_expert_used > 1;
+    const bool sparse_ids = ggml_moe_chunk_ids(ids);
+    const bool dedup_bcast = ne11 == 1 && n_expert_used > 1 && !sparse_ids;
+    if (sparse_ids) {
+        // Negative routes leave gaps in the compact rows and seam tiles. They have no inverse scatter entry.
+        CUDA_CHECK(cudaMemsetAsync(ids_src1.get(), 0, ne_get_rows * sizeof(int32_t), stream));
+        CUDA_CHECK(cudaMemsetAsync(tile_spec.get(), 0, ntj * sizeof(ggml_cuda_mm_id_tile_spec), stream));
+        CUDA_CHECK(cudaMemsetAsync(dst->data, 0, ggml_nbytes(dst), stream));
+    }
 
     const size_t nbytes_src1_q8_1 = ne12*n_expert_used*ne10_padded * y_block_size/y_values_per_block + src1_q8_1_padding;
     ggml_cuda_mmq_q8_cache_slot * cached_slot = (!use_native_fp4 && dedup_bcast) ?

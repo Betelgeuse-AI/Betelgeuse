@@ -81,7 +81,7 @@ mv -n "$T.part" "$T"
 
 ## N46 research: IQ2 Continuum (Fish)
 
-Use a clean N46 build from the build section above, Python 3.11+ and requests. Keep the ordinary launch unchanged. To test bounded prompt batching separately, add `BEL_NEMO_BKV_PROMPT_MT=1` to its environment and keep `-ub 16`. This is not a speculative mode.
+The historical N46 baseline used a clean build, Python 3.11+ and requests. For new runs use the N48 instructions below. Keep the ordinary launch unchanged. To test bounded prompt batching separately, add `BEL_NEMO_BKV_PROMPT_MT=1` to its environment and keep `-ub 16`. This is not a speculative mode.
 
 From the repository root, with an idle GPU and the local N45 model:
 
@@ -95,15 +95,61 @@ systemd-run --user --scope -p MemoryMax=14G -p MemorySwapMax=0 env LD_LIBRARY_PA
 
 Repeat the command to resume. After verifying the small rung, change `--until 4096` to `--until 16384` or eventually `--until 1047552`. The driver takes both GPU locks internally. Do not wrap it in another flock. Allow space for pinned checkpoints, index and KV scratch; keep the directory private. The script hashes the full GGUF on each launch and never uses the native store. The server checks state compatibility and restore checksums. Only parity-checked rows advance `results.json`; incomplete unique saves are not selected on restart. Review `results.csv`, `results.json` and `server.log` together. See [N46 limits](../../research/nemochonk/N46.md) before running. No long rung is certified.
 
-## N47 experimental scalable IQ2 prefill (not validated beyond ub=32 warm)
+## N48 SM86 execution (Fish)
 
-`BEL_NEMO_IQ2_SCALABLE_PREFILL=1` (paired with `BEL_NEMO_BKV_PROMPT_MT=1`) opts into dynamically sized BasinKV/indexer scratch up to 512 rows and capacity-aware chunked expert-union lookup for `mixed_pager`. Default is `0` (ordinary 53 tok/s path unchanged). Validation stopped at quota finalisation after `ub=32` matched warm (not cold) and `ub=64` hit a CUDA illegal memory access at `ggml-cuda.cu:2549`. Do not enable by default; see [N47 status and findings](../../research/nemochonk/N47.md).
+Use a clean checkout. The existing Linux RTX 3060 profile needs 12 GiB VRAM, 16 GiB system RAM, NVMe and one slot. Close GPU clients first. The model is the local RCO allocation, not an official GSQ checkpoint. The ordinary and DFlash2 commands below do not enable prompt batching. All benchmarks are for this machine and quant only. See [N48](../../research/nemochonk/N48.md) and the separate [SpanCast research probe](../spancast.md).
 
-Harness:
-
-```bash
-systemd-run --user --scope -p MemoryMax=14G -p MemorySwapMax=0 \
-    python3 scripts/nemochonk/n47/validate_iq2_prefill.py \
-    --binary build-nemo/bin/bel-server --out /tmp/n47-val \
-    --mode parity --prompt-len 128 --ubs 32,64,128 --gen 16
+```fish
+cd ~/Betelgeuse
+set B $PWD/build-n48
+set N $HOME/Models/NemoChonk-Nano-95B-A7B
+set Q "$N-RCO-IQ2_XXS-local.gguf"
+set D "$N-DFlash2-Q4_K.gguf"
+mkdir -p $HOME/bench
+function n48scope
+    systemd-run --user --scope -q -p MemoryMax=14G -p MemorySwapMax=0 $argv
+end
+function n48gpu
+    n48scope flock -n $HOME/bench/n41-gpu.lock flock -n /tmp/betelgeuse-gpu.lock $argv
+end
+n48scope cmake -S . -B $B -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86 \
+    -DGGML_CCACHE=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+    -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_MTMD=OFF -DLLAMA_BUILD_INKLING2_ENGINE=OFF \
+    -DLLAMA_BUILD_TESTS=ON -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_EXAMPLES=ON -DLLAMA_CONNECT=OFF -DBEL_GLIMMER_BASINKV=$HOME/basinkv
+n48scope cmake --build $B -j 4 --target llama-server
+set nano BEL_NEMO_EARLY_ROUTE=1 BEL_NEMO_STABLE_INDEXER=1 BEL_NEMO_LAYER_PREFILL=0 BEL_NEMO_BASINKV=1 BEL_PHASE_PREFILL=0 BEL_PREFILL_MIN_TOKENS=2097152
+set serve $B/bin/bel-server -m $Q -ngl 99 --cpu-moe -c 4096 -b 512 -ctk f16 -ctv f16 -np 1 -t 6 --no-webui --no-warmup --ctx-checkpoints 0 --host 127.0.0.1 --port 18437
+n48gpu env $nano BEL_NEMO_VICTIM_MIB=10240 $serve --moe-cache-mib 8960 -ub 16
 ```
+
+Stop each server before starting another. For wider prompts keep both gates on. Only the mixed single-slot causal pager gets large graphs. Use 128 first: wider graphs can improve prompt processing but increase cold decode traffic. A 24 MiB KV budget deliberately forces overflow; the N48 driver with 5120 capacity and 4096 populated ran 44.37 tok/s with 36 MiB and SSD enabled. A 64 MiB budget allows the whole small context to fit in RAM. Use fresh scratch paths. The sparse indexer defaults to 6-bit bounds with exact refinement; `BEL_NEMO_IDX_S2_BITS=16 BEL_NEMO_IDX_GPU_EXACT=1` selects the tested short-context mapped F16 path. Do not scale that footprint to 1M.
+
+```fish
+set K (mktemp -d $HOME/bench/n48-kv.XXXXXXXX)
+set wide BEL_NEMO_BKV_PROMPT_MT=1 BEL_NEMO_IQ2_SCALABLE_PREFILL=1
+set ssd BEL_NEMO_BASINKV_RAM_MIB=24 BEL_NEMO_BASINKV_SSD=$K/kv BEL_NEMO_IDX_INFINITY=1 BEL_NEMO_IDX_SSD=$K/idx
+n48gpu env $nano $wide $ssd BEL_NEMO_VICTIM_MIB=10240 $serve --moe-cache-mib 8960 -ub 128
+```
+
+DFlash2 diagnostic only (the adaptive controller frequently chooses zero width):
+
+```fish
+n48gpu env $nano BEL_NEMO_VICTIM_MIB=9216 BEL_DFLASH2_ADAPTIVE=1 BEL_DFLASH2_REUSE_DRAFT=0 \
+    $serve --moe-cache-mib 7424 -ub 8 --model-draft $D -ngld 99 --spec-type draft-dflash2 --spec-verify batched \
+    --spec-draft-n-min 1 --spec-draft-n-max 4 -ctkd f16 -ctvd f16
+```
+
+### Quantised Continuum handoff
+
+Start in a new output directory. Python 3.11+ with `requests` is needed for the driver only. It acquires both locks itself, verifies the target SHA-256, rejects changed prompt digests, and requests checksummed restore with no expert import. Retain the output path to resume. Never use native state. Each rung must pass retrieval and exact continuation checks before advancing. The 4K diagnostic below uses its own output path; it is not the start of the long ladder.
+
+```fish
+set L $PWD/scripts/nemochonk/n46/continuum_iq2_ladder.py
+set O $HOME/bench/continuum-n48-iq2
+n48scope python3 $L --binary $B/bin/bel-server --out $HOME/bench/n48-exact4k --gpu 8960 --host 10240 --until 4096 --gen 64 --ubatch 128 --kv-mib 36 --exact-4k
+set rung 4096
+set rows 128
+n48scope python3 $L --binary $B/bin/bel-server --out $O --gpu 8192 --host 8192 --gen 64 --until $rung --ubatch $rows --kv-mib 64 --idx-mib 96
+```
+
+Free agent: change `rung` manually to 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1047552 in order. The driver reserves another 1024 positions. Begin with `rows` 128 through 32K, 64 through 128K and 16 beyond for mask/workspace headroom. These are starting points, not validated populated profiles. Check `prompt_n`, `cache_n`, three hits, parity, `memory.peak`, swap, VRAM and disk space after each rung. The 64 MiB budget can be RAM-only at small sizes; confirm actual mode from the log. Do not count a restore or a prefix cache hit as prompt processing.

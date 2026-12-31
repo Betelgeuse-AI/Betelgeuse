@@ -1,4 +1,5 @@
 #include "llama-moe-cache.h"
+#include "ggml-moe-policy.h"
 #include "llama-moe-cache-lru.h"
 #include "llama-nemochonk-trace.h"
 
@@ -492,11 +493,35 @@ struct llama_moe_cache::impl {
     uint64_t nemo_lt_orig = 0;
     uint64_t nemo_lt_kept = 0;
     bool nemo_batch = false;
+    bool mixed_layout = false;
+    struct route_history {
+        int32_t token = -1;
+        int32_t last = -1;
+        std::vector<int32_t> keys;
+    };
+    std::vector<route_history> recent;
+    std::vector<int32_t> batch_tokens;
     bool iq2_scalable_prefill = false;
     uint64_t iq2_union_calls = 0;
     uint64_t iq2_sum_union = 0;
     uint64_t iq2_max_union = 0;
     uint64_t iq2_chunk_overflow_calls = 0;
+    uint64_t iq2_hits = 0;
+    uint64_t iq2_host = 0;
+    uint64_t iq2_saves = 0;
+    uint64_t iq2_read = 0;
+
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    void record_union(const group & g, size_t hits, bool first) {
+        const auto & p = *g.mixed_pager;
+        iq2_union_calls += first;
+        iq2_sum_union += g.lru.uniq.size();
+        iq2_hits += hits;
+        iq2_host += p.host_hits;
+        iq2_saves += p.saves;
+        iq2_read += p.read_bytes;
+    }
+#endif
     bool fixed_layout = false;
     bool split_banks = false;
     size_t vmm_page = 0;
@@ -1391,11 +1416,7 @@ struct llama_moe_cache::impl {
             buf_host_size = ggml_backend_buffer_get_size(buf_host.get());
 
             // zero and unfilled slots keep a unit input scale: activations are divided by it
-            {
-            const char * e = std::getenv("BEL_NEMO_IQ2_SCALABLE_PREFILL");
-            iq2_scalable_prefill = (model.arch == LLM_ARCH_NEMOCHONK && e && std::atoi(e) == 1);
-        }
-        for (group & g : groups) {
+            for (group & g : groups) {
                 for (const auto & banks : g.scale_banks) {
                     if (ggml_tensor * bank = banks[LLAMA_MOE_CACHE_SCALE_INPUT]) {
                         const std::vector<float> ones(ggml_nelements(bank), 1.0f);
@@ -1416,11 +1437,7 @@ struct llama_moe_cache::impl {
                 ggml_backend_tensor_set(dst, &v, 0, sizeof(v));
             }
 
-            {
-            const char * e = std::getenv("BEL_NEMO_IQ2_SCALABLE_PREFILL");
-            iq2_scalable_prefill = (model.arch == LLM_ARCH_NEMOCHONK && e && std::atoi(e) == 1);
-        }
-        for (group & g : groups) {
+            for (group & g : groups) {
                 g.canonical_slots.resize(model.layers.size());
                 for (int32_t il : g.layers) {
                     if (layers[il].slot_map != nullptr) {
@@ -1454,6 +1471,9 @@ struct llama_moe_cache::impl {
                 return std::any_of(g.ref.begin(), g.ref.end(), [](const ggml_tensor * w) { return w->type != GGML_TYPE_MXFP4; });
             });
             if (mixed) {
+                mixed_layout = true;
+                const char * profile = std::getenv("BEL_NEMO_ROUTE_HISTORY");
+                if (profile && std::atoi(profile) == 1) recent.resize(256);
                 const size_t mib = std::atoi(budget);
                 if (devices.size() != 1 || fixed_layout || cpu_share || oracle_enabled || !devices.front().copy_set ||
                         mib < 2048 || mib > 65536 || n_expert_used != 10) {
@@ -2111,6 +2131,13 @@ struct llama_moe_cache::impl {
     }
 
     ~impl() {
+        if (iq2_union_calls) {
+            fprintf(stderr, "mixed-prompt: layers=%llu mean=%.2f max=%llu overflow=%llu unique=%llu gpu=%llu host=%llu saves=%llu aligned_read=%llu\n",
+                    (unsigned long long) iq2_union_calls, double(iq2_sum_union) / iq2_union_calls,
+                    (unsigned long long) iq2_max_union, (unsigned long long) iq2_chunk_overflow_calls,
+                    (unsigned long long) iq2_sum_union, (unsigned long long) iq2_hits, (unsigned long long) iq2_host,
+                    (unsigned long long) iq2_saves, (unsigned long long) iq2_read);
+        }
         wait_pf_worker();
         if (pf_thread.joinable()) {
             {
@@ -2750,7 +2777,8 @@ struct llama_moe_cache::impl {
             }
             return true;
         }
-        if (const auto it_chunk = chunk_of.find(src); it_chunk != chunk_of.end()) {
+        const auto it_chunk = chunk_of.find(src);
+        if (it_chunk != chunk_of.end()) {
 #if defined(__linux__) && defined(GGML_USE_CUDA)
             const int32_t il = it_chunk->second.first;
             const int32_t ci = it_chunk->second.second;
@@ -2768,10 +2796,11 @@ struct llama_moe_cache::impl {
                 auto n_cpu_zero = [](size_t) -> size_t { return 0; };
                 std::vector<moe_cache_lru::fill> c_fills, c_cpu;
                 size_t c_hit = 0;
-                if (!g.lru.plan(il, ce.data(), ce.size(), 0, 1, 0, n_cpu_zero, c_fills, c_cpu, c_hit)) {
+                if (!g.lru.plan(il, ce.data(), ce.size(), ce.size(), 1, 0, n_cpu_zero, c_fills, c_cpu, c_hit, !nemo_verify_active)) {
                     GGML_ABORT("mixed chunk %d too small for %zu experts in layer %d", ci, ce.size(), il);
                 }
                 g.mixed_pager->start(il, g.lru, c_fills, old_keys, false, false, false, 0);
+                if (!nemo_verify_active) record_union(g, c_hit, false);
                 for (int32_t e : ce) {
                     map_ptr[e] = g.lru.slot_map[il][e];
                 }
@@ -3088,25 +3117,39 @@ struct llama_moe_cache::impl {
 #endif
         const size_t plan_elem = (size_t) plan_tokens * (size_t) n_used;
         size_t n_hit = 0;
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+        if (g.mixed_pager && !recent.empty() && batch_tokens.size() == size_t(n_tokens)) {
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                const int32_t token = batch_tokens[t];
+                auto & row = recent[uint32_t(token) % recent.size()];
+                if (row.last != t) continue;
+                for (int k = 0; k < n_used; ++k) {
+                    const int32_t e = ids_ptr[t*n_used+k];
+                    GGML_ASSERT(e >= 0 && e < g.lru.n_expert);
+                    row.keys.push_back(g.lru.make_key(il, e));
+                }
+            }
+        }
+#endif
+        const bool observed = mixed_layout && iq2_scalable_prefill && plan_tokens > 1 && !nemo_verify_active;
+        if (observed) {
+            g.lru.observe_prompt(il, ids_ptr, plan_tokens, n_used);
+        }
         bool iq2_chunked_call = false;
 #if defined(__linux__) && defined(GGML_USE_CUDA)
-        if (iq2_scalable_prefill && g.mixed_pager && !l.slot_map_chunks.empty() && n_tokens > 1) {
+        if (iq2_scalable_prefill && g.mixed_pager && !l.slot_map_chunks.empty() && n_elem > g.n_slots) {
             iq2_chunked_call = true;
             std::vector<uint8_t> mark((size_t) g.lru.n_expert, 0);
             std::vector<int32_t> u_res, u_miss;
             for (size_t i = 0; i < plan_elem; ++i) {
                 const int32_t e = ids_ptr[i];
-                if (e < 0 || e >= g.lru.n_expert || mark[(size_t) e]) continue;
+                GGML_ASSERT(e >= 0 && e < g.lru.n_expert);
+                if (mark[(size_t) e]) continue;
                 mark[(size_t) e] = 1;
                 if (g.lru.slot_map[il][e] < g.n_slots) u_res.push_back(e);
                 else u_miss.push_back(e);
             }
             u_res.insert(u_res.end(), u_miss.begin(), u_miss.end());
-            const uint64_t u_cnt = (uint64_t) u_res.size();
-            iq2_union_calls++;
-            iq2_sum_union += u_cnt;
-            if (u_cnt > iq2_max_union) iq2_max_union = u_cnt;
-            if (u_cnt > (uint64_t) g.n_slots) iq2_chunk_overflow_calls++;
             for (auto & ce : l.chunk_experts) ce.clear();
             const size_t cap = (size_t) g.n_slots;
             for (size_t i = 0; i < u_res.size(); ++i) {
@@ -3118,7 +3161,7 @@ struct llama_moe_cache::impl {
             }
             if (!l.chunk_experts[0].empty()) {
                 auto n_cpu_zero = [](size_t) -> size_t { return 0; };
-                if (!g.lru.plan(il, l.chunk_experts[0].data(), l.chunk_experts[0].size(), plan_tokens, 1, 0, n_cpu_zero, fills, cpu, n_hit)) {
+                if (!g.lru.plan(il, l.chunk_experts[0].data(), l.chunk_experts[0].size(), l.chunk_experts[0].size(), 1, 0, n_cpu_zero, fills, cpu, n_hit, observed)) {
                     GGML_ABORT("mixed chunk 0 too small for %zu experts in layer %d", l.chunk_experts[0].size(), il);
                 }
             } else {
@@ -3127,7 +3170,7 @@ struct llama_moe_cache::impl {
             }
         } else
 #endif
-        if (!g.lru.plan(il, ids_ptr, plan_elem, plan_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+        if (!g.lru.plan(il, ids_ptr, plan_elem, plan_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit, observed)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         const uint64_t nemo_t_plan = nemo_obs ? now_ns() : 0;
@@ -3174,6 +3217,15 @@ struct llama_moe_cache::impl {
         if (g.mixed_pager) {
             auto & p = *g.mixed_pager;
             p.start(il, g.lru, fills, nemo_old_keys, overlap, n_tokens == 1, false, (int) plan_tokens);
+            if (observed) {
+                record_union(g, n_hit, true);
+                size_t count = g.lru.uniq.size();
+                if (iq2_chunked_call) {
+                    for (size_t i = 1; i < l.chunk_experts.size(); ++i) count += l.chunk_experts[i].size();
+                }
+                iq2_max_union = std::max<uint64_t>(iq2_max_union, count);
+                iq2_chunk_overflow_calls += count > size_t(g.n_slots);
+            }
             bytes = fills.size() * p.host_stride;
             nemo_host_hits = p.host_hits;
             nemo_saves = p.saves;
@@ -4130,21 +4182,29 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         const auto & grp = pimpl->groups[ly.ig];
         if (pimpl->iq2_scalable_prefill && grp.mixed_pager && !ly.slot_map_chunks.empty() &&
                 selected_experts->ne[1] * selected_experts->ne[0] > grp.n_slots) {
-            chunk_slots.reserve(ly.slot_map_chunks.size());
-            for (size_t ci = 0; ci < ly.slot_map_chunks.size(); ++ci) {
+            const size_t n_extra = std::min(ly.slot_map_chunks.size(), size_t((ggml_nelements(ids) - 1) / grp.n_slots));
+            chunk_slots.reserve(n_extra);
+            for (size_t ci = 0; ci < n_extra; ++ci) {
                 ggml_tensor * cs = ggml_get_rows(ctx0, ly.slot_map_chunks[ci], ids);
                 if (!ggml_backend_supports_op(pimpl->backend(il), cs)) {
                     return {};
                 }
                 ggml_backend_sched_set_tensor_backend(g.sched, cs, pimpl->backend(il));
                 g.cb(cs, "ffn_moe_chunk_slots", il);
-                ggml_build_forward_expand(g.gf, cs);
+                // Expand each map only after the previous chunk has consumed its slots.
                 chunk_slots.push_back(ggml_reshape_2d(ctx0, cs, selected_experts->ne[0], selected_experts->ne[1]));
             }
         }
     }
 #endif
-    return { il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), perm_slots, fill_slots, cpu_ids, std::move(chunk_slots) };
+    slots = ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]);
+    if (!chunk_slots.empty()) {
+        ggml_moe_set_chunk_ids(slots);
+        for (ggml_tensor * cs : chunk_slots) {
+            ggml_moe_set_chunk_ids(cs);
+        }
+    }
+    return { il, slots, perm_slots, fill_slots, cpu_ids, std::move(chunk_slots) };
 }
 
 ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
@@ -4222,6 +4282,7 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
     if (!lookup.chunk_slots.empty()) {
         for (ggml_tensor * cs : lookup.chunk_slots) {
             ggml_build_forward_expand(g.gf, experts);
+            ggml_build_forward_expand(g.gf, cs);
             experts = ggml_add(g.ctx0, experts, build(cur, selected_experts, cs, slot_bank, user_data));
             g.cb(experts, "ffn_moe_chunk_merged", lookup.il);
         }
@@ -4267,6 +4328,29 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
 
 bool llama_moe_cache::has_fixed_layout() const {
     return pimpl->fixed_layout;
+}
+
+std::vector<llama_moe_prediction> llama_moe_cache::predict_mixed_routes(int32_t token) const {
+    std::vector<llama_moe_prediction> result;
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    if (pimpl->recent.empty()) return result;
+    const auto & row = pimpl->recent[uint32_t(token) % pimpl->recent.size()];
+    if (row.token != token) return result;
+    for (int key : row.keys) {
+        const auto & g = pimpl->groups[pimpl->layers[key / 512].ig];
+        const auto & p = *g.mixed_pager;
+        const bool hit = g.lru.slot_map[key / 512][key % 512] < g.lru.n_slots;
+        const auto tier = hit ? llama_moe_prediction::GPU : (p.directory[key] >= 0 ? llama_moe_prediction::HOST : llama_moe_prediction::DISK);
+        result.push_back({key, tier, p.host_stride, !hit && g.lru.n_filled == g.lru.n_slots});
+    }
+#else
+    (void) token;
+#endif
+    return result;
+}
+
+bool llama_moe_cache::has_mixed_pager() const {
+    return pimpl->mixed_layout;
 }
 
 bool llama_moe_cache::has_nemo_pager() const {
@@ -4493,6 +4577,18 @@ void llama_moe_cache::nemo_ra_set_tensor(int32_t src_blk, int32_t tgt_blk, ggml_
 
 void llama_moe_cache::nemo_begin_ubatch(const int32_t * tokens, int32_t n_tokens) {
 #if defined(__linux__) && defined(GGML_USE_CUDA)
+    if (!pimpl->recent.empty()) {
+        pimpl->batch_tokens.clear();
+        if (tokens && n_tokens > 0 && n_tokens <= 512) {
+            pimpl->batch_tokens.assign(tokens, tokens+n_tokens);
+            for (int32_t i = 0; i < n_tokens; ++i) {
+                auto & row = pimpl->recent[uint32_t(tokens[i]) % pimpl->recent.size()];
+                row.token = tokens[i];
+                row.last = i;
+                row.keys.clear();
+            }
+        }
+    }
     if (pimpl->nemo_cpu_oracle) ++pimpl->nemo_cpu_oracle->epoch;
     if (pimpl->nemo_laplace) {
         ++pimpl->nemo_laplace->epoch;

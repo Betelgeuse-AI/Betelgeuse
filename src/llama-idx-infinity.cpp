@@ -1127,6 +1127,24 @@ bool llama_idx_infinity::append_row_f32(int32_t il, int32_t slot, const float * 
     for (int32_t d = 0; d < HEAD_DIM; ++d) row[size_t(d)] = idx_f32_to_f16_rn(k_cur_f32[d]);
     auto & lb = layers[size_t(mi)];
     lb.tail_f16[slot] = row;
+#if defined(__linux__)
+    // The decode path also ingests prompt rows. Spill full, contiguous 64 KiB runs, not individual keys.
+    constexpr int32_t run = 65536 / ROW_F16_B;
+    if (delta_fd >= 0 && (slot + 1) % run == 0 && lb.tail_f16.size() >= run) {
+        const int32_t first = slot + 1 - run;
+        int32_t i = 0;
+        for (; i < run; ++i) {
+            const auto it = lb.tail_f16.find(first + i);
+            if (it == lb.tail_f16.end()) break;
+            std::memcpy(bulk_io_buf + i * ROW_F16_B, it->second.data(), ROW_F16_B);
+        }
+        if (i == run) {
+            if (!idx_pwrite_all(delta_fd, bulk_io_buf, run * ROW_F16_B, delta_file_off(mi, first))) return false;
+            std::memset(delta_written.data() + size_t(mi) * delta_stride_bytes + first / 8, 0xff, run / 8);
+            for (int32_t s = first; s <= slot; ++s) lb.tail_f16.erase(s);
+        }
+    }
+#endif
     encode_row_internal(mi, slot, row.data(), true);
     st.appends++;
 

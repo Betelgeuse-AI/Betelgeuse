@@ -34,7 +34,7 @@ Betelgeuse is a C++ inference engine based on llama.cpp, tuned to squeeze real t
 
 The native MXFP4 + BF16 reference remains supported. The **RCO-IQ2_XXS-local** performance profile uses the [GSQ-RCO IQ2_XXS tensor allocation](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) with local importance-weighted encoding. It is not the published GSQ checkpoint or the larger IQ2_S edition. The 28.14 GB target keeps all ten routed experts per MoE block. CUDA reads packed IQ1/IQ2/IQ3 records; the cache uses the model itself as SSD backing.
 
-[Build, allocation download, local quantisation and draft preparation](docs/guides/nemochonk.md) | [Validation and release status](research/nemochonk/N45_RELEASE_PREP.md)
+[Build, allocation download, local quantisation and draft preparation](docs/guides/nemochonk.md) | [N48 measurements and limits](research/nemochonk/N48.md) | [SpanCast probe and attribution](docs/spancast.md)
 
 Linux SM86 starting profile: 12 GiB RTX 3060, 16 GiB system RAM, NVMe, one slot. Leave headroom for the desktop, CUDA workspace and KV. Use a clean environment without native NB35, BF16-window, CPU placement or layer-major prefill overrides. Run the build guide's `run` helper to apply both locks and the 14 GiB/no-swap scope.
 
@@ -46,7 +46,7 @@ server=("$B/bin/bel-server" -m "$Q" -ngl 99 --cpu-moe --moe-cache-mib 8960 -c 40
 run "${nano[@]}" "${server[@]}"
 ```
 
-**DFlash2 is off by default and failed greedy equivalence.** Diagnostic reproduction only, not a recommended launch. Stop the ordinary server first. The test reserved additional draft space by reducing the expert cache. Its first mismatch was at token 143 of 160 (one-based). No stochastic validation.
+**DFlash2 remains off by default.** The mixed-IQ verifier matched four 160-token greedy continuations and the 160 structured target logit vectors on valid prefixes. Adaptive verification averaged 43.63 committed tok/s warm, slower than ordinary (54.69). No server stochastic certification. Stop the ordinary server first. The following diagnostic reserves extra draft space by reducing the expert cache.
 
 ```bash
 run "${nano[@]}" BEL_NEMO_VICTIM_MIB=9216 BEL_DFLASH2_ADAPTIVE=1 BEL_DFLASH2_REUSE_DRAFT=0 \
@@ -56,7 +56,7 @@ run "${nano[@]}" BEL_NEMO_VICTIM_MIB=9216 BEL_DFLASH2_ADAPTIVE=1 BEL_DFLASH2_REU
     --spec-draft-n-min 1 --spec-draft-n-max 4 -ctkd f16 -ctvd f16
 ```
 
-A 4,096-token capacity is not a populated-context benchmark. Start with a fresh context; never import native Continuum state or native expert manifests into the local quant. For the native reference, see [N43 configuration and evidence](research/nemochonk/N43.md). See [N46 bounded prefill measurements and IQ2 ladder status](research/nemochonk/N46.md) and [N47 experimental scalable prefill status](research/nemochonk/N47.md).
+[N48 Fish commands and Continuum handoff](docs/guides/nemochonk.md#n48-sm86-execution-fish): opt-in layer-major mixed prefill ran 16 through 512 rows. At populated 4K the 24 MiB SSD-backed and 64 MiB RAM-budget tests both retrieved 3/3 codes and replayed 64/64 IDs after restore. A 36 MiB SSD-backed run reached 44.37 tok/s and the RAM run reached 45.63, not the short-context rate. Larger capacities are allocation diagnostics only. Do not cross-restore [native](research/nemochonk/N43.md) checkpoints. SpanCast is a standalone research probe; no trained-weight acceptance or throughput claim.
 
 Ordinary generation on the local mixed model, RTX 3060, 160 greedy output tokens per request. Same server, first pass through each workload followed by an immediate repeat with prompt caching disabled. Only the first structured request started with empty expert caches. Rates are first-to-last streamed tokens, not server startup or end-to-end request rates. Sustained is after token 80; p10 uses rolling 16-token intervals. SSD is whole-device physical MB per generated interval. No draft, replay or restored state.
 

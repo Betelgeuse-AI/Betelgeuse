@@ -780,7 +780,7 @@ __global__ void idx_inf_exact_f16_score_k(
         const uint16_t * __restrict__ h_k_f16,
         float * __restrict__ out_scores,
         int32_t n_kv) {
-    // 4 warps/CTA; each warp loads one 256 B F16 row coalesced across PCIe, then lane 0 sums in exact order.
+    // Each warp loads one F16 key. Compute heads in parallel but retain the reference sum order.
     __shared__ float sq[IDX_INF_H * IDX_INF_D];
     __shared__ float sw[IDX_INF_H];
     __shared__ float sk[4][IDX_INF_D];
@@ -808,21 +808,18 @@ __global__ void idx_inf_exact_f16_score_k(
         sk[warp][lane * 4 + 2] = __half2float(__ushort_as_half(h[2]));
         sk[warp][lane * 4 + 3] = __half2float(__ushort_as_half(h[3]));
         __syncwarp();
-        if (lane == 0) {
-            const float * kf = sk[warp];
-            float score = 0.0f;
-            for (int hi = 0; hi < IDX_INF_H; ++hi) {
-                const float * qh = sq + hi * IDX_INF_D;
-                float dot = 0.0f;
-                for (int d = 0; d < IDX_INF_D; ++d) {
-                    dot = __fadd_rn(dot, __fmul_rn(qh[d], kf[d]));
-                }
-                if (dot > 0.0f) {
-                    score = __fadd_rn(score, __fmul_rn(dot, sw[hi]));
-                }
+        float dot = 0.0f;
+        if (lane < IDX_INF_H) {
+            for (int d = 0; d < IDX_INF_D; ++d) {
+                dot = __fadd_rn(dot, __fmul_rn(sq[lane * IDX_INF_D + d], sk[warp][d]));
             }
-            out_scores[j] = score;
         }
+        float score = 0.0f;
+        for (int hi = 0; hi < IDX_INF_H; ++hi) {
+            const float hdot = __shfl_sync(0xffffffffu, dot, hi);
+            if (hdot > 0.0f) score = __fadd_rn(score, __fmul_rn(hdot, sw[hi]));
+        }
+        if (lane == 0) out_scores[j] = score;
         __syncwarp();
     }
 }
@@ -1186,6 +1183,11 @@ void nemo_idx_inf_topk_forward(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     static float   * h_cert_s = nullptr;
 
     const bool need_select = (n_kv > topk);
+    static const bool use_gpu_exact = []() {
+        const char * e = std::getenv("BEL_NEMO_IDX_GPU_EXACT");
+        return e && std::atoi(e) != 0;
+    }();
+    const bool exact = use_gpu_exact && p[7] && n_kv <= 8192 && topk <= 2048;
     const int32_t B = (int32_t) dst->ne[1];
     constexpr int32_t MT_QT = 4;
     if (B > h_b_cap) {
@@ -1199,7 +1201,7 @@ void nemo_idx_inf_topk_forward(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         CUDA_CHECK(cudaHostAlloc(&h_cnt, 4 * sizeof(int32_t), cudaHostAllocDefault));
     }
     if (need_select) {
-        const int32_t lb_mult = (B > 1) ? MT_QT : 1;
+        const int32_t lb_mult = (B > 1 && !exact) ? MT_QT : 1;
         if (n_kv * lb_mult > d_kv_cap) {
             if (d_lb1) { cudaFree(d_lb1); cudaFree(d_ub1); }
             CUDA_CHECK(cudaMalloc(&d_lb1, size_t(n_kv) * size_t(lb_mult) * sizeof(float)));
@@ -1256,7 +1258,7 @@ void nemo_idx_inf_topk_forward(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     float * h_ik = h_w + size_t(B) * IDX_INF_H;
     CUDA_CHECK(cudaMemcpyAsync(h_ik, dst->src[2]->data, size_t(B) * IDX_INF_D * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(h_slot, dst->src[3]->data, size_t(B) * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
-    if (need_select) {
+    if (need_select && !exact) {
         CUDA_CHECK(cudaMemcpyAsync(h_q, dst->src[0]->data, size_t(B) * IDX_INF_H * IDX_INF_D * sizeof(float), cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaMemcpyAsync(h_w, dst->src[1]->data, size_t(B) * IDX_INF_H * sizeof(float), cudaMemcpyDeviceToHost, stream));
     }
@@ -1284,21 +1286,21 @@ void nemo_idx_inf_topk_forward(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const size_t mask_stride = dst->src[4]->nb[1] / sizeof(__half);
     const int32_t s1_blocks = (n_kv > gpu_rows) ? std::min(112, (n_kv + 255) / 256) : std::min(512, (n_kv + 255) / 256);
 
-    static const bool use_gpu_exact = []() {
-        const char * e = std::getenv("BEL_NEMO_IDX_GPU_EXACT");
-        return e && std::atoi(e) != 0;
-    }();
-    if (use_gpu_exact && B == 1 && s2_bits == 16 && n_kv <= 8192 && topk <= 2048 && h_c2 != nullptr) {
+    if (exact) {
+        GGML_ASSERT(s2_bits == 16 && h_c2);
         const auto ts1 = std::chrono::steady_clock::now();
         const int32_t blocks = std::min(256, std::max(1, (n_kv + 3) / 4));
-        idx_inf_exact_f16_score_k<<<blocks, 128, 0, stream>>>(
-            q_d0, w_d0, mask_d0, reinterpret_cast<const uint16_t *>(h_c2), d_lb1, n_kv);
-        idx_select_kth_largest(d_lb1, n_kv, topk, d_rstate, d_rhists, d_tau1, stream);
-        idx_inf_exact_topk_sort_k<<<1, 1024, 0, stream>>>(
-            d_lb1, mask_d0, d_tau1, n_kv, topk, (int32_t *) dst->data);
-        if (st_cb) {
-            st_cb(self, 0, n_kv, topk, 0, ms_since(t0_wall), t_h2d_ms, ms_since(ts1), 0.0, 0.0, 0.0, 0.0);
+        for (int32_t t = 0; t < B; ++t) {
+            const auto * mask = mask_d0 + size_t(t) * mask_stride;
+            idx_inf_exact_f16_score_k<<<blocks, 128, 0, stream>>>(
+                q_d0 + t * IDX_INF_H * IDX_INF_D, w_d0 + t * IDX_INF_H, mask,
+                reinterpret_cast<const uint16_t *>(h_c2), d_lb1, n_kv);
+            idx_select_kth_largest(d_lb1, n_kv, topk, d_rstate, d_rhists, d_tau1, stream);
+            idx_inf_exact_topk_sort_k<<<1, 1024, 0, stream>>>(
+                d_lb1, mask, d_tau1, n_kv, topk, (int32_t *) dst->data + size_t(t) * topk);
+            if (st_cb) st_cb(self, 0, n_kv, topk, 0, ms_since(t0_wall) / B, t_h2d_ms / B, ms_since(ts1) / B, 0.0, 0.0, 0.0, 0.0);
         }
+        CUDA_CHECK(cudaGetLastError());
         return;
     }
 

@@ -1,5 +1,6 @@
 #include "llama-context.h"
 
+#include "ggml-moe-policy.h"
 #include "ggml.h"
 #include "ggml-backend-prefix.h"
 #include "ggml-cpu.h"
@@ -4131,7 +4132,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify, llama_
         const char * prompt_mt = !verify && n_tokens_all > 1 ? std::getenv("BEL_NEMO_BKV_PROMPT_MT") : nullptr;
         const char * scalable_env = !verify && n_tokens_all > 1 ? std::getenv("BEL_NEMO_IQ2_SCALABLE_PREFILL") : nullptr;
         const bool allow_prompt = prompt_mt && std::atoi(prompt_mt) == 1 && cparams.n_seq_max == 1;
-        const bool allow_scalable = allow_prompt && scalable_env && std::atoi(scalable_env) == 1;
+        const bool mixed = moe_cache && moe_cache->has_mixed_pager();
+        const bool allow_scalable = mixed && allow_prompt && scalable_env && std::atoi(scalable_env) == 1;
         const bool allow_verify = verify && n_tokens_all >= 2 && n_tokens_all <= 16;
         const uint32_t max_mt = allow_scalable ? 512u : 16u;
         graph_ubatch = mt && (allow_prompt || allow_verify) ? std::min(max_mt, cparams.n_ubatch) : 1u;
@@ -4971,6 +4973,9 @@ bool llama_context::build_and_alloc_graph(
             ggml_tensor * node = ggml_graph_node(gf, i);
             if (node->op == GGML_OP_MUL_MAT_ID) {
                 ggml_cpu_mul_mat_id_set_vec_dot(node);
+            }
+            if (moe_cache && moe_cache->has_mixed_pager() && (node->op == GGML_OP_MUL_MAT_ID || node->op == GGML_OP_MUL_MAT)) {
+                ggml_moe_set_verify_rows(node);
             }
         }
     }
@@ -6330,6 +6335,10 @@ bool llama_context::enter_prefill_phase(int32_t n_prompt_tokens) {
         return false;
     }
 
+    // Streaming tears down the host arena and assumes a single expert layout.
+    if (moe_cache && moe_cache->has_mixed_pager()) {
+        return false;
+    }
     const bool fixed_layout = moe_cache && moe_cache->has_fixed_layout();
     if (!bel_prefill_min_tokens_explicit && !fixed_layout && moe_cache && moe_cache->has_nemo_pager()) {
         // Account for arena teardown/rebuild, streaming passes, and cold-decode refill before wiping pager residency.
@@ -8663,6 +8672,11 @@ void llama_context::nemo_end_verify() {
     if (moe_cache) {
         moe_cache->nemo_end_verify();
     }
+}
+
+const llama_moe_cache * llama_get_mixed_pager(const llama_context * ctx) {
+    const auto * cache = ctx ? ctx->get_moe_cache() : nullptr;
+    return cache && cache->has_mixed_pager() ? cache : nullptr;
 }
 
 int32_t llama_context::get_nemo_valid_prefix() const {

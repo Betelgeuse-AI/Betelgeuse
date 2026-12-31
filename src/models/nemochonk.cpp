@@ -400,6 +400,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
             ip[4] = il;
             ip[5] = n_kv;
             ip[6] = topk;
+            ip[7] = nemo_idx_inf->has_f16_keys();
             ggml_build_forward_expand(gf, indices);
             cb(indices, "indexer_top_k", il);
             if (n_kv <= topk) {

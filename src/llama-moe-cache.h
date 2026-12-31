@@ -8,7 +8,19 @@
 #include <string>
 #include <vector>
 
+struct llama_context;
 struct llama_model;
+
+struct llama_moe_prediction {
+    enum tier { GPU, HOST, DISK };
+    int32_t key;
+    tier location;
+    size_t bytes;
+    bool displaces;
+};
+
+// Advisory only. Read between synchronized graph executions on a single slot.
+const class llama_moe_cache * llama_get_mixed_pager(const llama_context * ctx);
 struct llm_graph_context;
 
 struct llama_moe_cache_snapshot {
@@ -111,6 +123,8 @@ public:
     bool has_fixed_layout() const;
     bool has_split_banks() const;
     bool has_nemo_pager() const;
+    bool has_mixed_pager() const;
+    std::vector<llama_moe_prediction> predict_mixed_routes(int32_t token) const;
     bool nemo_lookup_before_latent() const;
     size_t host_arena_bytes() const;
     double gpu_fill_fraction() const;
