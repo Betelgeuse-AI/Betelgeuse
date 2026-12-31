@@ -107,6 +107,11 @@ static std::string filter_tensor_name(const char * name) {
     } else {
         wname = name;
     }
+    // Prefill staging preserves expert indices and adds a buffer prefix.
+    constexpr char prefix[] = "prefill_stage.";
+    if (wname.compare(0, sizeof(prefix) - 1, prefix) == 0) {
+        wname.erase(0, sizeof(prefix) - 1);
+    }
     return wname;
 }
 
