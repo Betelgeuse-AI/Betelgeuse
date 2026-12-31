@@ -7,7 +7,9 @@
 #include "g06/basin.cuh"
 #include "g10/iq3_spill.cuh"
 #include "ggml-backend.h"
+#ifndef _WIN32
 #include <sys/mman.h>
+#endif
 #include <unordered_set>
 #include <algorithm>
 #include <atomic>
@@ -17,6 +19,12 @@
 #include <mutex>
 #include <stdexcept>
 #include <sys/stat.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 using namespace g02e;
 using namespace g03;
@@ -91,8 +99,9 @@ namespace {
 std::mutex workspace_mutex;
 
 void check_file(const std::string & path, int64_t bytes, const char * description) {
-    struct stat st{};
-    if (stat(path.c_str(), &st) || st.st_size != bytes) {
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec || size != static_cast<uintmax_t>(bytes)) {
         throw std::runtime_error(std::string("expected ") + description + ": " + path);
     }
 }
@@ -170,6 +179,7 @@ struct glimmer_engine::impl {
     std::string mode;
     std::string draft_name = "none";
     int basin_bits = 0;
+    ggml_type native_kv = GGML_TYPE_COUNT;
     bool ngram = false;
     bool trace = false;
     bool df = false;
@@ -334,9 +344,33 @@ struct glimmer_engine::impl {
         if (cfg.basin_bits != 0 && cfg.basin_bits != 4 && cfg.basin_bits != 8) {
             throw std::runtime_error("--glimmer-basin must be 4 or 8");
         }
-        const bool cold = capacity > 4096 || cfg.basin_bits != 0;
-        const int bits = cfg.basin_bits == 4 ? 4 : 8;
+        // --glimmer-kv: auto (BasinKV above 4096 positions, native below), basin8/basin4 (BasinKV at any
+        // context length), or a native ggml flash-attention KV type kept in VRAM (f16, bf16, q8_0, q4_0, ...).
+        // Native KV is O(n_ctx) in VRAM: it is exact attention over the whole context, but it does not fit
+        // long contexts on the 12 GiB cards the BasinKV profile was tuned for.
+        const std::string kv_sel = cfg.kv.empty() ? "auto" : cfg.kv;
+        const bool kv_forced_basin = kv_sel == "basin8" || kv_sel == "basin4";
+        const bool kv_forced_native = kv_sel != "auto" && !kv_forced_basin;
+        if (cfg.basin_bits != 0 && kv_sel != "auto") {
+            throw std::runtime_error("use either --glimmer-kv or --glimmer-basin, not both");
+        }
+        bool cold = kv_forced_basin || (kv_sel == "auto" && capacity > 4096);
+        const int bits = kv_sel == "basin4" ? 4 : (cfg.basin_bits == 4 ? 4 : 8);
         basin_bits = cold ? bits : 0;
+        native_kv = GGML_TYPE_COUNT;
+        if (!cold) {
+            static const std::pair<const char *, ggml_type> kvs[] = {
+                {"f32", GGML_TYPE_F32}, {"f16", GGML_TYPE_F16}, {"bf16", GGML_TYPE_BF16},
+                {"q8_0", GGML_TYPE_Q8_0}, {"q4_0", GGML_TYPE_Q4_0}, {"q4_1", GGML_TYPE_Q4_1},
+                {"q5_0", GGML_TYPE_Q5_0}, {"q5_1", GGML_TYPE_Q5_1}, {"f8_e4m3", GGML_TYPE_F8_E4M3},
+            };
+            native_kv = GGML_TYPE_Q4_0; // upstream default for the native short-context path
+            if (kv_forced_native) {
+                bool found = false;
+                for (const auto & kv : kvs) if (kv_sel == kv.first) { native_kv = kv.second; found = true; break; }
+                if (!found) throw std::runtime_error("invalid --glimmer-kv: " + kv_sel);
+            }
+        }
         const auto & lora = cfg.solo_path;
         if (solo) {
             check_file(lora, 235297504, "--glimmer-solo (Muse-Glimmer-SoloSpec-F16.gguf)");
@@ -389,22 +423,38 @@ struct glimmer_engine::impl {
         CU(cudaGetDevice(&device));
         cudaDeviceProp prop{};
         CU(cudaGetDeviceProperties(&prop, device));
-        if (prop.major != 8 || prop.minor != 6 || (!iq3 && free_b < 11600 * mib) || (iq3 && free_b < 6000 * mib)) {
-            throw std::runtime_error("Glimmer requires an idle 12 GiB SM86 device");
+        // Ampere GA10x (8.6), Ada Lovelace (8.9), and Blackwell (12.0 / GB10 12.1).
+        // The kernels use Ampere-era PTX (mma.sync m16n8k32 s8, cp.async, ldmatrix), which is
+        // forward-compatible on SM 12.x; no arch-specific code path exists in the Glimmer kernels.
+        const bool arch_ok = (prop.major == 8 && (prop.minor == 6 || prop.minor == 9)) ||
+                             (prop.major == 12 && (prop.minor == 0 || prop.minor == 1));
+        if (!arch_ok || (!iq3 && free_b < 11600 * mib) || (iq3 && free_b < 6000 * mib)) {
+            throw std::runtime_error("Glimmer requires an idle 12+ GiB SM86/SM89/SM120/SM121 device");
         }
         if (!iq3 && free_b < (11600 + cfg.vram_reserve_mib) * mib) {
             throw std::runtime_error("not enough GPU memory for the image projector: use --no-mmproj-offload");
         }
-        if (!iq3) { std::ifstream info("/proc/meminfo");
-        std::string line;
-        while (std::getline(info, line)) {
-            long available;
-            if (sscanf(line.c_str(), "MemAvailable: %ld", &available) == 1) {
+        if (!iq3) {
+#ifdef _WIN32
+            MEMORYSTATUSEX ms{};
+            ms.dwLength = sizeof(ms);
+            if (GlobalMemoryStatusEx(&ms)) {
                 const double kv = cold ? double(std::max(capacity, 8448)) * (bits == 8 ? 6864 : 3536) / mib : 0;
-                if (available / 1024. < kv + 1828 + 1024 + 2560 + cfg.projector_mib) throw std::runtime_error("insufficient host memory for Glimmer and KV reserve");
-                break;
+                if (ms.ullAvailPhys / double(mib) < kv + 1828 + 1024 + 2560 + cfg.projector_mib) throw std::runtime_error("insufficient host memory for Glimmer and KV reserve");
             }
-        } }
+#else
+            std::ifstream info("/proc/meminfo");
+            std::string line;
+            while (std::getline(info, line)) {
+                long available;
+                if (sscanf(line.c_str(), "MemAvailable: %ld", &available) == 1) {
+                    const double kv = cold ? double(std::max(capacity, 8448)) * (bits == 8 ? 6864 : 3536) / mib : 0;
+                    if (available / 1024. < kv + 1828 + 1024 + 2560 + cfg.projector_mib) throw std::runtime_error("insufficient host memory for Glimmer and KV reserve");
+                    break;
+                }
+            }
+#endif
+        }
         if (iq3) {
             auto env_i64 = [](const char * k, long long dflt) { const char * v = getenv(k); return v ? atoll(v) : dflt; };
             const double headroom_mib = double(env_i64("G10_HEADROOM_MIB", 256));
@@ -498,23 +548,78 @@ struct glimmer_engine::impl {
             fprintf(stderr, "glimmer iq3 plan: resident_mib=%.1f budget_mib=%.1f spill=%zu tensors %.1f MiB ubatch=%d free_mib=%.1f headroom_mib=%.0f\n",
                     resident / mib, budget_mib, iq3_spill_names.size(), spill_bytes / mib, iq3_ubatch, free_b / mib, headroom_mib);
         }
+#ifdef _WIN32
+        _putenv_s("BEL_GRAPH_CACHE_SLOTS", "4");
+#else
         setenv("BEL_GRAPH_CACHE_SLOTS", "4", 0);
+#endif
         gws.gate_spill = true;
         gws.offload = cold ? 156 : df ? 121 : solo ? 52 : 24;
         gws.ubatch = cold ? (mix ? 512 : 256) : df || solo ? 128 : 512;
         double arena = cold ? 9625 : df ? 10040 : solo ? 10870 : 11174;
+        // Auto-fit: the 12 GiB profiles spill projections to pinned host memory and stream them back
+        // over PCIe during decode. On a card with spare VRAM the whole packed target can stay
+        // resident instead, which removes the transfer ring from the steady-state path.
+        // The 417 FQ4_G256 projections pack to ~0.878x their raw GGUF size; keep 256 MiB of slack.
+        if (!iq3 && !solo) {
+            double packed_mib = 0;
+            for (const auto & mt : meta_tensors) {
+                if (mt.name == "token_embd.weight") continue;
+                if (mt.type == GGML_TYPE_FQ4_G256) packed_mib += double(mt.size) / mib * 0.878;
+            }
+            double kv_gpu_mib = 0;
+            if (cold) {
+                kv_gpu_mib = 104 + 125 * std::min(capacity, 1048576) / 1048576.0 + 16;
+            } else {
+                // Native KV: 13 full-attention layers over the whole context plus the 39 SWA layers
+                // at their 2048-token window. Same arithmetic as ggml's KV buffer sizing.
+                const double bpe = double(ggml_type_size(native_kv)) / double(ggml_blck_size(native_kv));
+                const double full = 13.0 * 2 * 2 * 128 * double(capacity) * bpe;
+                const double swa  = 39.0 * 2 * 2 * 128 * 2048.0 * bpe;
+                kv_gpu_mib = (full + swa) / mib;
+            }
+            double draft_mib = 0;
+            if (df) { struct stat st{}; if (stat(draft.c_str(), &st) == 0) draft_mib = double(st.st_size) / mib + 160; }
+            const double reserve_mib = (mmproj_mode == 1) ? cfg.vram_reserve_mib : 0;
+            const double budget_mib = double(free_b) / mib - kv_gpu_mib - draft_mib - 800 /*workspace*/ - reserve_mib;
+            if (budget_mib >= packed_mib + 256) {
+                gws.offload = 0;
+                arena = packed_mib + 256;
+                fprintf(stderr, "glimmer auto-fit: packed=%.1f MiB budget=%.1f MiB -> resident (no spill, arena=%.1f MiB)\n",
+                        packed_mib, budget_mib, arena);
+            } else {
+                fprintf(stderr, "glimmer auto-fit: packed=%.1f MiB budget=%.1f MiB -> spill offload=%d arena=%.1f MiB\n",
+                        packed_mib, budget_mib, gws.offload, arena);
+                if (kv_forced_native) {
+                    throw std::runtime_error("--glimmer-kv " + kv_sel + " at -c " + std::to_string(capacity) +
+                        " does not fit in VRAM next to the packed target (need ~" + std::to_string(int(packed_mib + kv_gpu_mib)) +
+                        " MiB, budget " + std::to_string(int(budget_mib)) + " MiB): lower -c or use --glimmer-kv basin8");
+                }
+            }
+        }
+        if (const char * e = getenv("G11_OFFLOAD")) gws.offload = std::max(0, atoi(e));
+        if (const char * e = getenv("G11_ARENA_MIB")) arena = atof(e);
+
         if (iq3) {
             arena = 0;
             gws.ubatch = iq3_ubatch;
             split = (mode == "agent");
         }
         if (mode == "agent") {
-            if (capacity <= 4096 || capacity > 262144 || bits != 8) {
-                throw std::runtime_error("--glimmer-mode agent needs -c 4097..262144 and INT8 BasinKV; use --glimmer-mode da2 for other profiles");
+            if (cold && bits != 8) {
+                throw std::runtime_error("--glimmer-mode agent requires INT8 BasinKV; --glimmer-basin 4 (WHT4) is not supported, use --glimmer-mode da2");
+            }
+            if (cold && (capacity <= 4096 || capacity > 262144)) {
+                fprintf(stderr, "glimmer warning: --glimmer-mode agent outside -c 4097..262144 is outside the upstream validated range\n");
             }
             split = true;
             gws.wide_zip = true;
             gws.ubatch = 512;
+        }
+        if (cfg.ubatch) {
+            gws.ubatch = cfg.ubatch;
+            fprintf(stderr, "glimmer: prefill ubatch override=%d (profile default was %d)\n",
+                    gws.ubatch, cold ? (mix ? 512 : 256) : df || solo ? 128 : 512);
         }
         if (ngram && !split) {
             throw std::runtime_error("--glimmer-ngram requires --glimmer-mode agent");
@@ -550,10 +655,16 @@ struct glimmer_engine::impl {
                 void * pinned = nullptr;
                 CU(cudaMallocHost(&pinned, bytes));
                 memcpy(pinned, t->data, bytes);
+#ifdef _WIN32
+                const size_t page = 4096;
+#else
                 const size_t page = sysconf(_SC_PAGESIZE);
+#endif
                 uintptr_t start_a = (uintptr_t(t->data) + page - 1) & ~(uintptr_t(page) - 1);
                 uintptr_t end_a = (uintptr_t(t->data) + ggml_nbytes(t)) & ~(uintptr_t(page) - 1);
+#ifndef _WIN32
                 if (end_a > start_a) madvise((void *) start_a, end_a - start_a, MADV_DONTNEED);
+#endif
                 const int id = id_of[item.first];
                 proj->dispatch = {iq3_matmul, proj.get(), false};
                 t->extra = &proj->dispatch;
@@ -602,7 +713,7 @@ struct glimmer_engine::impl {
         cp.n_threads = cp.n_threads_batch = 6;
         cp.n_outputs_max = cp.n_outputs_max_per_seq = df || solo ? 16 : 1;
         cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-        cp.type_k = cp.type_v = GGML_TYPE_Q4_0;
+        cp.type_k = cp.type_v = cold ? GGML_TYPE_Q4_0 : native_kv;
         if (cold) {
             g6basin.async_decode = true;
             g6basin.init(model, cp.n_ctx, bits, g6_stage_kv);
@@ -1266,6 +1377,119 @@ struct glimmer_engine::impl {
         return media.size() == prefix_media.size() || media[prefix_media.size()].pos >= int(prefix.size());
     }
 
+    // Longest prefix the cached prompt and this request share, in tokens.
+    //
+    // This is llama.cpp's get_common_prefix for the single-slot Glimmer engine:
+    // editing a message in the middle of a chat only invalidates the tokens from
+    // that message on, so the turns before it keep their KV instead of the whole
+    // conversation being prefilled again. Image rows are LLAMA_TOKEN_NULL in the
+    // token list, so they are compared by content (glimmer_media::same) and the
+    // prefix stops before the first image that changed.
+    //
+    // media_keep receives the number of cached images that are still valid.
+    int common_prefix(const tokens & input, const std::vector<glimmer_media> & media, size_t & media_keep) const {
+        const int lim = std::min(int(prefix.size()), int(input.size()));
+        int cp = 0;
+        size_t m = 0;
+        while (cp < lim) {
+            if (m < prefix_media.size() && cp >= prefix_media[m].pos) {
+                const glimmer_media & old = prefix_media[m];
+                if (cp < old.pos) break;
+                // An image row spans [pos, end): it can only be kept whole, and
+                // only when the new request carries the very same content id.
+                if (cp > old.pos) break;
+                if (m >= media.size() || !media[m].same(old)) break;
+                cp = old.end();
+                ++m;
+                continue;
+            }
+            if (input[cp] != prefix[cp]) break;
+            ++cp;
+        }
+        media_keep = m;
+        return cp;
+    }
+
+    // Restore target + BasinKV to the first `cut` tokens of the cached
+    // prefix and drop everything after it. Returns the cut point, or -1 when
+    // the cached state cannot be cut (the caller then starts from an empty
+    // cache).
+    //
+    // `seq_rm` can only roll the KV back within the SWA window of the
+    // restored end, so the cut is the deepest point that stays in the
+    // window: cut = max(keep, prefix.size() - n_swa). Tokens in [keep, cut)
+    // are common prefix, so their KV is already correct and prefill starts
+    // at cut instead of keep. The draft is a 2048-token sliding window of
+    // target hidden states (`dft.inject` evicts positions below end-2048),
+    // so a cut deeper than that window has no complete draft state to
+    // restore. When prefill will run (cut < prompt size) that is fine:
+    // prefill() injects the new positions and decode injects every
+    // committed token, so the window rebuilds itself, and the draft only
+    // proposes -- the target verifies every token, so a partially refilled
+    // window can only lower acceptance, never correctness. When cut ==
+    // prompt size there is no prefill to rebuild the window, so the draft
+    // must be cut successfully or the request falls back to a full prefill
+    // (propose() asserts the draft KV ends at pos-1).
+    int restore_prefix(int keep, size_t media_keep, int prompt_size) {
+        if (keep <= 0 || prefix.empty() || target_state.empty()) return -1;
+        restore_state(ctx, target_state);
+        // `seq_rm` can only roll the KV back within the SWA window of the
+        // restored end, and the restored end may still carry decode
+        // positions past the prompt, so measure the window from the actual
+        // pos_max rather than prefix.size(). Tokens in [keep, cut) are
+        // common prefix, so their KV is already correct and prefill starts
+        // at cut instead of keep.
+        int cut = keep;
+        if (prefix_media.empty()) {
+            const int window = llama_model_n_swa(model);
+            if (window > 0) {
+                const int pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx), 0);
+                cut = std::max(keep, pos_max - window + 2);
+                cut = std::min(cut, int(prefix.size()));
+            }
+        }
+        if (cut > prompt_size) return -1;
+        auto trunc = [&](llama_context * c) {
+            auto mem = llama_get_memory(c);
+            if (llama_memory_seq_pos_max(mem, 0) >= cut) {
+                GGML_ASSERT(llama_memory_seq_rm(mem, 0, cut, -1));
+            }
+            return llama_memory_seq_pos_max(mem, 0);
+        };
+        if (trunc(ctx) != cut - 1) return -1;
+        bool draft_ok = false;
+        if (df && dft.ctx && !draft_state.empty()) {
+            restore_state(dft.ctx, draft_state);
+            if (trunc(dft.ctx) != cut - 1) {
+                // The cut is deeper than the draft window: no draft state
+                // survives. Only safe when prefill rebuilds the window.
+                if (cut >= prompt_size) return -1;
+                llama_memory_clear(llama_get_memory(dft.ctx), true);
+            } else {
+                draft_ok = true;
+            }
+        }
+        if (g6basin.pending) {
+            const int32_t seq_len = g6basin.pool.slot_pool(0)->layer_state(0).seq_len;
+            if (seq_len < cut) return -1;
+            if (seq_len > cut) g6basin.truncate(cut);
+        }
+        // The saved states still describe the old, longer prompt. Re-save
+        // them at the cut point so a later extension hit (the old branch)
+        // restores KV ending at cut-1, not at the old prompt end.
+        save_state(ctx, target_state);
+        if (draft_ok) {
+            save_state(dft.ctx, draft_state);
+        } else if (df) {
+            draft_state.clear(); // prefill re-saves it at the new prompt end
+        }
+        const bool full = cut == int(prefix.size());
+        prefix.resize(size_t(cut));
+        if (media_keep < prefix_media.size()) prefix_media.resize(media_keep);
+        if (!full) continuation.clear(); // generated tokens were recorded after the old end
+        return cut;
+    }
+
     bool prefill(const tokens & input, const std::vector<glimmer_media> & media, int start, const std::function<bool()> & cancelled) {
         const int end = int(input.size());
         const llama_token * data = input.data();
@@ -1485,18 +1709,37 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, const std::vector<
     s.t_phase.store(1, std::memory_order_relaxed);
     const bool reusable = prompt.size() > s.prefix.size() || (prompt.size() == s.prefix.size() && s.cached_greedy && !sample);
     if (s.adapter && !media.empty()) throw std::runtime_error("--glimmer-mode solo does not support images");
-    if (cache && reusable && s.same_prefix(prompt, media)) {
-        if (s.split) {
-            stats.cached = s.reuse_continuation(prompt);
-            if (stats.cached) s.t_continuation_reuses.fetch_add(1, std::memory_order_relaxed);
+    if (cache) {
+        size_t media_keep = 0;
+        const int keep = s.common_prefix(prompt, media, media_keep);
+        if (reusable && keep >= int(s.prefix.size()) && s.same_prefix(prompt, media)) {
+            // The whole cached prefix is a prefix of this request: llama.cpp's
+            // old branch, plus the split-engine continuation reuse.
+            if (s.split) {
+                stats.cached = s.reuse_continuation(prompt);
+                if (stats.cached) s.t_continuation_reuses.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (!stats.cached) {
+                stats.cached = int(s.prefix.size());
+                g6basin.truncate(stats.cached);
+                restore_state(s.ctx, s.target_state);
+                if (s.df) restore_state(s.dft.ctx, s.draft_state);
+            }
+        } else if (keep > 0) {
+            const int cut = s.restore_prefix(keep, media_keep, pp);
+            if (cut > 0) {
+                // The request shares only a prefix with the cached prompt (a message
+                // in the middle of the conversation changed, or the request is
+                // shorter than the cached prompt): reuse the common tokens and
+                // prefill from the cut, like llama.cpp's get_common_prefix. This is
+                // what makes editing turn 3 of a 5-turn chat prefill only from
+                // turn 3 on instead of the whole conversation.
+                stats.cached = cut;
+                s.t_continuation_reuses.fetch_add(1, std::memory_order_relaxed);
+            }
         }
-        if (!stats.cached) {
-            stats.cached = int(s.prefix.size());
-            g6basin.truncate(stats.cached);
-            restore_state(s.ctx, s.target_state);
-            if (s.df) restore_state(s.dft.ctx, s.draft_state);
-        }
-    } else {
+    }
+    if (!stats.cached) {
         s.prefix.clear();
         g6basin.reset();
         llama_memory_clear(llama_get_memory(s.ctx), true);
