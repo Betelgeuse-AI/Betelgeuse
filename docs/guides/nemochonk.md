@@ -78,3 +78,19 @@ scope ccache c++ -std=c++17 -O3 -Iggml/include "$S/quant_draft.cpp" -L"$B/bin" -
 scope "$D/quant_draft" "$D/draft-bf16.gguf" "$T.part" q4_k q4_k q4_k q4_k q8_0 q4_k
 mv -n "$T.part" "$T"
 ```
+
+## N46 research: IQ2 Continuum (Fish)
+
+Use a clean N46 build from the build section above, Python 3.11+ and requests. Keep the ordinary launch unchanged. To test bounded prompt batching separately, add `BEL_NEMO_BKV_PROMPT_MT=1` to its environment and keep `-ub 16`. This is not a speculative mode.
+
+From the repository root, with an idle GPU and the local N45 model:
+
+```fish
+mkdir -p $HOME/bench
+set -l B $PWD/build-n45/bin
+set -l L $PWD/scripts/nemochonk/n46/continuum_iq2_ladder.py
+set -l O $HOME/bench/iq2-continuum
+systemd-run --user --scope -p MemoryMax=14G -p MemorySwapMax=0 env LD_LIBRARY_PATH=$B python3 $L --binary $B/bel-server --out $O --gen 64 --until 4096
+```
+
+Repeat the command to resume. After verifying the small rung, change `--until 4096` to `--until 16384` or eventually `--until 1047552`. The driver takes both GPU locks internally. Do not wrap it in another flock. Allow space for pinned checkpoints, index and KV scratch; keep the directory private. The script hashes the full GGUF on each launch and never uses the native store. The server checks state compatibility and restore checksums. Only parity-checked rows advance `results.json`; incomplete unique saves are not selected on restart. Review `results.csv`, `results.json` and `server.log` together. See [N46 limits](../../research/nemochonk/N46.md) before running. No long rung is certified.
