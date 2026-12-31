@@ -30,6 +30,48 @@ Betelgeuse is a C++ inference engine based on llama.cpp, tuned to squeeze real t
 ## Models
 
 <details>
+<summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/634c17653d11eaedd88b314d/9OgyfKstSZtbmsmuG8MbU.png" width="20" alt="" align="middle"> &nbsp;<b>NemoChonk Nano 95B-A7B</b> (GGUF, mixed IQ2 / native MXFP4)</summary>
+
+The native MXFP4 + BF16 reference remains supported. The **RCO-IQ2_XXS-local** performance profile uses the [GSQ-RCO IQ2_XXS tensor allocation](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) with local importance-weighted encoding. It is not the published GSQ checkpoint or the larger IQ2_S edition. The 28.14 GB target keeps all ten routed experts per MoE block. CUDA reads packed IQ1/IQ2/IQ3 records; the cache uses the model itself as SSD backing.
+
+[Build, allocation download, local quantisation and draft preparation](docs/guides/nemochonk.md) | [Validation and release status](research/nemochonk/N45_RELEASE_PREP.md)
+
+Linux SM86 starting profile: 12 GiB RTX 3060, 16 GiB system RAM, NVMe, one slot. Leave headroom for the desktop, CUDA workspace and KV. Use a clean environment without native NB35, BF16-window, CPU placement or layer-major prefill overrides. Run the build guide's `run` helper to apply both locks and the 14 GiB/no-swap scope.
+
+```bash
+N=$HOME/Models/NemoChonk-Nano-95B-A7B
+Q=$N-RCO-IQ2_XXS-local.gguf
+nano=(env BEL_NEMO_VICTIM_MIB=10240 BEL_NEMO_EARLY_ROUTE=1 BEL_NEMO_BASINKV=1 BEL_NEMO_STABLE_INDEXER=1 BEL_NEMO_LAYER_PREFILL=0 BEL_PHASE_PREFILL=0 BEL_PREFILL_MIN_TOKENS=2097152)
+server=("$B/bin/bel-server" -m "$Q" -ngl 99 --cpu-moe --moe-cache-mib 8960 -c 4096 -b 512 -ub 16 -ctk f16 -ctv f16 -np 1 -t 6 --no-webui --no-warmup --ctx-checkpoints 0 --host 127.0.0.1 --port 18437)
+run "${nano[@]}" "${server[@]}"
+```
+
+**DFlash2 is off by default and failed greedy equivalence.** Diagnostic reproduction only, not a recommended launch. Stop the ordinary server first. The test reserved additional draft space by reducing the expert cache. Its first mismatch was at token 143 of 160 (one-based). No stochastic validation.
+
+```bash
+run "${nano[@]}" BEL_NEMO_VICTIM_MIB=9216 BEL_DFLASH2_ADAPTIVE=1 BEL_DFLASH2_REUSE_DRAFT=0 \
+    "$B/bin/bel-server" -m "$Q" -ngl 99 --cpu-moe --moe-cache-mib 7424 -c 4096 -b 512 -ub 8 -ctk f16 -ctv f16 -np 1 -t 6 \
+    --no-webui --no-warmup --ctx-checkpoints 0 --host 127.0.0.1 --port 18437 \
+    --model-draft "$N-DFlash2-Q4_K.gguf" -ngld 99 --spec-type draft-dflash2 --spec-verify batched \
+    --spec-draft-n-min 1 --spec-draft-n-max 4 -ctkd f16 -ctvd f16
+```
+
+A 4,096-token capacity is not a populated-context benchmark. Start with a fresh context; never import native Continuum state or native expert manifests into the local quant. For the native reference, see [N43 configuration and evidence](research/nemochonk/N43.md).
+
+Ordinary generation on the local mixed model, RTX 3060, 160 greedy output tokens per request. Same server, first pass through each workload followed by an immediate repeat with prompt caching disabled. Only the first structured request started with empty expert caches. Rates are first-to-last streamed tokens, not server startup or end-to-end request rates. Sustained is after token 80; p10 uses rolling 16-token intervals. SSD is whole-device physical MB per generated interval. No draft, replay or restored state.
+
+| Workload | First tok/s | Repeat tok/s | Repeat sustained | Repeat p10 | SSD MB/token first / repeat | Prefill tok/s first / repeat |
+|---|---:|---:|---:|---:|---:|---:|
+| structured | 30.57 | 52.57 | 52.47 | 51.65 | 27.47 / 0.60 | 11.56 / 50.08 |
+| code | 42.34 | 54.06 | 56.30 | 51.18 | 9.11 / 0.35 | 31.34 / 50.03 |
+| reasoning | 42.96 | 52.43 | 53.02 | 51.35 | 7.40 / 0.42 | 33.41 / 50.62 |
+| prose | 46.96 | 53.56 | 53.57 | 52.11 | 4.05 / 0.37 | 35.84 / 50.79 |
+
+Peak cgroup memory 11,417 MiB (includes file cache), sampled total VRAM 11,441 MiB, zero scope swap. Allow extra headroom on a busy machine. The 50 tok/s milestone is workload- and cache-dependent, not a cold or general guarantee. Short prefill missed the target. These are short output checks, not a quality certification.
+
+</details>
+
+<details>
 <summary><img src="https://cdn-avatars.huggingface.co/v1/production/uploads/64c115d1f661ace7c4022432/EbzfQisFJBEcKWDWLyV5O.png" width="20" alt="" align="middle"> &nbsp;<b>Muse-Glimmer-1.5-30B</b> (GGUF, FQ4_G256 / MT12)</summary>
 
 Bit-exact **FQ4-G256** conversion of [meta-models/Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) (Apache-2.0) paired with quantized DFlash-2 (`mix`, `32223`, `43224`) and SoloSpec F16 drafters in [Betelgeuse-AI/Muse-Glimmer-1.5-30B-Betelgeuse-GGUF](https://huggingface.co/Betelgeuse-AI/Muse-Glimmer-1.5-30B-Betelgeuse-GGUF). Original INT4 codes, FP16 scales, and FP16 offsets are preserved with zero target requantisation. Single-slot Linux x86-64 CUDA SM86 backend with split prefill/decode workspace, live continuation reuse, and BasinKV cold-tier storage up to 1,056,768 positions of context capacity.
