@@ -126,8 +126,11 @@ struct llama_nemo_groups {
             for (const auto & f : fills) {
                 resident &= f.slot != slot;
             }
-            for (int j = 0; j < n_disk; ++j) {
+            for (int j = 0; j < p.pre_pending; ++j) {
                 disk |= p.reads[j].slot == slot;
+            }
+            for (int j = 0; j < p.ra_pending; ++j) {
+                disk |= p.ra_pending_slots[j] == slot;
             }
             if (resident) {
                 hits[n_hits++] = slot;

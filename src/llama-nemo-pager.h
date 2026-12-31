@@ -160,6 +160,29 @@ struct llama_nemo_pager {
     bool stream_up = false;
     bool up_early = false;
     static constexpr uint64_t UP_PART_TAG = 1ULL << 60;
+    static constexpr uint64_t RA_TAG      = 1ULL << 59;
+    static constexpr int RA_CAP           = 12;
+    struct ra_slot {
+        int state = 0; // 0=free, 1=inflight, 2=ready, 3=attached_inflight
+        int key = -1;
+        int tgt_il = -1;
+        int32_t gpu_slot = -1;
+        char * buf = nullptr;
+    };
+    bool ra_enabled = false;
+    float ra_margin = 0.04f;
+    int ra_max = 4;
+    bool ra_only_disk = false;
+    int ra_cur_layer = -1;
+    cudaStream_t ra_stream = nullptr;
+    float * ra_h_scores = nullptr;
+    void * ra_mem = nullptr;
+    ra_slot ra_slots[RA_CAP]{};
+    int ra_pending = 0;
+    int pre_pending = 0;
+    int32_t ra_pending_slots[10]{};
+    uint64_t ra_sub = 0, ra_ready_hit = 0, ra_inflight_hit = 0, ra_waste = 0, ra_bytes = 0;
+    uint64_t ra_calls = 0, ra_skip_gpu = 0, ra_skip_host = 0, ra_skip_margin = 0;
     int group_ready_n = 0;
     int32_t group_ready[10]{};
     int group_up_ready_n = 0;
@@ -279,7 +302,8 @@ struct llama_nemo_pager {
 
     ~llama_nemo_pager() {
         stop_io_worker();
-        if (initialized) io_uring_queue_exit(&ring);
+        if (ra_stream) cudaStreamDestroy(ra_stream);
+        if (ra_h_scores) cudaFreeHost(ra_h_scores);
         if (efd >= 0) close(efd);
         if (pf_h2d_stream) {
             cudaStreamSynchronize(pf_h2d_stream);
@@ -301,6 +325,33 @@ struct llama_nemo_pager {
             cudaStreamDestroy(stream);
         }
         n29.reset();
+        if (ra_mem) {
+            // Drain any leftover RA reads before freeing backing memory.
+            bool busy = false;
+            for (const auto & rs : ra_slots) busy |= (rs.state == 1 || rs.state == 3);
+            while (busy) {
+                io_uring_cqe * cqe = nullptr;
+                int rc = io_uring_wait_cqe(&ring, &cqe);
+                if (rc == -EINTR) continue;
+                if (rc < 0) break;
+                const uint64_t tag = io_uring_cqe_get_data64(cqe);
+                io_uring_cqe_seen(&ring, cqe);
+                if (tag & RA_TAG) {
+                    const int s = int(tag & ~RA_TAG);
+                    if (s >= 0 && s < RA_CAP) ra_slots[s].state = 0;
+                }
+                busy = false;
+                for (const auto & rs : ra_slots) busy |= (rs.state == 1 || rs.state == 3);
+            }
+            free(ra_mem);
+            ra_mem = nullptr;
+            fprintf(stderr, "nemo-ra[teardown]: calls=%llu sub=%llu ready_hit=%llu inflight_hit=%llu waste=%llu skip_gpu=%llu skip_host=%llu skip_m=%llu bytes=%.2f MB margin=%.3f max=%d only_disk=%d\n",
+                    (unsigned long long) ra_calls, (unsigned long long) ra_sub, (unsigned long long) ra_ready_hit,
+                    (unsigned long long) ra_inflight_hit, (unsigned long long) ra_waste,
+                    (unsigned long long) ra_skip_gpu, (unsigned long long) ra_skip_host, (unsigned long long) ra_skip_margin,
+                    ra_bytes / 1e6, ra_margin, ra_max, (int) ra_only_disk);
+        }
+        if (initialized) io_uring_queue_exit(&ring);
         if (registered) cudaHostUnregister(memory);
         if (memory) munmap(memory, bytes);
         if (nss_fd >= 0) close(nss_fd);
@@ -587,6 +638,21 @@ struct llama_nemo_pager {
             for (auto & ev : up_ev) {
                 check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
             }
+        }
+        if (const char * ra = std::getenv("BEL_NEMO_RA"); ra && std::atoi(ra) != 0 && direct_rows && !async_io && use_nss) {
+            ra_enabled = true;
+            if (const char * m = std::getenv("BEL_NEMO_RA_MARGIN"); m && *m) ra_margin = std::strtof(m, nullptr);
+            if (const char * x = std::getenv("BEL_NEMO_RA_MAX"); x && *x) ra_max = std::max(1, std::min(RA_CAP, std::atoi(x)));
+            if (const char * od = std::getenv("BEL_NEMO_RA_ONLY_DISK"); od && *od) ra_only_disk = std::atoi(od) != 0;
+            if (posix_memalign(&ra_mem, page, size_t(RA_CAP) * nss_stride) != 0) {
+                throw std::runtime_error("Nemo RA staging allocation failed");
+            }
+            std::memset(ra_mem, 0, size_t(RA_CAP) * nss_stride);
+            for (int i = 0; i < RA_CAP; ++i) {
+                ra_slots[i].buf = static_cast<char *>(ra_mem) + size_t(i) * nss_stride;
+            }
+            fprintf(stderr, "nemo-ra: enabled cap=%d bytes=%.2f MB margin=%.3f max=%d only_disk=%d\n",
+                    RA_CAP, double(RA_CAP) * nss_stride / 1e6, ra_margin, ra_max, (int) ra_only_disk);
         }
         if (const char * gp = std::getenv("BEL_NEMO_PF_GPU_POOL"); gp && *gp && pf_cap > 0 && use_nss) {
             const int want = std::max(0, std::min(pf_cap, std::atoi(gp)));
@@ -1617,7 +1683,94 @@ struct llama_nemo_pager {
         }
     }
 
+    int ra_find_live(int key) const {
+        if (!ra_enabled) return -1;
+        for (int i = 0; i < RA_CAP; ++i) {
+            if ((ra_slots[i].state == 1 || ra_slots[i].state == 2) && ra_slots[i].key == key) return i;
+        }
+        return -1;
+    }
+
+    void ra_submit(int tgt_il, const moe_cache_lru & lru, const float * scores, int cur_il) {
+        if (!ra_enabled || !scores || tgt_il <= cur_il || tgt_il >= (int) lru.slot_map.size() || !lru.slot_map[tgt_il]) return;
+        if (ra_only_disk && pending == 0) return;
+        ++ra_calls;
+        std::array<int, 512> ord;
+        for (int i = 0; i < 512; ++i) ord[i] = i;
+        auto cmp = [&](int a, int b) {
+            const float va = std::isfinite(scores[a]) ? scores[a] : -1e30f;
+            const float vb = std::isfinite(scores[b]) ? scores[b] : -1e30f;
+            return va > vb;
+        };
+        std::partial_sort(ord.begin(), ord.begin() + 11, ord.end(), cmp);
+        const float s11 = std::isfinite(scores[ord[10]]) ? scores[ord[10]] : -1e30f;
+        int issued = 0;
+        for (int r = 0; r < 10 && issued < ra_max; ++r) {
+            const int e = ord[r];
+            const float v = std::isfinite(scores[e]) ? scores[e] : -1e30f;
+            if (v - s11 < ra_margin) { ++ra_skip_margin; break; }
+            if (lru.slot_map[tgt_il][e] != lru.empty) { ++ra_skip_gpu; continue; }
+            const int key = lru.make_key(tgt_il, e);
+            if (directory[key] >= 0) { ++ra_skip_host; continue; }
+            bool dup = false;
+            for (int i = 0; i < RA_CAP; ++i) {
+                if (ra_slots[i].state != 0 && ra_slots[i].key == key) { dup = true; break; }
+            }
+            if (dup) continue;
+            int free_i = -1;
+            for (int i = 0; i < RA_CAP; ++i) {
+                if (ra_slots[i].state == 2 && ra_slots[i].tgt_il <= cur_il) {
+                    ra_slots[i].state = 0;
+                    ra_slots[i].key = -1;
+                    ++ra_waste;
+                }
+                if (free_i < 0 && ra_slots[i].state == 0) free_i = i;
+            }
+            if (free_i < 0) break;
+            io_uring_sqe * sqe = io_uring_get_sqe(&ring);
+            if (!sqe) break;
+            ra_slot & rs = ra_slots[free_i];
+            io_uring_prep_read(sqe, nss_fd, rs.buf, unsigned(nss_stride), nss_offset(tgt_il, e));
+            io_uring_sqe_set_data64(sqe, RA_TAG | uint64_t(free_i));
+            rs.state = 1;
+            rs.key = key;
+            rs.tgt_il = tgt_il;
+            rs.gpu_slot = -1;
+            ++ra_sub;
+            ra_bytes += nss_stride;
+            ++issued;
+        }
+        if (issued > 0) submit();
+    }
+
     void complete_whole(io_uring_cqe * cqe, uint64_t tag) {
+        if (tag & RA_TAG) {
+            const int s = int(tag & ~RA_TAG);
+            GGML_ASSERT(s >= 0 && s < RA_CAP);
+            ra_slot & rs = ra_slots[s];
+            if (cqe->res != int(nss_stride)) GGML_ABORT("Nemo RA short read: %d / %zu", cqe->res, nss_stride);
+            ++completed_reads;
+            completed_bytes += cqe->res;
+            io_uring_cqe_seen(&ring, cqe);
+            if (rs.state == 3) {
+                n29->load(rs.gpu_slot, -1, rs.buf, false);
+                if (group_decode) {
+                    GGML_ASSERT(group_ready_n < 10);
+                    group_ready[group_ready_n++] = rs.gpu_slot;
+                }
+                --pending;
+                rs.state = 0;
+                rs.key = -1;
+                rs.gpu_slot = -1;
+            } else if (rs.tgt_il < ra_cur_layer) {
+                rs.state = 0;
+                rs.key = -1;
+                ++ra_waste;
+            } else {
+                rs.state = 2;
+            }
+            return;
+        }
         if (tag & UP_PART_TAG) {
             const uint64_t raw_idx = tag & ~UP_PART_TAG;
             const int idx = int(raw_idx >> 1);
@@ -1751,6 +1904,10 @@ struct llama_nemo_pager {
                 io_uring_cqe_seen(&ring, cqe);
                 continue;
             }
+            if (tag & RA_TAG) {
+                complete_whole(cqe, tag);
+                continue;
+            }
             if (tag & SEG_TAG) {
                 const int parent = int(tag & ~SEG_TAG);
                 transfer & t = reads[parent];
@@ -1808,6 +1965,18 @@ struct llama_nemo_pager {
         group_ready_n = 0;
         group_up_ready_n = 0;
         group_host_n = 0;
+        ra_pending = 0;
+        pre_pending = 0;
+        ra_cur_layer = layer;
+        if (ra_enabled) {
+            for (int i = 0; i < RA_CAP; ++i) {
+                if (ra_slots[i].state == 2 && ra_slots[i].tgt_il < layer) {
+                    ra_slots[i].state = 0;
+                    ra_slots[i].key = -1;
+                    ++ra_waste;
+                }
+            }
+        }
         host_hits = saves = read_bytes = 0;
         const bool use_compact = decode || keep_compact;
         GGML_ASSERT(pending == 0);
@@ -1856,6 +2025,7 @@ struct llama_nemo_pager {
         const bool hold_q1 = sched && use_nss && decode && overlap && sched->should_hold_experts(layer) && fills.size() <= (size_t) nss_cap;
         int pre_submitted = 0;
         std::vector<uint8_t> is_pre_ssd(fills.size(), 0);
+        std::array<int, 10> ra_pre_idx{};
         if (submit_first && use_nss && fills.size() <= (size_t) nss_cap) {
             int first_fi = -1;
             if (async_io) {
@@ -1875,6 +2045,10 @@ struct llama_nemo_pager {
                     const int key = lru.make_key(layer, f.expert);
                     if (directory[key] >= 0) continue;
                     if (const int ps = pf_dir[key]; ps >= 0 && (pf_state[ps] == 1 || pf_state[ps] == 2 || pf_state[ps] == 4)) continue;
+                    if (const int ri = ra_find_live(key); group_decode && ri >= 0) {
+                        ra_pre_idx[fi] = ri + 1;
+                        continue;
+                    }
                     is_pre_ssd[fi] = 1;
                     if (first_fi < 0) first_fi = (int) fi;
                     ++pre_submitted;
@@ -1954,6 +2128,7 @@ struct llama_nemo_pager {
                 }
             }
         }
+        pre_pending = pending;
         if (use_dbuf) {
             retire_pending();
             ex_base = cur_bank * nss_cap;
@@ -2138,6 +2313,23 @@ struct llama_nemo_pager {
                     }
                     pf_state[ps] = (pf_parts_done[ps] == pf_parts_issued[ps]) ? 3 : 4;
                     pf_dir[key] = -1;
+                }
+            } else if (group_decode && ra_pre_idx[fi]) {
+                ra_slot & rs = ra_slots[ra_pre_idx[fi] - 1];
+                if (rs.state == 2) {
+                    n29->load(f.slot, -1, rs.buf, false);
+                    rs.state = 0;
+                    rs.key = -1;
+                    ++ra_ready_hit;
+                } else if (rs.state == 1) {
+                    rs.state = 3;
+                    rs.gpu_slot = f.slot;
+                    GGML_ASSERT(ra_pending < 10);
+                    ra_pending_slots[ra_pending++] = f.slot;
+                    ++pending;
+                    ++ra_inflight_hit;
+                } else {
+                    GGML_ABORT("Nemo RA invalid state %d", rs.state);
                 }
             } else if (is_pre_ssd[fi]) {
                 if (borrow) {

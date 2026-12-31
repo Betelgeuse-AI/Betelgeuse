@@ -729,6 +729,12 @@ struct llama_moe_cache::impl {
     std::vector<moe_cache_lru::fill> cpu;
 
 #if defined(__linux__) && defined(GGML_USE_CUDA)
+    struct ra_entry {
+        int32_t tgt = -1;
+        ggml_tensor * scores = nullptr;
+    };
+    std::vector<ra_entry> nemo_ra_entries;
+    bool nemo_ra_on = false;
     std::unique_ptr<llama_nemo_pager> pager;
     std::unique_ptr<llama_nemo_groups> nemo_groups;
     std::unique_ptr<llama_nemo_oracle_gpu> nemo_oracle;
@@ -1574,6 +1580,12 @@ struct llama_moe_cache::impl {
                     }
                     nemo_groups = std::make_unique<llama_nemo_groups>(kernel, kernel_ex, init_ctx(3), dev.buft, groups.front().lru.n_slots, pager->n29->sparse_down, pager->up_early);
                     pager->grouped = true;
+                    if (pager->ra_enabled && !nemo_groups->cpu_offload && !pager->up_early && !pager->n29->sparse_down) {
+                        llama_nemo_pager::check(cudaStreamCreateWithFlags(&pager->ra_stream, cudaStreamNonBlocking));
+                        llama_nemo_pager::check(cudaMallocHost(reinterpret_cast<void **>(&pager->ra_h_scores), 512 * sizeof(float)));
+                        nemo_ra_entries.resize(layers.size());
+                        nemo_ra_on = true;
+                    }
                 }
                 const char * batch = std::getenv("BEL_NEMO_BATCH");
                 nemo_batch = batch && std::atoi(batch) != 0;
@@ -2582,6 +2594,17 @@ struct llama_moe_cache::impl {
 #if defined(__linux__) && defined(GGML_USE_CUDA)
             if (nemo_groups && pager->group_decode) {
                 d.stream_record(backend, nemo_groups->gate, false);
+                if (nemo_ra_on && pager->ra_enabled && it_fill->second >= 0 && (size_t) it_fill->second < nemo_ra_entries.size()) {
+                    auto & re = nemo_ra_entries[it_fill->second];
+                    if (re.tgt > it_fill->second && re.scores && re.scores->data) {
+                        auto rst = pager->ra_stream;
+                        auto * ra_h_scores = pager->ra_h_scores;
+                        llama_nemo_pager::check(cudaStreamWaitEvent(rst, nemo_groups->gate, 0));
+                        llama_nemo_pager::check(cudaMemcpyAsync(ra_h_scores, re.scores->data, 512 * sizeof(float), cudaMemcpyDeviceToHost, rst));
+                        llama_nemo_pager::check(cudaStreamSynchronize(rst));
+                        pager->ra_submit(re.tgt, groups[l.ig].lru, ra_h_scores, it_fill->second);
+                    }
+                }
                 nemo_groups->issue(*pager, it_fill->second);
                 d.wait_event(backend, nemo_groups->done);
             }
@@ -4242,6 +4265,23 @@ void llama_moe_cache::nemo_nearmiss_set_logits(int32_t blk, ggml_tensor * logits
     pimpl->layers[blk].nemo_laplace_lg = logits;
 #else
     (void) blk; (void) logits;
+#endif
+}
+
+bool llama_moe_cache::nemo_ra_enabled() const {
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    return pimpl->nemo_ra_on;
+#else
+    return false;
+#endif
+}
+
+void llama_moe_cache::nemo_ra_set_tensor(int32_t src_blk, int32_t tgt_blk, ggml_tensor * p_scores) const {
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    if (!pimpl->nemo_ra_on || src_blk < 0 || (size_t) src_blk >= pimpl->nemo_ra_entries.size()) return;
+    pimpl->nemo_ra_entries[src_blk] = { tgt_blk, p_scores };
+#else
+    (void) src_blk; (void) tgt_blk; (void) p_scores;
 #endif
 }
 

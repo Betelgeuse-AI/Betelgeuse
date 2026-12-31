@@ -316,6 +316,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
             auto * mix = hparams.is_recr(il) ? build_gdp(inp->get_recr(), cur, il) : build_mqa(inp, cur, il);
             cb(mix, "mix_out", il);
             write(l.hc_attn_mix, l.hc_attn_write, mix);
+            ra_mix_streams = streams;
             return l.ffn_norm ? read(l.hc_ffn_read, l.ffn_norm, il) : nullptr;
         };
         if (l.ffn_norm) {
@@ -499,6 +500,28 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(const std::function<ggml_t
     if (overlap) {
         deferred = [&]() {
             shared = build_shared(mixer());
+            if (moe_cache->nemo_ra_enabled() && n_tokens == 1 && ra_mix_streams) {
+                int tgt_il = -1;
+                for (int j = il + 1; j < n_layer; ++j) {
+                    if (model.layers[j].ffn_norm && model.layers[j].hc_moe_read && model.layers[j].ffn_gate_inp) {
+                        tgt_il = j;
+                        break;
+                    }
+                }
+                if (tgt_il > il) {
+                    const auto & lt = model.layers[tgt_il];
+                    const int64_t n_stream = hparams.dsv4_hc_mult;
+                    auto * w = ggml_reshape_2d(ctx0, l.hc_ffn_write, 1, n_stream);
+                    auto * u = ggml_reshape_2d(ctx0, shared, 1, n_embd);
+                    auto * ps = ggml_add(ctx0, build_lora_mm(l.hc_ffn_mix, ra_mix_streams), build_lora_mm(w, u));
+                    auto * p_sc = build_norm(ggml_reshape_2d(ctx0, build_lora_mm(lt.hc_moe_read, ps), n_embd, 1), lt.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, tgt_il);
+                    auto * p_logits = mm_bf16win(lt.ffn_gate_inp, p_sc);
+                    auto * p_scores = ggml_add(ctx0, ggml_sigmoid(ctx0, p_logits), lt.ffn_exp_probs_b);
+                    ggml_set_output(p_scores);
+                    ggml_build_forward_expand(gf, p_scores);
+                    moe_cache->nemo_ra_set_tensor(il, tgt_il, p_scores);
+                }
+            }
             return shared;
         };
     }

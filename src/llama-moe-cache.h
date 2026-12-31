@@ -138,6 +138,8 @@ public:
     void nemo_laplace_set_tensors(int32_t blk, ggml_tensor * shortcut, ggml_tensor * logits) const;
     bool nemo_nearmiss_enabled() const;
     void nemo_nearmiss_set_logits(int32_t blk, ggml_tensor * logits) const;
+    bool nemo_ra_enabled() const;
+    void nemo_ra_set_tensor(int32_t src_blk, int32_t tgt_blk, ggml_tensor * p_scores) const;
     void nemo_begin_ubatch(const int32_t * tokens, int32_t n_tokens);
     void nemo_begin_verify(int32_t n_tokens);
     void nemo_end_verify();
