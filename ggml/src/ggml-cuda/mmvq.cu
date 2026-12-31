@@ -102,20 +102,146 @@ static __global__ void n35_group_down(const void * bank, const block_q8_1 * acti
     }
 }
 
-extern "C" void ggml_cuda_n35_issue(void * stream, const void * up, const void * down, const float * input, float * out, void * temp, int count, const int32_t * slots) {
+static __device__ __forceinline__ int2 n35_lut16_fast(uint32_t x) {
+    static constexpr uint32_t lut0 = 0x03020100u;
+    static constexpr uint32_t lut1 = 0x0c080604u;
+    static constexpr uint32_t nlut0 = 0xfdfeff00u;
+    static constexpr uint32_t nlut1 = 0xf4f8fafcu;
+    auto map4 = [](uint32_t v) -> int {
+        const uint32_t sel = (v & 7u) | (((v >> 8) & 7u) << 4) | (((v >> 16) & 7u) << 8) | (((v >> 24) & 7u) << 12);
+        const uint32_t pos = __byte_perm(lut0, lut1, sel);
+        const uint32_t neg = __byte_perm(nlut0, nlut1, sel);
+        const uint32_t m = __vcmpne4(v & 0x08080808u, 0u);
+        return int((pos & ~m) | (neg & m));
+    };
+    return make_int2(map4(x & 0x0f0f0f0fu), map4((x >> 4) & 0x0f0f0f0fu));
+}
+
+static __device__ __forceinline__ void n35_t4x4(int a, int b, int c, int d, int & o0, int & o1, int & o2, int & o3) {
+    const int t0 = __byte_perm(a, b, 0x5140);
+    const int t1 = __byte_perm(a, b, 0x7362);
+    const int t2 = __byte_perm(c, d, 0x5140);
+    const int t3 = __byte_perm(c, d, 0x7362);
+    o0 = __byte_perm(t0, t2, 0x5410);
+    o1 = __byte_perm(t0, t2, 0x7632);
+    o2 = __byte_perm(t1, t3, 0x5410);
+    o3 = __byte_perm(t1, t3, 0x7632);
+}
+
+// Exact lossless 128B-sector sparse DP4A W_down (skip zero Q8 activations; exact 1e-7 parity vs dense).
+template<int WARPS_CTA, bool SCATTER, bool USE_IDS>
+static __global__ void n35_sparse_down_dp4a(const uint8_t * __restrict__ col_bank,
+                                            const block_q8_1 * __restrict__ activation,
+                                            n35_jobs jobs,
+                                            const int32_t * __restrict__ ids,
+                                            int rank_base,
+                                            float * __restrict__ dst) {
+    const int rank = blockIdx.y;
+    const int slot = USE_IDS ? ids[rank] : jobs.slots[rank];
+    const int sec = blockIdx.x;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row0 = sec * 256 + lane * 8;
+    const int dst_row = (SCATTER ? slot : rank) * 768 + row0;
+
+    if (slot < 0) {
+        if (!SCATTER && warp == 0) {
+            reinterpret_cast<float4 *>(dst + dst_row)[0] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            reinterpret_cast<float4 *>(dst + dst_row)[1] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        return;
+    }
+
+    const uint32_t * codes = reinterpret_cast<const uint32_t *>(col_bank + size_t(slot) * N35_COL_BYTES);
+    const uint8_t * scales = col_bank + size_t(slot) * N35_COL_BYTES + 1572864u;
+    const block_q8_1 * y = activation + (rank_base + rank) * 128;
+
+    float facc[8] = {};
+    for (int b = warp; b < 128; b += WARPS_CTA) {
+        const float yd = __low2float(y[b].ds);
+        const bool nonfin = !isfinite(yd) || signbit(yd);
+        const int8_t qv = y[b].qs[lane];
+        unsigned m = __ballot_sync(0xffffffffu, (qv != 0) || nonfin);
+        if (m == 0u) continue;
+        int iacc[8] = {};
+        const uint32_t * bcodes = codes + b * 32 * 96 + sec * 32 + lane;
+        while (m) {
+            const int l0 = __ffs(m) - 1; m &= m - 1;
+            const int l1 = m ? (__ffs(m) - 1) : -1; if (l1 >= 0) m &= m - 1;
+            const int l2 = m ? (__ffs(m) - 1) : -1; if (l2 >= 0) m &= m - 1;
+            const int l3 = m ? (__ffs(m) - 1) : -1; if (l3 >= 0) m &= m - 1;
+            const int q0 = __shfl_sync(0xffffffffu, int(uint8_t(qv)), l0);
+            const int q1 = l1 >= 0 ? __shfl_sync(0xffffffffu, int(uint8_t(qv)), l1) : 0;
+            const int q2 = l2 >= 0 ? __shfl_sync(0xffffffffu, int(uint8_t(qv)), l2) : 0;
+            const int q3 = l3 >= 0 ? __shfl_sync(0xffffffffu, int(uint8_t(qv)), l3) : 0;
+            const int q4 = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+            const int2 w0 = n35_lut16_fast(__ldg(bcodes + l0 * 96));
+            const int2 w1 = l1 >= 0 ? n35_lut16_fast(__ldg(bcodes + l1 * 96)) : make_int2(0, 0);
+            const int2 w2 = l2 >= 0 ? n35_lut16_fast(__ldg(bcodes + l2 * 96)) : make_int2(0, 0);
+            const int2 w3 = l3 >= 0 ? n35_lut16_fast(__ldg(bcodes + l3 * 96)) : make_int2(0, 0);
+            int r0, r2, r4, r6, r1, r3, r5, r7;
+            n35_t4x4(w0.x, w1.x, w2.x, w3.x, r0, r2, r4, r6);
+            n35_t4x4(w0.y, w1.y, w2.y, w3.y, r1, r3, r5, r7);
+            iacc[0] = __dp4a(r0, q4, iacc[0]);
+            iacc[1] = __dp4a(r1, q4, iacc[1]);
+            iacc[2] = __dp4a(r2, q4, iacc[2]);
+            iacc[3] = __dp4a(r3, q4, iacc[3]);
+            iacc[4] = __dp4a(r4, q4, iacc[4]);
+            iacc[5] = __dp4a(r5, q4, iacc[5]);
+            iacc[6] = __dp4a(r6, q4, iacc[6]);
+            iacc[7] = __dp4a(r7, q4, iacc[7]);
+        }
+        const uint8_t * sb = scales + b * 768 + row0;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            facc[r] = fmaf(float(iacc[r]), ggml_cuda_e8m0_to_fp32(__ldg(sb + r)) * 0.5f * yd, facc[r]);
+        }
+    }
+
+    __shared__ float sm[WARPS_CTA][256];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) sm[warp][lane * 8 + r] = facc[r];
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int w = 1; w < WARPS_CTA; ++w) {
+#pragma unroll
+            for (int r = 0; r < 8; ++r) facc[r] += sm[w][lane * 8 + r];
+        }
+        reinterpret_cast<float4 *>(dst + dst_row)[0] = make_float4(facc[0], facc[1], facc[2], facc[3]);
+        reinterpret_cast<float4 *>(dst + dst_row)[1] = make_float4(facc[4], facc[5], facc[6], facc[7]);
+    }
+}
+
+extern "C" void ggml_cuda_n35_issue_ex(void * stream, const void * up, const void * down, const float * input, float * out, void * temp, int count, const int32_t * slots, int mode, int rank_base) {
     static_assert(sizeof(n35_scratch) <= 256 * 1024);
     auto * buf = static_cast<n35_scratch *>(temp);
     auto st = static_cast<cudaStream_t>(stream);
-    GGML_ASSERT(count > 0 && count <= 10);
+    GGML_ASSERT(count > 0 && count <= 10 && rank_base >= 0 && rank_base + count <= 10);
     n35_jobs jobs{};
     std::copy_n(slots, count, jobs.slots);
+    const bool sparse_down = (mode & 1) != 0;
+    const bool up_only     = (mode & 2) != 0;
+    const bool down_only   = (mode & 4) != 0;
     if (input) {
         quantize_row_q8_1_cuda(input, GGML_TYPE_F32, buf->x, 768, 768, 768, 768, 1024, 1, 1, 1, st);
     }
-    n35_group_up<<<dim3(512, count), 128, 0, st>>>(up, buf->x, jobs, buf->hidden);
-    quantize_row_q8_1_cuda(buf->hidden, GGML_TYPE_F32, buf->y, 4096, 4096, count * 4096, count * 4096, 4096, count, 1, 1, st);
-    n35_group_down<<<dim3(768, count), 128, 0, st>>>(down, buf->y, jobs, out);
+    if (!down_only) {
+        n35_group_up<<<dim3(512, count), 128, 0, st>>>(up, buf->x, jobs, buf->hidden + rank_base * 4096);
+        quantize_row_q8_1_cuda(buf->hidden + rank_base * 4096, GGML_TYPE_F32, buf->y + rank_base * 128, 4096, 4096, count * 4096, count * 4096, 4096, count, 1, 1, st);
+    }
+    if (!up_only) {
+        if (sparse_down) {
+            n35_sparse_down_dp4a<16, true, false><<<dim3(3, count), 512, 0, st>>>((const uint8_t *) down, buf->y, jobs, nullptr, rank_base, out);
+        } else {
+            n35_group_down<<<dim3(768, count), 128, 0, st>>>(down, buf->y + rank_base * 128, jobs, out);
+        }
+    }
     CUDA_CHECK(cudaGetLastError());
+}
+
+extern "C" void ggml_cuda_n35_issue(void * stream, const void * up, const void * down, const float * input, float * out, void * temp, int count, const int32_t * slots) {
+    ggml_cuda_n35_issue_ex(stream, up, down, input, out, temp, count, slots, 0, 0);
 }
 
 struct n35_group_ws {
@@ -297,7 +423,7 @@ static bool n35_mt_env_enabled() {
 }
 
 bool ggml_cuda_n35_mt_supported(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst) {
-    if (!n35_mt_env_enabled() || !src0 || !src1 || !ids || !dst) {
+    if (!n35_mt_env_enabled() || n35_sparse_down_flag.load() || !src0 || !src1 || !ids || !dst) {
         return false;
     }
     const void * up = n35_up_bank.load();
@@ -2467,6 +2593,13 @@ void ggml_cuda_mul_mat_vec_q(
         if (src0->data == compact_up && ne00 == 768 && ne01 == 4096 && ne10 == 768 && nchannels_y == 1 &&
                 s01 == 24 && s02 == 98304 && stride_channel_dst == 4096 && ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_AMPERE_GA10X) {
             n35_up_mv<<<dim3(512, 10), 128, 0, stream>>>(src0->data, (const block_q8_1 *) src1_q8_1.get(), ids_d, dst_d);
+            return;
+        }
+        if (n35_sparse_down_flag.load() && src0->data == n29_bank.load() && ne00 == 4096 && ne01 == 768 && ne10 == 4096 &&
+                nchannels_y == 10 && s11 == 128 && stride_channel_dst == 768 &&
+                ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_AMPERE_GA10X) {
+            n35_sparse_down_dp4a<16, false, true><<<dim3(3, 10), 512, 0, stream>>>(
+                (const uint8_t *) src0->data, (const block_q8_1 *) src1_q8_1.get(), n35_jobs{}, ids_d, 0, dst_d);
             return;
         }
     }

@@ -1538,10 +1538,30 @@ struct llama_moe_cache::impl {
                 if (const char * lth = std::getenv("BEL_NEMO_LAZY_TAIL_HOST_BUDGET"); lth && *lth) {
                     nemo_lt_host_budget = std::atoi(lth);
                 }
+                if (pager->n29 && pager->n29->rows) {
+                    const char * sp_env = std::getenv("BEL_NEMO_NB35_SPARSE_DOWN");
+                    if (sp_env && std::atoi(sp_env) != 0) {
+                        const auto & dev = devices.front();
+                        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(dev.backend));
+                        struct n35_col_api {
+                            void (*pack_col)(void *, const void *, void *);
+                            void (*unpack_col)(void *, const void *, void *);
+                            void (*set_sparse)(int);
+                        };
+                        auto get_col = reinterpret_cast<const n35_col_api * (*)()>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_n35_col_ops"));
+                        const auto * col_api = get_col ? get_col() : nullptr;
+                        if (!col_api || devices.size() != 1) {
+                            throw std::runtime_error("BEL_NEMO_NB35_SPARSE_DOWN requires single-device CUDA n35_col_ops");
+                        }
+                        pager->n29->set_col_ops(col_api->pack_col, col_api->unpack_col, col_api->set_sparse, true);
+                        LLAMA_LOG_INFO("Nemo NB35: sparse 128B-sector DP4A W_down enabled\n");
+                    }
+                }
                 if (const char * e = std::getenv("BEL_NEMO_NB35_GROUPS"); e && std::atoi(e)) {
                     const auto & dev = devices.front();
                     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(dev.backend));
                     auto kernel = reinterpret_cast<llama_nemo_groups::kernel_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_n35_issue"));
+                    auto kernel_ex = reinterpret_cast<llama_nemo_groups::kernel_ex_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_cuda_n35_issue_ex"));
                     int gpu = 0, major = 0, minor = 0;
                     llama_nemo_pager::check(cudaGetDevice(&gpu));
                     llama_nemo_pager::check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, gpu));
@@ -1552,7 +1572,7 @@ struct llama_moe_cache::impl {
                             oracle_enabled || nemo_cpu_oracle || nemo_laplace || nemo_oracle || nemo_tokpf.enabled) {
                         throw std::runtime_error("Nano grouped decode requires SM86, single-device V3 NB35 whole reads without prefetch");
                     }
-                    nemo_groups = std::make_unique<llama_nemo_groups>(kernel, init_ctx(3), dev.buft, groups.front().lru.n_slots);
+                    nemo_groups = std::make_unique<llama_nemo_groups>(kernel, kernel_ex, init_ctx(3), dev.buft, groups.front().lru.n_slots, pager->n29->sparse_down, pager->up_early);
                     pager->grouped = true;
                 }
                 const char * batch = std::getenv("BEL_NEMO_BATCH");

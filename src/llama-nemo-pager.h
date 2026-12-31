@@ -158,9 +158,16 @@ struct llama_nemo_pager {
     bool grouped = false;
     bool group_decode = false;
     bool stream_up = false;
+    bool up_early = false;
     static constexpr uint64_t UP_PART_TAG = 1ULL << 60;
     int group_ready_n = 0;
     int32_t group_ready[10]{};
+    int group_up_ready_n = 0;
+    int32_t group_up_ready[10]{};
+    cudaEvent_t up_ev[10]{};
+    int group_host_n = 0;
+    int32_t group_host_gpu_slot[10]{};
+    int32_t group_host_ram_slot[10]{};
     int pending = 0;
     int held_reads_cnt = 0;
     uint64_t exp_batch_t0_ns = 0;
@@ -286,6 +293,9 @@ struct llama_nemo_pager {
         }
         if (stream) {
             cudaStreamSynchronize(stream);
+            for (auto & ev : up_ev) {
+                if (ev) cudaEventDestroy(ev);
+            }
             if (done_ev_up) cudaEventDestroy(done_ev_up);
             if (done_ev) cudaEventDestroy(done_ev);
             cudaStreamDestroy(stream);
@@ -358,6 +368,8 @@ struct llama_nemo_pager {
         direct_rows = rows && std::atoi(rows) != 0;
         const char * su = std::getenv("BEL_NEMO_NB35_STREAM");
         stream_up = direct_rows && su && std::atoi(su) != 0;
+        const char * ue = std::getenv("BEL_NEMO_NB35_UP_EARLY");
+        up_early = stream_up && ue && std::atoi(ue) != 0;
         const char * mt_env = std::getenv("BEL_NEMO_N35_MT");
         n35_mt = direct_rows && (!mt_env || std::atoi(mt_env) != 0);
         packed_nss = direct_rows || (opt && std::atoi(opt) != 0);
@@ -570,6 +582,11 @@ struct llama_nemo_pager {
         }
         if (split_ev && cudaEventCreateWithFlags(&done_ev_up, cudaEventDisableTiming) != cudaSuccess) {
             throw std::runtime_error("Nemo DMA up event creation failed");
+        }
+        if (up_early) {
+            for (auto & ev : up_ev) {
+                check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+            }
         }
         if (const char * gp = std::getenv("BEL_NEMO_PF_GPU_POOL"); gp && *gp && pf_cap > 0 && use_nss) {
             const int want = std::max(0, std::min(pf_cap, std::atoi(gp)));
@@ -1612,8 +1629,18 @@ struct llama_nemo_pager {
             completed_bytes += cqe->res;
             if (!is_down) {
                 check(cudaMemcpyAsync(n29->gpu[0] + size_t(t.slot) * n29->raw, t.source, ggml_cuda_n29::up, cudaMemcpyHostToDevice, stream));
+                if (up_early && group_decode) {
+                    GGML_ASSERT(group_up_ready_n < 10);
+                    check(cudaEventRecord(up_ev[group_up_ready_n], stream));
+                    group_up_ready[group_up_ready_n++] = t.slot;
+                }
             } else {
-                check(cudaMemcpyAsync(n29->gpu[1] + size_t(t.slot) * n29->raw, t.source + ggml_cuda_n29::up, ggml_cuda_n29::down, cudaMemcpyHostToDevice, stream));
+                if (n29->sparse_down && n29->compact) {
+                    check(cudaMemcpyAsync(n29->tmp + ggml_cuda_n29::up, t.source + ggml_cuda_n29::up, ggml_cuda_n29::down, cudaMemcpyHostToDevice, stream));
+                    n29->pack_col(n29->tmp + ggml_cuda_n29::up, n29->gpu[1] + size_t(t.slot) * n29->raw);
+                } else {
+                    check(cudaMemcpyAsync(n29->gpu[1] + size_t(t.slot) * n29->raw, t.source + ggml_cuda_n29::up, ggml_cuda_n29::down, cudaMemcpyHostToDevice, stream));
+                }
                 ++n29->promotions;
             }
             io_uring_cqe_seen(&ring, cqe);
@@ -1779,6 +1806,8 @@ struct llama_nemo_pager {
                const std::vector<int32_t> & previous, bool overlap, bool decode, bool keep_compact = false, int n_tokens = 1) {
         group_decode = grouped && decode;
         group_ready_n = 0;
+        group_up_ready_n = 0;
+        group_host_n = 0;
         host_hits = saves = read_bytes = 0;
         const bool use_compact = decode || keep_compact;
         GGML_ASSERT(pending == 0);
@@ -1987,6 +2016,11 @@ struct llama_nemo_pager {
                 }
             }
             if (src >= 0 && n29) {
+                if (group_decode && group_host_n < 10) {
+                    group_host_gpu_slot[group_host_n] = f.slot;
+                    group_host_ram_slot[group_host_n] = src;
+                    ++group_host_n;
+                }
                 n29->load(f.slot, src, host(src, 0), borrow);
             } else if (src >= 0) {
                 if (!n28_gpu_is_col.empty() && !n28_host_is_col.empty()) {

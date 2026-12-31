@@ -3,7 +3,14 @@
 #define MMVQ_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVQ kernels.
 
 #if defined(__linux__) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+struct ggml_cuda_n35_col_api {
+    void (*pack_col)(void * stream, const void * src_nb35, void * dst_col);
+    void (*unpack_col)(void * stream, const void * src_col, void * dst_nb35);
+    void (*set_sparse)(int on);
+};
+extern "C" const ggml_cuda_n35_col_api * ggml_cuda_n35_col_ops();
 extern "C" void ggml_cuda_n35_issue(void * stream, const void * up, const void * down, const float * input, float * out, void * temp, int count, const int32_t * slots);
+extern "C" void ggml_cuda_n35_issue_ex(void * stream, const void * up, const void * down, const float * input, float * out, void * temp, int count, const int32_t * slots, int mode, int rank_base);
 #endif
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);

@@ -24,7 +24,29 @@ struct llama_nemo_n29 {
     std::vector<std::pair<int, int>> arrivals;
     bool rows = false;
     bool compact = false;
+    bool sparse_down = false;
+    void (*pack_col_fn)(void *, const void *, void *) = nullptr;
+    void (*unpack_col_fn)(void *, const void *, void *) = nullptr;
+    void (*set_sparse_fn)(int) = nullptr;
     size_t packs = 0, promotions = 0, loans = 0, ssd_loans = 0;
+
+    void set_col_ops(void (*pack_fn)(void *, const void *, void *),
+                     void (*unpack_fn)(void *, const void *, void *),
+                     void (*set_fn)(int), bool on) {
+        pack_col_fn = pack_fn;
+        unpack_col_fn = unpack_fn;
+        set_sparse_fn = set_fn;
+        sparse_down = on && pack_fn && unpack_fn;
+        if (set_sparse_fn) set_sparse_fn(sparse_down ? 1 : 0);
+    }
+
+    void pack_col(const void * src_nb35, void * dst_col) const {
+        pack_col_fn(stream, src_nb35, dst_col);
+    }
+
+    void unpack_col(const void * src_col, void * dst_nb35) const {
+        unpack_col_fn(stream, src_col, dst_nb35);
+    }
 
     static void check(cudaError_t rc) {
         if (rc != cudaSuccess) GGML_ABORT("N29: %s", cudaGetErrorString(rc));
@@ -49,6 +71,7 @@ struct llama_nemo_n29 {
     }
 
     ~llama_nemo_n29() {
+        if (set_sparse_fn) set_sparse_fn(0);
         if (api) api->bind(gpu[1], nullptr, nullptr);
         if (slots) cudaFree(slots);
         if (tmp) cudaFree(tmp);
@@ -83,9 +106,19 @@ struct llama_nemo_n29 {
             char * data = pair + (i ? ggml_cuda_n29::up : 0);
             const size_t bytes = i ? ggml_cuda_n29::down : ggml_cuda_n29::up;
             if (kind == cudaMemcpyHostToDevice) {
-                check(cudaMemcpyAsync(bank, data, bytes, kind, stream));
+                if (i == 1 && sparse_down && compact) {
+                    check(cudaMemcpyAsync(tmp + ggml_cuda_n29::up, data, bytes, kind, stream));
+                    pack_col(tmp + ggml_cuda_n29::up, bank);
+                } else {
+                    check(cudaMemcpyAsync(bank, data, bytes, kind, stream));
+                }
             } else {
-                check(cudaMemcpyAsync(data, bank, bytes, kind, stream));
+                if (i == 1 && sparse_down && compact) {
+                    unpack_col(bank, tmp + ggml_cuda_n29::up);
+                    check(cudaMemcpyAsync(data, tmp + ggml_cuda_n29::up, bytes, kind, stream));
+                } else {
+                    check(cudaMemcpyAsync(data, bank, bytes, kind, stream));
+                }
             }
         }
     }
@@ -100,9 +133,18 @@ struct llama_nemo_n29 {
             if (decode) {
                 api->pack_rows(up, down, tmp, stream);
                 check(cudaMemcpyAsync(up, tmp, ggml_cuda_n29::up, cudaMemcpyDeviceToDevice, stream));
-                check(cudaMemcpyAsync(down, tmp + ggml_cuda_n29::up, ggml_cuda_n29::down, cudaMemcpyDeviceToDevice, stream));
+                if (sparse_down) {
+                    pack_col(tmp + ggml_cuda_n29::up, down);
+                } else {
+                    check(cudaMemcpyAsync(down, tmp + ggml_cuda_n29::up, ggml_cuda_n29::down, cudaMemcpyDeviceToDevice, stream));
+                }
             } else {
-                copy_rows(g, tmp, cudaMemcpyDeviceToDevice);
+                check(cudaMemcpyAsync(tmp, up, ggml_cuda_n29::up, cudaMemcpyDeviceToDevice, stream));
+                if (sparse_down) {
+                    unpack_col(down, tmp + ggml_cuda_n29::up);
+                } else {
+                    check(cudaMemcpyAsync(tmp + ggml_cuda_n29::up, down, ggml_cuda_n29::down, cudaMemcpyDeviceToDevice, stream));
+                }
                 api->unpack_rows(up, down, tmp, stream);
             }
         }

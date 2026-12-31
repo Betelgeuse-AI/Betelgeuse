@@ -6194,6 +6194,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_cuda_n35_issue") == 0) {
         return (void *) ggml_cuda_n35_issue;
     }
+    if (strcmp(name, "ggml_cuda_n35_issue_ex") == 0) {
+        return (void *) ggml_cuda_n35_issue_ex;
+    }
+    if (strcmp(name, "ggml_cuda_n35_col_ops") == 0) {
+        return (void *) ggml_cuda_n35_col_ops;
+    }
 #endif
     if (strcmp(name, "ggml_cuda_n28_set_descs") == 0) {
         return (void *)ggml_cuda_n28_set_descs;

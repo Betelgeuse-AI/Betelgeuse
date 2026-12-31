@@ -135,7 +135,100 @@ static __global__ void n35_expand_down(block_mxfp4 * raw, const uint8_t * packed
 
 static std::atomic<void *> n35_up_bank{nullptr};
 static std::atomic<void *> n29_bank{nullptr};
+static std::atomic<bool> n35_sparse_down_flag{false};
 static const uint8_t ** n29_slots = nullptr;
+
+// Exact lossless column-major W_down layout inside existing 1,671,168 B (98304*17) slot:
+//   codes:  [4096][96] uint32_t = 1,572,864 B (3 x 128B sectors per neuron, 8 consecutive rows/word)
+//   scales: [128][768] uint8_t  =    98,304 B (768 B per col-block b, exact E8M0 byte)
+static constexpr size_t N35_COL_BYTES = 1572864u + 98304u;
+
+static __global__ void n35_pack_col_from_nb35_k(const uint8_t * __restrict__ dn, uint8_t * __restrict__ out) {
+    const int b = blockIdx.x;
+    const int sec = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int r0 = sec * 256 + lane * 8;
+    const uint8_t * sc = dn + 1572864u;
+    uint32_t * codes = reinterpret_cast<uint32_t *>(out);
+    uint8_t * scales = out + 1572864u;
+    uint32_t col_lo[16] = {}, col_hi[16] = {};
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        const int r = r0 + t;
+        scales[b * 768 + r] = sc[(r >> 5) * 128 + b] + ((sc[3072 + (r >> 1) * 128 + b] >> (4 * (r & 1))) & 15);
+        const uint4 v = *reinterpret_cast<const uint4 *>(dn + (r * 128 + b) * 16);
+        const uint8_t * qb = reinterpret_cast<const uint8_t *>(&v);
+        const int sh = t * 4;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            col_lo[k] |= uint32_t(qb[k] & 15u) << sh;
+            col_hi[k] |= uint32_t(qb[k] >> 4) << sh;
+        }
+    }
+    const int w_idx = sec * 32 + lane;
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        codes[(b * 32 + k) * 96 + w_idx] = col_lo[k];
+        codes[(b * 32 + k + 16) * 96 + w_idx] = col_hi[k];
+    }
+}
+
+static __global__ void n35_unpack_col_to_nb35_k(const uint8_t * __restrict__ col, uint8_t * __restrict__ dn) {
+    const int b = blockIdx.x;
+    const int sec = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int r0 = sec * 256 + lane * 8;
+    const int w_idx = sec * 32 + lane;
+    const uint32_t * codes = reinterpret_cast<const uint32_t *>(col);
+    const uint8_t * scales = col + 1572864u;
+    uint8_t * sc = dn + 1572864u;
+    uint32_t col_lo[16], col_hi[16];
+#pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        col_lo[k] = codes[(b * 32 + k) * 96 + w_idx];
+        col_hi[k] = codes[(b * 32 + k + 16) * 96 + w_idx];
+    }
+    const int rg = r0 >> 5;
+    uint8_t e8[8];
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        e8[t] = scales[b * 768 + r0 + t];
+        uint4 v{};
+        uint8_t * qb = reinterpret_cast<uint8_t *>(&v);
+        const int sh = t * 4;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            qb[k] = uint8_t(((col_lo[k] >> sh) & 15u) | (((col_hi[k] >> sh) & 15u) << 4));
+        }
+        *reinterpret_cast<uint4 *>(dn + ((r0 + t) * 128 + b) * 16) = v;
+    }
+    // Reconstruct exact NB35 base + 4-bit delta nibbles per 32-row group.
+    unsigned lo = e8[0];
+#pragma unroll
+    for (int t = 1; t < 8; ++t) lo = min(lo, unsigned(e8[t]));
+#pragma unroll
+    for (int d = 2; d >= 1; d >>= 1) lo = min(lo, __shfl_xor_sync(0xffffffffu, lo, d));
+    if ((lane & 3) == 0) sc[rg * 128 + b] = uint8_t(lo);
+#pragma unroll
+    for (int t = 0; t < 8; t += 2) {
+        sc[3072 + ((r0 + t) >> 1) * 128 + b] = uint8_t((e8[t] - lo) | ((e8[t + 1] - lo) << 4));
+    }
+}
+
+extern "C" const ggml_cuda_n35_col_api * ggml_cuda_n35_col_ops() {
+    static const ggml_cuda_n35_col_api api = {
+        [](void * st, const void * src, void * dst) {
+            n35_pack_col_from_nb35_k<<<dim3(128, 3), 32, 0, (cudaStream_t) st>>>((const uint8_t *) src, (uint8_t *) dst);
+        },
+        [](void * st, const void * src, void * dst) {
+            n35_unpack_col_to_nb35_k<<<dim3(128, 3), 32, 0, (cudaStream_t) st>>>((const uint8_t *) src, (uint8_t *) dst);
+        },
+        [](int on) {
+            n35_sparse_down_flag.store(on != 0);
+        },
+    };
+    return &api;
+}
 
 extern "C" const ggml_cuda_n29 * ggml_cuda_n29_get();
 extern "C" const ggml_cuda_n29 * ggml_cuda_n29_get() {

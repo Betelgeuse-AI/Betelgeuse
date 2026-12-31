@@ -773,6 +773,144 @@ __global__ __launch_bounds__(256, 4) void idx_inf_stage2_coop_kernel(
     }
 }
 
+__global__ void idx_inf_exact_f16_score_k(
+        const float * __restrict__ q,
+        const float * __restrict__ w,
+        const __half * __restrict__ mask_f16,
+        const uint16_t * __restrict__ h_k_f16,
+        float * __restrict__ out_scores,
+        int32_t n_kv) {
+    // 4 warps/CTA; each warp loads one 256 B F16 row coalesced across PCIe, then lane 0 sums in exact order.
+    __shared__ float sq[IDX_INF_H * IDX_INF_D];
+    __shared__ float sw[IDX_INF_H];
+    __shared__ float sk[4][IDX_INF_D];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    for (int i = tid; i < IDX_INF_H * IDX_INF_D; i += blockDim.x) {
+        sq[i] = q[i];
+    }
+    if (tid < IDX_INF_H) {
+        sw[tid] = w[tid];
+    }
+    __syncthreads();
+    const int32_t stride = gridDim.x * 4;
+    for (int32_t j = int32_t(blockIdx.x * 4) + warp; j < n_kv; j += stride) {
+        const float mv = __half2float(mask_f16[j]);
+        if (!isfinite(mv)) {
+            if (lane == 0) out_scores[j] = -INFINITY;
+            continue;
+        }
+        const uint2 v = reinterpret_cast<const uint2 *>(h_k_f16 + size_t(j) * IDX_INF_D)[lane];
+        const uint16_t * h = reinterpret_cast<const uint16_t *>(&v);
+        sk[warp][lane * 4 + 0] = __half2float(__ushort_as_half(h[0]));
+        sk[warp][lane * 4 + 1] = __half2float(__ushort_as_half(h[1]));
+        sk[warp][lane * 4 + 2] = __half2float(__ushort_as_half(h[2]));
+        sk[warp][lane * 4 + 3] = __half2float(__ushort_as_half(h[3]));
+        __syncwarp();
+        if (lane == 0) {
+            const float * kf = sk[warp];
+            float score = 0.0f;
+            for (int hi = 0; hi < IDX_INF_H; ++hi) {
+                const float * qh = sq + hi * IDX_INF_D;
+                float dot = 0.0f;
+                for (int d = 0; d < IDX_INF_D; ++d) {
+                    dot = __fadd_rn(dot, __fmul_rn(qh[d], kf[d]));
+                }
+                if (dot > 0.0f) {
+                    score = __fadd_rn(score, __fmul_rn(dot, sw[hi]));
+                }
+            }
+            out_scores[j] = score;
+        }
+        __syncwarp();
+    }
+}
+
+// Single-CTA exact top-k selection and deterministic (score desc, slot asc) bitonic sort for topk <= 2048.
+__global__ __launch_bounds__(1024) void idx_inf_exact_topk_sort_k(
+        const float * __restrict__ scores,
+        const __half * __restrict__ mask_f16,
+        const float * __restrict__ d_tau,
+        int32_t n_kv,
+        int32_t topk,
+        int32_t * __restrict__ out_topk) {
+    __shared__ uint64_t kv[2048];
+    __shared__ int32_t cnt_gt;
+    __shared__ int32_t cnt_eq;
+    __shared__ int32_t warp_eq[32];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float tau = *d_tau;
+    if (tid == 0) {
+        cnt_gt = 0;
+        cnt_eq = 0;
+    }
+    kv[tid] = UINT64_MAX;
+    kv[tid + 1024] = UINT64_MAX;
+    __syncthreads();
+    for (int32_t j = tid; j < n_kv; j += 1024) {
+        if (!isfinite(__half2float(mask_f16[j]))) continue;
+        const float s = scores[j];
+        if (s > tau) {
+            const int pos = atomicAdd(&cnt_gt, 1);
+            if (pos < topk) {
+                kv[pos] = (uint64_t(~idx_f_to_ord(s)) << 32) | uint32_t(j);
+            }
+        }
+    }
+    __syncthreads();
+    const int need_eq = topk - cnt_gt;
+    if (need_eq > 0) {
+        for (int32_t base = 0; base < n_kv; base += 1024) {
+            if (cnt_eq >= need_eq) break;
+            const int32_t j = base + tid;
+            const bool is_eq = (j < n_kv) && isfinite(__half2float(mask_f16[j])) && (scores[j] == tau);
+            const unsigned warp_m = __ballot_sync(0xffffffffu, is_eq);
+            if (lane == 0) warp_eq[warp] = __popc(warp_m);
+            __syncthreads();
+            int warp_off = 0;
+            for (int w = 0; w < warp; ++w) warp_off += warp_eq[w];
+            const int p = cnt_eq + warp_off + __popc(warp_m & ((1u << lane) - 1u));
+            if (is_eq && p < need_eq && (cnt_gt + p) < topk) {
+                kv[cnt_gt + p] = (uint64_t(~idx_f_to_ord(tau)) << 32) | uint32_t(j);
+            }
+            __syncthreads();
+            if (tid == 0) {
+                int tot = 0;
+                for (int w = 0; w < 32; ++w) tot += warp_eq[w];
+                cnt_eq += tot;
+            }
+            __syncthreads();
+        }
+    }
+    // Bitonic sort ascending on (~ord(score) << 32 | slot) -> (score desc, slot asc).
+    for (int k = 2; k <= 2048; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < 2048; i += 1024) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const bool asc = ((i & k) == 0);
+                    const uint64_t a = kv[i];
+                    const uint64_t b = kv[ixj];
+                    if ((asc && a > b) || (!asc && a < b)) {
+                        kv[i] = b;
+                        kv[ixj] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    if (tid < topk) {
+        out_topk[tid] = (kv[tid] == UINT64_MAX) ? -1 : int32_t(kv[tid] & 0xffffffffu);
+    }
+    if (tid + 1024 < topk) {
+        out_topk[tid + 1024] = (kv[tid + 1024] == UINT64_MAX) ? -1 : int32_t(kv[tid + 1024] & 0xffffffffu);
+    }
+}
+
 __global__ void idx_split_stage2_k(
         const int32_t * __restrict__ cands,
         const float * __restrict__ lb2,
@@ -1131,6 +1269,24 @@ void nemo_idx_inf_topk_forward(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const __half * mask_d0 = (const __half *) dst->src[4]->data;
     const size_t mask_stride = dst->src[4]->nb[1] / sizeof(__half);
     const int32_t s1_blocks = (n_kv > gpu_rows) ? std::min(112, (n_kv + 255) / 256) : std::min(512, (n_kv + 255) / 256);
+
+    static const bool use_gpu_exact = []() {
+        const char * e = std::getenv("BEL_NEMO_IDX_GPU_EXACT");
+        return e && std::atoi(e) != 0;
+    }();
+    if (use_gpu_exact && B == 1 && s2_bits == 16 && n_kv <= 8192 && topk <= 2048 && h_c2 != nullptr) {
+        const auto ts1 = std::chrono::steady_clock::now();
+        const int32_t blocks = std::min(256, std::max(1, (n_kv + 3) / 4));
+        idx_inf_exact_f16_score_k<<<blocks, 128, 0, stream>>>(
+            q_d0, w_d0, mask_d0, reinterpret_cast<const uint16_t *>(h_c2), d_lb1, n_kv);
+        idx_select_kth_largest(d_lb1, n_kv, topk, d_rstate, d_rhists, d_tau1, stream);
+        idx_inf_exact_topk_sort_k<<<1, 1024, 0, stream>>>(
+            d_lb1, mask_d0, d_tau1, n_kv, topk, (int32_t *) dst->data);
+        if (st_cb) {
+            st_cb(self, 0, n_kv, topk, 0, ms_since(t0_wall), t_h2d_ms, ms_since(ts1), 0.0, 0.0, 0.0, 0.0);
+        }
+        return;
+    }
 
     if (B > 1) {
         // Multi-token verify: tile up to MT_QT=4 queries per Stage-1 scan to amortize PCIe 6-bit reads.

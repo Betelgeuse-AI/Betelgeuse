@@ -665,10 +665,12 @@ struct worker_pool {
     std::condition_variable park_cv;
     void (*fn)(int tid, int nt, void * ctx) = nullptr;
     void * ctx = nullptr;
+    int async_nt = 0;
 
-    explicit worker_pool(int nt = 4, isa_level forced_isa = detect_isa())
+    explicit worker_pool(int nt = 4, isa_level forced_isa = detect_isa(), bool all_workers = false)
         : n_threads(std::max(1, nt)), isa(forced_isa) {
-        for (int i = 1; i < n_threads; ++i) {
+        const int start_i = all_workers ? 0 : 1;
+        for (int i = start_i; i < n_threads; ++i) {
             workers.emplace_back([this, i]() {
                 uint64_t seen = 0;
                 for (;;) {
@@ -698,7 +700,7 @@ struct worker_pool {
                     if (stop.load(std::memory_order_relaxed)) {
                         return;
                     }
-                    fn(i, n_threads, ctx);
+                    fn(i, async_nt > 0 ? async_nt : n_threads, ctx);
                     done.fetch_add(1, std::memory_order_release);
                 }
             });
@@ -715,6 +717,28 @@ struct worker_pool {
         for (auto & t : workers) {
             t.join();
         }
+    }
+
+    void submit_async(void (*f)(int, int, void *), void * c) {
+        fn = f;
+        ctx = c;
+        async_nt = int(workers.size());
+        done.store(0, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(park_mu);
+            epoch.fetch_add(1, std::memory_order_release);
+        }
+        park_cv.notify_all();
+    }
+
+    void wait_async() {
+        const int target = int(workers.size());
+        while (done.load(std::memory_order_acquire) < target) {
+#if BEL_NEMO_CPU_X86
+            _mm_pause();
+#endif
+        }
+        async_nt = 0;
     }
 
     void run(void (*f)(int, int, void *), void * c) {
