@@ -1037,9 +1037,17 @@ __global__ void nemo_basinkv_mqa_f16_kernel(
     }
 }
 
+static int64_t nemo_bkv_mt_max() {
+    static const int64_t v = []() -> int64_t {
+        const char * e = std::getenv("BEL_NEMO_IQ2_SCALABLE_PREFILL");
+        return (e && std::atoi(e) == 1) ? 512 : 16;
+    }();
+    return v;
+}
+
 static bool nemo_basinkv_mqa_mt_supported(const ggml_tensor * op) {
     const int64_t B = op->ne[2];
-    return B >= 1 && B <= 16 && op->ne[3] == 1 &&
+    return B >= 1 && B <= nemo_bkv_mt_max() && op->ne[3] == 1 &&
         op->src[0] && op->src[1] && op->src[2] && op->src[3] && op->src[4] &&
         op->src[0]->type == GGML_TYPE_F32 && op->src[0]->ne[2] == B &&
         op->src[1]->type == GGML_TYPE_F32 && op->src[1]->ne[2] == B &&
@@ -1844,7 +1852,7 @@ static void nemo_basinkv_mqa_sub_zc_mt_forward(ggml_backend_cuda_context & ctx, 
     const int32_t n_kv  = p[5];
     const int32_t topk  = p[6];
     const int32_t B     = p[7];
-    GGML_ASSERT(cbs && cbs->mt && cbs->single && B >= 2 && B <= 16);
+    GGML_ASSERT(cbs && cbs->mt && cbs->single && B >= 2 && B <= nemo_bkv_mt_max());
     GGML_ASSERT(dst->src[4]->ne[0] == n_kv && dst->src[4]->ne[1] == B);
 
     constexpr int SPLIT_K = 16;
@@ -1857,9 +1865,12 @@ static void nemo_basinkv_mqa_sub_zc_mt_forward(ggml_backend_cuda_context & ctx, 
     static float *    d_part_acc = nullptr;
     static float *    h_kv_cur = nullptr;
     static int64_t *  h_k_idx_pin = nullptr;
+    static int32_t    h_b_cap = 0;
     static int32_t *  h_idxs_pin = nullptr;
     static uint16_t * h_mask_pin = nullptr;
     static int32_t    h_cap = 0;
+    static std::vector<int32_t> slots_i32;
+    static std::vector<int32_t> n_rows;
     static cudaEvent_t done_ev = nullptr;
 
     const int32_t need_cap = B * topk;
@@ -1876,9 +1887,12 @@ static void nemo_basinkv_mqa_sub_zc_mt_forward(ggml_backend_cuda_context & ctx, 
         CUDA_CHECK(cudaHostAlloc(&h_mask_pin, size_t(need_cap) * sizeof(uint16_t), cudaHostAllocDefault));
         h_cap = need_cap;
     }
-    if (!h_kv_cur) {
-        CUDA_CHECK(cudaHostAlloc(&h_kv_cur, 16 * 512 * sizeof(float), cudaHostAllocDefault));
-        CUDA_CHECK(cudaHostAlloc(&h_k_idx_pin, 16 * sizeof(int64_t), cudaHostAllocDefault));
+    if (B > h_b_cap) {
+        if (h_kv_cur) { cudaFreeHost(h_kv_cur); cudaFreeHost(h_k_idx_pin); }
+        const int32_t new_b_cap = std::max(B, 16);
+        CUDA_CHECK(cudaHostAlloc(&h_kv_cur, size_t(new_b_cap) * 512 * sizeof(float), cudaHostAllocDefault));
+        CUDA_CHECK(cudaHostAlloc(&h_k_idx_pin, size_t(new_b_cap) * sizeof(int64_t), cudaHostAllocDefault));
+        h_b_cap = new_b_cap;
     }
     if (!d_part_m) {
         CUDA_CHECK(cudaMalloc(&d_part_m, SPLIT_K * 16 * sizeof(float)));
@@ -1891,7 +1905,7 @@ static void nemo_basinkv_mqa_sub_zc_mt_forward(ggml_backend_cuda_context & ctx, 
 
     cudaStream_t stream = ctx.stream();
     float * h_k_cur = h_kv_cur;
-    float * h_v_cur = h_kv_cur + 16 * 256;
+    float * h_v_cur = h_kv_cur + size_t(B) * 256;
     CUDA_CHECK(cudaMemcpyAsync(h_k_cur, dst->src[1]->data, size_t(B) * 256 * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(h_v_cur, dst->src[2]->data, size_t(B) * 256 * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(h_k_idx_pin, dst->src[3]->data, size_t(B) * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
@@ -1921,18 +1935,18 @@ static void nemo_basinkv_mqa_sub_zc_mt_forward(ggml_backend_cuda_context & ctx, 
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
-    int32_t slots_i32[16];
+    slots_i32.resize(B);
     for (int32_t t = 0; t < B; ++t) {
         GGML_ASSERT(h_k_idx_pin[t] >= 0 && h_k_idx_pin[t] <= INT32_MAX);
         slots_i32[t] = int32_t(h_k_idx_pin[t]);
     }
-    int32_t n_rows[16] = {};
+    n_rows.assign(B, 0);
     const uint32_t * pk = nullptr, * pv = nullptr;
     uint64_t pool_dev_u = 0;
     void * ev_slot = nullptr;
-    const int32_t rc = cbs->mt(bkv, il, B, slots_i32, n_kv, h_k_cur, h_v_cur,
+    const int32_t rc = cbs->mt(bkv, il, B, slots_i32.data(), n_kv, h_k_cur, h_v_cur,
             has_idx ? h_idxs_pin : nullptr, n_idx, h_mask_pin, mask_indexed,
-            n_rows, &pk, &pv, &pool_dev_u, &ev_slot);
+            n_rows.data(), &pk, &pv, &pool_dev_u, &ev_slot);
     if (rc == -2) {
         // Pool smaller than full union: run tokens sequentially (each waits on prior done_ev).
         for (int32_t t = 0; t < B; ++t) {

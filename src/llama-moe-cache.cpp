@@ -422,6 +422,8 @@ struct llama_moe_cache::impl {
         ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if cpu_share > 0, its data is not used
         bool compact_fill = false;
         ggml_tensor * slot_map_fill = nullptr;// I32 [1, n_expert] fill slots when overlapping hits and transfers
+        std::vector<ggml_tensor *> slot_map_chunks; // extra chunk slot maps for mixed pager overflow
+        std::vector<std::vector<int32_t>> chunk_experts; // expert partition per chunk on active layer call
         ggml_tensor * cpu_map  = nullptr;     // I32 [1, n_expert] in host memory, if cpu_share > 0
         std::vector<int32_t> cpu_experts;     // experts set in cpu_map
         bool     has_fills          = false;
@@ -490,6 +492,11 @@ struct llama_moe_cache::impl {
     uint64_t nemo_lt_orig = 0;
     uint64_t nemo_lt_kept = 0;
     bool nemo_batch = false;
+    bool iq2_scalable_prefill = false;
+    uint64_t iq2_union_calls = 0;
+    uint64_t iq2_sum_union = 0;
+    uint64_t iq2_max_union = 0;
+    uint64_t iq2_chunk_overflow_calls = 0;
     bool fixed_layout = false;
     bool split_banks = false;
     size_t vmm_page = 0;
@@ -719,6 +726,7 @@ struct llama_moe_cache::impl {
     std::unordered_map<const ggml_tensor *, binding> bindings; // host experts -> cached experts
     std::unordered_map<const ggml_tensor *, std::pair<int32_t, bool>> layer_of; // slot map -> layer, and if the graph that looks it up has a CPU part
     std::unordered_map<const ggml_tensor *, int32_t> layer_of_fill;
+    std::unordered_map<const ggml_tensor *, std::pair<int32_t, int32_t>> chunk_of; // extra chunk slot map -> {layer, chunk_idx >= 1}
 
     std::vector<int32_t> ids;
     ggml_backend_buffer_ptr buf_ids_pin;
@@ -1109,6 +1117,10 @@ struct llama_moe_cache::impl {
         std::vector<size_t> n_tensors(devices.size(), 0);
         std::vector<size_t> n_tensors_dyn(devices.size(), 0);
         size_t n_tensors_host = 0;
+        {
+            const char * e = std::getenv("BEL_NEMO_IQ2_SCALABLE_PREFILL");
+            iq2_scalable_prefill = (model.arch == LLM_ARCH_NEMOCHONK && e && std::atoi(e) == 1);
+        }
         for (group & g : groups) {
             const device & d = devices[g.id];
             const int32_t n_expert  = g.ref[0]->ne[2];
@@ -1170,7 +1182,9 @@ struct llama_moe_cache::impl {
                 n_tensors[g.id] += g.layers.size(); // permanent GPU slot maps
                 n_tensors_dyn[g.id] += (g.ref.size() + n_scales)*(1 + g.layers.size());
             }
-            n_tensors_host  += g.layers.size()*(n_zero > 0 ? 4 : 2); // slot maps, fill map, and CPU map
+            const int32_t extra_chunks = (iq2_scalable_prefill && g.n_slots > 0 && g.n_slots < g.ref[0]->ne[2])
+                ? (int32_t) ((g.ref[0]->ne[2] + g.n_slots - 1) / g.n_slots) - 1 : 0;
+            n_tensors_host  += g.layers.size()*((n_zero > 0 ? 4 : 2) + (size_t) extra_chunks); // slot maps, fill map, CPU map, overflow chunks
         }
         if (n_tensors_host == 0) {
             throw std::runtime_error("MoE cache is too small to hold the experts of one token");
@@ -1303,6 +1317,18 @@ struct llama_moe_cache::impl {
                 ggml_format_name(l.slot_map_fill, "moe_cache.slot_map_fill-%d", il);
                 layer_of_fill[l.slot_map_fill] = il;
                 buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map_fill), alignment_host);
+                if (iq2_scalable_prefill && g.n_slots > 0 && g.n_slots < g.ref[0]->ne[2]) {
+                    const int32_t n_chunks = (int32_t) ((g.ref[0]->ne[2] + g.n_slots - 1) / g.n_slots);
+                    l.slot_map_chunks.reserve((size_t) (n_chunks - 1));
+                    l.chunk_experts.resize((size_t) n_chunks);
+                    for (int32_t ci = 1; ci < n_chunks; ++ci) {
+                        ggml_tensor * cmap = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                        ggml_format_name(cmap, "moe_cache.slot_map_c%d-%d", ci, il);
+                        chunk_of[cmap] = { il, ci };
+                        l.slot_map_chunks.push_back(cmap);
+                        buf_host_size += GGML_PAD(ggml_nbytes(cmap), alignment_host);
+                    }
+                }
                 if (n_zero > 0) {
                     l.slot_map_cpu = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                     ggml_format_name(l.slot_map_cpu, "moe_cache.slot_map_cpu-%d", il);
@@ -1365,7 +1391,11 @@ struct llama_moe_cache::impl {
             buf_host_size = ggml_backend_buffer_get_size(buf_host.get());
 
             // zero and unfilled slots keep a unit input scale: activations are divided by it
-            for (group & g : groups) {
+            {
+            const char * e = std::getenv("BEL_NEMO_IQ2_SCALABLE_PREFILL");
+            iq2_scalable_prefill = (model.arch == LLM_ARCH_NEMOCHONK && e && std::atoi(e) == 1);
+        }
+        for (group & g : groups) {
                 for (const auto & banks : g.scale_banks) {
                     if (ggml_tensor * bank = banks[LLAMA_MOE_CACHE_SCALE_INPUT]) {
                         const std::vector<float> ones(ggml_nelements(bank), 1.0f);
@@ -1386,7 +1416,11 @@ struct llama_moe_cache::impl {
                 ggml_backend_tensor_set(dst, &v, 0, sizeof(v));
             }
 
-            for (group & g : groups) {
+            {
+            const char * e = std::getenv("BEL_NEMO_IQ2_SCALABLE_PREFILL");
+            iq2_scalable_prefill = (model.arch == LLM_ARCH_NEMOCHONK && e && std::atoi(e) == 1);
+        }
+        for (group & g : groups) {
                 g.canonical_slots.resize(model.layers.size());
                 for (int32_t il : g.layers) {
                     if (layers[il].slot_map != nullptr) {
@@ -1449,7 +1483,11 @@ struct llama_moe_cache::impl {
                     host_slots += p->keys.size();
                 }
                 nemo_single_pass = true;
-                LLAMA_LOG_INFO("Mixed Nano: %zu layouts, %zu GPU and %zu host slots, raw GGUF, native sidecars disabled\n", groups.size(), gpu_slots, host_slots);
+                if (iq2_scalable_prefill) {
+                    nemo_batch = true;
+                }
+                LLAMA_LOG_INFO("Mixed Nano: %zu layouts, %zu GPU and %zu host slots, raw GGUF, native sidecars disabled (scalable_prefill=%d)\n",
+                        groups.size(), gpu_slots, host_slots, iq2_scalable_prefill ? 1 : 0);
             } else if (use_victims) {
                 const auto & g = groups.front();
                 if (groups.size() != 1 || devices.size() != 1 || fixed_layout || cpu_share || oracle_enabled ||
@@ -2327,7 +2365,13 @@ struct llama_moe_cache::impl {
         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
         // The Nano pager can stage the union of a whole layer once for grouped MMQ.
         const int64_t limit = nemo_batch ? 2048 : max_batch;
-        if (n_tokens == 0 || (!fixed_layout && n_tokens > limit) || std::min(n_tokens*n_expert_used, cold_cap) > dyn_slots) {
+        const bool mixed_chunked =
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+            iq2_scalable_prefill && g.mixed_pager != nullptr && g.n_slots > 0;
+#else
+            false;
+#endif
+        if (n_tokens == 0 || (!fixed_layout && n_tokens > limit) || (!mixed_chunked && std::min(n_tokens*n_expert_used, cold_cap) > dyn_slots)) {
             return nullptr;
         }
         GGML_ASSERT(!cpu_part || l.slot_map_cpu != nullptr);
@@ -2706,6 +2750,38 @@ struct llama_moe_cache::impl {
             }
             return true;
         }
+        if (const auto it_chunk = chunk_of.find(src); it_chunk != chunk_of.end()) {
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+            const int32_t il = it_chunk->second.first;
+            const int32_t ci = it_chunk->second.second;
+            layer & l = layers[il];
+            group & g = groups[l.ig];
+            ggml_tensor * cmap = l.slot_map_chunks[(size_t) (ci - 1)];
+            int32_t * map_ptr = (int32_t *) cmap->data;
+            const size_t n_exp = (size_t) cmap->ne[1];
+            std::fill(map_ptr, map_ptr + n_exp, -1);
+            if (g.mixed_pager && ci < (int32_t) l.chunk_experts.size() && !l.chunk_experts[ci].empty()) {
+                // Wait for previous chunk's GPU matmul before reusing/evicting any slot.
+                ggml_backend_synchronize(backend);
+                std::vector<int32_t> old_keys = g.lru.key_of;
+                const auto & ce = l.chunk_experts[ci];
+                auto n_cpu_zero = [](size_t) -> size_t { return 0; };
+                std::vector<moe_cache_lru::fill> c_fills, c_cpu;
+                size_t c_hit = 0;
+                if (!g.lru.plan(il, ce.data(), ce.size(), 0, 1, 0, n_cpu_zero, c_fills, c_cpu, c_hit)) {
+                    GGML_ABORT("mixed chunk %d too small for %zu experts in layer %d", ci, ce.size(), il);
+                }
+                g.mixed_pager->start(il, g.lru, c_fills, old_keys, false, false, false, 0);
+                for (int32_t e : ce) {
+                    map_ptr[e] = g.lru.slot_map[il][e];
+                }
+            }
+            ggml_backend_tensor_set_async(backend, dst, map_ptr, 0, ggml_nbytes(cmap));
+            return true;
+#else
+            return false;
+#endif
+        }
         const auto it = layer_of.find(src);
         if (it == layer_of.end()) {
             return false;
@@ -3012,6 +3088,45 @@ struct llama_moe_cache::impl {
 #endif
         const size_t plan_elem = (size_t) plan_tokens * (size_t) n_used;
         size_t n_hit = 0;
+        bool iq2_chunked_call = false;
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+        if (iq2_scalable_prefill && g.mixed_pager && !l.slot_map_chunks.empty() && n_tokens > 1) {
+            iq2_chunked_call = true;
+            std::vector<uint8_t> mark((size_t) g.lru.n_expert, 0);
+            std::vector<int32_t> u_res, u_miss;
+            for (size_t i = 0; i < plan_elem; ++i) {
+                const int32_t e = ids_ptr[i];
+                if (e < 0 || e >= g.lru.n_expert || mark[(size_t) e]) continue;
+                mark[(size_t) e] = 1;
+                if (g.lru.slot_map[il][e] < g.n_slots) u_res.push_back(e);
+                else u_miss.push_back(e);
+            }
+            u_res.insert(u_res.end(), u_miss.begin(), u_miss.end());
+            const uint64_t u_cnt = (uint64_t) u_res.size();
+            iq2_union_calls++;
+            iq2_sum_union += u_cnt;
+            if (u_cnt > iq2_max_union) iq2_max_union = u_cnt;
+            if (u_cnt > (uint64_t) g.n_slots) iq2_chunk_overflow_calls++;
+            for (auto & ce : l.chunk_experts) ce.clear();
+            const size_t cap = (size_t) g.n_slots;
+            for (size_t i = 0; i < u_res.size(); ++i) {
+                const size_t ci = i / cap;
+                if (ci >= l.chunk_experts.size()) {
+                    GGML_ABORT("mixed chunk partition overflow in layer %d (u=%zu cap=%zu)", il, u_res.size(), cap);
+                }
+                l.chunk_experts[ci].push_back(u_res[i]);
+            }
+            if (!l.chunk_experts[0].empty()) {
+                auto n_cpu_zero = [](size_t) -> size_t { return 0; };
+                if (!g.lru.plan(il, l.chunk_experts[0].data(), l.chunk_experts[0].size(), plan_tokens, 1, 0, n_cpu_zero, fills, cpu, n_hit)) {
+                    GGML_ABORT("mixed chunk 0 too small for %zu experts in layer %d", l.chunk_experts[0].size(), il);
+                }
+            } else {
+                fills.clear();
+                cpu.clear();
+            }
+        } else
+#endif
         if (!g.lru.plan(il, ids_ptr, plan_elem, plan_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
@@ -3319,6 +3434,13 @@ struct llama_moe_cache::impl {
                 dst_slots[e] = s >= g.perm_slots ? (s - g.perm_slots) : g.dyn_slots;
             }
             ggml_backend_tensor_set_async(backend, dst, dst_slots, 0, ggml_nbytes(l.slot_map));
+        } else if (iq2_chunked_call) {
+            int32_t * dm = (int32_t *) l.slot_map->data;
+            std::fill(dm, dm + n_exp, -1);
+            for (int32_t e : l.chunk_experts[0]) {
+                dm[e] = g.lru.slot_map[il][e];
+            }
+            ggml_backend_tensor_set_async(backend, dst, dm, 0, ggml_nbytes(l.slot_map));
         } else {
             std::memcpy(l.slot_map->data, g.lru.slot_map[il], ggml_nbytes(l.slot_map));
             if (truncated_layer) {
@@ -3931,7 +4053,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
         g.cb(slots, "ffn_moe_pull", il);
         ggml_build_forward_expand(g.gf, slots);
-        return { il, slots, nullptr, nullptr, nullptr };
+        return { il, slots, nullptr, nullptr, nullptr, {} };
     }
 #endif
     ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
@@ -4001,7 +4123,28 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         }
     }
 
-    return { il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), perm_slots, fill_slots, cpu_ids };
+    std::vector<ggml_tensor *> chunk_slots;
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    {
+        const auto & ly = pimpl->layers[il];
+        const auto & grp = pimpl->groups[ly.ig];
+        if (pimpl->iq2_scalable_prefill && grp.mixed_pager && !ly.slot_map_chunks.empty() &&
+                selected_experts->ne[1] * selected_experts->ne[0] > grp.n_slots) {
+            chunk_slots.reserve(ly.slot_map_chunks.size());
+            for (size_t ci = 0; ci < ly.slot_map_chunks.size(); ++ci) {
+                ggml_tensor * cs = ggml_get_rows(ctx0, ly.slot_map_chunks[ci], ids);
+                if (!ggml_backend_supports_op(pimpl->backend(il), cs)) {
+                    return {};
+                }
+                ggml_backend_sched_set_tensor_backend(g.sched, cs, pimpl->backend(il));
+                g.cb(cs, "ffn_moe_chunk_slots", il);
+                ggml_build_forward_expand(g.gf, cs);
+                chunk_slots.push_back(ggml_reshape_2d(ctx0, cs, selected_experts->ne[0], selected_experts->ne[1]));
+            }
+        }
+    }
+#endif
+    return { il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), perm_slots, fill_slots, cpu_ids, std::move(chunk_slots) };
 }
 
 ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
@@ -4074,6 +4217,14 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
         ggml_build_forward_expand(g.gf, experts);
         experts = ggml_add(g.ctx0, experts, build(cur, selected_experts, lookup.fill_slots, slot_bank, user_data));
         g.cb(experts, "ffn_moe_fill_merged", lookup.il);
+    }
+
+    if (!lookup.chunk_slots.empty()) {
+        for (ggml_tensor * cs : lookup.chunk_slots) {
+            ggml_build_forward_expand(g.gf, experts);
+            experts = ggml_add(g.ctx0, experts, build(cur, selected_experts, cs, slot_bank, user_data));
+            g.cb(experts, "ffn_moe_chunk_merged", lookup.il);
+        }
     }
 
     return experts;
@@ -4698,11 +4849,11 @@ void llama_moe_cache::nemo_pager_log_io_stats(const char * tag) const {
         (unsigned long long) p.pf_hits,
         (unsigned long long) p.pf_ontime,
         (unsigned long long) p.pf_wasted);
-    for (int nt = 1; nt <= 16; ++nt) {
+    for (int nt = 1; nt <= 17; ++nt) {
         const auto & b = p.mt_union[nt];
         if (!b.calls) continue;
-        fprintf(stderr, "fluxaeros-union[nt=%d]: calls=%llu sel=%.1f uniq=%.1f gpu=%.1f host=%.1f ssd=%.1f ssd_mb=%.2f\n",
-            nt, (unsigned long long) b.calls,
+        fprintf(stderr, "fluxaeros-union[nt=%s]: calls=%llu sel=%.1f uniq=%.1f gpu=%.1f host=%.1f ssd=%.1f ssd_mb=%.2f\n",
+            nt == 17 ? "gt16" : std::to_string(nt).c_str(), (unsigned long long) b.calls,
             double(b.total_sel) / b.calls,
             double(b.uniq_sel) / b.calls,
             double(b.gpu_hit) / b.calls,

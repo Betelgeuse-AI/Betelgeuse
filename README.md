@@ -56,7 +56,7 @@ run "${nano[@]}" BEL_NEMO_VICTIM_MIB=9216 BEL_DFLASH2_ADAPTIVE=1 BEL_DFLASH2_REU
     --spec-draft-n-min 1 --spec-draft-n-max 4 -ctkd f16 -ctvd f16
 ```
 
-A 4,096-token capacity is not a populated-context benchmark. Start with a fresh context; never import native Continuum state or native expert manifests into the local quant. For the native reference, see [N43 configuration and evidence](research/nemochonk/N43.md). See [N46 bounded prefill measurements and IQ2 ladder status](research/nemochonk/N46.md).
+A 4,096-token capacity is not a populated-context benchmark. Start with a fresh context; never import native Continuum state or native expert manifests into the local quant. For the native reference, see [N43 configuration and evidence](research/nemochonk/N43.md). See [N46 bounded prefill measurements and IQ2 ladder status](research/nemochonk/N46.md) and [N47 experimental scalable prefill status](research/nemochonk/N47.md).
 
 Ordinary generation on the local mixed model, RTX 3060, 160 greedy output tokens per request. Same server, first pass through each workload followed by an immediate repeat with prompt caching disabled. Only the first structured request started with empty expert caches. Rates are first-to-last streamed tokens, not server startup or end-to-end request rates. Sustained is after token 80; p10 uses rolling 16-token intervals. SSD is whole-device physical MB per generated interval. No draft, replay or restored state.
 

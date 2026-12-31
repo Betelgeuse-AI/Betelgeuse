@@ -94,3 +94,16 @@ systemd-run --user --scope -p MemoryMax=14G -p MemorySwapMax=0 env LD_LIBRARY_PA
 ```
 
 Repeat the command to resume. After verifying the small rung, change `--until 4096` to `--until 16384` or eventually `--until 1047552`. The driver takes both GPU locks internally. Do not wrap it in another flock. Allow space for pinned checkpoints, index and KV scratch; keep the directory private. The script hashes the full GGUF on each launch and never uses the native store. The server checks state compatibility and restore checksums. Only parity-checked rows advance `results.json`; incomplete unique saves are not selected on restart. Review `results.csv`, `results.json` and `server.log` together. See [N46 limits](../../research/nemochonk/N46.md) before running. No long rung is certified.
+
+## N47 experimental scalable IQ2 prefill (not validated beyond ub=32 warm)
+
+`BEL_NEMO_IQ2_SCALABLE_PREFILL=1` (paired with `BEL_NEMO_BKV_PROMPT_MT=1`) opts into dynamically sized BasinKV/indexer scratch up to 512 rows and capacity-aware chunked expert-union lookup for `mixed_pager`. Default is `0` (ordinary 53 tok/s path unchanged). Validation stopped at quota finalisation after `ub=32` matched warm (not cold) and `ub=64` hit a CUDA illegal memory access at `ggml-cuda.cu:2549`. Do not enable by default; see [N47 status and findings](../../research/nemochonk/N47.md).
+
+Harness:
+
+```bash
+systemd-run --user --scope -p MemoryMax=14G -p MemorySwapMax=0 \
+    python3 scripts/nemochonk/n47/validate_iq2_prefill.py \
+    --binary build-nemo/bin/bel-server --out /tmp/n47-val \
+    --mode parity --prompt-len 128 --ubs 32,64,128 --gen 16
+```

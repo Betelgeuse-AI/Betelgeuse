@@ -1126,9 +1126,17 @@ __global__ __launch_bounds__(256, 2) void idx_inf_stage1_mt_kernel(
     }
 }
 
+static int64_t nemo_idx_inf_max_b() {
+    static const int64_t v = []() -> int64_t {
+        const char * e = std::getenv("BEL_NEMO_IQ2_SCALABLE_PREFILL");
+        return (e && std::atoi(e) == 1) ? 512 : 16;
+    }();
+    return v;
+}
+
 bool nemo_idx_inf_topk_supported(const ggml_tensor * op) {
     const int64_t B = op->ne[1];
-    if (op->type != GGML_TYPE_I32 || B < 1 || B > 16 || op->ne[2] != 1 || op->ne[3] != 1) return false;
+    if (op->type != GGML_TYPE_I32 || B < 1 || B > nemo_idx_inf_max_b() || op->ne[2] != 1 || op->ne[3] != 1) return false;
     if (!op->src[0] || !op->src[1] || !op->src[2] || !op->src[3] || !op->src[4]) return false;
     if (op->src[0]->type != GGML_TYPE_F32 || op->src[0]->ne[0] != IDX_INF_D || op->src[0]->ne[1] != IDX_INF_H || op->src[0]->ne[2] != B) return false;
     if (op->src[1]->type != GGML_TYPE_F32 || op->src[1]->ne[0] != IDX_INF_H || op->src[1]->ne[1] != B) return false;
@@ -1172,6 +1180,7 @@ void nemo_idx_inf_topk_forward(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 
     static float   * h_qw_ik = nullptr;
     static int64_t * h_slot = nullptr;
+    static int32_t   h_b_cap = 0;
     static int32_t * h_cnt = nullptr;
     static int32_t * h_cert = nullptr, * h_bnd = nullptr, * h_out = nullptr;
     static float   * h_cert_s = nullptr;
@@ -1179,9 +1188,14 @@ void nemo_idx_inf_topk_forward(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const bool need_select = (n_kv > topk);
     const int32_t B = (int32_t) dst->ne[1];
     constexpr int32_t MT_QT = 4;
-    if (!h_qw_ik) {
-        CUDA_CHECK(cudaHostAlloc(&h_qw_ik, 16 * (IDX_INF_H * IDX_INF_D + IDX_INF_H + IDX_INF_D) * sizeof(float), cudaHostAllocDefault));
-        CUDA_CHECK(cudaHostAlloc(&h_slot, 16 * sizeof(int64_t), cudaHostAllocDefault));
+    if (B > h_b_cap) {
+        if (h_qw_ik) { cudaFreeHost(h_qw_ik); cudaFreeHost(h_slot); }
+        const int32_t new_b_cap = std::max(B, 16);
+        CUDA_CHECK(cudaHostAlloc(&h_qw_ik, size_t(new_b_cap) * (IDX_INF_H * IDX_INF_D + IDX_INF_H + IDX_INF_D) * sizeof(float), cudaHostAllocDefault));
+        CUDA_CHECK(cudaHostAlloc(&h_slot, size_t(new_b_cap) * sizeof(int64_t), cudaHostAllocDefault));
+        h_b_cap = new_b_cap;
+    }
+    if (!h_cnt) {
         CUDA_CHECK(cudaHostAlloc(&h_cnt, 4 * sizeof(int32_t), cudaHostAllocDefault));
     }
     if (need_select) {

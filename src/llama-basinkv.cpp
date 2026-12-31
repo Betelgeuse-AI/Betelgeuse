@@ -2499,7 +2499,7 @@ int32_t llama_basinkv::decode_append_gather_sub_zc_mt_cb(
         int32_t * out_n_rows, const uint32_t ** out_k_refs, const uint32_t ** out_v_refs,
         uint64_t * out_pool_dev_base, void ** out_ev_slot) {
     auto * self = static_cast<llama_basinkv *>(self_void);
-    if (!self || !self->sub_zc_enabled || n_tok <= 0 || n_tok > 16 || !slots_in ||
+    if (!self || !self->sub_zc_enabled || n_tok <= 0 || n_tok > 512 || !slots_in ||
         !k_cur_f32 || !v_cur_f32 || !out_n_rows || !out_k_refs || !out_v_refs || !out_pool_dev_base) return -1;
     {
         std::lock_guard<std::mutex> lk(self->mu);

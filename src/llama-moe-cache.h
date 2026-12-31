@@ -50,6 +50,7 @@ struct llama_moe_cache_lookup {
     ggml_tensor * perm_slots = nullptr; // [n_expert_used, n_tokens] permanent-bank slots when split banks are enabled, nullptr otherwise
     ggml_tensor * fill_slots = nullptr; // [n_expert_used, n_tokens] fill slots when hit/transfer overlap splits hits and fills
     ggml_tensor * cpu_ids    = nullptr; // [n_expert_used, n_tokens] misses computed from the host experts, -1 for the other experts, or nullptr
+    std::vector<ggml_tensor *> chunk_slots; // extra expert-union chunks when mixed pager slots < selected experts
 };
 
 enum llama_moe_cache_bank {

@@ -60,7 +60,7 @@ struct llama_nemo_pager {
         uint64_t ssd_fill = 0;
         uint64_t read_bytes = 0;
     };
-    std::array<union_bucket, 17> mt_union{};
+    std::array<union_bucket, 18> mt_union{};
     uint64_t tot_host_hits = 0;
     uint64_t tot_saves = 0;
     uint64_t tot_ssd_fills = 0;
@@ -2425,8 +2425,9 @@ struct llama_nemo_pager {
         for (const auto & p : deferred_d2h) {
             check(cudaMemcpyAsync(p.first, p.second, projection, cudaMemcpyDeviceToHost, stream));
         }
-        if (n_tokens >= 1 && n_tokens <= 16) {
-            auto & b = mt_union[n_tokens];
+        if (n_tokens >= 1) {
+            const int bucket = n_tokens <= 16 ? n_tokens : 17;
+            auto & b = mt_union[bucket];
             const uint64_t uniq = (uint64_t) lru.uniq.size();
             b.calls++;
             b.total_sel += (uint64_t) n_tokens * 10u;

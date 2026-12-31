@@ -349,7 +349,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     auto * k = ggml_reshape_3d(ctx0, mm_bf16win(l.wk, x), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
     auto * v = ggml_reshape_3d(ctx0, mm_bf16win(l.wv, x), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
     const auto * hyb_ctx = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx);
-    const bool bkv_mt_ok = nemo_basinkv && n_tokens >= 2 && n_tokens <= 16 &&
+    static const int32_t bkv_mt_max = []() {
+        const char * e = std::getenv("BEL_NEMO_IQ2_SCALABLE_PREFILL");
+        return (e && std::atoi(e) == 1) ? 512 : 16;
+    }();
+    const bool bkv_mt_ok = nemo_basinkv && n_tokens >= 2 && n_tokens <= bkv_mt_max &&
             (nemo_basinkv->zc_layer_dev_ptr(il) != 0 || nemo_basinkv->is_sub_zc_enabled());
     if (hyb_ctx && hyb_ctx->has_dummy_attn() && !(nemo_basinkv && (n_tokens == 1 || bkv_mt_ok))) {
         // Reserve/no_alloc graph path or multi-token fallback: do not view 1-cell dummy KV storage.

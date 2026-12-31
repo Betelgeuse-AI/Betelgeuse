@@ -4124,14 +4124,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify, llama_
         return -1;
     }
 
-    // The BasinKV CUDA handlers support at most 16 causal rows. Never use the dummy KV view for wider prompts.
+    // The BasinKV CUDA handlers support at most 16 causal rows unless scalable IQ2 prefill is enabled.
     uint32_t graph_ubatch = cparams.n_ubatch;
     if (nemo_basinkv) {
         const bool mt = cparams.causal_attn && (nemo_basinkv->is_zc_enabled() || nemo_basinkv->is_sub_zc_enabled());
         const char * prompt_mt = !verify && n_tokens_all > 1 ? std::getenv("BEL_NEMO_BKV_PROMPT_MT") : nullptr;
+        const char * scalable_env = !verify && n_tokens_all > 1 ? std::getenv("BEL_NEMO_IQ2_SCALABLE_PREFILL") : nullptr;
         const bool allow_prompt = prompt_mt && std::atoi(prompt_mt) == 1 && cparams.n_seq_max == 1;
+        const bool allow_scalable = allow_prompt && scalable_env && std::atoi(scalable_env) == 1;
         const bool allow_verify = verify && n_tokens_all >= 2 && n_tokens_all <= 16;
-        graph_ubatch = mt && (allow_prompt || allow_verify) ? std::min(16u, cparams.n_ubatch) : 1u;
+        const uint32_t max_mt = allow_scalable ? 512u : 16u;
+        graph_ubatch = mt && (allow_prompt || allow_verify) ? std::min(max_mt, cparams.n_ubatch) : 1u;
     }
     if (nemo_basinkv && !cparams.causal_attn && n_tokens_all > graph_ubatch) {
         LLAMA_LOG_ERROR("%s: BasinKV requires causal attention for multi-token batches\n", __func__);
