@@ -4361,6 +4361,105 @@ template <> int repack<block_iq4_xs, 4, 4>(struct ggml_tensor * t, const void * 
     return repack_iq4_xs_to_iq4_xs_4_bl(t, data, data_size);
 }
 
+#if defined(__AVX2__)
+template <int NT>
+static void ggml_gemv_iq4_xs_4x4_q8_K_nt(int nb, float * GGML_RESTRICT s, size_t bs,
+                                         const block_iq4_xsx4 * GGML_RESTRICT vx,
+                                         const block_q8_K * GGML_RESTRICT vy,
+                                         int nc) {
+    // Duplicate the 16-entry LUT into both 128-bit lanes for a single 256-bit vpshufb lookup.
+    const __m256i s_lut = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) kvalues_iq4nl));
+    const __m256i m4b   = _mm256_set1_epi8(0x0F);
+
+    auto fmadd_ps = [](__m256 a, __m256 b, __m256 c) -> __m256 {
+#if defined(__FMA__)
+        return _mm256_fmadd_ps(a, b, c);
+#else
+        return _mm256_add_ps(_mm256_mul_ps(a, b), c);
+#endif
+    };
+    auto hsum8 = [](__m256 x) -> float {
+        __m128 lo = _mm256_castps256_ps128(x);
+        __m128 hi = _mm256_extractf128_ps(x, 1);
+        __m128 sum = _mm_add_ps(lo, hi);
+        sum = _mm_hadd_ps(sum, sum);
+        sum = _mm_hadd_ps(sum, sum);
+        return _mm_cvtss_f32(sum);
+    };
+
+    const block_q8_K * a_ptrs[NT];
+    for (int t = 0; t < NT; ++t) {
+        a_ptrs[t] = vy + (size_t) t * nb;
+    }
+
+    for (int x = 0; x < nc / 4; ++x) {
+        const block_iq4_xsx4 * b_ptr = vx + (size_t) x * nb;
+        __m256 acc[4][NT];
+        for (int r = 0; r < 4; ++r) {
+            for (int t = 0; t < NT; ++t) {
+                acc[r][t] = _mm256_setzero_ps();
+            }
+        }
+
+        // Outer loop over superblocks, inner loop over NT tokens:
+        // reads & vpshufb-unpacks each 4-row IQ4_XS superblock once across all NT tokens.
+        for (int ibl = 0; ibl < nb; ++ibl) {
+            const block_iq4_xsx4 & b = b_ptr[ibl];
+            if (ibl + 1 < nb) {
+                _mm_prefetch((const char *) (b_ptr + ibl + 1), _MM_HINT_T0);
+            }
+
+            for (int r = 0; r < 4; ++r) {
+                __m256i sumi[NT];
+                for (int t = 0; t < NT; ++t) {
+                    sumi[t] = _mm256_setzero_si256();
+                }
+                uint16_t sh = b.scales_h[r];
+
+                for (int p = 0; p < 4; ++p) {
+                    const __m256i raw = _mm256_loadu_si256((const __m256i *) b.qs[p][r]);
+                    const __m256i w0  = _mm256_shuffle_epi8(s_lut, _mm256_and_si256(raw, m4b));
+                    const __m256i w1  = _mm256_shuffle_epi8(s_lut, _mm256_and_si256(_mm256_srli_epi16(raw, 4), m4b));
+                    // kvalues_iq4nl contains no -128 and no 0, so abs_epi8(w) and sign_epi8(qy, w) are bit-exact.
+                    const __m256i g0  = _mm256_abs_epi8(w0);
+                    const __m256i g1  = _mm256_abs_epi8(w1);
+                    const int16_t l0  = ((b.scales_l[r][p] & 0xf) | ((sh << 4) & 0x30)) - 32;
+                    const int16_t l1  = ((b.scales_l[r][p] >>  4) | ((sh << 2) & 0x30)) - 32;
+                    sh >>= 4;
+                    const __m256i sc0 = _mm256_set1_epi16(l0);
+                    const __m256i sc1 = _mm256_set1_epi16(l1);
+                    const int off0 = (2 * p + 0) * 32;
+                    const int off1 = (2 * p + 1) * 32;
+
+                    for (int t = 0; t < NT; ++t) {
+                        const __m256i qy0 = _mm256_loadu_si256((const __m256i *) (a_ptrs[t][ibl].qs + off0));
+                        const __m256i qy1 = _mm256_loadu_si256((const __m256i *) (a_ptrs[t][ibl].qs + off1));
+                        const __m256i p0  = _mm256_maddubs_epi16(g0, _mm256_sign_epi8(qy0, w0));
+                        const __m256i p1  = _mm256_maddubs_epi16(g1, _mm256_sign_epi8(qy1, w1));
+                        sumi[t] = _mm256_add_epi32(sumi[t], _mm256_madd_epi16(p0, sc0));
+                        sumi[t] = _mm256_add_epi32(sumi[t], _mm256_madd_epi16(p1, sc1));
+                    }
+                }
+
+                const float bd = GGML_CPU_FP16_TO_FP32(b.d[r]);
+                for (int t = 0; t < NT; ++t) {
+                    acc[r][t] = fmadd_ps(_mm256_set1_ps(bd * a_ptrs[t][ibl].d), _mm256_cvtepi32_ps(sumi[t]), acc[r][t]);
+                }
+            }
+        }
+
+        for (int t = 0; t < NT; ++t) {
+            float * s_row = s + (size_t) t * bs;
+            s_row[x * 4 + 0] = hsum8(acc[0][t]);
+            s_row[x * 4 + 1] = hsum8(acc[1][t]);
+            s_row[x * 4 + 2] = hsum8(acc[2][t]);
+            s_row[x * 4 + 3] = hsum8(acc[3][t]);
+        }
+    }
+}
+#endif
+
+// Bit-exact 4-row pre-tiled IQ4_XS x Q8_K GEMV (AVX2 single-op 256-bit vpshufb + multi-token NT weight reuse)
 static void ggml_gemv_iq4_xs_4x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs,
                                       const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy,
                                       int nr, int nc) {
@@ -4369,12 +4468,33 @@ static void ggml_gemv_iq4_xs_4x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs,
     const int nb = n / QK_K;
 
 #if defined(__AVX2__)
+    // Multi-token fast path (speculative verify / batched MoE):
+    // tile nr in zero-spill groups of 4, then 3 or 2, unpacking each IQ4_XS weight block once per group.
+    int y = 0;
+    const block_iq4_xsx4 * b_base = (const block_iq4_xsx4 *) vx;
+    const block_q8_K     * a_base = (const block_q8_K *) vy;
+    for (; y + 4 <= nr; y += 4) {
+        ggml_gemv_iq4_xs_4x4_q8_K_nt<4>(nb, s + (size_t) y * bs, bs, b_base, a_base + (size_t) y * nb, nc);
+    }
+    const int rem = nr - y;
+    if (rem == 3) {
+        ggml_gemv_iq4_xs_4x4_q8_K_nt<3>(nb, s + (size_t) y * bs, bs, b_base, a_base + (size_t) y * nb, nc);
+        return;
+    }
+    if (rem == 2) {
+        ggml_gemv_iq4_xs_4x4_q8_K_nt<2>(nb, s + (size_t) y * bs, bs, b_base, a_base + (size_t) y * nb, nc);
+        return;
+    }
+    if (rem == 0) {
+        return;
+    }
+
     // Duplicate the 16-entry LUT into both 128-bit lanes for a single 256-bit vpshufb lookup.
     const __m256i s_lut = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) kvalues_iq4nl));
     const __m256i m4b   = _mm256_set1_epi8(0x0F);
 
     auto mul_add_i8 = [](__m256i a, __m256i b) -> __m256i {
-        const __m256i ax = _mm256_sign_epi8(a, a);
+        const __m256i ax = _mm256_abs_epi8(a);
         const __m256i sy = _mm256_sign_epi8(b, a);
         return _mm256_maddubs_epi16(ax, sy);
     };
@@ -4394,12 +4514,12 @@ static void ggml_gemv_iq4_xs_4x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs,
         return _mm_cvtss_f32(sum);
     };
 
-    for (int y = 0; y < nr; ++y) {
-        const block_q8_K * a_ptr = (const block_q8_K *) vy + (size_t) y * nb;
+    {
+        const block_q8_K * a_ptr = a_base + (size_t) y * nb;
         float * s_row = s + (size_t) y * bs;
 
         for (int x = 0; x < nc / 4; ++x) {
-            const block_iq4_xsx4 * b_ptr = (const block_iq4_xsx4 *) vx + (size_t) x * nb;
+            const block_iq4_xsx4 * b_ptr = b_base + (size_t) x * nb;
             __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
             __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
 
@@ -4491,17 +4611,20 @@ static void ggml_gemm_iq4_xs_4x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs,
     GGML_ASSERT(nc % 4 == 0);
     const int nb = n / QK_K;
 
-    // Unpack each 4-column block_q8_Kx4 group into 4 contiguous block_q8_K vectors for the GEMV kernel.
-    std::vector<block_q8_K> tmp_a((size_t) 4 * nb);
+    // Unpack each 4-column block_q8_Kx4 group into 4 contiguous block_q8_K vectors and invoke NT=4 AVX2 GEMV.
+    thread_local std::vector<block_q8_K> tmp_a;
+    const size_t need_a = (size_t) 4 * nb;
+    if (tmp_a.size() < need_a) {
+        tmp_a.resize(need_a);
+    }
     for (int y = 0; y < nr / 4; ++y) {
         const block_q8_Kx4 * a4 = (const block_q8_Kx4 *) vy + (size_t) y * nb;
         for (int ibl = 0; ibl < nb; ++ibl) {
             for (int m = 0; m < 4; ++m) {
-                tmp_a[(size_t) m * nb + ibl].d = a4[ibl].d[m];
+                block_q8_K & dst_a = tmp_a[(size_t) m * nb + ibl];
+                dst_a.d = a4[ibl].d[m];
                 for (int k = 0; k < QK_K / 4; ++k) {
-                    for (int j = 0; j < 4; ++j) {
-                        tmp_a[(size_t) m * nb + ibl].qs[k * 4 + j] = a4[ibl].qs[(k * 4 + m) * 4 + j];
-                    }
+                    std::memcpy(&dst_a.qs[k * 4], &a4[ibl].qs[(k * 4 + m) * 4], 4);
                 }
             }
         }
