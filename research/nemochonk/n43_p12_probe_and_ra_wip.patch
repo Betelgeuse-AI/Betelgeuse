@@ -1,0 +1,577 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index e0caaf3d7..daf11f6c7 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -993,6 +993,10 @@ static bool bel_nemo_trace_cb(struct ggml_tensor * t, bool ask, void *) {
+             if (bel_nemo_parse_il(t->name, "mix_out-", il)) return true;
+             if (bel_nemo_parse_il(t->name, "ffn_moe_logits-", il)) return true;
+         }
++        static const char * p12_out_env = std::getenv("BEL_NEMO_P12_OUT");
++        if (p12_out_env && *p12_out_env && g_nemo_trace.cur_n_tokens == 1) {
++            if (bel_nemo_parse_il(t->name, "p12_scores-", il)) return true;
++        }
+         if (g_nemo_trace.node_fp) {
+             if (bel_nemo_parse_il(t->name, "attn_norm-", il) ||
+                 bel_nemo_parse_il(t->name, "ffn_moe_logits-", il) ||
+@@ -1067,6 +1071,18 @@ static bool bel_nemo_trace_cb(struct ggml_tensor * t, bool ask, void *) {
+             g_nemo_trace.cur_has_short[il] = (int32_t) g_nemo_trace.cur_short[il].size() == g_nemo_trace.hid_dim;
+         }
+     }
++    static FILE * p12_fp = []() -> FILE * {
++        const char * p = std::getenv("BEL_NEMO_P12_OUT");
++        return (p && *p) ? std::fopen(p, "wb") : nullptr;
++    }();
++    if (p12_fp && g_nemo_trace.cur_n_tokens == 1 && bel_nemo_parse_il(t->name, "p12_scores-", il) && t->type == GGML_TYPE_F32 && t->ne[0] == 512) {
++        int32_t hdr[3] = { g_nemo_trace.cur_pos[0], il / 64, il % 64 };
++        float buf[512];
++        ggml_backend_tensor_get(t, buf, 0, sizeof(buf));
++        std::fwrite(hdr, sizeof(int32_t), 3, p12_fp);
++        std::fwrite(buf, sizeof(float), 512, p12_fp);
++        std::fflush(p12_fp);
++    }
+     return true;
+ }
+ 
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 7303d99f4..7f4ca4d29 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -729,6 +729,14 @@ struct llama_moe_cache::impl {
+     std::vector<moe_cache_lru::fill> cpu;
+ 
+ #if defined(__linux__) && defined(GGML_USE_CUDA)
++    struct ra_entry {
++        int32_t tgt = -1;
++        ggml_tensor * scores = nullptr;
++    };
++    std::vector<ra_entry> nemo_ra_entries;
++    void * ra_stream_v = nullptr;
++    float * ra_h_scores = nullptr;
++    bool nemo_ra_on = false;
+     std::unique_ptr<llama_nemo_pager> pager;
+     std::unique_ptr<llama_nemo_groups> nemo_groups;
+     std::unique_ptr<llama_nemo_oracle_gpu> nemo_oracle;
+@@ -1574,6 +1582,14 @@ struct llama_moe_cache::impl {
+                     }
+                     nemo_groups = std::make_unique<llama_nemo_groups>(kernel, kernel_ex, init_ctx(3), dev.buft, groups.front().lru.n_slots, pager->n29->sparse_down, pager->up_early);
+                     pager->grouped = true;
++                    if (pager->ra_enabled) {
++                        cudaStream_t rst = nullptr;
++                        llama_nemo_pager::check(cudaStreamCreateWithFlags(&rst, cudaStreamNonBlocking));
++                        ra_stream_v = rst;
++                        llama_nemo_pager::check(cudaMallocHost(reinterpret_cast<void **>(&ra_h_scores), 512 * sizeof(float)));
++                        nemo_ra_entries.resize(layers.size());
++                        nemo_ra_on = true;
++                    }
+                 }
+                 const char * batch = std::getenv("BEL_NEMO_BATCH");
+                 nemo_batch = batch && std::atoi(batch) != 0;
+@@ -2582,6 +2598,22 @@ struct llama_moe_cache::impl {
+ #if defined(__linux__) && defined(GGML_USE_CUDA)
+             if (nemo_groups && pager->group_decode) {
+                 d.stream_record(backend, nemo_groups->gate, false);
++                if (nemo_ra_on && pager->ra_enabled && it_fill->second >= 0 && (size_t) it_fill->second < nemo_ra_entries.size()) {
++                    auto & re = nemo_ra_entries[it_fill->second];
++                    if (re.tgt > it_fill->second && re.scores && re.scores->data) {
++                        auto rst = static_cast<cudaStream_t>(ra_stream_v);
++                        llama_nemo_pager::check(cudaStreamWaitEvent(rst, nemo_groups->gate, 0));
++                        llama_nemo_pager::check(cudaMemcpyAsync(ra_h_scores, re.scores->data, 512 * sizeof(float), cudaMemcpyDeviceToHost, rst));
++                        llama_nemo_pager::check(cudaStreamSynchronize(rst));
++                        pager->ra_submit(re.tgt, groups[l.ig].lru, ra_h_scores, it_fill->second);
++                    } else {
++                        static int dbg = 0;
++                        if (dbg < 5) {
++                            fprintf(stderr, "nemo-ra-dbg: il=%d tgt=%d scores=%p data=%p\n", it_fill->second, re.tgt, (void *) re.scores, re.scores ? re.scores->data : nullptr);
++                            ++dbg;
++                        }
++                    }
++                }
+                 nemo_groups->issue(*pager, it_fill->second);
+                 d.wait_event(backend, nemo_groups->done);
+             }
+@@ -4245,6 +4277,23 @@ void llama_moe_cache::nemo_nearmiss_set_logits(int32_t blk, ggml_tensor * logits
+ #endif
+ }
+ 
++bool llama_moe_cache::nemo_ra_enabled() const {
++#if defined(__linux__) && defined(GGML_USE_CUDA)
++    return pimpl->nemo_ra_on;
++#else
++    return false;
++#endif
++}
++
++void llama_moe_cache::nemo_ra_set_tensor(int32_t src_blk, int32_t tgt_blk, ggml_tensor * p_scores) const {
++#if defined(__linux__) && defined(GGML_USE_CUDA)
++    if (!pimpl->nemo_ra_on || src_blk < 0 || (size_t) src_blk >= pimpl->nemo_ra_entries.size()) return;
++    pimpl->nemo_ra_entries[src_blk] = { tgt_blk, p_scores };
++#else
++    (void) src_blk; (void) tgt_blk; (void) p_scores;
++#endif
++}
++
+ void llama_moe_cache::nemo_begin_ubatch(const int32_t * tokens, int32_t n_tokens) {
+ #if defined(__linux__) && defined(GGML_USE_CUDA)
+     if (pimpl->nemo_cpu_oracle) ++pimpl->nemo_cpu_oracle->epoch;
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index 061fda838..7ed9a0de9 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -138,6 +138,8 @@ public:
+     void nemo_laplace_set_tensors(int32_t blk, ggml_tensor * shortcut, ggml_tensor * logits) const;
+     bool nemo_nearmiss_enabled() const;
+     void nemo_nearmiss_set_logits(int32_t blk, ggml_tensor * logits) const;
++    bool nemo_ra_enabled() const;
++    void nemo_ra_set_tensor(int32_t src_blk, int32_t tgt_blk, ggml_tensor * p_scores) const;
+     void nemo_begin_ubatch(const int32_t * tokens, int32_t n_tokens);
+     void nemo_begin_verify(int32_t n_tokens);
+     void nemo_end_verify();
+diff --git a/src/llama-nemo-groups.h b/src/llama-nemo-groups.h
+index f849d5c6d..1b85b8cbe 100644
+--- a/src/llama-nemo-groups.h
++++ b/src/llama-nemo-groups.h
+@@ -126,9 +126,12 @@ struct llama_nemo_groups {
+             for (const auto & f : fills) {
+                 resident &= f.slot != slot;
+             }
+-            for (int j = 0; j < n_disk; ++j) {
++            for (int j = 0; j < p.pre_pending; ++j) {
+                 disk |= p.reads[j].slot == slot;
+             }
++            for (int j = 0; j < p.ra_pending; ++j) {
++                disk |= p.ra_pending_slots[j] == slot;
++            }
+             if (resident) {
+                 hits[n_hits++] = slot;
+             } else if (!disk) {
+diff --git a/src/llama-nemo-pager.h b/src/llama-nemo-pager.h
+index b078af156..7fab3099e 100644
+--- a/src/llama-nemo-pager.h
++++ b/src/llama-nemo-pager.h
+@@ -160,6 +160,27 @@ struct llama_nemo_pager {
+     bool stream_up = false;
+     bool up_early = false;
+     static constexpr uint64_t UP_PART_TAG = 1ULL << 60;
++    static constexpr uint64_t RA_TAG      = 1ULL << 59;
++    static constexpr int RA_CAP           = 12;
++    struct ra_slot {
++        int state = 0; // 0=free, 1=inflight, 2=ready, 3=attached_inflight
++        int key = -1;
++        int tgt_il = -1;
++        int32_t gpu_slot = -1;
++        char * buf = nullptr;
++    };
++    bool ra_enabled = false;
++    float ra_margin = 0.04f;
++    int ra_max = 4;
++    bool ra_only_disk = false;
++    int ra_cur_layer = -1;
++    void * ra_mem = nullptr;
++    ra_slot ra_slots[RA_CAP]{};
++    int ra_pending = 0;
++    int pre_pending = 0;
++    int32_t ra_pending_slots[10]{};
++    uint64_t ra_sub = 0, ra_ready_hit = 0, ra_inflight_hit = 0, ra_waste = 0, ra_bytes = 0;
++    uint64_t ra_calls = 0, ra_skip_gpu = 0, ra_skip_host = 0, ra_skip_margin = 0;
+     int group_ready_n = 0;
+     int32_t group_ready[10]{};
+     int group_up_ready_n = 0;
+@@ -301,6 +322,32 @@ struct llama_nemo_pager {
+             cudaStreamDestroy(stream);
+         }
+         n29.reset();
++        if (ra_mem) {
++            // Drain any leftover RA reads before freeing backing memory.
++            bool busy = false;
++            for (const auto & rs : ra_slots) busy |= (rs.state == 1 || rs.state == 3);
++            while (busy) {
++                io_uring_cqe * cqe = nullptr;
++                int rc = io_uring_wait_cqe(&ring, &cqe);
++                if (rc == -EINTR) continue;
++                if (rc < 0) break;
++                const uint64_t tag = io_uring_cqe_get_data64(cqe);
++                io_uring_cqe_seen(&ring, cqe);
++                if (tag & RA_TAG) {
++                    const int s = int(tag & ~RA_TAG);
++                    if (s >= 0 && s < RA_CAP) ra_slots[s].state = 0;
++                }
++                busy = false;
++                for (const auto & rs : ra_slots) busy |= (rs.state == 1 || rs.state == 3);
++            }
++            free(ra_mem);
++            ra_mem = nullptr;
++            fprintf(stderr, "nemo-ra[teardown]: calls=%llu sub=%llu ready_hit=%llu inflight_hit=%llu waste=%llu skip_gpu=%llu skip_host=%llu skip_m=%llu bytes=%.2f MB margin=%.3f max=%d only_disk=%d\n",
++                    (unsigned long long) ra_calls, (unsigned long long) ra_sub, (unsigned long long) ra_ready_hit,
++                    (unsigned long long) ra_inflight_hit, (unsigned long long) ra_waste,
++                    (unsigned long long) ra_skip_gpu, (unsigned long long) ra_skip_host, (unsigned long long) ra_skip_margin,
++                    ra_bytes / 1e6, ra_margin, ra_max, (int) ra_only_disk);
++        }
+         if (registered) cudaHostUnregister(memory);
+         if (memory) munmap(memory, bytes);
+         if (nss_fd >= 0) close(nss_fd);
+@@ -588,6 +635,21 @@ struct llama_nemo_pager {
+                 check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+             }
+         }
++        if (const char * ra = std::getenv("BEL_NEMO_RA"); ra && std::atoi(ra) != 0 && direct_rows && !async_io && use_nss) {
++            ra_enabled = true;
++            if (const char * m = std::getenv("BEL_NEMO_RA_MARGIN"); m && *m) ra_margin = std::strtof(m, nullptr);
++            if (const char * x = std::getenv("BEL_NEMO_RA_MAX"); x && *x) ra_max = std::max(1, std::min(RA_CAP, std::atoi(x)));
++            if (const char * od = std::getenv("BEL_NEMO_RA_ONLY_DISK"); od && *od) ra_only_disk = std::atoi(od) != 0;
++            if (posix_memalign(&ra_mem, page, size_t(RA_CAP) * nss_stride) != 0) {
++                throw std::runtime_error("Nemo RA staging allocation failed");
++            }
++            std::memset(ra_mem, 0, size_t(RA_CAP) * nss_stride);
++            for (int i = 0; i < RA_CAP; ++i) {
++                ra_slots[i].buf = static_cast<char *>(ra_mem) + size_t(i) * nss_stride;
++            }
++            fprintf(stderr, "nemo-ra: enabled cap=%d bytes=%.2f MB margin=%.3f max=%d only_disk=%d\n",
++                    RA_CAP, double(RA_CAP) * nss_stride / 1e6, ra_margin, ra_max, (int) ra_only_disk);
++        }
+         if (const char * gp = std::getenv("BEL_NEMO_PF_GPU_POOL"); gp && *gp && pf_cap > 0 && use_nss) {
+             const int want = std::max(0, std::min(pf_cap, std::atoi(gp)));
+             if (want > 0) {
+@@ -1617,7 +1679,94 @@ struct llama_nemo_pager {
+         }
+     }
+ 
++    int ra_find_live(int key) const {
++        if (!ra_enabled) return -1;
++        for (int i = 0; i < RA_CAP; ++i) {
++            if ((ra_slots[i].state == 1 || ra_slots[i].state == 2) && ra_slots[i].key == key) return i;
++        }
++        return -1;
++    }
++
++    void ra_submit(int tgt_il, const moe_cache_lru & lru, const float * scores, int cur_il) {
++        if (!ra_enabled || !scores || tgt_il <= cur_il || tgt_il >= (int) lru.slot_map.size()) return;
++        if (ra_only_disk && pending == 0) return;
++        ++ra_calls;
++        std::array<int, 512> ord;
++        for (int i = 0; i < 512; ++i) ord[i] = i;
++        auto cmp = [&](int a, int b) {
++            const float va = std::isfinite(scores[a]) ? scores[a] : -1e30f;
++            const float vb = std::isfinite(scores[b]) ? scores[b] : -1e30f;
++            return va > vb;
++        };
++        std::partial_sort(ord.begin(), ord.begin() + 11, ord.end(), cmp);
++        const float s11 = std::isfinite(scores[ord[10]]) ? scores[ord[10]] : -1e30f;
++        int issued = 0;
++        for (int r = 0; r < 10 && issued < ra_max; ++r) {
++            const int e = ord[r];
++            const float v = std::isfinite(scores[e]) ? scores[e] : -1e30f;
++            if (v - s11 < ra_margin) { ++ra_skip_margin; break; }
++            if (lru.slot_map[tgt_il][e] >= 0) { ++ra_skip_gpu; continue; }
++            const int key = lru.make_key(tgt_il, e);
++            if (directory[key] >= 0) { ++ra_skip_host; continue; }
++            bool dup = false;
++            for (int i = 0; i < RA_CAP; ++i) {
++                if (ra_slots[i].state != 0 && ra_slots[i].key == key) { dup = true; break; }
++            }
++            if (dup) continue;
++            int free_i = -1;
++            for (int i = 0; i < RA_CAP; ++i) {
++                if (ra_slots[i].state == 2 && ra_slots[i].tgt_il <= cur_il) {
++                    ra_slots[i].state = 0;
++                    ra_slots[i].key = -1;
++                    ++ra_waste;
++                }
++                if (free_i < 0 && ra_slots[i].state == 0) free_i = i;
++            }
++            if (free_i < 0) break;
++            io_uring_sqe * sqe = io_uring_get_sqe(&ring);
++            if (!sqe) break;
++            ra_slot & rs = ra_slots[free_i];
++            io_uring_prep_read(sqe, nss_fd, rs.buf, unsigned(nss_stride), nss_offset(tgt_il, e));
++            io_uring_sqe_set_data64(sqe, RA_TAG | uint64_t(free_i));
++            rs.state = 1;
++            rs.key = key;
++            rs.tgt_il = tgt_il;
++            rs.gpu_slot = -1;
++            ++ra_sub;
++            ra_bytes += nss_stride;
++            ++issued;
++        }
++        if (issued > 0) submit();
++    }
++
+     void complete_whole(io_uring_cqe * cqe, uint64_t tag) {
++        if (tag & RA_TAG) {
++            const int s = int(tag & ~RA_TAG);
++            GGML_ASSERT(s >= 0 && s < RA_CAP);
++            ra_slot & rs = ra_slots[s];
++            if (cqe->res != int(nss_stride)) GGML_ABORT("Nemo RA short read: %d / %zu", cqe->res, nss_stride);
++            ++completed_reads;
++            completed_bytes += cqe->res;
++            io_uring_cqe_seen(&ring, cqe);
++            if (rs.state == 3) {
++                n29->load(rs.gpu_slot, -1, rs.buf, false);
++                if (group_decode) {
++                    GGML_ASSERT(group_ready_n < 10);
++                    group_ready[group_ready_n++] = rs.gpu_slot;
++                }
++                --pending;
++                rs.state = 0;
++                rs.key = -1;
++                rs.gpu_slot = -1;
++            } else if (rs.tgt_il < ra_cur_layer) {
++                rs.state = 0;
++                rs.key = -1;
++                ++ra_waste;
++            } else {
++                rs.state = 2;
++            }
++            return;
++        }
+         if (tag & UP_PART_TAG) {
+             const uint64_t raw_idx = tag & ~UP_PART_TAG;
+             const int idx = int(raw_idx >> 1);
+@@ -1751,6 +1900,10 @@ struct llama_nemo_pager {
+                 io_uring_cqe_seen(&ring, cqe);
+                 continue;
+             }
++            if (tag & RA_TAG) {
++                complete_whole(cqe, tag);
++                continue;
++            }
+             if (tag & SEG_TAG) {
+                 const int parent = int(tag & ~SEG_TAG);
+                 transfer & t = reads[parent];
+@@ -1808,6 +1961,18 @@ struct llama_nemo_pager {
+         group_ready_n = 0;
+         group_up_ready_n = 0;
+         group_host_n = 0;
++        ra_pending = 0;
++        pre_pending = 0;
++        ra_cur_layer = layer;
++        if (ra_enabled) {
++            for (int i = 0; i < RA_CAP; ++i) {
++                if (ra_slots[i].state == 2 && ra_slots[i].tgt_il < layer) {
++                    ra_slots[i].state = 0;
++                    ra_slots[i].key = -1;
++                    ++ra_waste;
++                }
++            }
++        }
+         host_hits = saves = read_bytes = 0;
+         const bool use_compact = decode || keep_compact;
+         GGML_ASSERT(pending == 0);
+@@ -1856,6 +2021,7 @@ struct llama_nemo_pager {
+         const bool hold_q1 = sched && use_nss && decode && overlap && sched->should_hold_experts(layer) && fills.size() <= (size_t) nss_cap;
+         int pre_submitted = 0;
+         std::vector<uint8_t> is_pre_ssd(fills.size(), 0);
++        std::vector<int> ra_pre_idx(fills.size(), -1);
+         if (submit_first && use_nss && fills.size() <= (size_t) nss_cap) {
+             int first_fi = -1;
+             if (async_io) {
+@@ -1875,6 +2041,10 @@ struct llama_nemo_pager {
+                     const int key = lru.make_key(layer, f.expert);
+                     if (directory[key] >= 0) continue;
+                     if (const int ps = pf_dir[key]; ps >= 0 && (pf_state[ps] == 1 || pf_state[ps] == 2 || pf_state[ps] == 4)) continue;
++                    if (const int ri = ra_find_live(key); ri >= 0) {
++                        ra_pre_idx[fi] = ri;
++                        continue;
++                    }
+                     is_pre_ssd[fi] = 1;
+                     if (first_fi < 0) first_fi = (int) fi;
+                     ++pre_submitted;
+@@ -1954,6 +2124,7 @@ struct llama_nemo_pager {
+                 }
+             }
+         }
++        pre_pending = pending;
+         if (use_dbuf) {
+             retire_pending();
+             ex_base = cur_bank * nss_cap;
+@@ -2139,6 +2310,23 @@ struct llama_nemo_pager {
+                     pf_state[ps] = (pf_parts_done[ps] == pf_parts_issued[ps]) ? 3 : 4;
+                     pf_dir[key] = -1;
+                 }
++            } else if (ra_pre_idx[fi] >= 0) {
++                ra_slot & rs = ra_slots[ra_pre_idx[fi]];
++                if (rs.state == 2) {
++                    n29->load(f.slot, -1, rs.buf, false);
++                    rs.state = 0;
++                    rs.key = -1;
++                    ++ra_ready_hit;
++                } else if (rs.state == 1) {
++                    rs.state = 3;
++                    rs.gpu_slot = f.slot;
++                    GGML_ASSERT(ra_pending < 10);
++                    ra_pending_slots[ra_pending++] = f.slot;
++                    ++pending;
++                    ++ra_inflight_hit;
++                } else {
++                    GGML_ABORT("Nemo RA invalid state %d", rs.state);
++                }
+             } else if (is_pre_ssd[fi]) {
+                 if (borrow) {
+                     const int h = reserve(lru, layer, key, false);
+diff --git a/src/models/models.h b/src/models/models.h
+index 6e60c2fb3..3c1037e5b 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -1753,6 +1753,7 @@ struct llama_model_nemochonk : public llama_model_base {
+         ggml_tensor * build_trunk(llm_graph_input_mem_hybrid * inp);
+         ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+         ggml_tensor * build_moe(const std::function<ggml_tensor *()> & mixer, ggml_tensor * routed, int il, ggml_tensor * probs_in);
++        ggml_tensor * ra_mix_streams = nullptr;
+         ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
+         ggml_tensor * mm_bf16win(ggml_tensor * w, ggml_tensor * x);
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index 97d2ee554..137fa7efd 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -260,8 +260,26 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
+         ggml_build_forward_expand(gf, tap);
+     };
+ 
++    static const int p12_probe = []() {
++        const char * e = std::getenv("BEL_NEMO_P12_PROBE");
++        return e ? std::atoi(e) : 0;
++    }();
++    struct p12_snap {
++        int il;
++        ggml_tensor * entry;
++        ggml_tensor * mix;
++        ggml_tensor * after;
++        ggml_tensor * shortcut;
++    };
++    std::vector<p12_snap> p12_snaps;
++    if (p12_probe > 0 && n_tokens == 1) {
++        p12_snaps.reserve(32);
++    }
++
+     for (int il = 0; il < n_layer; ++il) {
+         const auto & l = model.layers[il];
++        ggml_tensor * p12_entry = (p12_probe > 0 && n_tokens == 1) ? streams : nullptr;
++        ggml_tensor * p12_mix   = nullptr;
+         auto * cur      = read(l.hc_attn_read, l.attn_norm, il);
+         if (il > 0) {
+             emit_tap(il, cur, l.hc_attn_read, l.attn_norm, cur);
+@@ -316,6 +334,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
+             auto * mix = hparams.is_recr(il) ? build_gdp(inp->get_recr(), cur, il) : build_mqa(inp, cur, il);
+             cb(mix, "mix_out", il);
+             write(l.hc_attn_mix, l.hc_attn_write, mix);
++            p12_mix = streams;
++            ra_mix_streams = streams;
+             return l.ffn_norm ? read(l.hc_ffn_read, l.ffn_norm, il) : nullptr;
+         };
+         if (l.ffn_norm) {
+@@ -336,6 +356,69 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
+             mixer();
+         }
+         cb(streams, "l_out", il);
++        if (p12_probe > 0 && n_tokens == 1 && l.ffn_norm && shortcut) {
++            p12_snaps.push_back({ il, p12_entry, p12_mix, streams, shortcut });
++        }
++    }
++    if (p12_probe > 0 && n_tokens == 1 && !p12_snaps.empty()) {
++        // Read-only provisional runahead side branch; never mutates streams, KV, GDP, or router outputs.
++        auto read_p = [&](ggml_tensor * ps, ggml_tensor * w, ggml_tensor * norm, int il) {
++            auto * sum = build_lora_mm(w, ps);
++            return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, 1), norm, nullptr, LLM_NORM_RMS, il);
++        };
++        auto write_p = [&](ggml_tensor * ps, ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
++            auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
++            auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd);
++            return ggml_add(ctx0, build_lora_mm(mix, ps), build_lora_mm(w, u));
++        };
++        auto step_ffn = [&](ggml_tensor * ps, int il) {
++            const auto & lj = model.layers[il];
++            if (!lj.ffn_norm) return ps;
++            auto * xj = read_p(ps, lj.hc_ffn_read, lj.ffn_norm, il);
++            ggml_tensor * fj = nullptr;
++            if (lj.ffn_up_shexp && lj.ffn_down_shexp) {
++                fj = build_ffn_bf16win(xj, lj.ffn_up_shexp, lj.ffn_down_shexp, il);
++                if (!fj) fj = build_ffn(xj, lj.ffn_up_shexp, nullptr, nullptr, nullptr, lj.ffn_down_shexp, nullptr, nullptr, LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
++            } else if (lj.ffn_up && lj.ffn_down) {
++                fj = build_ffn_bf16win(xj, lj.ffn_up, lj.ffn_down, il);
++                if (!fj) fj = build_ffn(xj, lj.ffn_up, nullptr, nullptr, nullptr, lj.ffn_down, nullptr, nullptr, LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
++            }
++            return fj ? write_p(ps, lj.hc_ffn_mix, lj.hc_ffn_write, fj) : ps;
++        };
++        const int horizons[] = { 1, 2, 4, 8 };
++        for (size_t mi = 0; mi < p12_snaps.size(); ++mi) {
++            const auto & sn = p12_snaps[mi];
++            ggml_tensor * ps = nullptr;
++            int start_il = sn.il;
++            if (p12_probe == 2) {
++                ps = sn.entry;
++            } else if (p12_probe == 3) {
++                ps = sn.mix ? sn.mix : sn.entry;
++            } else if (p12_probe == 4) {
++                ps = sn.after;
++                start_il = sn.il + 1;
++            }
++            int cur_il = start_il;
++            for (int h : horizons) {
++                if (mi + size_t(h) >= p12_snaps.size()) break;
++                const int tgt_il = p12_snaps[mi + size_t(h)].il;
++                const auto & lt = model.layers[tgt_il];
++                ggml_tensor * p_sc = nullptr;
++                if (p12_probe == 1) {
++                    p_sc = sn.shortcut;
++                } else {
++                    while (cur_il < tgt_il) {
++                        ps = step_ffn(ps, cur_il);
++                        ++cur_il;
++                    }
++                    p_sc = read_p(ps, lt.hc_moe_read, lt.ffn_pre_exp_norm, tgt_il);
++                }
++                auto * p_logits = mm_bf16win(lt.ffn_gate_inp, p_sc);
++                auto * p_scores = ggml_add(ctx0, ggml_sigmoid(ctx0, p_logits), lt.ffn_exp_probs_b);
++                cb(p_scores, "p12_scores", sn.il * 64 + h);
++                ggml_build_forward_expand(gf, p_scores);
++            }
++        }
+     }
+     auto * final_out = read(model.hc_head_read, model.output_norm, -1);
+     emit_tap(n_layer, final_out, model.hc_head_read, model.output_norm, final_out);
+@@ -499,6 +582,27 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(const std::function<ggml_t
+     if (overlap) {
+         deferred = [&]() {
+             shared = build_shared(mixer());
++            if (moe_cache->nemo_ra_enabled() && n_tokens == 1 && ra_mix_streams) {
++                int tgt_il = -1;
++                for (int j = il + 1; j < n_layer; ++j) {
++                    if (model.layers[j].ffn_norm && model.layers[j].hc_moe_read && model.layers[j].ffn_gate_inp) {
++                        tgt_il = j;
++                        break;
++                    }
++                }
++                if (tgt_il > il) {
++                    const auto & lt = model.layers[tgt_il];
++                    const int64_t n_stream = hparams.dsv4_hc_mult;
++                    auto * w = ggml_reshape_2d(ctx0, l.hc_ffn_write, 1, n_stream);
++                    auto * u = ggml_reshape_2d(ctx0, shared, 1, n_embd);
++                    auto * ps = ggml_add(ctx0, build_lora_mm(l.hc_ffn_mix, ra_mix_streams), build_lora_mm(w, u));
++                    auto * p_sc = build_norm(ggml_reshape_2d(ctx0, build_lora_mm(lt.hc_moe_read, ps), n_embd, 1), lt.ffn_pre_exp_norm, nullptr, LLM_NORM_RMS, tgt_il);
++                    auto * p_logits = mm_bf16win(lt.ffn_gate_inp, p_sc);
++                    auto * p_scores = ggml_add(ctx0, ggml_sigmoid(ctx0, p_logits), lt.ffn_exp_probs_b);
++                    ggml_build_forward_expand(gf, p_scores);
++                    moe_cache->nemo_ra_set_tensor(il, tgt_il, p_scores);
++                }
++            }
+             return shared;
+         };
+     }
+@@ -623,6 +727,17 @@ ggml_tensor * llama_model_nemochonk::graph::mm_bf16win(ggml_tensor * w, ggml_ten
+         ggml_tensor * rw = x->ne[1] > 1 ? ggml_cast(ctx0, e->raw, GGML_TYPE_F32) : e->raw;
+         return ggml_mul_mat(ctx0, rw, x);
+     }
++    if (e->group) {
++        static char op_id[] = "nemo_i8_mm";
++        ggml_tensor * args[] = { x, e->raw, e->codes };
++        auto * dst = ggml_custom_4d(ctx0, GGML_TYPE_F32, w->ne[1], x->ne[1], 1, 1, args, 3, nullptr, 1, op_id);
++        int32_t * p = dst->op_params + GGML_INTERNAL_OP_PARAMS;
++        p[0] = e->group;
++        p[1] = e->bits;
++        p[2] = e->base;
++        p[3] = e->dp4a;
++        return dst;
++    }
+     ggml_tensor * args[5] = { x, e->raw, e->codes, e->offsets, e->escapes };
+     static char native[] = "nemo_bf16win_native";
+     static char regular[] = "nemo_bf16win_mm";
