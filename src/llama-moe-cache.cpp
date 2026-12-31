@@ -409,6 +409,9 @@ struct llama_moe_cache::impl {
 #ifdef GGML_USE_CUDA
         ggml_backend_buffer_ptr directory;
 #endif
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+        std::unique_ptr<llama_nemo_pager> mixed_pager;
+#endif
         std::vector<std::vector<int32_t>> canonical_slots;
     };
 
@@ -1412,7 +1415,42 @@ struct llama_moe_cache::impl {
             init_oracle(model);
 #if defined(__linux__) && defined(GGML_USE_CUDA)
             const char * budget = std::getenv("BEL_NEMO_VICTIM_MIB");
-            if (model.arch == LLM_ARCH_NEMOCHONK && budget && std::atoi(budget) > 0) {
+            const bool use_victims = model.arch == LLM_ARCH_NEMOCHONK && budget && std::atoi(budget) > 0;
+            const bool mixed = use_victims && std::any_of(groups.begin(), groups.end(), [](const group & g) {
+                return std::any_of(g.ref.begin(), g.ref.end(), [](const ggml_tensor * w) { return w->type != GGML_TYPE_MXFP4; });
+            });
+            if (mixed) {
+                const size_t mib = std::atoi(budget);
+                if (devices.size() != 1 || fixed_layout || cpu_share || oracle_enabled || !devices.front().copy_set ||
+                        mib < 2048 || mib > 65536 || n_expert_used != 10) {
+                    throw std::runtime_error("Mixed Nano victims require a single CUDA device and 2048..65536 MiB");
+                }
+                // Keep each layout's LRU, slot map and packed weights together. Never interpret a native sidecar as IQ data.
+                size_t gpu_slots = 0, host_slots = 0;
+                for (auto & g : groups) {
+                    if (g.ref.size() != 2 || g.banks.size() != 2 || g.lru.n_expert != 512) {
+                        throw std::runtime_error("Mixed Nano needs a cached pool for each expert layout");
+                    }
+                    auto & p = g.mixed_pager = std::make_unique<llama_nemo_pager>();
+                    p->offsets.resize(layers.size());
+                    for (int il : g.layers) {
+                        for (size_t i = 0; i < 2; ++i) {
+                            const auto * w = layers[il].experts[i];
+                            p->fd = model.nemo_expert_file(w, p->offsets[il][i]);
+                            if (p->fd < 0 || !ggml_is_quantized(w->type) || !ggml_is_contiguous(w) ||
+                                    g.scale_banks[i][0] || g.scale_banks[i][1]) {
+                                throw std::runtime_error("Mixed Nano requires packed expert pairs in a single mmap GGUF");
+                            }
+                        }
+                    }
+                    const size_t share = size_t(double(mib) * g.host_bytes / devices.front().host_bytes);
+                    p->init(share, g.lru, g.banks, true);
+                    gpu_slots += g.lru.n_slots;
+                    host_slots += p->keys.size();
+                }
+                nemo_single_pass = true;
+                LLAMA_LOG_INFO("Mixed Nano: %zu layouts, %zu GPU and %zu host slots, raw GGUF, native sidecars disabled\n", groups.size(), gpu_slots, host_slots);
+            } else if (use_victims) {
                 const auto & g = groups.front();
                 if (groups.size() != 1 || devices.size() != 1 || fixed_layout || cpu_share || oracle_enabled ||
                     g.ref.size() != 2 || g.lru.n_expert != 512 || !devices.front().copy_set) {
@@ -2097,6 +2135,13 @@ struct llama_moe_cache::impl {
             uint64_t pf_sub = 0, pf_b = 0, pf_h = 0, pf_on = 0, pf_lt = 0, pf_ws = 0;
             int direct = -1;
 #if defined(__linux__) && defined(GGML_USE_CUDA)
+            for (const auto & g : groups) {
+                if (g.mixed_pager) {
+                    reads += g.mixed_pager->completed_reads;
+                    bytes += g.mixed_pager->completed_bytes;
+                    direct = (fcntl(g.mixed_pager->fd, F_GETFL) & O_DIRECT) != 0;
+                }
+            }
             if (pager) {
                 reads = pager->completed_reads;
                 bytes = pager->completed_bytes;
@@ -2608,9 +2653,10 @@ struct llama_moe_cache::impl {
                 nemo_groups->issue(*pager, it_fill->second);
                 d.wait_event(backend, nemo_groups->done);
             }
-            if (pager && l.has_fills) {
+            auto * demand = pager ? pager.get() : groups[l.ig].mixed_pager.get();
+            if (demand && l.has_fills) {
                 const auto start = now_ns();
-                pager->finish(d.wait_event, backend);
+                demand->finish(d.wait_event, backend);
                 nemo_sum_wait_ns += now_ns() - start;
             }
             if (pager && nemo_cpu_oracle) {
@@ -2625,7 +2671,7 @@ struct llama_moe_cache::impl {
                 drain_laplace(it_fill->second, groups[l.ig].lru);
             }
             if (pager && pager->pf_slice) pager->pump_pf(it_fill->second, groups[l.ig].lru);
-            if (!(pager && l.has_fills))
+            if (!(demand && l.has_fills))
 #endif
             if (l.has_fills && d.wait_copy != nullptr) {
                 if (telemetry_enabled || nemo_prof_fp != nullptr || bel_nemo_events_enabled()) {
@@ -2904,7 +2950,7 @@ struct llama_moe_cache::impl {
         std::vector<int32_t> nemo_old_keys;
         if (bel_nemo_events_enabled()
 #if defined(__linux__) && defined(GGML_USE_CUDA)
-                || pager
+                || pager || g.mixed_pager
 #endif
         ) {
             nemo_old_keys = g.lru.key_of;
@@ -3010,7 +3056,14 @@ struct llama_moe_cache::impl {
         // upload missing demand experts; if in-flight prefetches still run on copy_stream, record copy_event for fill wait
         size_t bytes;
 #if defined(__linux__) && defined(GGML_USE_CUDA)
-        if (pager) {
+        if (g.mixed_pager) {
+            auto & p = *g.mixed_pager;
+            p.start(il, g.lru, fills, nemo_old_keys, overlap, n_tokens == 1, false, (int) plan_tokens);
+            bytes = fills.size() * p.host_stride;
+            nemo_host_hits = p.host_hits;
+            nemo_saves = p.saves;
+            nemo_read_bytes = p.read_bytes;
+        } else if (pager) {
             const bool keep_compact = n_tokens == 1 || (pager->n35_mt && n_tokens <= 16);
             pager->start(il, g.lru, fills, nemo_old_keys, overlap, n_tokens == 1, keep_compact, (int) plan_tokens);
             if (nemo_groups && n_tokens == 1) {
@@ -3088,7 +3141,9 @@ struct llama_moe_cache::impl {
                 size_t host_used = 0, duplicates = 0;
                 uint64_t pf_bytes = 0;
 #if defined(__linux__) && defined(GGML_USE_CUDA)
-                if (pager) {
+                if (g.mixed_pager) {
+                    host_used = g.mixed_pager->keys.size() - g.mixed_pager->free_slots.size();
+                } else if (pager) {
                     host_used = pager->keys.size() - pager->free_slots.size();
                     duplicates = pager->reuse ? pager->reuse->loans.size() : pager->shadow_count;
                     pf_bytes = pager->pf_bytes;

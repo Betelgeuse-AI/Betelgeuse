@@ -68,6 +68,9 @@ struct llama_nemo_pager {
     std::unique_ptr<llama_nemo_reuse> reuse;
     std::unique_ptr<llama_nemo_n29> n29;
     size_t host_stride = BEL_NEMO_EXPERT_BYTES;
+    std::array<size_t, 2> part_bytes{projection, projection};
+    size_t read_stride = stride;
+    size_t stage_bytes = 0;
     std::vector<char *> landing;
     std::array<char *, pf_experts> pf_ptrs{};
     std::array<std::array<char *, 2>, pf_experts> pf_gpu_ptrs{};
@@ -145,6 +148,7 @@ struct llama_nemo_pager {
         int slot = -1;
         int parts_rem = 1;
         size_t remaining = 0;
+        size_t payload = projection;
     };
     struct seg_sqe_item {
         size_t offset = 0;
@@ -464,14 +468,24 @@ struct llama_nemo_pager {
     static int key_layer_static(int key) { return key / 512; }
     static int key_expert_static(int key) { return key % 512; }
 
-    void init(size_t mib, const moe_cache_lru & lru, const std::vector<ggml_tensor *> & pool) {
-        if (fd < 0 || pool.size() != 2 || mib < 2048 || mib > 65536) {
+    void init(size_t mib, const moe_cache_lru & lru, const std::vector<ggml_tensor *> & pool, bool mixed = false) {
+        if (fd < 0 || pool.size() != 2 || (!mixed && mib < 2048) || mib > 65536) {
             throw std::runtime_error("Nemo pager needs mapped experts and a victim budget of 2048..65536 MiB");
         }
         for (size_t i = 0; i < 2; ++i) {
             banks[i] = static_cast<char *>(pool[i]->data);
         }
-        if (const char * nss_path = std::getenv("BEL_NEMO_NSS"); nss_path && *nss_path) {
+        if (mixed) {
+            for (size_t i = 0; i < 2; ++i) {
+                part_bytes[i] = pool[i]->nb[2];
+                if (!part_bytes[i] || part_bytes[i] > projection) {
+                    throw std::runtime_error("Unsupported Nano expert projection size");
+                }
+            }
+            host_stride = part_bytes[0] + part_bytes[1];
+            read_stride = GGML_PAD(std::max(part_bytes[0], part_bytes[1]) + page - 1, page);
+        }
+        if (const char * nss_path = std::getenv("BEL_NEMO_NSS"); !mixed && nss_path && *nss_path) {
             if (!try_open_nss(nss_path, lru)) {
                 throw std::runtime_error("Nemo BEL_NEMO_NSS requested but failed to validate");
             }
@@ -496,10 +510,11 @@ struct llama_nemo_pager {
             host_sample = std::max(0, std::atoi(hs_env));
         }
         bytes = mib * 1024 * 1024;
-        const size_t stage_bytes = use_nss
+        if (mixed) pf_cap = 0;
+        stage_bytes = use_nss
                 ? (size_t(nss_total) + size_t(pf_cap)) * BEL_NEMO_EXPERT_BYTES
-                : (depth + pf_experts * 2) * stride;
-        if (const char * e = std::getenv("BEL_NEMO_N29"); e && std::atoi(e)) {
+                : (mixed ? depth : depth + pf_experts * 2) * read_stride;
+        if (const char * e = std::getenv("BEL_NEMO_N29"); !mixed && e && std::atoi(e)) {
             if (const char * lp = std::getenv("BEL_NEMO_LAYER_PREFILL"); lp && std::atoi(lp)) {
                 throw std::runtime_error("N29 does not support layer-major prefill; disable BEL_NEMO_LAYER_PREFILL or use N25");
             }
@@ -512,6 +527,9 @@ struct llama_nemo_pager {
             }
             n29->rows = direct_rows;
             host_stride = nss_stride;
+        }
+        if (bytes < stage_bytes + host_stride) {
+            throw std::runtime_error("Nemo victim budget cannot hold staging and one expert per layout");
         }
         const int slots = (bytes - stage_bytes) / host_stride;
         directory.assign(lru.crf.size(), -1);
@@ -533,14 +551,14 @@ struct llama_nemo_pager {
         second_chance.resize(slots);
         const char * flag = std::getenv("BEL_NEMO_SHADOW");
         const char * nosh = std::getenv("BEL_NEMO_NO_SHADOW");
-        if (flag && std::atoi(flag) != 0 && !(nosh && std::atoi(nosh) != 0)) {
+        if (!mixed && flag && std::atoi(flag) != 0 && !(nosh && std::atoi(nosh) != 0)) {
             shadow_limit = std::min(lru.n_slots / 3, slots / 8);
             shadow.resize(slots);
             const char * mode = std::getenv("BEL_NEMO_PRESSURE");
             pressure = mode && std::atoi(mode) != 0;
             probation = mode && std::atoi(mode) == 2;
         }
-        if (const char * path = std::getenv("BEL_NEMO_REUSE"); path && *path) {
+        if (const char * path = std::getenv("BEL_NEMO_REUSE"); !mixed && path && *path) {
             if (!use_nss || shadow_limit) {
                 throw std::runtime_error("Nemo reuse needs NNS1 and shadows disabled");
             }
@@ -558,9 +576,9 @@ struct llama_nemo_pager {
         const char * ke = std::getenv("BEL_NEMO_KEEP_EVICTED");
         keep_evicted = ke && std::atoi(ke) != 0;
         const char * ae = std::getenv("BEL_NEMO_ASYNC_EVENT");
-        async_event = ae && std::atoi(ae) != 0;
+        async_event = mixed || (ae && std::atoi(ae) != 0);
         const char * hf = std::getenv("BEL_NEMO_H2D_FIRST");
-        h2d_first = hf && std::atoi(hf) != 0;
+        h2d_first = !mixed && hf && std::atoi(hf) != 0;
         const char * pe = std::getenv("BEL_NEMO_PF_EXCHANGE");
         pf_exchange = pe && std::atoi(pe) != 0;
         const char * slice = std::getenv("BEL_NEMO_PF_SLICE");
@@ -572,7 +590,7 @@ struct llama_nemo_pager {
         if (async_io) pf_chain = false;
         if (async_io || pf_chain) pf_slice = true;
         const char * sev = std::getenv("BEL_NEMO_SPLIT_EV");
-        split_ev = sev && std::atoi(sev) != 0;
+        split_ev = !mixed && sev && std::atoi(sev) != 0;
         if (const char * slk = std::getenv("BEL_NEMO_PF_SLACK_US"); slk && *slk) {
             pf_slack_us = std::max(0, std::atoi(slk));
         }
@@ -698,10 +716,7 @@ struct llama_nemo_pager {
         if (reuse) {
             return landing[nss_total + slot] + size_t(part) * projection;
         }
-        const size_t stage_bytes = use_nss
-                ? (size_t(nss_total) + size_t(pf_cap)) * BEL_NEMO_EXPERT_BYTES
-                : (depth + pf_experts * 2) * stride;
-        return memory + stage_bytes + (size_t(slot) * 2 + part) * projection;
+        return memory + stage_bytes + size_t(slot) * host_stride + (part ? part_bytes[0] : 0);
     }
 
     char * nss_stage(int idx) const {
@@ -1679,7 +1694,7 @@ struct llama_nemo_pager {
             check(cudaMemcpyAsync(banks[0] + size_t(t.slot) * projection, t.source, projection, cudaMemcpyHostToDevice, stream));
             check(cudaMemcpyAsync(banks[1] + size_t(t.slot) * projection, t.source + projection, projection, cudaMemcpyHostToDevice, stream));
         } else {
-            check(cudaMemcpyAsync(t.device, t.source, projection, cudaMemcpyHostToDevice, stream));
+            check(cudaMemcpyAsync(t.device, t.source, t.payload, cudaMemcpyHostToDevice, stream));
         }
     }
 
@@ -1807,7 +1822,8 @@ struct llama_nemo_pager {
             return;
         }
         const transfer & t = reads[tag];
-        if (cqe->res != int(t.length)) GGML_ABORT("Nemo short read: %d / %u", cqe->res, t.length);
+        // A page-aligned read can extend past EOF. Require the full packed projection, not trailing padding.
+        if (cqe->res < int(t.length)) GGML_ABORT("Nemo short read: %d / %u", cqe->res, t.length);
         ++completed_reads;
         completed_bytes += cqe->res;
         upload_demand(t);
@@ -2156,7 +2172,7 @@ struct llama_nemo_pager {
                     --shadow_count;
                 }
                 second_chance[slot] = lru.crf[victim] >= 1.5f;
-            } else if (victim >= 0) {
+            } else if (victim >= 0 && (use_nss || !free_slots.empty() || keys.size() > lru.uniq.size())) {
                 dst = reserve(lru, layer, victim, src >= 0);
             }
             if (dst >= 0) {
@@ -2182,11 +2198,11 @@ struct llama_nemo_pager {
                 n29->save(f.slot, host(dst, 0));
             } else if (dst >= 0) {
                 for (int part = 0; part < 2; ++part) {
-                    char * gpu = banks[part] + f.slot * projection;
+                    char * gpu = banks[part] + f.slot * part_bytes[part];
                     if (h2d_first) {
                         deferred_d2h.emplace_back(host(dst, part), gpu);
                     } else {
-                        check(cudaMemcpyAsync(host(dst, part), gpu, projection, cudaMemcpyDeviceToHost, stream));
+                        check(cudaMemcpyAsync(host(dst, part), gpu, part_bytes[part], cudaMemcpyDeviceToHost, stream));
                     }
                 }
             }
@@ -2202,8 +2218,8 @@ struct llama_nemo_pager {
                     n28_gpu_is_col[f.slot] = n28_host_is_col[src];
                 }
                 for (int part = 0; part < 2; ++part) {
-                    char * gpu = banks[part] + f.slot * projection;
-                    check(cudaMemcpyAsync(gpu, host(src, part), projection, cudaMemcpyHostToDevice, stream));
+                    char * gpu = banks[part] + f.slot * part_bytes[part];
+                    check(cudaMemcpyAsync(gpu, host(src, part), part_bytes[part], cudaMemcpyHostToDevice, stream));
                 }
             } else if (const int ps = [&]() {
                     if (!n28_gpu_is_col.empty()) n28_gpu_is_col[f.slot] = 0;
@@ -2375,16 +2391,17 @@ struct llama_nemo_pager {
                 }
             } else {
                 for (int part = 0; part < 2; ++part) {
-                    char * gpu = banks[part] + f.slot * projection;
-                    const size_t offset = offsets[layer][part] + f.expert * projection;
+                    const size_t payload = part_bytes[part];
+                    char * gpu = banks[part] + f.slot * payload;
+                    const size_t offset = offsets[layer][part] + f.expert * payload;
                     const size_t pad = offset % page;
-                    char * stage = memory + pending * stride;
-                    const unsigned len = pad ? stride : projection;
+                    char * stage = memory + pending * read_stride;
+                    const unsigned len = GGML_PAD(pad + payload, page);
                     auto * sqe = io_uring_get_sqe(&ring);
                     GGML_ASSERT(sqe);
                     io_uring_prep_read(sqe, fd, stage, len, offset - pad);
                     io_uring_sqe_set_data64(sqe, pending);
-                    reads[pending++] = { gpu, stage + pad, len, false, -1 };
+                    reads[pending++] = { gpu, stage + pad, unsigned(pad + payload), false, -1, 1, 0, payload };
                     read_bytes += len;
                     if (pending == depth) {
                         submit();
