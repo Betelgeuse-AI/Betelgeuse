@@ -88,6 +88,8 @@ public:
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
 
     // Continuum split-component state I/O (supports dummy attention storage backed by BasinKV).
+    void continuum_write_host(llama_io_write_i & io, size_t count);
+    void continuum_read_host(llama_io_read_i & io, size_t count);
     void state_write_attn_meta(llama_io_write_i & io, llama_seq_id seq_id) const;
     void state_write_attn_full(llama_io_write_i & io, llama_seq_id seq_id) const;
     void state_write_recr     (llama_io_write_i & io, llama_seq_id seq_id) const;

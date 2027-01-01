@@ -1164,6 +1164,7 @@ struct mtmd_model {
     ggml_context_ptr        ctx_data;
     ggml_backend_buffer_ptr buf;
     std::map<ggml_backend_dev_t, size_t> mem_weights;
+    std::map<std::string, size_t> file_offsets;
 
     // embeddings
     ggml_tensor * class_embedding = nullptr;

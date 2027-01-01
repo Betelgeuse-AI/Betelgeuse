@@ -629,18 +629,22 @@ __global__ void popcount_words(const uint32_t * bitmap, uint32_t * counts, uint3
     if (w < words) counts[w] = (uint32_t) __popc(bitmap[w]);
 }
 
-// Single-threaded in-place prefix sum over word popcounts (words <= 16384
-// for the validated cell counts; cost is microseconds next to the sync it
-// replaces). prefix[w] becomes the compact index of word w's first cell, and
-// prefix[words] stores the total selected cell count.
+// Exclusive offsets per word, followed by the total selected cell count.
 __global__ void scan_word_prefix(uint32_t * prefix, uint32_t words) {
+    const uint32_t lane = threadIdx.x;
     uint32_t running = 0;
-    for (uint32_t w = 0; w < words; ++w) {
-        const uint32_t c = prefix[w];
-        prefix[w] = running;
-        running += c;
+    for (uint32_t base = 0; base < words; base += warpSize) {
+        const uint32_t w = base + lane;
+        const uint32_t count = w < words ? prefix[w] : 0;
+        uint32_t sum = count;
+        for (uint32_t d = 1; d < warpSize; d *= 2) {
+            const uint32_t v = __shfl_up_sync(0xffffffff, sum, d);
+            if (lane >= d) sum += v;
+        }
+        if (w < words) prefix[w] = running + sum - count;
+        running += __shfl_sync(0xffffffff, sum, warpSize - 1);
     }
-    prefix[words] = running;
+    if (lane == 0) prefix[words] = running;
 }
 
 __global__ void set_mask_from_bitmap(const int32_t * ids, const uint32_t * bitmap,
@@ -740,6 +744,33 @@ __global__ void unpack_direct_nvfp4(const uint8_t * packed, half2 * dst, uint32_
 
 // One block dequantizes one stored cell side (K or V); 256 threads = 256 dims.
 // cells == nullptr writes compact rows; otherwise rows land at physical cells.
+__device__ __forceinline__ void unpack_nvfp4_row(const uint8_t * packed, uint16_t * dst, uint32_t cap,
+        uint32_t src_row, uint32_t dst_row, uint32_t side) {
+    const uint32_t t = threadIdx.x;
+    static constexpr float mag_val[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const uint8_t * src = packed + size_t(src_row)*576 + size_t(side)*288;
+    uint16_t * plane = dst + size_t(side)*cap*512 + size_t(dst_row)*512;
+    for (uint32_t head = 0; head < 2; ++head) {
+        const uint8_t * hsrc = src + size_t(head)*144;
+        const float s = nvfp4_e4m3_decode_dev(hsrc[128 + t/16]);
+        const uint8_t byte = hsrc[t/2];
+        const uint8_t code = (t & 1) ? (uint8_t) (byte >> 4) : (uint8_t) (byte & 0xf);
+        float v = mag_val[code & 0x7]*s;
+        if (code >> 3) v = -v;
+        reinterpret_cast<__half *>(plane)[size_t(head)*256 + t] = __float2half_rn(v);
+    }
+}
+
+// Indexed attention reads only the sorted union. Do not unpack or clear the unused tail.
+__global__ void unpack_indexed_nvfp4(const uint8_t * packed, uint16_t * dst, uint32_t cap,
+        const uint32_t * ids, const uint32_t * count, uint32_t cells) {
+    const uint32_t n = min(*count, cap);
+    for (uint32_t row = blockIdx.x / 2; row < n; row += gridDim.x / 2) {
+        const uint32_t cell = ids[row];
+        if (cell < cells) unpack_nvfp4_row(packed, dst, cap, cell, row, blockIdx.x % 2);
+    }
+}
+
 __global__ void dequantize_nvfp4_cells(const uint8_t * packed, uint16_t * dst,
         uint32_t rows, uint32_t cap, const uint32_t * dst_cells,
         const uint32_t * src_cells = nullptr, uint32_t cell_limit = 0,
@@ -750,7 +781,6 @@ __global__ void dequantize_nvfp4_cells(const uint8_t * packed, uint16_t * dst,
     const uint32_t side = blockIdx.x % 2; // 0 = K, 1 = V
     if (row >= rows) return;
     const uint32_t t = threadIdx.x;
-    static constexpr float mag_val[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
     if (invalid_flag && *invalid_flag) __trap();
     if (compact_count) {
         const uint32_t n_valid = *compact_count;
@@ -773,17 +803,7 @@ __global__ void dequantize_nvfp4_cells(const uint8_t * packed, uint16_t * dst,
         reinterpret_cast<half *>(plane0)[256 + t] = __float2half(0.0f);
         return;
     }
-    const uint8_t * src = packed + size_t(src_row)*576 + size_t(side)*288;
-    uint16_t * plane = dst + size_t(side)*cap*512 + size_t(dst_row)*512;
-    for (uint32_t head = 0; head < 2; ++head) {
-        const uint8_t * hsrc = src + size_t(head)*144;
-        const float s = nvfp4_e4m3_decode_dev(hsrc[128 + t/16]);
-        const uint8_t byte = hsrc[t/2];
-        const uint8_t code = (t & 1) ? (uint8_t) (byte >> 4) : (uint8_t) (byte & 0xf);
-        float v = mag_val[code & 0x7]*s;
-        if (code >> 3) v = -v;
-        reinterpret_cast<__half *>(plane)[size_t(head)*256 + t] = __float2half_rn(v);
-    }
+    unpack_nvfp4_row(packed, dst, cap, src_row, dst_row, side);
 }
 
 } // namespace
@@ -1759,18 +1779,23 @@ void store::layer_tiles_impl(const int32_t * ids, size_t stride, size_t width,
     auto * prefix = reinterpret_cast<uint32_t *>(base + prefix_off);
     auto * union_cells = reinterpret_cast<uint32_t *>(base + union_off);
     const size_t total = stride*width;
+    if (mode == 4 && !kv_rows) {
+        remap_layer_rows<<<(unsigned int)((total + 255)/256), 256, 0, s>>>(
+            ids, nullptr, nullptr, nullptr, mask, stride, width, p.cfg.cells, sel_len);
+        cu(cudaGetLastError());
+        if (!stream) cu(cudaStreamSynchronize(s));
+        return;
+    }
     cu(cudaMemsetAsync(bitmap, 0, (size_t(words)*4 + 4), s));
     mark_selected_cells<<<(unsigned int)((total + 255)/256), 256, 0, s>>>(ids, bitmap, invalid, total, p.cfg.cells);
     popcount_words<<<(words + 255)/256, 256, 0, s>>>(bitmap, prefix, words);
-    scan_word_prefix<<<1, 1, 0, s>>>(prefix, words);
+    scan_word_prefix<<<1, 32, 0, s>>>(prefix, words);
     if (mode & 1) {
         expand_bitmap<<<words, 1, 0, s>>>(bitmap, prefix, union_cells, words, cap);
-        cu(cudaMemsetAsync(dst_f16, 0, size_t(cap)*2048, s));
-        dequantize_nvfp4_cells<<<(cap*2), 256, 0, s>>>(
-            p.active_layer_buf(),
-            static_cast<uint16_t *>(dst_f16), cap, cap, nullptr, union_cells, p.cfg.cells);
+        unpack_indexed_nvfp4<<<std::min(cap, 2048u)*2, 256, 0, s>>>(p.active_layer_buf(),
+            static_cast<uint16_t *>(dst_f16), cap, union_cells, prefix + words, p.cfg.cells);
     }
-    if (mode & 6) {
+    if ((mode & 6) && (kv_rows || mask)) {
         remap_layer_rows<<<(unsigned int)((total + 255)/256), 256, 0, s>>>(
             ids, bitmap, prefix, kv_rows, mask, stride, width, p.cfg.cells, sel_len);
     }
@@ -1840,6 +1865,15 @@ void quantize_nvfp4_cuda(const void * src, uint32_t src_kind, uint32_t rows,
     if (!src || !dst || !rows || src_kind > 2) throw std::invalid_argument("invalid NVFP4 quantize arguments");
     quantize_nvfp4_head_rows<<<rows*2, 256, 0, stream>>>(src, src_kind, rows, src_stride, dst);
     cu(cudaGetLastError());
+}
+
+const void * store::history_prefix(uint32_t layer, uint32_t cells) {
+    auto & p = *pool;
+    if (!cells || cells > p.cfg.cells || layer >= p.cfg.layers || p.cfg.row_bytes != 576 || p.cfg.direct || (p.cfg.nvme_path && *p.cfg.nvme_path)) {
+        throw std::invalid_argument("expected RAM-backed QSA prefix");
+    }
+    flush();
+    return p.host_ptr(p.id(layer, 0));
 }
 
 void store::seed(uint32_t layer, const void * rows, size_t bytes) {
@@ -2473,7 +2507,7 @@ void store::build_compact_mask_bitmap_cuda(const int32_t * ids, size_t stride, s
     cu(cudaMemsetAsync(bitmap, 0, bytes, stream));
     mark_selected_cells<<<(total + 255)/256, 256, 0, stream>>>(ids, bitmap, invalid, total, cells);
     popcount_words<<<(uint32_t(words) + 255)/256, 256, 0, stream>>>(bitmap, prefix, (uint32_t) words);
-    scan_word_prefix<<<1, 1, 0, stream>>>(prefix, (uint32_t) words);
+    scan_word_prefix<<<1, 32, 0, stream>>>(prefix, (uint32_t) words);
     auto * mask = reinterpret_cast<uint16_t *>(dst);
     const size_t values = size_t(cap)*width;
     fill_half<<<(values + 255)/256, 256, 0, stream>>>(mask, values, 0xfc00);
@@ -2715,7 +2749,7 @@ void store::gather_direct(uint32_t layer, const int32_t * ids, size_t count, uin
     cu(cudaMemsetAsync(bitmap, 0, (2*words + 2)*sizeof(uint32_t), stream));
     mark_selected_cells<<<(count + 255)/256, 256, 0, stream>>>(ids, bitmap, invalid, count, cells);
     popcount_words<<<(words + 255)/256, 256, 0, stream>>>(bitmap, prefix, words);
-    scan_word_prefix<<<1, 1, 0, stream>>>(prefix, words);
+    scan_word_prefix<<<1, 32, 0, stream>>>(prefix, words);
     expand_bitmap<<<words, 1, 0, stream>>>(bitmap, prefix, union_cells, words, cap);
     dequantize_nvfp4_cells<<<cap*2, 256, 0, stream>>>(
         base, static_cast<uint16_t *>(dst), cap, cap, nullptr, union_cells, cells, nullptr, prefix + words, invalid);

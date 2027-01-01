@@ -4448,6 +4448,9 @@ struct mtmd_model_loader {
 
             // alloc memory and offload data
             model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+            if (!model.buf) {
+                throw std::runtime_error("cannot allocate projector weights");
+            }
             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             // read the weight from file
             if (!no_alloc) {
@@ -4482,6 +4485,7 @@ struct mtmd_model_loader {
                 }
                 LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
             } else {
+                model.file_offsets = std::move(tensor_offset);
                 LOG_DBG("%s: no_alloc is set, skipping tensor data loading (%zu tensors)\n", __func__, tensors_to_load.size());
             }
             fin.close();

@@ -4622,8 +4622,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         backend_token_count = (1 + n_vocab) * n_outputs_max;    // sampled + candidates
     }
 
-    if (output_ids.empty()) {
-        // init, never resized afterwards
+    // Phase prefill can grow the batch after context initialization.
+    if (output_ids.size() < n_batch) {
         output_ids.resize(n_batch);
     }
 
@@ -7828,14 +7828,19 @@ continuum_save_result llama_context::continuum_save(
             total_dedup   += db;
             manifest.components.push_back({"idx_kv", "kv_cache_v1", 1, sha, bytes, ""});
         }
-    } else if (memory->supports_state_io()) {
+    } else if (memory->supports_state_io() || (hyb_idx && hyb_idx->has_host_attn() && hyb_idx->is_compact_idx() && cparams.n_seq_max == 1 && opts.seq_id == 0)) {
+        const bool qsa = hyb_idx && hyb_idx->has_host_attn();
         // Generic llama.cpp memory state (standard KV, hybrid, recurrent, etc.).
         std::string sha;
         uint64_t bytes = 0, wb = 0, db = 0;
         const bool ok = store.put_blob_stream([&](continuum_blob_sink & sink, std::string & e) {
             try {
                 continuum_io_write_stream io(sink);
-                memory->state_write(io, opts.seq_id, 0);
+                if (qsa) {
+                    hyb_idx->continuum_write_host(io, n_tokens);
+                } else {
+                    memory->state_write(io, opts.seq_id, 0);
+                }
                 return true;
             } catch (const std::exception & ex) {
                 e = ex.what();
@@ -7845,7 +7850,7 @@ continuum_save_result llama_context::continuum_save(
         if (!ok) return res;
         total_written += wb;
         total_dedup   += db;
-        manifest.components.push_back({"memory_state", "llama_memory_v1", 1, sha, bytes, ""});
+        manifest.components.push_back({"memory_state", qsa ? "qsa_host_v1" : "llama_memory_v1", 1, sha, bytes, ""});
     } else {
         res.error = "current memory backend does not support Continuum serialization";
         return res;
@@ -8074,15 +8079,20 @@ continuum_restore_result llama_context::continuum_restore(
         }
         res.context_read_bytes += bkv_rb;
         h2d_total += bkv_h2d;
-    } else if (memory->supports_state_io()) {
+    } else if (memory->supports_state_io() || (hyb_idx && hyb_idx->has_host_attn() && hyb_idx->is_compact_idx() && cparams.n_seq_max == 1 && opts.seq_id == 0)) {
+        const bool qsa = hyb_idx && hyb_idx->has_host_attn();
         const auto * c_mem = manifest.find("memory_state");
-        if (!c_mem) {
-            res.error = "manifest missing memory_state component";
+        if (!c_mem || c_mem->kind != (qsa ? "qsa_host_v1" : "llama_memory_v1")) {
+            res.error = "missing or incompatible memory_state component";
             return res;
         }
         try {
             continuum_io_read_stream io_mem(store.blob_path(c_mem->blob), c_mem->blob, c_mem->bytes, opts.verify_checksums);
-            memory->state_read(io_mem, opts.seq_id, 0);
+            if (qsa) {
+                hyb_idx->continuum_read_host(io_mem, res.tokens.size());
+            } else {
+                memory->state_read(io_mem, opts.seq_id, 0);
+            }
             io_mem.finalize();
             res.context_read_bytes += io_mem.n_bytes();
             h2d_total += io_mem.get_h2d_bytes();

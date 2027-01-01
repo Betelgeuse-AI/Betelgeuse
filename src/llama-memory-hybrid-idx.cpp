@@ -3,6 +3,9 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-io.h"
+#ifdef GGML_USE_CUDA
+#include "qsa-host-store.h"
+#endif
 #include "llama-model.h"
 
 #include <algorithm>
@@ -845,6 +848,104 @@ void llama_memory_hybrid_idx::compact_store::sync_pools(const kpool_layout & lay
             }
         }
     }
+}
+
+void llama_memory_hybrid_idx::continuum_write_host(llama_io_write_i & io, size_t count) {
+#ifdef GGML_USE_CUDA
+    auto * store = get_host_store();
+    if (!compact || !store || store->direct() || !count || count > compact->kv_size || compact->n_stream != 1) {
+        throw std::runtime_error("expected a single RAM-backed QSA sequence with a compact index");
+    }
+    for (const auto * kv : {get_mem_attn(), get_mem_idx()}) {
+        const auto & cells = kv->get_cells(0).seq_pos_get(0);
+        if (cells.size() != count) {
+            throw std::runtime_error("QSA checkpoint length mismatch");
+        }
+        uint32_t i = 0;
+        for (const auto & cell : cells) {
+            if (cell.first != int32_t(i) || cell.second != i) {
+                throw std::runtime_error("QSA checkpoint requires contiguous text positions");
+            }
+            ++i;
+        }
+    }
+    const uint32_t format = store->kv_format();
+    io.write(&format, sizeof(format));
+    get_mem_attn()->state_write_meta_only(io, 0);
+    get_mem_idx()->state_write_meta_only(io, 0);
+    get_mem_recr()->state_write(io, 0, 0);
+    store->flush_resident();
+    compact->flush_dirty_raw();
+    const size_t np = count / compact->kpool;
+    const size_t stride = compact->row_bytes;
+    std::vector<uint8_t> packed(np * stride);
+    std::vector<uint8_t> pooled(compact->n_pool_max * stride);
+    for (auto & layer : compact->layers) {
+        io.write(store->history_prefix(get_host_store_layer(layer.il), count), count * 576);
+        io.write(layer.raw_host.p, count * stride);
+        // The next process may assign different physical pool slots.
+        ggml_backend_tensor_get(layer.pooled, pooled.data(), 0, pooled.size());
+        for (size_t i = 0; i < np; ++i) {
+            const int32_t slot = compact->rep_to_slot[(i + 1) * compact->kpool - 1];
+            if (slot < 0 || uint32_t(slot) >= compact->n_pool_max) {
+                throw std::runtime_error("missing QSA checkpoint pool");
+            }
+            std::memcpy(packed.data() + i * stride, pooled.data() + slot * stride, stride);
+        }
+        if (np) io.write(packed.data(), packed.size());
+    }
+#else
+    GGML_UNUSED(io); GGML_UNUSED(count);
+    throw std::runtime_error("QSA checkpoints require CUDA");
+#endif
+}
+
+void llama_memory_hybrid_idx::continuum_read_host(llama_io_read_i & io, size_t count) {
+#ifdef GGML_USE_CUDA
+    auto * store = get_host_store();
+    if (!compact || !store || store->direct() || !count || count > compact->kv_size || compact->n_stream != 1) {
+        throw std::runtime_error("expected a single RAM-backed QSA sequence with a compact index");
+    }
+    uint32_t format = 0;
+    io.read(&format, sizeof(format));
+    if (format != store->kv_format()) {
+        throw std::runtime_error("QSA checkpoint KV format mismatch");
+    }
+    store->flush_resident();
+    clear(false);
+    // Restore the token IDs used by PLE as well as M-RoPE positions.
+    get_mem_attn()->state_read_meta_only(io, 0);
+    get_mem_idx()->state_read_meta_only(io, 0);
+    if (get_mem_attn()->get_used_max_p1() != count || get_mem_idx()->get_used_max_p1() != count) {
+        throw std::runtime_error("QSA checkpoint cell count mismatch");
+    }
+    get_mem_recr()->state_read(io, 0, 0);
+    compact->sync_pools(kpool_layout_update());
+    const size_t np = count / compact->kpool;
+    for (size_t i = 0; i < np; ++i) {
+        if (compact->rep_to_slot[(i + 1) * compact->kpool - 1] != int32_t(i)) {
+            throw std::runtime_error("unexpected QSA pool layout");
+        }
+    }
+    std::vector<uint32_t> cells(256);
+    std::vector<uint8_t> rows(cells.size() * 576);
+    for (auto & layer : compact->layers) {
+        const uint32_t il = get_host_store_layer(layer.il);
+        for (size_t off = 0; off < count; off += cells.size()) {
+            const size_t n = std::min(cells.size(), count - off);
+            for (size_t i = 0; i < n; ++i) cells[i] = off + i;
+            io.read(rows.data(), n * 576);
+            store->write_rows(il, cells.data(), rows.data(), n);
+        }
+        io.read(layer.raw_host.p, count * compact->row_bytes);
+        if (np) io.read_tensor(layer.pooled, 0, np * compact->row_bytes);
+    }
+    store->flush();
+    mem_idx_stale_clear();
+#else
+    GGML_UNUSED(io); GGML_UNUSED(count);
+    throw std::runtime_error("QSA checkpoints require CUDA");
+#endif
 }
 
 // Which pools of the layout the current ubatch must re-pool, in the layout's pool order.

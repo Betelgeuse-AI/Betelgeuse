@@ -248,6 +248,7 @@ public:
 
     // CPU operations accept and return stored bytes, not decoded floats.
     void seed(uint32_t layer, const void * rows, size_t bytes);
+    const void * history_prefix(uint32_t layer, uint32_t cells);
     void write(uint32_t layer, uint32_t cell, const void * row);
     void write_rows(uint32_t layer, const uint32_t * cells, const void * rows, size_t count);
     void read(uint32_t layer, uint32_t cell, void * row);

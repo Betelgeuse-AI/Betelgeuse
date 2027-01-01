@@ -793,6 +793,60 @@ static void common_params_apply_system_config(common_params & params, llama_exam
     }
 }
 
+static void apply_host_moe_defaults(common_params & p, const std::set<std::string> & args) {
+    if (p.kv_placement != "host" || p.model.path.empty() || p.n_parallel > 1 || p.n_ctx < 4096 || p.n_ctx > 524288 ||
+            p.n_gpu_layers != -1 || !p.tensor_buft_overrides.empty() || p.devices.size() > 1 || !p.nemo_profile.empty()) {
+        return;
+    }
+    auto * dev = p.devices.empty() ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) : p.devices.front();
+    if (!dev || !strstr(ggml_backend_dev_description(dev), "RTX 3060")) {
+        return;
+    }
+    constexpr size_t mib = 1024 * 1024;
+    size_t avail, total;
+    ggml_backend_dev_memory(dev, &avail, &total);
+    if (total < 11500 * mib) {
+        return;
+    }
+    gguf_context_ptr meta(gguf_init_from_file(p.model.path.c_str(), {true, nullptr}));
+    if (!meta) {
+        return;
+    }
+    const auto arch = gguf_find_key(meta.get(), "general.architecture");
+    const auto type = gguf_find_key(meta.get(), "general.file_type");
+    if (arch < 0 || gguf_get_kv_type(meta.get(), arch) != GGUF_TYPE_STRING || strcmp(gguf_get_val_str(meta.get(), arch), "qwen4exp") != 0 ||
+            type < 0 || gguf_get_kv_type(meta.get(), type) != GGUF_TYPE_UINT32 || gguf_get_val_u32(meta.get(), type) != LLAMA_FTYPE_MOSTLY_IQ3_S ||
+            gguf_get_n_tensors(meta.get()) != 911 || gguf_find_tensor(meta.get(), "blk.39.ffn_gate_exps.weight") < 0) {
+        return;
+    }
+    if (!args.count("-ctk") && !args.count("--cache-type-k") && !args.count("-ctv") && !args.count("--cache-type-v") &&
+            !getenv("LLAMA_ARG_CACHE_TYPE_K") && !getenv("LLAMA_ARG_CACHE_TYPE_V") && p.cache_type_k == GGML_TYPE_F16 && p.cache_type_v == GGML_TYPE_F16) {
+        p.cache_type_k = p.cache_type_v = GGML_TYPE_NVFP4;
+    }
+    p.n_parallel = 1;
+    p.n_gpu_layers = -2;
+    p.fit_params = false;
+    if (!args.count("--warmup") && !getenv("LLAMA_ARG_WARMUP")) p.warmup = false;
+    if (!args.count("-cram") && !args.count("--cache-ram") && p.cache_ram_mib == 8192) p.cache_ram_mib = 0;
+    if (!args.count("-b") && !args.count("--batch-size") && p.n_batch == 2048) p.n_batch = 256;
+    if (!p.ubatch_explicit) p.n_ubatch = std::min(p.n_batch, 256);
+    if (p.load_mode == LLAMA_LOAD_MODE_AUTO) p.load_mode = LLAMA_LOAD_MODE_NONE;
+    if (p.lazy_mode == LLAMA_LAZY_MODE_AUTO) p.lazy_mode = LLAMA_LAZY_MODE_ON;
+    if (p.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    if (!p.kv_host_mib) p.kv_host_mib = 3072;
+    if (!p.kv_hot_mib) p.kv_hot_mib = 64;
+    if (!p.prefill_min_tokens) p.prefill_min_tokens = 4096;
+    if (!p.prefill_ubatch) p.prefill_ubatch = 4096;
+    if (p.cuda_graph_min_free_mib < 0) p.cuda_graph_min_free_mib = 96;
+    const bool draft = !p.speculative.draft.mparams.path.empty();
+    const bool vision = !p.mmproj.path.empty() && p.mmproj_use_gpu;
+    if (!p.moe_cache_size) p.moe_cache_size = (vision ? (draft ? 1024 : 1408) : 2048) * mib;
+    llm_add_n_cpu_ffn_overrides(25, LLM_FFN_EXPS_REGEX, p.tensor_buft_overrides);
+    p.tensor_buft_overrides.push_back({"per_layer_token_embd\\.weight", ggml_backend_cpu_buffer_type()});
+    LOG_INF("host MoE: Qwen4 IQ3_S, 25 host layers, %zu MiB expert cache, %d prefill tile, %zu MiB GPU available\n",
+            p.moe_cache_size / mib, p.prefill_ubatch, avail / mib);
+}
+
 static void apply_nemo_profile(common_params & p) {
     if (p.nemo_profile.empty()) {
         if (p.nemo_host_mib >= 0 || p.nemo_kv_mib || !p.nemo_ssd_dir.empty() || p.nemo_index_mib != 96) {
@@ -973,8 +1027,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
     };
 
+    std::set<std::string> seen_args;
     auto parse_cli_args = [&]() {
-        std::set<std::string> seen_args;
+        seen_args.clear();
 
         for (int i = 1; i < argc; i++) {
             const std::string arg_prefix = "--";
@@ -1106,6 +1161,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
 
     if (!params.usage && !params.completion) {
         apply_nemo_profile(params);
+        if (ctx_arg.ex == LLAMA_EXAMPLE_SERVER) {
+            apply_host_moe_defaults(params, seen_args);
+        }
     }
 
     // pad tensor_buft_overrides for llama_params_fit:
@@ -2821,6 +2879,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.no_mmproj = !value;
         }
     ).set_examples({LLAMA_EXAMPLE_MTMD, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI, LLAMA_EXAMPLE_DOWNLOAD}).set_env("LLAMA_ARG_MMPROJ_AUTO"));
+    add_opt(common_arg(
+        {"--mmproj-on-demand"},
+        "load vision weights only for image encoding and release GPU memory before decoding",
+        [](common_params & params) {
+            params.mmproj_on_demand = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--mmproj-offload"},
         {"--no-mmproj-offload"},
@@ -4675,7 +4740,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--spec-draft-adaptive"},
         {"--no-spec-draft-adaptive"},
-        string_format("use confidence-driven adaptive verification width for batched DFlash2 (default: %s)", params.speculative.dflash2_adaptive ? "enabled" : "disabled"),
+        string_format("adapt DFlash2 proposal length using confidence in batched mode or the accepted prefix in sequential mode (default: %s)", params.speculative.dflash2_adaptive ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.speculative.dflash2_adaptive = value;
         }

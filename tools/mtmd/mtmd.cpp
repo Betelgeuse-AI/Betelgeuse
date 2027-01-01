@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <climits>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <type_traits>
@@ -817,6 +818,12 @@ static llama_model * mtmd_voxcpm2_res_load(const char * fname, ggml_backend_dev_
 }
 
 struct mtmd_context {
+    std::string vision_path;
+    mtmd_context_params vision_params = {};
+    ggml_backend_buffer_ptr vision_weights;
+    std::string last_image;
+    std::vector<float> last_embedding;
+
     // must outlive the subcontexts below
     mtmd_models models;
     std::unique_ptr<mtmd_backends> backends; // shared by the subcontexts
@@ -1661,6 +1668,28 @@ mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
         return new mtmd_context(mmproj_fname, text_model, ctx_params);
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
+        return nullptr;
+    }
+}
+
+mtmd_context * mtmd_init_vision_on_demand(const char * path, const llama_model * model, mtmd_context_params params) {
+    try {
+        params.warmup = false;
+        params.progress_callback = nullptr;
+        params.progress_callback_user_data = nullptr;
+        auto cpu = params;
+        cpu.use_gpu = false;
+        cpu.device = nullptr;
+        auto ctx = std::make_unique<mtmd_context>(path, model, cpu, true);
+        if (!ctx->models.v || ctx->models.a || ctx->models.gen_a || ctx->models.v->proj_type != PROJECTOR_TYPE_QWEN3VL) {
+            throw std::runtime_error("on-demand loading requires a Qwen3-VL vision projector");
+        }
+        ctx->vision_path = path;
+        ctx->vision_params = params;
+        ctx->vision_params.media_marker = ctx->media_marker.c_str();
+        return ctx.release();
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: %s\n", __func__, e.what());
         return nullptr;
     }
 }
@@ -4607,6 +4636,116 @@ int32_t mtmd_batch_add_chunk(mtmd_batch * batch, const mtmd_input_chunk * chunk)
     return 3; // "cannot batch" error code
 }
 
+static bool vision_can_pin(size_t bytes) {
+    std::ifstream mem("/proc/meminfo");
+    std::string key, unit;
+    size_t kib;
+    while (mem >> key >> kib >> unit) {
+        if (key == "MemAvailable:") {
+            // Leave room for the growing host history and image scratch.
+            return kib > bytes / 1024 + 4 * 1024 * 1024;
+        }
+    }
+    return false;
+}
+
+static void vision_upload(mtmd_context & owner, mtmd_context & gpu, ggml_backend_dev_t dev) {
+    auto & model = *gpu.models.v;
+    auto & cache = owner.vision_weights;
+    auto * buft = ggml_backend_dev_host_buffer_type(dev);
+    const size_t weight_bytes = ggml_backend_buffer_get_size(model.buf.get());
+    const bool cached = cache != nullptr;
+    const bool pin = buft && (cached || vision_can_pin(weight_bytes));
+    ggml_backend_buffer_ptr staging;
+    std::ifstream file;
+    if (!cached) {
+        file.open(owner.vision_path, std::ios::binary);
+        if (!file) {
+            throw std::runtime_error("cannot open projector");
+        }
+        if (pin) {
+            staging.reset(ggml_backend_buft_alloc_buffer(buft, weight_bytes));
+        }
+    }
+    const bool keep = staging != nullptr;
+    if (buft && !cached && !keep) {
+        staging.reset(ggml_backend_buft_alloc_buffer(buft, 16 * 1024 * 1024));
+    }
+    ggml_backend_buffer_t source = cached ? cache.get() : staging.get();
+    auto * backend = gpu.backends->backend;
+    std::vector<uint8_t> scratch;
+    size_t used = 0;
+    try {
+        for (auto * t = ggml_get_first_tensor(model.ctx_data.get()); t; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
+            const size_t n = ggml_nbytes(t);
+            const size_t capacity = source ? ggml_backend_buffer_get_size(source) : 0;
+            if (n > capacity - used) {
+                if (keep || cached) {
+                    throw std::runtime_error("projector weight buffer too small");
+                }
+                ggml_backend_synchronize(backend);
+                used = 0;
+            }
+            const bool async = source && n <= capacity;
+            if (!async) scratch.resize(n);
+            auto * data = async ? static_cast<uint8_t *>(ggml_backend_buffer_get_base(source)) + used : scratch.data();
+            if (!cached) {
+                file.seekg(model.file_offsets.at(t->name));
+                if (!file.read(reinterpret_cast<char *>(data), n)) {
+                    throw std::runtime_error("incomplete projector weights");
+                }
+            }
+            if (async) {
+                ggml_backend_tensor_set_async(backend, t, data, 0, n);
+                used += n;
+            } else {
+                ggml_backend_tensor_set(t, data, 0, n);
+            }
+        }
+    } catch (...) {
+        ggml_backend_synchronize(backend);
+        throw;
+    }
+    ggml_backend_synchronize(backend);
+    if (keep) {
+        cache = std::move(staging);
+    }
+    LOG_INF("vision: weights %.2f MiB, source=%s\n", weight_bytes / 1048576.0, cached ? "pinned" : keep ? "file+pin" : source ? "file+staging" : "file");
+}
+
+static int32_t vision_encode_on_demand(mtmd_context & owner, const mtmd_input_chunk * chunk, std::vector<float> & output) {
+    auto params = owner.vision_params;
+    const auto start = ggml_time_us();
+    auto * dev = mtmd_select_device(params.use_gpu, params.device);
+    if (dev) {
+        size_t avail, total;
+        ggml_backend_dev_memory(dev, &avail, &total);
+        const size_t weights = ggml_backend_buffer_get_size(owner.models.v->buf.get());
+        if (avail > weights && avail - weights >= 256 * 1024 * 1024) {
+            try {
+                mtmd_context gpu(owner.vision_path.c_str(), owner.text_model, params, true);
+                if (!gpu.models.v || gpu.models.v->file_offsets != owner.models.v->file_offsets || gpu.n_embd_out() != owner.n_embd_out()) {
+                    throw std::runtime_error("projector changed, restart the server");
+                }
+                vision_upload(owner, gpu, dev);
+                const auto loaded = ggml_time_us();
+                const int rc = mtmd_encode_chunk_impl(&gpu, chunk, output);
+                LOG_INF("vision: GPU load %.2f ms, encode %.2f ms, rc=%d\n", (loaded - start) / 1e3, (ggml_time_us() - loaded) / 1e3, rc);
+                if (rc == 0) {
+                    return 0;
+                }
+            } catch (const std::exception & e) {
+                LOG_WRN("vision: GPU admission failed: %s\n", e.what());
+            }
+        }
+    }
+    LOG_WRN("vision: using CPU projector for this batch\n");
+    params.use_gpu = false;
+    params.device = nullptr;
+    mtmd_context cpu(owner.vision_path.c_str(), owner.text_model, params);
+    return mtmd_encode_chunk_impl(&cpu, chunk, output);
+}
+
 static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
     if (batch->entries.empty()) {
         LOG_ERR("%s: batch is empty\n", __func__);
@@ -4617,6 +4756,15 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
             LOG_ERR("%s: chunk is placeholder\n", __func__);
             return 1;
         }
+    }
+
+    auto & ctx = *batch->ctx;
+    const bool dynamic = !ctx.vision_path.empty();
+    const char * id = dynamic && batch->entries.size() == 1 ? mtmd_input_chunk_get_id(batch->entries.front()) : nullptr;
+    if (id && *id && ctx.last_image == id && ctx.last_embedding.size() == size_t(batch->n_tokens()) * ctx.n_embd_out()) {
+        batch->output_embd = ctx.last_embedding;
+        LOG_INF("vision: reused image embeddings\n");
+        return 0;
     }
 
     // represent the whole batch as one single chunk
@@ -4652,6 +4800,14 @@ static int32_t mtmd_batch_encode_impl(mtmd_batch * batch) {
 
     LOG_DBG("%s: encoding batch with %zu entries and total %zu tokens\n",
             __func__, batch->entries.size(), mtmd_input_chunk_get_n_tokens(batch_chunk.get()));
+    if (dynamic) {
+        const int rc = vision_encode_on_demand(ctx, batch_chunk.get(), batch->output_embd);
+        if (rc == 0 && id && *id && batch->output_embd.size() <= 16 * 1024 * 1024) {
+            ctx.last_embedding = batch->output_embd;
+            ctx.last_image = id;
+        }
+        return rc;
+    }
     int32_t res = mtmd_encode_chunk_impl(
         batch->ctx,
         batch_chunk.get(),

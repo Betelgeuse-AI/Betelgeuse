@@ -629,6 +629,9 @@ struct mtmd_memory_usage {
     int image_max_tokens;
     bool use_non_causal;
 };
+// Server batch encoding only. Keep preprocessing metadata but no GPU weights between batches.
+MTMD_API mtmd_context * mtmd_init_vision_on_demand(const char * path, const llama_model * model, mtmd_context_params params);
+
 MTMD_API struct mtmd_memory_usage mtmd_get_memory_usage(
     const char * mmproj_fname,
     struct mtmd_context_params ctx_params);

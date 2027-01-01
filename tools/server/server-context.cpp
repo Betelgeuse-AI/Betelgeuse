@@ -897,6 +897,7 @@ struct server_slot {
     common_speculative * spec;
 
     llama_tokens spec_draft;
+    int spec_serial_width = 0;
     llama_tokens spec_serial_draft;
     size_t spec_serial_accepted = 0;
 
@@ -1101,6 +1102,7 @@ struct server_slot {
             spec_draft.clear();
             spec_draft_conf.clear();
             spec_serial_draft.clear();
+            spec_serial_width = 0;
             spec_serial_accepted = 0;
             spec_i_batch.clear();
             spec_ckpt.clear();
@@ -3017,7 +3019,9 @@ public:
                 }
             }
 
-            mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
+            mctx = params_base.mmproj_on_demand
+                ? mtmd_init_vision_on_demand(mmproj_path.c_str(), model_tgt, mparams)
+                : mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
             if (mctx == nullptr) {
                 SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
                 return false;
@@ -5290,7 +5294,11 @@ public:
                         queue_tasks.defer(std::move(task));
                         break;
                     }
-                    const auto & stoks = slot->prompt.tokens.get_text_tokens();
+                    const auto stoks = slot->prompt.tokens.get_text_tokens();
+                    if (stoks.size() != slot->prompt.tokens.size()) {
+                        send_error(task, "Continuum requires a text-only slot");
+                        break;
+                    }
                     if (stoks.empty()) {
                         send_error(task, "Slot has no populated context to save", ERROR_TYPE_INVALID_REQUEST);
                         break;
@@ -6314,7 +6322,13 @@ public:
                     llama_state_seq_io_supported(ctx_tgt);
                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
 
-                const int n_draft_max = slot.get_n_draft_max();
+                int n_draft_max = slot.get_n_draft_max();
+                if (spec_dflash2_serial || spec_dflash2_batch) {
+                    n_draft_max = std::min(n_draft_max, slot.task->params.speculative.draft.n_max);
+                }
+                if (spec_dflash2_serial && params_base.speculative.dflash2_adaptive && slot.spec_serial_width > 0) {
+                    n_draft_max = std::min(n_draft_max, slot.spec_serial_width);
+                }
 
                 if (n_draft_max > 0) {
                     GGML_ASSERT(slot.can_speculate());
@@ -7756,6 +7770,12 @@ public:
                     slot.n_accepted_per_pos.resize(common_speculative_n_max(spec.get()), 0);
                     for (size_t i = 0; i < accepted; ++i) {
                         ++slot.n_accepted_per_pos[i];
+                    }
+                    if (params_base.speculative.dflash2_adaptive) {
+                        const auto & cfg = params_base.speculative.draft;
+                        const int width = int(slot.spec_serial_draft.size());
+                        const int next = int(accepted) == width ? width + 1 : int(accepted) + 1;
+                        slot.spec_serial_width = std::min(cfg.n_max, std::max({1, cfg.n_min, next}));
                     }
                     slot.spec_serial_draft.clear();
                     accepted = 0;

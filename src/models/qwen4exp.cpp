@@ -1300,7 +1300,7 @@ static void qwen4_host_layer_dequant_cpu(ggml_tensor * dst, int, int, void * use
     const auto * ids = dst->src[0];
     store->dequant_layer_tiles(static_cast<const int32_t *>(ids->data), ids->ne[0], ids->ne[1],
             (uint32_t) dst->ne[2], (uint32_t) ids->ne[0], dst->data,
-            static_cast<int32_t *>(dst->src[2]->data), static_cast<uint16_t *>(dst->src[3]->data), nullptr);
+            nullptr, nullptr, nullptr);
 }
 
 static void qwen4_host_layer_remap_cpu(ggml_tensor * dst, int, int, void * userdata) {
@@ -1348,7 +1348,7 @@ static void qwen4_host_layer_ops_cuda(ggml_tensor * dst, void * stream_ptr, void
             const auto * ids = dst->src[0];
             store->dequant_layer_tiles(static_cast<const int32_t *>(ids->data), ids->ne[0], ids->ne[1],
                     (uint32_t) dst->ne[2], (uint32_t) ids->ne[0], dst->data,
-                    static_cast<int32_t *>(dst->src[2]->data), static_cast<uint16_t *>(dst->src[3]->data), stream);
+                    nullptr, nullptr, stream);
             break;
         }
         case 4: {
