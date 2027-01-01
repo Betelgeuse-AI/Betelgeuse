@@ -7,7 +7,9 @@
 #include "g06/basin.cuh"
 #include "g10/iq3_spill.cuh"
 #include "ggml-backend.h"
+#ifndef _WIN32
 #include <sys/mman.h>
+#endif
 #include <unordered_set>
 #include <algorithm>
 #include <atomic>
@@ -16,7 +18,15 @@
 #include <fstream>
 #include <mutex>
 #include <stdexcept>
-#include <sys/stat.h>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 using namespace g02e;
 using namespace g03;
@@ -91,8 +101,10 @@ namespace {
 std::mutex workspace_mutex;
 
 void check_file(const std::string & path, int64_t bytes, const char * description) {
-    struct stat st{};
-    if (stat(path.c_str(), &st) || st.st_size != bytes) {
+    // MSVC struct stat::st_size is 32-bit; file_size is 64-bit on all platforms.
+    std::error_code ec;
+    const uintmax_t size = std::filesystem::file_size(path, ec);
+    if (ec || static_cast<int64_t>(size) != bytes) {
         throw std::runtime_error(std::string("expected ") + description + ": " + path);
     }
 }
@@ -367,12 +379,13 @@ struct glimmer_engine::impl {
         else check_file(path, 14381453504LL, "Muse Glimmer 1.5 30B FQ4-G256");
         bool mix = false;
         if (df) {
-            struct stat st{};
-            const bool exists = stat(draft.c_str(), &st) == 0;
-            mix = exists && st.st_size == 1109625280;
-            const bool edge_q3 = mode == "agent" && exists && st.st_size == 1190615488;
+            std::error_code ec;
+            const uintmax_t draft_size = std::filesystem::file_size(draft, ec);
+            const bool exists = !ec;
+            mix = exists && draft_size == 1109625280;
+            const bool edge_q3 = mode == "agent" && exists && draft_size == 1190615488;
             if (iq3) {
-                if (!exists || st.st_size < 50 * 1024 * 1024) throw std::runtime_error("invalid DFlash draft for IQ3 target");
+                if (!exists || draft_size < 50 * 1024 * 1024) throw std::runtime_error("invalid DFlash draft for IQ3 target");
             } else if (!mix && !edge_q3) check_file(draft, 1337020864, "--glimmer-draft (43224/mix, or 32223 for agent)");
             draft_name = std::filesystem::path(draft).filename().string();
         }
@@ -389,13 +402,31 @@ struct glimmer_engine::impl {
         CU(cudaGetDevice(&device));
         cudaDeviceProp prop{};
         CU(cudaGetDeviceProperties(&prop, device));
-        if (prop.major != 8 || prop.minor != 6 || (!iq3 && free_b < 11600 * mib) || (iq3 && free_b < 6000 * mib)) {
-            throw std::runtime_error("Glimmer requires an idle 12 GiB SM86 device");
+#ifdef _WIN32
+        // leave room for the Windows desktop compositor
+        size_t min_free_mib = 11000;
+#else
+        size_t min_free_mib = 11600;
+#endif
+        if (iq3) min_free_mib = 6000;
+        if (prop.major != 8 || prop.minor != 6 || free_b < min_free_mib * mib) {
+            throw std::runtime_error("Glimmer requires an idle 12 GiB SM86 device (free " +
+                std::to_string(size_t(free_b / mib)) + " MiB, need " + std::to_string(min_free_mib) + " MiB)");
         }
-        if (!iq3 && free_b < (11600 + cfg.vram_reserve_mib) * mib) {
+        if (!iq3 && free_b < (min_free_mib + cfg.vram_reserve_mib) * mib) {
             throw std::runtime_error("not enough GPU memory for the image projector: use --no-mmproj-offload");
         }
-        if (!iq3) { std::ifstream info("/proc/meminfo");
+#ifdef _WIN32
+        {
+            MEMORYSTATUSEX ms{};
+            ms.dwLength = sizeof(ms);
+            if (GlobalMemoryStatusEx(&ms)) {
+                const double kv = cold ? double(std::max(capacity, 8448)) * (bits == 8 ? 6864 : 3536) / mib : 0;
+                if (ms.ullAvailPhys / mib < kv + 1828 + 1024 + 2560) throw std::runtime_error("insufficient host memory for Glimmer and KV reserve");
+            }
+        }
+#else
+        std::ifstream info("/proc/meminfo");
         std::string line;
         while (std::getline(info, line)) {
             long available;
@@ -411,8 +442,9 @@ struct glimmer_engine::impl {
             const double compute_mib = double(env_i64("G10_COMPUTE_MIB", 256));
             double draft_reserve_mib = 0;
             if (df) {
-                struct stat st {};
-                if (stat(draft.c_str(), &st) == 0) draft_reserve_mib = st.st_size / mib + 160;
+                std::error_code ec;
+                const uintmax_t draft_bytes = std::filesystem::file_size(draft, ec);
+                if (!ec) draft_reserve_mib = draft_bytes / mib + 160;
             }
             const double basin_gpu_mib = cold ? (104.0 + 125.0 * std::min(capacity, 1048576) / 1048576.0 + 16.0) : 0;
             const double budget_mib = free_b / mib - headroom_mib - draft_reserve_mib - basin_gpu_mib -
@@ -482,6 +514,17 @@ struct glimmer_engine::impl {
             iq3_total_iq3_bytes = iq3_total;
             iq3_resident_bytes = resident;
             iq3_ubatch = (int) env_i64("G10_UBATCH", (cold && capacity >= 1048576) ? 256 : 512);
+#ifdef _WIN32
+            {
+                MEMORYSTATUSEX ms{};
+                ms.dwLength = sizeof(ms);
+                if (GlobalMemoryStatusEx(&ms)) {
+                    const double kv = cold ? double(std::max(capacity, 8448)) * (bits == 8 ? 6864 : 3536) / mib : 0;
+                    if (ms.ullAvailPhys / mib < kv + spill_bytes / mib + 1024 + 2560 + cfg.projector_mib)
+                        throw std::runtime_error("insufficient host memory for IQ3 Glimmer and KV reserve");
+                }
+            }
+#else
             {
                 std::ifstream info("/proc/meminfo");
                 std::string line;
@@ -495,10 +538,16 @@ struct glimmer_engine::impl {
                     }
                 }
             }
+#endif
             fprintf(stderr, "glimmer iq3 plan: resident_mib=%.1f budget_mib=%.1f spill=%zu tensors %.1f MiB ubatch=%d free_mib=%.1f headroom_mib=%.0f\n",
                     resident / mib, budget_mib, iq3_spill_names.size(), spill_bytes / mib, iq3_ubatch, free_b / mib, headroom_mib);
         }
+#endif
+#ifdef _WIN32
+        if (!getenv("BEL_GRAPH_CACHE_SLOTS")) _putenv_s("BEL_GRAPH_CACHE_SLOTS", "4");
+#else
         setenv("BEL_GRAPH_CACHE_SLOTS", "4", 0);
+#endif
         gws.gate_spill = true;
         gws.offload = cold ? 156 : df ? 121 : solo ? 52 : 24;
         gws.ubatch = cold ? (mix ? 512 : 256) : df || solo ? 128 : 512;
@@ -550,10 +599,12 @@ struct glimmer_engine::impl {
                 void * pinned = nullptr;
                 CU(cudaMallocHost(&pinned, bytes));
                 memcpy(pinned, t->data, bytes);
+#ifndef _WIN32
                 const size_t page = sysconf(_SC_PAGESIZE);
                 uintptr_t start_a = (uintptr_t(t->data) + page - 1) & ~(uintptr_t(page) - 1);
                 uintptr_t end_a = (uintptr_t(t->data) + ggml_nbytes(t)) & ~(uintptr_t(page) - 1);
                 if (end_a > start_a) madvise((void *) start_a, end_a - start_a, MADV_DONTNEED);
+#endif
                 const int id = id_of[item.first];
                 proj->dispatch = {iq3_matmul, proj.get(), false};
                 t->extra = &proj->dispatch;
