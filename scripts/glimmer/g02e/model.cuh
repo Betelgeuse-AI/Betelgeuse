@@ -289,7 +289,7 @@ struct residency {
             if (audit) {
                 printf("tensor=%s raw=%zu resident=%zu\n", t->name, ggml_nbytes(t), dst - begin);
             } else {
-                w->dispatch = {fn, w.get(), true};
+                w->dispatch = {fn, w.get(), true, true};
                 if (!ev && place && place(*w, *t, device + w->offset, stored - begin)) {
                     stored = begin;
                     w->dispatch.graph_safe = false;
