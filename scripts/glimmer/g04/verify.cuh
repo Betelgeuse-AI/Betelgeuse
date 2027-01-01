@@ -167,13 +167,20 @@ static void g04_matmul(ggml_tensor * dst, void * stream_ptr, void * user) {
         if (gws.promoted[id]) {
             data = gws.promoted[id];
         } else if (gws.n_slots >= 2) {
-            for (int s = 0; s < gws.n_slots; ++s) {
-                if (gws.slot_id[s] == id) { hit_slot = s; break; }
-            }
-            if (hit_slot < 0) {
-                hit_slot = gws.ring_head;
-                gws.prefetch_into(hit_slot, id);
-                gws.ring_enq = id;
+            hit_slot = gws.ring_head;
+            if (gws.slot_id[hit_slot] != id) {
+                // A prefill chunk without logits can skip the last projection.
+                // Keep the prefetched hit and refill only the gaps in the ring.
+                for (int s = 0; s < gws.n_slots; ++s) {
+                    if (gws.slot_id[s] == id) { hit_slot = s; break; }
+                }
+                int tail = id;
+                for (int j = 0; j < gws.n_slots; ++j) {
+                    const int s = (hit_slot + j) % gws.n_slots;
+                    if (j > 0) tail = gws.next_after(tail);
+                    if (gws.slot_id[s] != tail) gws.prefetch_into(s, tail);
+                }
+                gws.ring_enq = tail;
             }
             CU(cudaStreamWaitEvent(stream, gws.ready[hit_slot]));
             data = gws.slots[hit_slot];
