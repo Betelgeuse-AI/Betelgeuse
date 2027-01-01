@@ -75,6 +75,10 @@ static inline bool bkv_f16_is_zero(uint16_t h) {
 } // namespace
 
 llama_basinkv::~llama_basinkv() {
+    drain_hot();
+#if defined(GGML_USE_CUDA)
+    if (hot_base) cudaFree(hot_base);
+#endif
     release_deferred_pins();
     if (h_sub_refs_k) {
 #if defined(GGML_USE_CUDA)
@@ -166,7 +170,10 @@ bool llama_basinkv::init(const std::vector<int32_t> & mqa_layers,
     const char * sp_env = std::getenv("BEL_NEMO_BASINKV_SUBPAGE");
     const bool want_subpage = (!sp_env || std::atoi(sp_env) != 0);
 
-    if (want_slots >= total_pages) {
+    const char * hot_env = std::getenv("BEL_NEMO_BASINKV_GPU_MIB");
+    const int hot_mib = hot_env ? std::atoi(hot_env) : 0;
+    if (hot_mib < 0 || hot_mib > 2048) return false;
+    if (want_slots >= total_pages && !hot_mib) {
         want_slots = total_pages;
         use_ssd = false;
         subpage_mode = false;
@@ -413,6 +420,17 @@ bool llama_basinkv::init(const std::vector<int32_t> & mqa_layers,
     }
 #endif
 
+#if defined(GGML_USE_CUDA)
+    if (hot_mib) {
+        hot_capacity = std::min(ctx_cap, int32_t(size_t(hot_mib) * 1024 / n_mqa));
+        const size_t bytes = size_t(hot_capacity) * n_mqa * ROW_BYTES * 2;
+        if (!sub_zc_enabled || kv1k_mode || kv4k_mode || !hot_capacity || cudaMalloc(reinterpret_cast<void **>(&hot_base), bytes) != cudaSuccess) {
+            LLAMA_LOG_ERROR("basinkv: GPU tier needs subpage SSD and %zu bytes free\n", bytes);
+            return false;
+        }
+        LLAMA_LOG_INFO("basinkv: GPU hot rows=%d/layer (%.1f MiB) with SSD backing\n", hot_capacity, bytes / 1048576.0);
+    }
+#endif
     LLAMA_LOG_INFO("basinkv: init lossless F16 pages=%d/layer (%d tok/page, 256 KiB K+V), mode=%s, layers=%d, ctx=%d, total=%.2f GiB, ram=%.1f MiB (%d %s), zc=%d, sub_zc=%d, pol=%s, ext=%d, ssd=%s (direct=%d, uring=%d, qd=%d, iov=%d)\n",
         n_pages, PAGE_TOKENS, subpage_mode ? (kv1k_mode ? "kv1k" : (kv4k_mode ? "kv4k" : "sub4k")) : "page256k", n_mqa, ctx_cap,
         total_bytes / (1024.0 * 1024.0 * 1024.0),
@@ -639,7 +657,46 @@ bool llama_basinkv::read_sub_source(uint32_t key, uint8_t * dst) {
     return ok;
 }
 
+static uint16_t bkv_f32_to_f16(float f);
+
+bool llama_basinkv::drain_hot() {
+    if (!hot_write.valid()) return true;
+    if (hot_write.get()) return true;
+    LLAMA_LOG_ERROR("basinkv: asynchronous hot write failed\n");
+    return false;
+}
+
+uint64_t llama_basinkv::append_hot(void * self, int32_t il, int32_t count, const int64_t * slots, const float * k, const float * v) {
+    auto & store = *static_cast<llama_basinkv *>(self);
+    const int mi = store.layer_index(il);
+    if (mi < 0 || !store.hot_base || count <= 0 || count > 512 || !store.drain_hot()) return 0;
+    const size_t n = size_t(count) * HEAD_DIM;
+    std::vector<uint16_t> data(2 * n);
+    bool contiguous = true;
+    for (int t = 0; t < count; ++t) {
+        if (slots[t] < 0 || slots[t] >= store.hot_capacity) return 0;
+        contiguous &= slots[t] == slots[0] + t;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        data[i] = bkv_f32_to_f16(k[i]);
+        data[n + i] = bkv_f32_to_f16(v[i]);
+    }
+    if (count >= 8 && contiguous) {
+        // One owned tile in flight. No worker may outlive the store or race checkpoint I/O.
+        store.hot_write = std::async(std::launch::async, [&store, il, start = int32_t(slots[0]), count, n, rows = std::move(data)] {
+            return store.write_layer_kv_bulk(il, start, count, rows.data(), rows.data() + n);
+        });
+    } else {
+        for (int t = 0; t < count; ++t) {
+            const uint16_t * row = data.data() + size_t(t) * HEAD_DIM;
+            if (!store.append_row(il, int32_t(slots[t]), row, row + n)) return 0;
+        }
+    }
+    return reinterpret_cast<uint64_t>(store.hot_base + size_t(mi) * store.hot_capacity * 2 * ROW_BYTES);
+}
+
 void llama_basinkv::reset() {
+    GGML_ASSERT(drain_hot());
     std::lock_guard<std::mutex> lk(mu);
     release_deferred_pins();
     clear_extents();
@@ -1273,11 +1330,13 @@ bool llama_basinkv::write_layer_kv_bulk(int32_t il, int32_t p0, int32_t n_tokens
                 const uint64_t v_off = k_off + PART_PAGE_BYTES;
                 std::memcpy(bulk_io_buf, k_f16 + size_t(done) * HEAD_DIM, bytes);
                 const double tw0 = bkv_now_ms();
+                if (write_gate) write_gate(io_cb_user, true);
                 if (io_cb) io_cb(io_cb_user, true);
                 const bool ok_k = bkv_write_all(ssd_fd, bulk_io_buf, bytes, k_off);
                 std::memcpy(bulk_io_buf, v_f16 + size_t(done) * HEAD_DIM, bytes);
                 const bool ok_v = ok_k && bkv_write_all(ssd_fd, bulk_io_buf, bytes, v_off);
                 if (io_cb) io_cb(io_cb_user, false);
+                if (write_gate) write_gate(io_cb_user, false);
                 st.flush_ms += bkv_now_ms() - tw0;
                 if (!ok_v) {
                     LLAMA_LOG_ERROR("basinkv: sub4k bulk write failed (mi=%d pi=%d errno=%d)\n", mi, pi, errno);
@@ -2130,6 +2189,7 @@ int32_t llama_basinkv::decode_append_gather_sub_zc_cb(
         const uint32_t ** out_k_refs, const uint32_t ** out_v_refs,
         uint64_t * out_pool_dev_base, void ** out_ev_slot) {
     auto * self = static_cast<llama_basinkv *>(self_void);
+    if (self && !self->drain_hot()) return -1;
     if (!self || !self->sub_zc_enabled || !k_cur_f32 || !v_cur_f32 ||
         !out_k_refs || !out_v_refs || !out_pool_dev_base) return -1;
     // Wait for prior GPU sub4k-ZC kernel (already finished ~6 ms ago) and unpin its slots.
@@ -2499,6 +2559,7 @@ int32_t llama_basinkv::decode_append_gather_sub_zc_mt_cb(
         int32_t * out_n_rows, const uint32_t ** out_k_refs, const uint32_t ** out_v_refs,
         uint64_t * out_pool_dev_base, void ** out_ev_slot) {
     auto * self = static_cast<llama_basinkv *>(self_void);
+    if (self && !self->drain_hot()) return -1;
     if (!self || !self->sub_zc_enabled || n_tok <= 0 || n_tok > 512 || !slots_in ||
         !k_cur_f32 || !v_cur_f32 || !out_n_rows || !out_k_refs || !out_v_refs || !out_pool_dev_base) return -1;
     {
@@ -2787,6 +2848,10 @@ bool llama_basinkv::continuum_export(
         uint64_t & out_dedup_bytes,
         std::string & out_err) {
     using json = nlohmann::json;
+    if (!drain_hot()) {
+        out_err = "basinkv: pending write failed";
+        return false;
+    }
     std::lock_guard<std::mutex> lk(mu);
     release_deferred_pins();
     out_logical_bytes = 0;
@@ -3019,7 +3084,7 @@ bool llama_basinkv::continuum_import(
     // Reset before streaming so stale pages cannot survive; reset again on any error.
     reset();
 
-    std::lock_guard<std::mutex> lk(mu);
+    std::unique_lock<std::mutex> lk(mu);
     release_deferred_pins();
 
     uint8_t * page_buf = nullptr;
@@ -3240,6 +3305,29 @@ bool llama_basinkv::continuum_import(
         }
     }
 
+#if defined(GGML_USE_CUDA)
+    if (hot_base) {
+        lk.unlock();
+        const int rows = std::min(hot_capacity, int(m_tokens));
+        std::vector<uint16_t> tmp(size_t(PAGE_TOKENS) * 2 * HEAD_DIM);
+        for (size_t il = 0; il < il_to_mi.size(); ++il) {
+            const int mi = il_to_mi[il];
+            if (mi < 0) continue;
+            auto * base = hot_base + size_t(mi) * hot_capacity * 2 * ROW_BYTES;
+            for (int r = 0; r < rows; r += PAGE_TOKENS) {
+                const int count = std::min(PAGE_TOKENS, rows - r);
+                auto * v = tmp.data() + size_t(count) * HEAD_DIM;
+                if (!read_layer_kv_bulk(il, r, count, tmp.data(), v) ||
+                    cudaMemcpy(base + size_t(r) * ROW_BYTES, tmp.data(), size_t(count) * ROW_BYTES, cudaMemcpyHostToDevice) != cudaSuccess ||
+                    cudaMemcpy(base + size_t(hot_capacity + r) * ROW_BYTES, v, size_t(count) * ROW_BYTES, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    out_err = "basinkv: failed seeding GPU tier";
+                    reset();
+                    return false;
+                }
+            }
+        }
+    }
+#endif
     out_n_tokens = m_tokens;
     return true;
 }

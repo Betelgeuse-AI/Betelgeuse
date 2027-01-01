@@ -351,7 +351,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
     const auto * hyb_ctx = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx);
     static const int32_t bkv_mt_max = []() {
         const char * e = std::getenv("BEL_NEMO_IQ2_SCALABLE_PREFILL");
-        return (e && std::atoi(e) == 1) ? 512 : 16;
+        if (!e || std::atoi(e) != 1) return 16;
+        return std::getenv("BEL_NEMO_IQ2_TILE") ? 4096 : 512;
     }();
     const bool bkv_mt_ok = nemo_basinkv && n_tokens >= 2 && n_tokens <= bkv_mt_max &&
             (nemo_basinkv->zc_layer_dev_ptr(il) != 0 || nemo_basinkv->is_sub_zc_enabled());
@@ -400,7 +401,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
             ip[4] = il;
             ip[5] = n_kv;
             ip[6] = topk;
-            ip[7] = nemo_idx_inf->has_f16_keys();
+            ip[7] = nemo_idx_inf->tiled_exact() ? 2 : nemo_idx_inf->has_f16_keys();
             ggml_build_forward_expand(gf, indices);
             cb(indices, "indexer_top_k", il);
             if (n_kv <= topk) {
@@ -429,7 +430,19 @@ ggml_tensor * llama_model_nemochonk::graph::build_mqa(llm_graph_input_mem_hybrid
         const int n_args = indices ? 6 : 5;
         const uint64_t zc_layer_ptr = nemo_basinkv->zc_layer_dev_ptr(il);
         ggml_tensor * out = nullptr;
-        if (zc_layer_ptr != 0) {
+        if (n_kv <= nemo_basinkv->hot_rows()) {
+            static char hot_id[] = "nemo_basinkv_mqa_hot";
+            out = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd_head_v, n_head, n_tokens, 1, args, n_args, nullptr, 1, hot_id);
+            int32_t * p = out->op_params + GGML_INTERNAL_OP_PARAMS;
+            const uint64_t fn = reinterpret_cast<uint64_t>(&llama_basinkv::append_hot);
+            const uint64_t self = reinterpret_cast<uint64_t>(nemo_basinkv);
+            std::memcpy(p, &fn, sizeof(fn));
+            std::memcpy(p + 2, &self, sizeof(self));
+            p[4] = il;
+            p[5] = n_kv;
+            p[6] = topk;
+            p[7] = nemo_basinkv->hot_rows();
+        } else if (zc_layer_ptr != 0) {
             static char bkv_zc_op_id[] = "nemo_basinkv_mqa_zc";
             out = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd_head_v, n_head, n_tokens, 1, args, n_args, nullptr, 1, bkv_zc_op_id);
             int32_t * p = out->op_params + GGML_INTERNAL_OP_PARAMS;

@@ -77,6 +77,7 @@ struct llama_context {
     friend void llama_internal_glimmer_reserve(llama_context * ctx, uint32_t rows);
     friend void llama_internal_ctx_invalidate_scheduler(llama_context * ctx);
 
+    void log_mixed_step(uint32_t queued) const;
     void synchronize();
 
     const llama_model   & get_model()   const;

@@ -184,3 +184,24 @@ modified or re-run.
 
 A small DFlash GGUF could not be used for API smoke tests because it requires `ctx_other`; the
 Qwen3.8-27B Q2_K_XL GGUF plus projector was used instead.
+
+## Shared release backlog (Astra, 2026-12-23)
+
+These are future release requirements for Glimmer and NemoChonk, not implementations or release claims in [N09](research/nemochonk/N09.md).
+
+### Continuum: universal persistent KV and prefix cache
+
+- Use `$XDG_CACHE_HOME/betelgeuse/continuum` on Linux, falling back to `~/.cache/betelgeuse/continuum`. Use `%LOCALAPPDATA%\Betelgeuse\Cache\Continuum` on Windows.
+- Enforce a global maximum of 10 GB physical disk allocation across all models and sessions, including staging and metadata, with global eviction and at most seven days of retention.
+- Use content-addressed, session-independent prefix reuse. After an edit reuse only the unchanged prefix. Restore automatically after process restart, reboot or unexpected termination.
+- Write periodic asynchronous checkpoints with atomic manifests, checksums and crash recovery. Ignore incomplete, corrupt, incompatible or invalidated states. Fingerprint model, tokenizer, adapters, KV format and execution compatibility.
+- Preserve exact positions and attention state, including BasinKV, sliding windows and recurrent state where applicable. Test restart, truncation, invalidation and edited conversations against recomputation. Benchmark restore latency against prefill from scratch.
+- Private per-user permissions, no raw prompt logging by default, user controls to disable and clear the cache.
+
+### On-demand GPU vision residency
+
+For Glimmer and NemoChonk, temporarily move enough language weights or expert slots out of VRAM to load the vision encoder and projector. Process images on GPU whenever feasible, retain embeddings, unload both components and restore normal language-model execution even after failures. Measure image encoding latency, migration overhead, peak VRAM and output parity.
+
+### Platform and integration
+
+Track native Windows inference, long-context KV architecture, dynamic LoRA and stable production server and CLI integration. Include adapter changes in Continuum invalidation and exercise both products on Linux and Windows.

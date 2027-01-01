@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <future>
 #include <string>
 #include <vector>
 
@@ -117,6 +118,9 @@ public:
     bool    is_subpage_mode() const { return subpage_mode; }
     bool    is_kv4k_mode() const { return kv4k_mode; }
     bool    is_kv1k_mode() const { return kv1k_mode; }
+    void set_write_gate(io_busy_cb_t gate) { write_gate = gate; }
+    int32_t hot_rows() const { return hot_capacity; }
+    static uint64_t append_hot(void * self, int32_t il, int32_t count, const int64_t * slots, const float * k, const float * v);
     bool    is_zc_enabled() const { return zc_enabled; }
     bool    is_sub_zc_enabled() const { return sub_zc_enabled; }
     bool    is_direct_extent_mode() const { return direct_extent_mode; }
@@ -350,6 +354,11 @@ private:
     std::vector<sub_slot_meta> sub_slots;
     std::vector<int32_t>       free_sub_slots;
     std::vector<uint8_t>       sub_written;  // 0=unwritten, 1=delta ssd_fd, 2=immutable Continuum extent
+    io_busy_cb_t write_gate = nullptr;
+    int32_t hot_capacity = 0;
+    uint8_t * hot_base = nullptr;
+    std::future<bool> hot_write;
+    bool drain_hot();
     uint8_t *                  bulk_io_buf = nullptr;
     size_t                     bulk_io_bytes = 0;
 

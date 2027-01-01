@@ -36,6 +36,7 @@ public:
         uint64_t stage3_ssd_ops  = 0;
         uint64_t stage3_ssd_pg   = 0;
         uint64_t stage3_ssd_bytes = 0;
+        uint64_t delta_bytes = 0;
         double   stage3_io_ms    = 0.0;
         double   stage3_cpu_ms   = 0.0;
         double   total_op_ms     = 0.0;
@@ -83,6 +84,7 @@ public:
     int32_t n_layers() const { return n_mqa; }
     int32_t n_ctx() const { return ctx_cap; }
     int32_t top_k() const { return topk_cap; }
+    bool tiled_exact() const { return tiled; }
     bool has_f16_keys() const { return s2_bits == 16; }
     int32_t gpu_rows_per_layer() const { return gpu_rows; }
     size_t  vram_bytes() const { return total_vram_bytes; }
@@ -140,6 +142,8 @@ public:
                              const int32_t * bnd_idxs, int32_t n_bnd,
                              int32_t * out_topk);
 
+    static int32_t stage_cb(void * self, int32_t il, int32_t start, int32_t count, uint16_t * out);
+
     struct op_cbs {
         int32_t (*append)(void * self_void, int32_t il, int32_t slot, const float * k_cur_f32,
                           const float ** out_d_mu,
@@ -156,6 +160,7 @@ public:
                                 int32_t n_cert, int32_t n_bnd, double op_ms,
                                 double h2d_ms, double s1_ms, double s1_sync_ms,
                                 double s2_ms, double s2_sync_ms, double d2h_ms);
+        int32_t (*stage)(void * self, int32_t il, int32_t start, int32_t count, uint16_t * out);
     };
 
     static const op_cbs * get_op_cbs();
@@ -190,10 +195,12 @@ private:
         void     * dev_err2    = nullptr;
         std::vector<float> mu;
         bool has_mu = false;
+        int32_t end = 0;
         // Overlay of recently appended exact F16 rows (decode path, avoids SSD write per token).
         std::unordered_map<int32_t, std::array<uint16_t, HEAD_DIM>> tail_f16;
     };
 
+    bool cache_exact(int32_t mi, int32_t start, int32_t count, const uint16_t * keys);
     void free_layer_bufs();
     bool alloc_pinned_mapped(size_t bytes, void ** out_host, void ** out_dev);
     void free_pinned_mapped(void * host);
@@ -213,6 +220,7 @@ private:
     int32_t gpu_tiles = 0;
     int32_t host_hi_rows = 0;
     int32_t host_hi_tiles = 0;
+    bool tiled = false;
     int32_t s2_bits = 6;
     size_t  s2_codes_bytes = CODES_BYTES;
     int32_t s2_words = WORDS_6B;

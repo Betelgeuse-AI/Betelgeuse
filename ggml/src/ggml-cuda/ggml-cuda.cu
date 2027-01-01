@@ -3602,6 +3602,7 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
                             std::strcmp(iop_id, "nemo_basinkv_mqa_zc") == 0 ||
                             std::strcmp(iop_id, "nemo_basinkv_mqa_sub_zc") == 0 ||
                             std::strcmp(iop_id, "nemo_basinkv_mqa_sub_zc_mt") == 0 ||
+                            std::strcmp(iop_id, "nemo_basinkv_mqa_hot") == 0 ||
                             std::strcmp(iop_id, "nemo_idx_inf_topk") == 0))) {
             use_cuda_graph = false;
         }

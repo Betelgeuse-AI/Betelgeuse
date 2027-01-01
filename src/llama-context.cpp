@@ -1870,6 +1870,11 @@ llama_context::llama_context(
                         moe_cache->nemo_pager_register_mqa_ssd_layer(il, true);
                     }
                 }
+                if (moe_cache && bkv->hot_rows() && moe_cache->has_mixed_pager()) {
+                    bkv->set_write_gate([](void * user, bool busy) {
+                        static_cast<llama_moe_cache *>(user)->nemo_storage(busy, true);
+                    });
+                }
                 nemo_basinkv = std::move(bkv);
                 const char * idx_env = std::getenv("BEL_NEMO_IDX_INFINITY");
                 if (idx_env && std::atoi(idx_env) != 0) {
@@ -1879,9 +1884,14 @@ llama_context::llama_context(
                     } else if (ssd_path && *ssd_path) {
                         idx_ssd = std::string(ssd_path) + ".idx";
                     }
+                    auto idx_io = [](void * user, bool busy) {
+                        auto * mc = static_cast<llama_moe_cache *>(user);
+                        if (mc && mc->has_mixed_pager()) mc->nemo_storage(busy, false);
+                        else if (mc) mc->nemo_pager_set_kv_io_busy(busy);
+                    };
                     auto inf = std::make_unique<llama_idx_infinity>();
                     if (!inf->init(mqa_layers, int32_t(cparams.n_ctx_seq), int32_t(hparams.indexer_top_k),
-                                   idx_ssd.empty() ? nullptr : idx_ssd.c_str(), io_cb, moe_cache.get())) {
+                                   idx_ssd.empty() ? nullptr : idx_ssd.c_str(), idx_io, moe_cache.get())) {
                         throw std::runtime_error("failed to initialize NemoChonk Lightning Indexer Infinity store");
                     }
                     nemo_idx_inf = std::move(inf);
@@ -2352,6 +2362,19 @@ void llama_context::sched_reserve() {
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 }
 
+void llama_context::log_mixed_step(uint32_t queued) const {
+    static const bool iq_stats = std::getenv("BEL_NEMO_IQ2_STATS") != nullptr;
+    if (iq_stats && moe_cache && moe_cache->has_mixed_pager()) {
+        const auto s = moe_cache->mixed_stats();
+        const auto kv = nemo_basinkv ? nemo_basinkv->get_stats() : llama_basinkv::stats{};
+        const auto idx = nemo_idx_inf ? nemo_idx_inf->get_stats() : llama_idx_infinity::stats{};
+        std::fprintf(stderr, "iq2-stats n=%u gpu=%zu host=%zu dup=%zu gpu_cap=%zu host_cap=%zu expert=%zu kv=%zu idx=%zu kv_w=%zu idx_w=%zu h2d=%zu d2h=%zu wait_us=%zu reused=%d unions=%zu unique=%zu overflow=%zu\n",
+            unsigned(queued), size_t(s.gpu), size_t(s.host), size_t(s.duplicate), size_t(s.gpu_capacity), size_t(s.host_capacity),
+            size_t(s.expert_read), size_t(kv.ssd_read_bytes), size_t(idx.stage3_ssd_bytes), size_t(kv.ssd_write_bytes), size_t(idx.delta_bytes),
+            size_t(s.h2d), size_t(s.d2h), size_t(s.wait_us), int(n_reused), size_t(s.unions), size_t(s.unique), size_t(s.overflow));
+    }
+}
+
 void llama_context::synchronize() {
     if (!active_sched()) {
         return;
@@ -2363,6 +2386,8 @@ void llama_context::synchronize() {
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
     // this should only happen when using batch size 1 to evaluate a batch
+
+    if (n_queued_tokens) log_mixed_step(n_queued_tokens);
 
     // add the evaluation to the stats
     if (n_queued_tokens == 1) {
@@ -4135,7 +4160,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify, llama_
         const bool mixed = moe_cache && moe_cache->has_mixed_pager();
         const bool allow_scalable = mixed && allow_prompt && scalable_env && std::atoi(scalable_env) == 1;
         const bool allow_verify = verify && n_tokens_all >= 2 && n_tokens_all <= 16;
-        const uint32_t max_mt = allow_scalable ? 512u : 16u;
+        const bool tiled = allow_scalable && nemo_idx_inf && nemo_idx_inf->tiled_exact() && nemo_basinkv->hot_rows() && std::getenv("BEL_NEMO_IQ2_TILE");
+        const uint32_t max_mt = tiled ? 4096u : allow_scalable ? 512u : 16u;
         graph_ubatch = mt && (allow_prompt || allow_verify) ? std::min(max_mt, cparams.n_ubatch) : 1u;
     }
     if (nemo_basinkv && !cparams.causal_attn && n_tokens_all > graph_ubatch) {
@@ -4163,6 +4189,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify, llama_
     if (t_compute_start_us == 0) {
         t_compute_start_us = ggml_time_us();
     }
+    if (!n_queued_tokens && n_tokens_all > 1) log_mixed_step(0);
     n_queued_tokens += n_tokens_all;
 
     output_swaps.clear();
@@ -4840,6 +4867,11 @@ uint32_t llama_context::graph_max_nodes() const {
     // which the per-tensor estimates above do not cover for models with few tensors per layer
     if (cparams.moe_cache_size > 0) {
         res += 32u*model.hparams.n_layer_all;
+        if (const char * e = std::getenv("BEL_NEMO_IQ2_TILE"); e && model.arch == LLM_ARCH_NEMOCHONK) {
+            const uint32_t tile = std::clamp(std::atoi(e), 16, 512);
+            const uint32_t blocks = (std::min(4096u, cparams.n_ubatch) + tile - 1) / tile;
+            res += 40u * model.hparams.n_layer_all * blocks;
+        }
     }
 
     // a quantized KV cache may rotate Q and K (K cache) and V and the attention output (V cache) of each layer,

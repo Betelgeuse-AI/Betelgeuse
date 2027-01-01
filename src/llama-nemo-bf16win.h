@@ -12,8 +12,7 @@ struct ggml_tensor;
 // Packed BF16 exponent-window copies of selected dense weights, resident on
 // the device each source tensor belongs to. Originals stay where the loader
 // put them (the caller keeps them on the host buffer; see common.cpp env
-// overrides) so enabling this never holds both copies on device. Every
-// packed matrix is verified byte-exact against its source before upload.
+// overrides) so enabling this never holds both copies on device. BF16 packing is exact. N09 INT8 quantization is lossy.
 struct llama_nemo_bf16win_entry {
     ggml_tensor * raw     = nullptr; // I8 [rows*padded]
     ggml_tensor * codes   = nullptr; // I8
@@ -26,6 +25,8 @@ struct llama_nemo_bf16win_entry {
     bool          row_off = false; // offsets holds 1 uint32 per row instead of 1 per 256-block.
     int32_t       row_base_off = -1; // >=0: per-row base table offset in escapes tensor.
     int           group   = 0; // Nonzero for the experimental INT8 path.
+    int           bits    = 0;
+    bool          dp4a    = false;
 };
 
 class llama_nemo_bf16win {

@@ -44,6 +44,7 @@ struct idx_inf_op_cbs {
     idx_inf_append_cb_t append;
     idx_inf_verify_cb_t verify;
     idx_inf_stats_cb_t  record_stats;
+    int32_t (*stage)(void *, int32_t, int32_t, int32_t, uint16_t *);
 };
 
 __device__ __forceinline__ uint32_t idx_f_to_ord(float v) {
@@ -239,6 +240,7 @@ struct alignas(64) idx_radix_state {
 };
 
 __global__ void idx_radix_init_k(idx_radix_state * st, int32_t k) {
+    st += blockIdx.y;
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         st->prefix = 0;
         st->prefix_mask = 0;
@@ -251,6 +253,9 @@ __global__ void idx_radix_hist_k(
         const idx_radix_state * __restrict__ st,
         int32_t * __restrict__ hists,
         int32_t n, int32_t n_blocks, int shift) {
+    st += blockIdx.y;
+    src += size_t(blockIdx.y) * n;
+    hists += size_t(blockIdx.y) * n_blocks * IDX_INF_RADIX_BINS;
     __shared__ int32_t h[IDX_INF_RADIX_BINS];
     const int tid = threadIdx.x;
     h[tid] = 0;
@@ -272,6 +277,8 @@ __global__ void idx_radix_sel_k(
         const int32_t * __restrict__ hists,
         idx_radix_state * __restrict__ st,
         int32_t n_blocks, int shift) {
+    st += blockIdx.y;
+    hists += size_t(blockIdx.y) * n_blocks * IDX_INF_RADIX_BINS;
     __shared__ int32_t h[IDX_INF_RADIX_BINS];
     const int tid = threadIdx.x;
     int32_t sum = 0;
@@ -292,21 +299,22 @@ __global__ void idx_radix_sel_k(
 
 __global__ void idx_radix_extract_k(const idx_radix_state * __restrict__ st, float * __restrict__ out_thr) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
-        *out_thr = idx_ord_to_f(st->prefix);
+        out_thr[blockIdx.y] = idx_ord_to_f(st[blockIdx.y].prefix);
     }
 }
 
 static void idx_select_kth_largest(
         const float * d_src, int32_t n, int32_t k,
         idx_radix_state * d_state, int32_t * d_hists, float * d_out_thr,
-        cudaStream_t stream) {
+        cudaStream_t stream, int queries = 1) {
+    const dim3 grid(1, queries);
     const int32_t nb = std::min<int32_t>(IDX_INF_RADIX_BLOCKS, std::max<int32_t>(1, (n + 1023) / 1024));
-    idx_radix_init_k<<<1, 1, 0, stream>>>(d_state, k);
+    idx_radix_init_k<<<grid, 1, 0, stream>>>(d_state, k);
     for (int shift = 24; shift >= 0; shift -= 8) {
-        idx_radix_hist_k<<<nb, 256, 0, stream>>>(d_src, d_state, d_hists, n, nb, shift);
-        idx_radix_sel_k<<<1, 256, 0, stream>>>(d_hists, d_state, nb, shift);
+        idx_radix_hist_k<<<dim3(nb, queries), 256, 0, stream>>>(d_src, d_state, d_hists, n, nb, shift);
+        idx_radix_sel_k<<<grid, 256, 0, stream>>>(d_hists, d_state, nb, shift);
     }
-    idx_radix_extract_k<<<1, 1, 0, stream>>>(d_state, d_out_thr);
+    idx_radix_extract_k<<<grid, 1, 0, stream>>>(d_state, d_out_thr);
 }
 
 __global__ void idx_compact_stage1_k(
@@ -824,6 +832,93 @@ __global__ void idx_inf_exact_f16_score_k(
     }
 }
 
+__global__ void idx_cache_keys_k(const float * keys, const int64_t * slots, __half * hot, int rows) {
+    const int64_t slot = slots[blockIdx.x];
+    if (slot >= 0 && slot < rows) {
+        hot[slot * IDX_INF_D + threadIdx.x] = __float2half_rn(keys[blockIdx.x * IDX_INF_D + threadIdx.x]);
+    }
+}
+
+// One warp per head. Transpose 32 keys in shared memory and reuse them for up to four queries.
+template<int Q>
+__global__ void idx_tiled_score_k(const float * q, const float * w, const __half * mask, size_t mask_stride,
+        const __half * keys, int first, int count, int n, int batch, float * scores) {
+    __shared__ float sk[32][IDX_INF_D + 1];
+    __shared__ float partial[Q][IDX_INF_H][32];
+    const int lane = threadIdx.x % 32;
+    const int head = threadIdx.x / 32;
+    const int base = 32 * blockIdx.x;
+    const int row = base + lane;
+    const int t0 = Q * blockIdx.y;
+    for (int i = threadIdx.x; i < 32 * IDX_INF_D / 8; i += 128) {
+        const int key = i / (IDX_INF_D / 8);
+        const int d = (i * 8) % IDX_INF_D;
+        if (base + key < count) {
+            const uint4 v = *reinterpret_cast<const uint4 *>(keys + size_t(base + key) * IDX_INF_D + d);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) sk[key][d + j] = __half2float(reinterpret_cast<const __half *>(&v)[j]);
+        }
+    }
+    __syncthreads();
+    float dot[Q] = {};
+    if (row < count) {
+#pragma unroll 8
+        for (int d = 0; d < IDX_INF_D; ++d) {
+            const float k = sk[lane][d];
+#pragma unroll
+            for (int t = 0; t < Q; ++t) {
+                if (t0 + t < batch) {
+                    const float a = q[((t0 + t) * IDX_INF_H + head) * IDX_INF_D + d];
+                    dot[t] = __fadd_rn(dot[t], __fmul_rn(a, k));
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < Q; ++t) partial[t][head][lane] = dot[t];
+    __syncthreads();
+    const int query = t0 + head;
+    if (head < Q && query < batch && row < count) {
+        float score = 0;
+#pragma unroll
+        for (int h = 0; h < IDX_INF_H; ++h) {
+            const float v = partial[head][h][lane];
+            if (v > 0) score = __fadd_rn(score, __fmul_rn(v, w[query * IDX_INF_H + h]));
+        }
+        const int slot = first + row;
+        scores[size_t(query) * n + slot] = isfinite(__half2float(mask[query * mask_stride + slot])) ? score : -INFINITY;
+    }
+}
+
+struct idx_stage_ring {
+    static constexpr int rows = 4096;
+    __half * host[2] = {};
+    cudaEvent_t done[2] = {};
+    int next = 0;
+
+    ~idx_stage_ring() {
+        for (int i = 0; i < 2; ++i) {
+            if (done[i]) {
+                cudaEventSynchronize(done[i]);
+                cudaEventDestroy(done[i]);
+                cudaFreeHost(host[i]);
+            }
+        }
+    }
+
+    int acquire() {
+        const int i = next;
+        next ^= 1;
+        if (!done[i]) {
+            CUDA_CHECK(cudaHostAlloc(&host[i], rows * IDX_INF_D * sizeof(__half), cudaHostAllocMapped));
+            CUDA_CHECK(cudaEventCreateWithFlags(&done[i], cudaEventDisableTiming));
+        } else {
+            CUDA_CHECK(cudaEventSynchronize(done[i]));
+        }
+        return i;
+    }
+};
+
 // Single-CTA exact top-k selection and deterministic (score desc, slot asc) bitonic sort for topk <= 2048.
 __global__ __launch_bounds__(1024) void idx_inf_exact_topk_sort_k(
         const float * __restrict__ scores,
@@ -831,7 +926,11 @@ __global__ __launch_bounds__(1024) void idx_inf_exact_topk_sort_k(
         const float * __restrict__ d_tau,
         int32_t n_kv,
         int32_t topk,
-        int32_t * __restrict__ out_topk) {
+        int32_t * __restrict__ out_topk, size_t mask_stride = 0) {
+    scores += size_t(blockIdx.x) * n_kv;
+    mask_f16 += size_t(blockIdx.x) * mask_stride;
+    d_tau += blockIdx.x;
+    out_topk += size_t(blockIdx.x) * topk;
     __shared__ uint64_t kv[2048];
     __shared__ int32_t cnt_gt;
     __shared__ int32_t cnt_eq;
@@ -1126,7 +1225,8 @@ __global__ __launch_bounds__(256, 2) void idx_inf_stage1_mt_kernel(
 static int64_t nemo_idx_inf_max_b() {
     static const int64_t v = []() -> int64_t {
         const char * e = std::getenv("BEL_NEMO_IQ2_SCALABLE_PREFILL");
-        return (e && std::atoi(e) == 1) ? 512 : 16;
+        if (!e || std::atoi(e) != 1) return 16;
+        return std::getenv("BEL_NEMO_IQ2_TILE") ? 4096 : 512;
     }();
     return v;
 }
@@ -1187,7 +1287,8 @@ void nemo_idx_inf_topk_forward(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         const char * e = std::getenv("BEL_NEMO_IDX_GPU_EXACT");
         return e && std::atoi(e) != 0;
     }();
-    const bool exact = use_gpu_exact && p[7] && n_kv <= 8192 && topk <= 2048;
+    const bool tiled = p[7] == 2;
+    const bool exact = tiled || (use_gpu_exact && p[7] && n_kv <= 8192 && topk <= 2048);
     const int32_t B = (int32_t) dst->ne[1];
     constexpr int32_t MT_QT = 4;
     if (B > h_b_cap) {
@@ -1200,7 +1301,7 @@ void nemo_idx_inf_topk_forward(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     if (!h_cnt) {
         CUDA_CHECK(cudaHostAlloc(&h_cnt, 4 * sizeof(int32_t), cudaHostAllocDefault));
     }
-    if (need_select) {
+    if (need_select && !tiled) {
         const int32_t lb_mult = (B > 1 && !exact) ? MT_QT : 1;
         if (n_kv * lb_mult > d_kv_cap) {
             if (d_lb1) { cudaFree(d_lb1); cudaFree(d_ub1); }
@@ -1274,6 +1375,57 @@ void nemo_idx_inf_topk_forward(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         const int32_t app_rc = app_cb(self, il, int32_t(h_slot[t]), h_ik + size_t(t) * IDX_INF_D,
                 &d_mu, &d_c1, &d_m1, &h_c1, &h_m1, &h_c2, &h_e2, &gpu_rows, &ctx_cap, &s2_bits);
         GGML_ASSERT(app_rc == 0);
+    }
+
+    if (tiled) {
+        GGML_ASSERT(s2_bits == 16 && cbs->stage && n_kv <= ctx_cap && ctx_cap <= 1048576 && topk <= 2048);
+        if (gpu_rows) {
+            idx_cache_keys_k<<<B, IDX_INF_D, 0, stream>>>((const float *) dst->src[2]->data,
+                    (const int64_t *) dst->src[3]->data, (__half *) d_c1, gpu_rows);
+        }
+        if (!need_select) return;
+
+        const int hot = std::min(n_kv, cbs->stage(self, il, 0, 0, nullptr));
+        GGML_ASSERT(hot >= std::min(gpu_rows, n_kv));
+        const size_t stride = dst->src[4]->nb[1] / sizeof(__half);
+        const int tile = std::min({ B, 32, (4 * 1024 * 1024) / n_kv });
+        ggml_cuda_pool_alloc<float> scores(ctx.pool(), size_t(tile) * n_kv);
+        ggml_cuda_pool_alloc<idx_radix_state> states(ctx.pool(), tile);
+        ggml_cuda_pool_alloc<int32_t> hists(ctx.pool(), tile * IDX_INF_RADIX_BLOCKS * IDX_INF_RADIX_BINS);
+        ggml_cuda_pool_alloc<float> tau(ctx.pool(), tile);
+        for (int t = 0; t < B; t += tile) {
+            const int nq = std::min(tile, B - t);
+            const auto * q = (const float *) dst->src[0]->data + t * IDX_INF_H * IDX_INF_D;
+            const auto * w = (const float *) dst->src[1]->data + t * IDX_INF_H;
+            const auto * mask = (const __half *) dst->src[4]->data + size_t(t) * stride;
+            auto scan = [&](const __half * keys, int first, int count) {
+                if (!count) return;
+                const dim3 grid((count + 31) / 32, (nq + 3) / 4);
+                if (nq == 1) {
+                    idx_tiled_score_k<1><<<grid, 128, 0, stream>>>(q, w, mask, stride, keys, first, count, n_kv, nq, scores.get());
+                } else {
+                    idx_tiled_score_k<4><<<grid, 128, 0, stream>>>(q, w, mask, stride, keys, first, count, n_kv, nq, scores.get());
+                }
+            };
+            scan((const __half *) d_c1, 0, std::min(n_kv, gpu_rows));
+            if (hot > gpu_rows) scan((const __half *) h_c2, gpu_rows, hot - gpu_rows);
+            for (int first = hot; first < n_kv; first += idx_stage_ring::rows) {
+                static thread_local idx_stage_ring ring;
+                const int i = ring.acquire();
+                const int count = std::min(n_kv - first, idx_stage_ring::rows);
+                GGML_ASSERT(cbs->stage(self, il, first, count, (uint16_t *) ring.host[i]) == 0);
+                __half * dev = nullptr;
+                CUDA_CHECK(cudaHostGetDevicePointer(&dev, ring.host[i], 0));
+                scan(dev, first, count);
+                CUDA_CHECK(cudaEventRecord(ring.done[i], stream));
+            }
+            idx_select_kth_largest(scores.get(), n_kv, topk, states.get(), hists.get(), tau.get(), stream, nq);
+            idx_inf_exact_topk_sort_k<<<nq, 1024, 0, stream>>>(scores.get(), mask, tau.get(), n_kv, topk,
+                    (int32_t *) dst->data + size_t(t) * topk, stride);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        if (st_cb) st_cb(self, 0, n_kv, topk, 0, ms_since(t0_wall), t_h2d_ms, 0, 0, 0, 0, 0);
+        return;
     }
 
     if (!need_select) {

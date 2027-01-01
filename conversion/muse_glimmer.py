@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import numpy as np
 from typing import Any, Iterable, TYPE_CHECKING
 
 import torch
@@ -8,7 +9,7 @@ import torch
 if TYPE_CHECKING:
     from torch import Tensor
 
-from .base import MmprojModel, ModelBase, TextModel, gguf
+from .base import LazyTorchTensor, MmprojModel, ModelBase, TextModel, gguf
 
 
 def _unpermute_for_rope(tensor: "Tensor", n_heads: int) -> "Tensor":
@@ -112,6 +113,71 @@ class MuseGlimmerVisionModel(MmprojModel):
             return None
         return super().filter_tensors((name, gen))
 
+    def index_tensors(self, remote_hf_model_id=None):
+        """Repack the vision tower's affine INT4 and symmetric INT8 blocks without requantizing."""
+        self._packed_vision_tensors = {}
+        tensors = super().index_tensors(remote_hf_model_id)
+        for name in list(tensors):
+            if not name.startswith("model.vision_tower."):
+                continue
+            if name.endswith(".weight_packed"):
+                stem = name.removesuffix("_packed")
+                scale_name, min_name = stem + "_scale", stem + "_min"
+                if scale_name not in tensors or min_name not in tensors:
+                    raise ValueError(f"incomplete packed INT4 vision layer: {stem}")
+                self._packed_vision_tensors[stem] = (
+                    "q4_1", tensors.pop(name), tensors.pop(scale_name), tensors.pop(min_name))
+                tensors[stem] = lambda: torch.empty((1,), dtype=torch.float32)
+
+        for name in list(tensors):
+            if not name.startswith("model.vision_tower.layers.") or not name.endswith(".weight"):
+                continue
+            scale_name = name.removesuffix(".weight") + ".weight_scale"
+            if scale_name in tensors:
+                self._packed_vision_tensors[name] = ("q8_0", tensors[name], tensors.pop(scale_name), None)
+                tensors[name] = lambda: torch.empty((1,), dtype=torch.float32)
+        return tensors
+
+    def _write_packed_vision_tensor(self, name, quant):
+        kind, weight_gen, scale_gen, min_gen = quant
+        if kind == "q4_1":
+            packed = LazyTorchTensor.to_eager(weight_gen()).contiguous()
+            scale = LazyTorchTensor.to_eager(scale_gen()).contiguous()
+            minimum = LazyTorchTensor.to_eager(min_gen()).contiguous()
+            rows, packed_cols = packed.shape
+            cols = packed_cols * 2
+            if cols % 32:
+                raise ValueError(f"INT4 vision row is not divisible by 32: {name}")
+            q = torch.stack((packed & 0x0F, packed >> 4), dim=-1).reshape(rows, cols)
+            if ".attn.q_proj." in name or ".attn.k_proj." in name:
+                heads = int(self.hparams_vision["num_attention_heads"])
+                q = _unpermute_for_rope(q, heads)
+                scale = _unpermute_for_rope(scale, heads)
+                minimum = _unpermute_for_rope(minimum, heads)
+            groups = cols // 32
+            q = q.reshape(rows, groups, 32).to(torch.uint8).numpy()
+            qs = q[:, :, :16] | (q[:, :, 16:] << 4)
+            raw = np.empty((rows, groups, 20), dtype=np.uint8)
+            raw[:, :, 0:2] = scale.numpy().astype("<f2", copy=False).view(np.uint8).reshape(rows, groups, 2)
+            raw[:, :, 2:4] = minimum.numpy().astype("<f2", copy=False).view(np.uint8).reshape(rows, groups, 2)
+            raw[:, :, 4:20] = qs
+            qtype = gguf.GGMLQuantizationType.Q4_1
+        else:
+            weight = LazyTorchTensor.to_eager(weight_gen()).contiguous()
+            scale = LazyTorchTensor.to_eager(scale_gen()).contiguous()
+            rows, cols = weight.shape
+            if cols % 32:
+                raise ValueError(f"INT8 vision row is not divisible by 32: {name}")
+            groups = cols // 32
+            raw = np.empty((rows, groups, 34), dtype=np.uint8)
+            raw[:, :, 0:2] = scale.numpy().astype("<f2", copy=False).view(np.uint8).reshape(rows, groups, 2)
+            raw[:, :, 2:34] = weight.view(torch.uint8).numpy().reshape(rows, groups, 32)
+            qtype = gguf.GGMLQuantizationType.Q8_0
+
+        raw = raw.reshape(rows, -1)
+        out_name = self.map_tensor_name(name)
+        self.gguf_writer.add_tensor(out_name, raw, raw_dtype=qtype)
+
     # 3-layer projector MLP
     _MM_MLP_MAP = {
         "model.vision_adapter.fc1": (gguf.MODEL_TENSOR.V_MMPROJ, 0),
@@ -121,6 +187,9 @@ class MuseGlimmerVisionModel(MmprojModel):
 
     def modify_tensors(self, data_torch, name, bid):
         assert self.hparams_vision is not None
+        if name in self._packed_vision_tensors:
+            self._write_packed_vision_tensor(name, self._packed_vision_tensors[name])
+            return
         if ".attn.q_proj." in name or ".attn.k_proj." in name:
             n_heads = int(self.hparams_vision["num_attention_heads"])
             data_torch = _unpermute_for_rope(data_torch, n_heads)

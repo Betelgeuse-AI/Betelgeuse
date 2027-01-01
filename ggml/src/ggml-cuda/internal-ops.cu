@@ -924,6 +924,86 @@ static void nemo_bf16win_mm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     }
 }
 
+// Group maxima are BF16 magnitudes. Pulsar stores their integer deltas in a separate bit stream.
+static __device__ __forceinline__ float nemo_i8_scale(const uint32_t * scales, int group, int bits, int base) {
+    const unsigned bit = (unsigned) group * bits;
+    const unsigned pair = __funnelshift_r(scales[bit / 32], scales[bit / 32 + 1], bit % 32);
+    const unsigned code = pair & ((1u << bits) - 1);
+    return __uint_as_float((code ? base + code : 0u) << 16) * (1.0f / 127.0f);
+}
+
+template<bool dp4a>
+static __global__ void nemo_i8_mm_kernel(const int * __restrict__ weights, const uint32_t * __restrict__ scales,
+        const float4 * __restrict__ x, float * __restrict__ dst, int rows, int cols, int group, int bits, int base) {
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (row >= rows) {
+        return;
+    }
+    const int lane = threadIdx.x % 32;
+    float dot = 0.0f;
+#pragma unroll 4
+    for (int c = lane; c < cols / 4; c += 32) {
+        const int i = row * (cols / 4) + c;
+        const float scale = nemo_i8_scale(scales, group == 32 ? i / 8 : row, bits, base);
+        const int q = weights[i];
+        const float4 a = x[blockIdx.y * (cols / 4) + c];
+        if (dp4a) {
+            float m = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w)));
+#pragma unroll
+            for (int s = 4; s; s >>= 1) {
+                m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, s));
+            }
+            const float inv = m > 0 ? 127.0f / m : 0.0f;
+            const int v = (__float2int_rn(a.x * inv) & 255) | ((__float2int_rn(a.y * inv) & 255) << 8) |
+                          ((__float2int_rn(a.z * inv) & 255) << 16) | ((unsigned) __float2int_rn(a.w * inv) << 24);
+            dot = fmaf(float(__dp4a(q, v, 0)), scale * (m / 127.0f), dot);
+        } else {
+            float sum = float(int8_t(q)) * a.x;
+            sum = fmaf(float(int8_t(q >> 8)), a.y, sum);
+            sum = fmaf(float(int8_t(q >> 16)), a.z, sum);
+            sum = fmaf(float(int8_t(q >> 24)), a.w, sum);
+            dot = fmaf(sum, scale, dot);
+        }
+    }
+    for (int offset = 16; offset; offset >>= 1) {
+        dot += __shfl_down_sync(0xffffffffu, dot, offset);
+    }
+    if (lane == 0) {
+        dst[blockIdx.y * rows + row] = dot;
+    }
+}
+
+static bool nemo_i8_supported(const ggml_tensor * op) {
+    const auto * x = op->src[0];
+    const auto * w = op->src[1];
+    const auto * scales = op->src[2];
+    const int * p = op->op_params + GGML_INTERNAL_OP_PARAMS;
+    return x && w && scales && ggml_is_matrix(x) && ggml_is_matrix(op) && ggml_is_contiguous(x) &&
+        ggml_is_contiguous(op) && ggml_is_contiguous(w) && ggml_is_contiguous(scales) &&
+        x->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && w->type == GGML_TYPE_I8 && scales->type == GGML_TYPE_I32 &&
+        x->ne[0] > 0 && x->ne[0] % 128 == 0 && x->ne[1] >= 0 && x->ne[1] <= 65535 && op->ne[1] == x->ne[1] &&
+        op->ne[0] > 0 && op->ne[0] <= INT32_MAX / x->ne[0] && ggml_nelements(w) == op->ne[0] * x->ne[0] &&
+        ggml_nelements(x) <= INT32_MAX && ggml_nelements(op) <= INT32_MAX && (p[0] == 32 || p[0] == x->ne[0]) &&
+        p[1] > 0 && p[1] <= 16 && ggml_nelements(scales) >= (ggml_nelements(w) / p[0] * p[1] + 31) / 32 + 1;
+}
+
+static void nemo_i8_mm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (ggml_is_empty(dst)) {
+        return;
+    }
+    const int * p = dst->op_params + GGML_INTERNAL_OP_PARAMS;
+    const dim3 grid((dst->ne[0] + 3) / 4, dst->ne[1]);
+    auto launch = [&](auto dp4a) {
+        nemo_i8_mm_kernel<decltype(dp4a)::value><<<grid, 128, 0, ctx.stream()>>>(
+            (const int *) dst->src[1]->data, (const uint32_t *) dst->src[2]->data, (const float4 *) dst->src[0]->data,
+            (float *) dst->data, dst->ne[0], dst->src[0]->ne[0], p[0], p[1], p[2]);
+    };
+    if (p[3]) {
+        launch(std::true_type{});
+    } else {
+        launch(std::false_type{});
+    }
+}
 
 using nemo_basinkv_cb_t = int32_t (*)(
         void * self_void, int32_t il, int32_t slot, int32_t n_kv,
@@ -1040,7 +1120,8 @@ __global__ void nemo_basinkv_mqa_f16_kernel(
 static int64_t nemo_bkv_mt_max() {
     static const int64_t v = []() -> int64_t {
         const char * e = std::getenv("BEL_NEMO_IQ2_SCALABLE_PREFILL");
-        return (e && std::atoi(e) == 1) ? 512 : 16;
+        if (!e || std::atoi(e) != 1) return 16;
+        return std::getenv("BEL_NEMO_IQ2_TILE") ? 4096 : 512;
     }();
     return v;
 }
@@ -1498,6 +1579,10 @@ __global__ void nemo_basinkv_mqa_zc_reduce_kernel(
         const float * __restrict__ part_l,
         const float * __restrict__ part_acc,
         float * __restrict__ out) {
+    part_m += blockIdx.y * SPLIT_K * 16;
+    part_l += blockIdx.y * SPLIT_K * 16;
+    part_acc += blockIdx.y * SPLIT_K * 16 * 256;
+    out += blockIdx.y * 16 * 256;
     constexpr int D = 256;
     const int h = blockIdx.x;
     const int d = threadIdx.x;
@@ -1583,7 +1668,16 @@ __global__ __launch_bounds__(256, 2) void nemo_basinkv_mqa_sub_zc_splitk_kernel(
         float * __restrict__ part_m,           // [SPLIT_K, 16]
         float * __restrict__ part_l,           // [SPLIT_K, 16]
         float * __restrict__ part_acc,         // [SPLIT_K, 16, 256]
-        int K, float scale) {
+        int K, float scale, const int * lengths = nullptr) {
+    if (lengths) {
+        q += blockIdx.y * 16 * 256;
+        k_refs += blockIdx.y * K;
+        v_refs += blockIdx.y * K;
+        part_m += blockIdx.y * SPLIT_K * 16;
+        part_l += blockIdx.y * SPLIT_K * 16;
+        part_acc += blockIdx.y * SPLIT_K * 16 * 256;
+        K = lengths[blockIdx.y];
+    }
     constexpr int D = 256;
     constexpr int TILE = 8;
     constexpr float LOG2E = 1.4426950408889634f;
@@ -1714,6 +1808,94 @@ __global__ __launch_bounds__(256, 2) void nemo_basinkv_mqa_sub_zc_splitk_kernel(
         oa0[d] = acc0[i];
         oa1[d] = acc1[i];
     }
+}
+
+// Keep the slot order of the CPU gather, including padding and tree masks.
+__global__ void nemo_hot_refs(const float * k, const float * v, const int64_t * slots,
+        const __half * mask, size_t mask_stride, const int32_t * ids, size_t id_stride,
+        __half * pool, int capacity, int n_kv, int topk, uint32_t * kr, uint32_t * vr, int * lengths) {
+    const int t = blockIdx.x;
+    const int lane = threadIdx.x;
+    const int64_t slot = slots[t];
+    if (slot < 0 || slot >= capacity) asm("trap;");
+    pool[slot * 256 + lane] = __float2half_rn(k[t * 256 + lane]);
+    pool[(slot + capacity) * 256 + lane] = __float2half_rn(v[t * 256 + lane]);
+    if (lane >= 32) return;
+    int n = 0;
+    for (int base = 0; base < min(topk, n_kv); base += 32) {
+        const int rank = base + lane;
+        const int row = ids && rank < topk ? ids[t * id_stride + rank] : rank;
+        const bool keep = rank < topk && row >= 0 && row < n_kv && isfinite(__half2float(mask[t * mask_stride + row]));
+        const unsigned bits = __ballot_sync(0xffffffffu, keep);
+        if (keep) {
+            const int pos = t * topk + n + __popc(bits & ((1u << lane) - 1u));
+            kr[pos] = row;
+            vr[pos] = row + capacity;
+        }
+        n += __popc(bits);
+    }
+    if (!lane) lengths[t] = n;
+}
+
+static int nemo_physical_tile() {
+    static const int tile = [] {
+        const char * value = std::getenv("BEL_NEMO_IQ2_TILE");
+        return value ? std::clamp(std::atoi(value), 16, 512) : 512;
+    }();
+    return tile;
+}
+
+static void nemo_basinkv_mqa_hot_forward(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    using append_fn = uint64_t (*)(void *, int32_t, int32_t, const int64_t *, const float *, const float *);
+    const int * p = dst->op_params + GGML_INTERNAL_OP_PARAMS;
+    append_fn append;
+    void * store;
+    memcpy(&append, p, sizeof(append));
+    memcpy(&store, p + 2, sizeof(store));
+    const int il = p[4], n_kv = p[5], topk = p[6], capacity = p[7];
+    const int batch = int(dst->ne[2]);
+    GGML_ASSERT(append && store && n_kv <= capacity && n_kv > 0 && topk > 0 && topk <= 2048);
+    GGML_ASSERT(dst->src[4]->ne[0] == n_kv && (n_kv <= topk || (dst->src[5] && dst->src[5]->ne[0] == topk)));
+    const size_t stride = dst->src[4]->nb[1] / sizeof(__half);
+    const size_t is = dst->src[5] ? dst->src[5]->nb[1] / sizeof(int32_t) : 0;
+    constexpr int splits = 16;
+    const int tile = std::min(nemo_physical_tile(), batch);
+    const int rows = std::min(32, tile);
+    ggml_cuda_pool_alloc<uint32_t> refs(ctx.pool(), 2 * tile * topk);
+    ggml_cuda_pool_alloc<int> lengths(ctx.pool(), tile);
+    ggml_cuda_pool_alloc<float> part(ctx.pool(), rows * splits * 16 * 258);
+    auto * m = part.get();
+    auto * l = m + rows * splits * 16;
+    auto * acc = l + rows * splits * 16;
+    auto stream = ctx.stream();
+    static thread_local float * host = nullptr;
+    if (!host) CUDA_CHECK(cudaHostAlloc(&host, 512 * (512 * sizeof(float) + sizeof(int64_t)), cudaHostAllocDefault));
+    auto * slots = reinterpret_cast<int64_t *>(host + 512 * 512);
+    for (int first = 0; first < batch; first += tile) {
+        const int n = std::min(tile, batch - first);
+        const auto * k = (const float *) dst->src[1]->data + first * 256;
+        const auto * v = (const float *) dst->src[2]->data + first * 256;
+        const auto * keys = (const int64_t *) dst->src[3]->data + first;
+        CUDA_CHECK(cudaMemcpyAsync(host, k, n * 256 * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(host + n * 256, v, n * 256 * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(slots, keys, n * sizeof(int64_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        auto * pool = reinterpret_cast<uint8_t *>(append(store, il, n, slots, host, host + n * 256));
+        GGML_ASSERT(pool);
+        nemo_hot_refs<<<n, 256, 0, stream>>>(k, v, keys, (const __half *) dst->src[4]->data + first * stride, stride,
+            is ? (const int32_t *) dst->src[5]->data + first * is : nullptr, is, (__half *) pool, capacity, n_kv, topk,
+            refs.get(), refs.get() + tile * topk, lengths.get());
+        for (int r = 0; r < n; r += rows) {
+            const int count = std::min(rows, n - r);
+            const int offset = (first + r) * 16 * 256;
+            nemo_basinkv_mqa_sub_zc_splitk_kernel<splits><<<dim3(splits, count), 256, 0, stream>>>(
+                (const float *) dst->src[0]->data + offset, pool, refs.get() + r * topk, refs.get() + (tile + r) * topk,
+                m, l, acc, topk, 0.0625f, lengths.get() + r);
+            nemo_basinkv_mqa_zc_reduce_kernel<splits><<<dim3(16, count), 256, 0, stream>>>(
+                m, l, acc, (float *) dst->data + offset);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 static void nemo_basinkv_mqa_sub_zc_forward(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -1852,7 +2034,27 @@ static void nemo_basinkv_mqa_sub_zc_mt_forward(ggml_backend_cuda_context & ctx, 
     const int32_t n_kv  = p[5];
     const int32_t topk  = p[6];
     const int32_t B     = p[7];
-    GGML_ASSERT(cbs && cbs->mt && cbs->single && B >= 2 && B <= nemo_bkv_mt_max());
+    GGML_ASSERT(cbs && cbs->mt && cbs->single && B >= 1 && B <= nemo_bkv_mt_max());
+    const int tile = nemo_physical_tile();
+    if (B > tile) {
+        for (int offset = 0; offset < B; offset += tile) {
+            const int count = std::min(tile, B - offset);
+            ggml_tensor part = *dst;
+            part.data = (char *) dst->data + offset * dst->nb[2];
+            part.ne[2] = count;
+            part.op_params[GGML_INTERNAL_OP_PARAMS + 7] = count;
+            ggml_tensor args[6];
+            for (int i = 0; i < 6 && dst->src[i]; ++i) {
+                const int dim = i < 3 ? 2 : i == 3 ? 0 : 1;
+                args[i] = *dst->src[i];
+                args[i].data = (char *) args[i].data + offset * args[i].nb[dim];
+                args[i].ne[dim] = count;
+                part.src[i] = &args[i];
+            }
+            nemo_basinkv_mqa_sub_zc_mt_forward(ctx, &part);
+        }
+        return;
+    }
     GGML_ASSERT(dst->src[4]->ne[0] == n_kv && dst->src[4]->ne[1] == B);
 
     constexpr int SPLIT_K = 16;
@@ -2069,8 +2271,10 @@ extern void nemo_idx_inf_topk_forward(ggml_backend_cuda_context & ctx, ggml_tens
 
 static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_saxpy", ggml_cuda_internal_saxpy_supported, ggml_cuda_internal_saxpy },
+    { "nemo_i8_mm", nemo_i8_supported, nemo_i8_mm },
     { "nemo_basinkv_mqa", nemo_basinkv_mqa_supported, nemo_basinkv_mqa_forward },
     { "nemo_basinkv_mqa_sub_zc", nemo_basinkv_mqa_supported, nemo_basinkv_mqa_sub_zc_forward },
+    { "nemo_basinkv_mqa_hot", nemo_basinkv_mqa_mt_supported, nemo_basinkv_mqa_hot_forward },
     { "nemo_basinkv_mqa_sub_zc_mt", nemo_basinkv_mqa_mt_supported, nemo_basinkv_mqa_sub_zc_mt_forward },
     { "nemo_basinkv_mqa_zc", nemo_basinkv_mqa_mt_supported, nemo_basinkv_mqa_zc_forward },
     { "nemo_idx_inf_topk", nemo_idx_inf_topk_supported, nemo_idx_inf_topk_forward },

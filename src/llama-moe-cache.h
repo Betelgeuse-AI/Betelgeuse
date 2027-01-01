@@ -184,6 +184,13 @@ public:
     bool nemo_pager_borrow(nemo_borrow_info & out) const;
     void nemo_pager_invalidate_gpu(nemo_restore_stats * stats = nullptr);
     void nemo_pager_restore_seeded(const void * seed_entries_vec, nemo_restore_stats * stats = nullptr);
+    struct mixed_sample {
+        uint64_t expert_read = 0, h2d = 0, d2h = 0, wait_us = 0;
+        uint64_t gpu = 0, host = 0, duplicate = 0, gpu_capacity = 0, host_capacity = 0;
+        uint64_t unions = 0, unique = 0, overflow = 0;
+    };
+    mixed_sample mixed_stats() const;
+    void nemo_storage(bool start, bool write);
     void nemo_pager_set_kv_io_busy(bool busy);
     void nemo_pager_kv_event(int32_t il, int kv_event);
     void nemo_pager_register_mqa_ssd_layer(int32_t il, bool enabled);

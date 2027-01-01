@@ -494,6 +494,26 @@ struct llama_moe_cache::impl {
     uint64_t nemo_lt_kept = 0;
     bool nemo_batch = false;
     bool mixed_layout = false;
+    bool coordinate_io = false;
+    std::mutex storage_mu;
+    std::condition_variable storage_ready;
+    unsigned demand_waiters = 0;
+    bool storage_busy = false;
+
+    // Bound submission to one demand batch or one KV page. Demand wins the next grant.
+    void storage(bool start, bool write) {
+        if (!coordinate_io) return;
+        std::unique_lock<std::mutex> lock(storage_mu);
+        if (start) {
+            if (!write) ++demand_waiters;
+            storage_ready.wait(lock, [&] { return !storage_busy && (!write || !demand_waiters); });
+            if (!write) --demand_waiters;
+            storage_busy = true;
+        } else {
+            storage_busy = false;
+            storage_ready.notify_all();
+        }
+    }
     struct route_history {
         int32_t token = -1;
         int32_t last = -1;
@@ -1472,6 +1492,8 @@ struct llama_moe_cache::impl {
             });
             if (mixed) {
                 mixed_layout = true;
+                const char * hot = std::getenv("BEL_NEMO_BASINKV_GPU_MIB");
+                coordinate_io = hot && std::atoi(hot) > 0;
                 const char * profile = std::getenv("BEL_NEMO_ROUTE_HISTORY");
                 if (profile && std::atoi(profile) == 1) recent.resize(256);
                 const size_t mib = std::atoi(budget);
@@ -2391,7 +2413,7 @@ struct llama_moe_cache::impl {
 
         // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
         // The Nano pager can stage the union of a whole layer once for grouped MMQ.
-        const int64_t limit = nemo_batch ? 2048 : max_batch;
+        const int64_t limit = nemo_batch ? (iq2_scalable_prefill && std::getenv("BEL_NEMO_IQ2_TILE") ? 4096 : 2048) : max_batch;
         const bool mixed_chunked =
 #if defined(__linux__) && defined(GGML_USE_CUDA)
             iq2_scalable_prefill && g.mixed_pager != nullptr && g.n_slots > 0;
@@ -2799,7 +2821,9 @@ struct llama_moe_cache::impl {
                 if (!g.lru.plan(il, ce.data(), ce.size(), ce.size(), 1, 0, n_cpu_zero, c_fills, c_cpu, c_hit, !nemo_verify_active)) {
                     GGML_ABORT("mixed chunk %d too small for %zu experts in layer %d", ci, ce.size(), il);
                 }
+                if (!c_fills.empty()) storage(true, false);
                 g.mixed_pager->start(il, g.lru, c_fills, old_keys, false, false, false, 0);
+                if (!c_fills.empty()) storage(false, false);
                 if (!nemo_verify_active) record_union(g, c_hit, false);
                 for (int32_t e : ce) {
                     map_ptr[e] = g.lru.slot_map[il][e];
@@ -3216,7 +3240,9 @@ struct llama_moe_cache::impl {
 #if defined(__linux__) && defined(GGML_USE_CUDA)
         if (g.mixed_pager) {
             auto & p = *g.mixed_pager;
+            if (!fills.empty()) storage(true, false);
             p.start(il, g.lru, fills, nemo_old_keys, overlap, n_tokens == 1, false, (int) plan_tokens);
+            if (!fills.empty()) storage(false, false);
             if (observed) {
                 record_union(g, n_hit, true);
                 size_t count = g.lru.uniq.size();
@@ -4253,7 +4279,41 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
         }
         return build(cur, selected_experts, lookup.fill_slots, slot_bank, user_data);
     }
-    ggml_tensor * experts = build(cur, selected_experts, lookup.slots, slot_bank, user_data);
+    // Each map owns one resident union. Consume every row tile before submitting the next map.
+    auto project = [&](ggml_tensor * slots) {
+        const char * e = std::getenv("BEL_NEMO_IQ2_TILE");
+        const int64_t tile = e ? std::clamp(std::atoi(e), 16, 512) : 512;
+        const int64_t rows = selected_experts->ne[1];
+        if (!e || !pimpl->mixed_layout || !pimpl->iq2_scalable_prefill || rows <= tile) {
+            return build(cur, selected_experts, slots, slot_bank, user_data);
+        }
+        GGML_ASSERT(cur->ne[2] == rows && slots->ne[1] == rows);
+        std::vector<ggml_tensor *> parts;
+        for (int64_t r = 0; r < rows; r += tile) {
+            const int64_t n = std::min(tile, rows - r);
+            auto view = [&](ggml_tensor * t) {
+                return ggml_view_2d(g.ctx0, t, t->ne[0], n, t->nb[1], r * t->nb[1]);
+            };
+            auto * x = ggml_view_3d(g.ctx0, cur, cur->ne[0], cur->ne[1], n, cur->nb[1], cur->nb[2], r * cur->nb[2]);
+            auto * tile_slots = view(slots);
+            if (ggml_moe_chunk_ids(slots)) {
+                tile_slots = ggml_reshape_2d(g.ctx0, tile_slots, slots->ne[0], n);
+                ggml_moe_set_chunk_ids(tile_slots);
+            }
+            auto * y = build(x, view(selected_experts), tile_slots, slot_bank, user_data);
+            ggml_build_forward_expand(g.gf, y);
+            parts.push_back(y);
+        }
+        while (parts.size() > 1) {
+            size_t n = 0;
+            for (size_t i = 0; i < parts.size(); i += 2) {
+                parts[n++] = i + 1 < parts.size() ? ggml_concat(g.ctx0, parts[i], parts[i+1], 2) : parts[i];
+            }
+            parts.resize(n);
+        }
+        return parts.front();
+    };
+    ggml_tensor * experts = project(lookup.slots);
     if (split) {
         ggml_tensor * perm_out = build(cur, selected_experts, lookup.perm_slots, LLAMA_MOE_CACHE_BANK_PERM, user_data);
         ggml_build_forward_expand(g.gf, experts);
@@ -4283,7 +4343,7 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
         for (ggml_tensor * cs : lookup.chunk_slots) {
             ggml_build_forward_expand(g.gf, experts);
             ggml_build_forward_expand(g.gf, cs);
-            experts = ggml_add(g.ctx0, experts, build(cur, selected_experts, cs, slot_bank, user_data));
+            experts = ggml_add(g.ctx0, experts, project(cs));
             g.cb(experts, "ffn_moe_chunk_merged", lookup.il);
         }
     }
@@ -4886,6 +4946,36 @@ void llama_moe_cache::nemo_pager_restore_seeded(const void * seed_entries_vec, n
     (void) seed_entries_vec;
     (void) stats;
 #endif
+}
+
+llama_moe_cache::mixed_sample llama_moe_cache::mixed_stats() const {
+    mixed_sample s;
+#if defined(__linux__) && defined(GGML_USE_CUDA)
+    for (const auto & g : pimpl->groups) {
+        if (!g.mixed_pager) continue;
+        const auto & p = *g.mixed_pager;
+        s.gpu_capacity += g.n_slots * p.host_stride;
+        s.host_capacity += p.keys.size() * p.host_stride;
+        s.gpu += g.lru.n_filled * p.host_stride;
+        s.host += (p.keys.size() - p.free_slots.size()) * p.host_stride;
+        for (int key : p.keys) {
+            if (key >= 0 && size_t(key) < p.directory.size() && p.directory[key] >= 0 &&
+                g.lru.slot_map[key / 512][key % 512] < g.n_slots) s.duplicate += p.host_stride;
+        }
+        s.expert_read += p.completed_bytes;
+        s.h2d += (p.tot_host_hits + p.tot_ssd_fills) * p.host_stride;
+        s.d2h += p.tot_saves * p.host_stride;
+    }
+    s.unions = pimpl->iq2_union_calls;
+    s.unique = pimpl->iq2_sum_union;
+    s.overflow = pimpl->iq2_chunk_overflow_calls;
+    s.wait_us = pimpl->nemo_sum_wait_ns / 1000;
+#endif
+    return s;
+}
+
+void llama_moe_cache::nemo_storage(bool start, bool write) {
+    pimpl->storage(start, write);
 }
 
 void llama_moe_cache::nemo_pager_set_kv_io_busy(bool busy) {

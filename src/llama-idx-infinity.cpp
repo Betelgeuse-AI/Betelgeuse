@@ -333,12 +333,28 @@ bool llama_idx_infinity::init(const std::vector<int32_t> & mqa_layers,
         gpu_budget = std::min(gpu_budget, cap_b);
     }
 #endif
-    const size_t need_all_s1 = size_t(n_mqa) * size_t(n_tiles) * 32ULL * STAGE1_B;
+    const char * tile_env = std::getenv("BEL_NEMO_IDX_TILED");
+    tiled = tile_env && std::atoi(tile_env) == 1;
+    if (tiled && (s2_bits != 16 || !delta_ssd_path || !*delta_ssd_path || ctx_cap > 1048576 || topk_cap > 2048)) {
+        LLAMA_LOG_ERROR("idx-infinity: tiled exact needs F16, SSD, context <= 1048576 and topk <= 2048\n");
+        return false;
+    }
+    if (tiled && !std::getenv("BEL_NEMO_IDX_VRAM_MIB")) {
+        gpu_budget = std::min<size_t>(gpu_budget, 96ULL << 20);
+    }
+    const size_t row_bytes = tiled ? ROW_F16_B : STAGE1_B;
+    const size_t need_all_s1 = size_t(n_mqa) * size_t(n_tiles) * 32ULL * row_bytes;
     gpu_budget = std::min(gpu_budget, need_all_s1);
     const size_t per_layer_b = gpu_budget / size_t(n_mqa);
-    gpu_tiles = std::min(n_tiles, int32_t(per_layer_b / (32ULL * STAGE1_B)));
+    gpu_tiles = std::min(n_tiles, int32_t(per_layer_b / (32ULL * row_bytes)));
     gpu_rows = gpu_tiles * 32;
     host_hi_tiles = n_tiles - gpu_tiles;
+    if (tiled) {
+        const char * host_env = std::getenv("BEL_NEMO_IDX_HOST_MIB");
+        const int mib = host_env ? std::atoi(host_env) : 64;
+        if (mib < 0 || mib > 2048) return false;
+        host_hi_tiles = std::min(host_hi_tiles, int32_t((size_t(mib) << 20) / (n_mqa * 32 * ROW_F16_B)));
+    }
     host_hi_rows = host_hi_tiles * 32;
 
     layers.resize(size_t(n_mqa));
@@ -347,6 +363,18 @@ bool llama_idx_infinity::init(const std::vector<int32_t> & mqa_layers,
         lb.mu.assign(HEAD_DIM, 0.0f);
         lb.has_mu = false;
 #if defined(GGML_USE_CUDA)
+        if (tiled) {
+            const size_t bytes = size_t(gpu_rows) * ROW_F16_B;
+            void * host = nullptr;
+            if ((bytes && cudaMalloc(reinterpret_cast<void **>(&lb.d_codes1), bytes) != cudaSuccess) ||
+                !alloc_pinned_mapped(size_t(host_hi_rows) * ROW_F16_B, &host, &lb.dev_codes2)) {
+                free_layer_bufs();
+                return false;
+            }
+            total_vram_bytes += bytes;
+            lb.h_codes2 = static_cast<uint32_t *>(host);
+            continue;
+        }
         if (cudaMalloc(reinterpret_cast<void **>(&lb.d_mu), HEAD_DIM * sizeof(float)) != cudaSuccess) {
             cudaGetLastError();
             free_layer_bufs();
@@ -446,6 +474,11 @@ bool llama_idx_infinity::init(const std::vector<int32_t> & mqa_layers,
     }
 #endif
 
+    if (tiled) {
+        LLAMA_LOG_INFO("idx-infinity: tiled F16 GPU=%d host=%d rows/layer, SSD after %d, VRAM=%.1f MiB pinned=%.1f MiB\n",
+            gpu_rows, host_hi_rows, gpu_rows + host_hi_rows, total_vram_bytes / 1048576.0, total_host_bytes / 1048576.0);
+        return true;
+    }
     LLAMA_LOG_INFO("idx-infinity: init exact 6b+%db+SSD layers=%d ctx=%d topk=%d | s1_gpu_rows=%d/%d (%.1f MiB VRAM) host_total=%.1f MiB | qd=%d wm=%d iov=%d delta=%s uring=%d\n",
         s2_bits, n_mqa, ctx_cap, topk_cap, gpu_rows, n_tiles * 32,
         total_vram_bytes / 1048576.0, total_host_bytes / 1048576.0,
@@ -470,6 +503,7 @@ void llama_idx_infinity::reset() {
     for (auto & lb : layers) {
         std::fill(lb.mu.begin(), lb.mu.end(), 0.0f);
         lb.has_mu = false;
+        lb.end = 0;
         lb.tail_f16.clear();
 #if defined(GGML_USE_CUDA)
         if (lb.d_mu) cudaMemset(lb.d_mu, 0, HEAD_DIM * sizeof(float));
@@ -615,12 +649,32 @@ bool llama_idx_infinity::encode_row_host(int32_t mi, int32_t slot, const uint16_
     return true;
 }
 
+bool llama_idx_infinity::cache_exact(int32_t mi, int32_t start, int32_t count, const uint16_t * keys) {
+    auto & lb = layers[size_t(mi)];
+    const int32_t end = start + count;
+#if defined(GGML_USE_CUDA)
+    if (start < gpu_rows) {
+        const size_t bytes = size_t(std::min(gpu_rows, end) - start) * ROW_F16_B;
+        auto * dst = reinterpret_cast<uint16_t *>(lb.d_codes1) + size_t(start) * HEAD_DIM;
+        if (cudaMemcpy(dst, keys, bytes, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+    }
+#endif
+    const int32_t a = std::max(gpu_rows, start);
+    const int32_t b = std::min(end, gpu_rows + host_hi_rows);
+    if (a < b) {
+        auto * dst = reinterpret_cast<uint16_t *>(lb.h_codes2) + size_t(a - gpu_rows) * HEAD_DIM;
+        std::memcpy(dst, keys + size_t(a - start) * HEAD_DIM, size_t(b - a) * ROW_F16_B);
+    }
+    lb.end = std::max(lb.end, end);
+    return true;
+}
+
 bool llama_idx_infinity::write_layer_bulk(int32_t il, int32_t p0, int32_t n_tokens, const uint16_t * k_f16) {
     std::lock_guard<std::mutex> lk(mu);
     const int32_t mi = layer_index(il);
     if (mi < 0 || p0 < 0 || n_tokens <= 0 || p0 + n_tokens > ctx_cap || !k_f16) return false;
     auto & lb = layers[size_t(mi)];
-    if (!lb.has_mu && p0 == 0) {
+    if (!tiled && !lb.has_mu && p0 == 0) {
         set_layer_anchor_from_rows(mi, k_f16, n_tokens);
     }
 
@@ -659,6 +713,8 @@ bool llama_idx_infinity::write_layer_bulk(int32_t il, int32_t p0, int32_t n_toke
             lb.tail_f16[p0 + i] = row;
         }
     }
+
+    if (tiled) return cache_exact(mi, p0, n_tokens, k_f16);
 
     // Batch-encode Stage 1 (SoA-32) + Stage 2 (AoS-24) and upload any GPU rows in tile order.
     const int32_t s_end = p0 + n_tokens;
@@ -796,6 +852,9 @@ bool llama_idx_infinity::read_layer_bulk(int32_t il, int32_t p0, int32_t n_token
         const size_t alen = (size_t(lead) + raw_b + 4095ULL) & ~4095ULL;
         const bool is_pfx = (fd0 == prefix_fd && prefix_bytes > 0);
         if (!idx_pread_eof_ok(fd0, bulk_io_buf, alen, aoff, prefix_bytes, is_pfx)) return false;
+        st.stage3_ssd_bytes += alen;
+        st.stage3_ssd_ops++;
+        st.stage3_ssd_pg += alen / 4096;
         std::memcpy(k_f16 + size_t(done) * HEAD_DIM, bulk_io_buf + lead, raw_b);
         done += run;
     }
@@ -917,6 +976,21 @@ bool llama_idx_infinity::continuum_import_kv_cache_v1(
     std::vector<uint16_t> chunk(size_t(step_rows) * HEAD_DIM);
     for (int32_t mi = 0; mi < n_mqa; ++mi) {
         const uint64_t l_off = prefix_layer_off[size_t(mi)];
+        if (tiled) {
+            const int32_t hot = std::min(int32_t(n_tokens), gpu_rows + host_hi_rows);
+            for (int32_t r = 0; r < hot; r += step_rows) {
+                const int32_t n = std::min(step_rows, hot - r);
+                if (!idx_pread_all(bfd, chunk.data(), size_t(n) * ROW_F16_B, l_off + size_t(r) * ROW_F16_B) ||
+                    !cache_exact(mi, r, n, chunk.data())) {
+                    close(bfd); close(fd);
+                    out_err = "idx-infinity: failed restoring exact F16 tier";
+                    return false;
+                }
+            }
+            layers[size_t(mi)].end = n_tokens;
+            out_h2d_bytes += size_t(std::min(int32_t(n_tokens), gpu_rows)) * ROW_F16_B;
+            continue;
+        }
         const int32_t first_n = std::min<int32_t>(int32_t(n_tokens), step_rows);
         if (first_n > 0) {
             if (!idx_pread_all(bfd, chunk.data(), size_t(first_n) * ROW_F16_B, l_off)) {
@@ -1140,12 +1214,19 @@ bool llama_idx_infinity::append_row_f32(int32_t il, int32_t slot, const float * 
         }
         if (i == run) {
             if (!idx_pwrite_all(delta_fd, bulk_io_buf, run * ROW_F16_B, delta_file_off(mi, first))) return false;
+            st.delta_bytes += run * ROW_F16_B;
             std::memset(delta_written.data() + size_t(mi) * delta_stride_bytes + first / 8, 0xff, run / 8);
             for (int32_t s = first; s <= slot; ++s) lb.tail_f16.erase(s);
         }
     }
 #endif
-    encode_row_internal(mi, slot, row.data(), true);
+    if (tiled) {
+        // The CUDA op appends the device tier on its own stream, once per batch.
+        if (slot >= gpu_rows && !cache_exact(mi, slot, 1, row.data())) return false;
+        lb.end = std::max(lb.end, slot + 1);
+    } else {
+        encode_row_internal(mi, slot, row.data(), true);
+    }
     st.appends++;
 
     out_desc.d_mu = lb.d_mu;
@@ -1167,6 +1248,7 @@ bool llama_idx_infinity::read_exact_batch(int32_t mi, const int32_t * slots, int
     auto & lb = layers[size_t(mi)];
 
     // In F16 mode the mapped refinement table is also the authoritative boundary store.
+    if (tiled) return false;
     if (s2_bits == 16) {
         for (int32_t i = 0; i < count; ++i) {
             if (slots[i] < 0 || slots[i] >= ctx_cap) return false;
@@ -1464,11 +1546,29 @@ int32_t llama_idx_infinity::verify_cb(
     return self->verify_boundary_cb(il, n_kv, topk, q_f32, w_f32, cert_idxs, cert_scores, n_cert, bnd_idxs, n_bnd, out_topk) ? 0 : -1;
 }
 
+int32_t llama_idx_infinity::stage_cb(void * self, int32_t il, int32_t start, int32_t count, uint16_t * out) {
+    auto & idx = *static_cast<llama_idx_infinity *>(self);
+    const int32_t mi = idx.layer_index(il);
+    if (!idx.tiled || mi < 0) return -1;
+    if (!out) return idx.gpu_rows + idx.host_hi_rows;
+    if (start < 0 || count <= 0 || count > 4096 || start > idx.ctx_cap - count) return -1;
+    const int32_t valid = std::clamp(idx.layers[size_t(mi)].end - start, 0, count);
+    if (valid < count) std::memset(out + size_t(valid) * HEAD_DIM, 0, size_t(count - valid) * ROW_F16_B);
+    if (!valid) return 0;
+    const double t0 = idx_now_ms();
+    if (idx.io_cb) idx.io_cb(idx.io_cb_user, true);
+    const bool ok = idx.read_layer_bulk(il, start, valid, out);
+    if (idx.io_cb) idx.io_cb(idx.io_cb_user, false);
+    idx.st.stage3_io_ms += idx_now_ms() - t0;
+    return ok ? 0 : -1;
+}
+
 const llama_idx_infinity::op_cbs * llama_idx_infinity::get_op_cbs() {
     static const op_cbs cbs = {
         &llama_idx_infinity::append_cb,
         &llama_idx_infinity::verify_cb,
         &llama_idx_infinity::record_op_stats_cb,
+        &llama_idx_infinity::stage_cb,
     };
     return &cbs;
 }
