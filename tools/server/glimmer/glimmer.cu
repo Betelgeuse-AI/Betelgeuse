@@ -864,6 +864,8 @@ struct glimmer_engine::impl {
             CU(cudaFree(extra));
             extra = nullptr;
             if (iq3) g10ws.promoted.clear();
+            else std::fill_n(gws.promoted, 4 * 52, nullptr);
+            t_promoted.store(0, std::memory_order_relaxed);
         }
         uint64_t evicted = 0;
         if (!mig_draft_groups.empty()) {
@@ -1074,6 +1076,7 @@ struct glimmer_engine::impl {
     }
 
     void submit(int pos, const tokens & ids, int depth) {
+        gws.reset_q_cache();
         llama_batch_ext_clear(b);
         for (int i = 0; i < int(ids.size()); ++i) {
             int p = pos + i;
@@ -1166,20 +1169,40 @@ struct glimmer_engine::impl {
         if (iq3) { set_phase_iq3(decode); return; }
         const int rows = decode ? small_batch : gws.ubatch;
         if (!split || int(llama_n_ubatch(ctx)) == rows) return;
+        const int prev_promoted = t_promoted.load(std::memory_order_relaxed);
+        if (decode && extra && prev_promoted + 1 >= int(gws.host.size())) return;
         const double start = now_ms();
         llama_synchronize(ctx);
         CU(cudaStreamSynchronize(gws.dma));
-        if (extra) {
+        size_t free_b = 0, total_b = 0;
+        CU(cudaMemGetInfo(&free_b, &total_b));
+        constexpr size_t guard_mib = 96;
+        // Keep the prefill graph and promoted weights resident when VRAM has headroom.
+        constexpr size_t keep_prefill_headroom_mib = 768;
+        size_t all_promote_bytes = 0;
+        if (decode && !extra && gws.host.size() > 1) {
+            size_t min_bytes = SIZE_MAX;
+            for (const auto & kv : gws.host) {
+                const size_t b = (kv.second.bytes + 255) & ~size_t(255);
+                all_promote_bytes += b;
+                min_bytes = std::min(min_bytes, b);
+            }
+            all_promote_bytes -= min_bytes;
+        }
+        const bool keep_ubatch = decode && !extra && all_promote_bytes > 0 &&
+            free_b >= all_promote_bytes + keep_prefill_headroom_mib * mib;
+        const bool keep_promoted = !decode && extra && free_b >= keep_prefill_headroom_mib * mib;
+        if (extra && !keep_promoted) {
             CU(cudaFree(extra));
             extra = nullptr;
             std::fill_n(gws.promoted, 4 * 52, nullptr);
         }
-        llama_internal_glimmer_reserve(ctx, rows);
-        size_t free_b, total_b;
-        CU(cudaMemGetInfo(&free_b, &total_b));
-        int count = 0;
-        constexpr size_t guard_mib = 96;
-        if (decode && free_b > guard_mib * mib) {
+        if (!keep_ubatch) {
+            llama_internal_glimmer_reserve(ctx, rows);
+            CU(cudaMemGetInfo(&free_b, &total_b));
+        }
+        int count = keep_promoted ? prev_promoted : 0;
+        if (decode && !keep_promoted && free_b > guard_mib * mib) {
             // Promote spilled tensors across layers in round-robin order using exact tensor sizes.
             const size_t budget = free_b - guard_mib * mib;
             std::vector<int> pick_ids;
@@ -1221,17 +1244,20 @@ struct glimmer_engine::impl {
                 off += b;
             }
         }
-        gws.ring_head = 0;
-        gws.ring_enq = -1;
-        for (int i = 0; i < gws.n_slots; ++i) {
-            gws.ring_enq = gws.next_after(gws.ring_enq);
-            gws.prefetch_into(i, gws.ring_enq);
+        if (!keep_promoted) {
+            gws.ring_head = 0;
+            gws.ring_enq = -1;
+            for (int i = 0; i < gws.n_slots; ++i) {
+                gws.ring_enq = gws.next_after(gws.ring_enq);
+                gws.prefetch_into(i, gws.ring_enq);
+            }
+            CU(cudaStreamSynchronize(gws.dma));
         }
-        CU(cudaStreamSynchronize(gws.dma));
-        t_ubatch.store(rows, std::memory_order_relaxed);
+        const int cur_rows = int(llama_n_ubatch(ctx));
+        t_ubatch.store(cur_rows, std::memory_order_relaxed);
         t_promoted.store(count, std::memory_order_relaxed);
         t_last_free_mib.store(free_b / mib, std::memory_order_relaxed);
-        if (trace) fprintf(stderr, "glimmer_phase: rows=%d promoted=%d free_before=%.2f ms=%.2f\n", rows, count, free_b / mib, now_ms() - start);
+        if (trace) fprintf(stderr, "glimmer_phase: rows=%d promoted=%d free_before=%.2f ms=%.2f\n", cur_rows, count, free_b / mib, now_ms() - start);
     }
 
     int reuse_continuation(const tokens & input) {
@@ -1301,6 +1327,7 @@ struct glimmer_engine::impl {
                 GGML_ASSERT(llama_batch_ext_set_pos(b, j, &p));
                 GGML_ASSERT(llama_batch_ext_set_output_logits(b, j, i + n == end && j == n - 1));
             }
+            gws.reset_q_cache();
             g6basin.begin(i, n, true);
             GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, b) == 0);
             if (g6basin.pending) {
@@ -1624,11 +1651,12 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, const std::vector<
             for (int k = 0; k < depth; ++k) next.push_back(s.pick(depth + 1 + committed + k, true));
         }
         if (committed < int(ids.size())) s.rollback(pos + committed);
-        g6basin.finish(committed);
         if (s.df) {
             policy.update(width, elapsed);
-            s.dft.inject(pos, committed);
+            // Submit draft injection before BasinKV host commits so both overlap; propose runs on the same stream.
+            s.dft.inject(pos, committed, 0, stop);
         }
+        g6basin.finish(committed);
         if (lookup) {
             history.insert(history.end(), ids.begin(), ids.begin() + committed);
             if (history.size() > 32768) history.erase(history.begin(), history.begin() + 16384);
@@ -1681,6 +1709,7 @@ glimmer_stats glimmer_engine::generate(const tokens & prompt, const std::vector<
         }
         if (stop) break;
     }
+    if (s.df && s.dft.ctx) llama_synchronize(s.dft.ctx);
     stats.emitted = emitted;
     stats.decode_ms = now_ms() - begin;
     s.t_last_req_generated.store(emitted, std::memory_order_relaxed);

@@ -61,7 +61,7 @@ struct g04_assistant {
                layers, device, llama_n_ctx(ctx), ggml_type_name(cp.type_k));
     }
 
-    void inject(int pos, int count, int skip = 0) {
+    void inject(int pos, int count, int skip = 0, bool sync = true) {
         for (int start = skip; start < count; start += 64) {
             if (pos + start > 2048) GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, 0, pos + start - 2048));
             int rows = std::min(64, count - start);
@@ -84,7 +84,7 @@ struct g04_assistant {
             }
             GGML_ASSERT(llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch) == 0);
         }
-        llama_synchronize(ctx);
+        if (sync || !device || count - skip > 64) llama_synchronize(ctx);
     }
 
     void propose(int pos, int width, std::vector<llama_token> & ids) {
