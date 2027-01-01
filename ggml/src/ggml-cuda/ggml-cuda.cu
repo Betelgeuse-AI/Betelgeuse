@@ -3594,7 +3594,7 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
         }
 
         const auto custom = ggml_cuda_custom_dispatch::get(node);
-        const bool custom_graph_safe = custom.compute && custom.graph_safe && node->ne[1] == 1;
+        const bool custom_graph_safe = custom.compute && custom.graph_safe && (custom.graph_safe_batch || node->ne[1] == 1);
         const char * iop_id = (node->op == GGML_OP_CUSTOM) ? ggml_internal_op_id(node) : nullptr;
         if (node->op == GGML_OP_MOE_SLOT_RESOLVE || node->op == GGML_OP_MOE_EXPERT_PP ||
                 (custom.compute && !custom_graph_safe) ||

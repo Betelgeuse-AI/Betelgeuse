@@ -44,6 +44,22 @@ static struct g04_workspace {
     bool profile = false;
     double prof_dma_wait_ms = 0, prof_mm_ms = 0;
     int prof_calls = 0;
+    // Reuse quantized activations across sibling projections that read the same input tensor.
+    const ggml_tensor * q_cache_src = nullptr;
+    const float * q_cache_data = nullptr;
+    cudaStream_t q_cache_stream = nullptr;
+    int q_cache_batch = 0;
+    int q_cache_k = 0;
+    int q_cache_mode = -1;
+
+    void reset_q_cache() {
+        q_cache_src = nullptr;
+        q_cache_data = nullptr;
+        q_cache_stream = nullptr;
+        q_cache_batch = 0;
+        q_cache_k = 0;
+        q_cache_mode = -1;
+    }
 
     int next_after(int id) const {
         auto next = host.upper_bound(id);
@@ -188,12 +204,32 @@ static void g04_matmul(ggml_tensor * dst, void * stream_ptr, void * user) {
     auto * b = reinterpret_cast<uint4 *>(gws.q);
     auto * stats = reinterpret_cast<float2 *>(b + size_t(batch) * kg * 16);
     const bool zip = batch > 1 && gws.use_zv && (batch <= 16 || (gws.wide_zip && small));
-    if (zip) {
-        quantize_zip<<<batch * kg, 256, 0, stream>>>(x, gws.q, kg, batch);
-    } else if (small) {
-        quantize<<<batch * kg, 256, 0, stream>>>(x, gws.q, batch * w.k);
-    } else {
-        quantize_s8_g256<<<(batch * kg + 7) / 8, 256, 0, stream>>>(x, b, stats, batch, kg);
+    const int q_mode = zip ? 2 : (small ? 1 : 0);
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    const bool capturing = cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone;
+    const bool q_hit = !capturing &&
+        gws.q_cache_src == dst->src[0] && gws.q_cache_data == x &&
+        gws.q_cache_stream == stream && gws.q_cache_batch == batch &&
+        gws.q_cache_k == w.k && gws.q_cache_mode == q_mode;
+    if (!q_hit) {
+        if (zip) {
+            quantize_zip<<<batch * kg, 256, 0, stream>>>(x, gws.q, kg, batch);
+        } else if (small) {
+            quantize<<<batch * kg, 256, 0, stream>>>(x, gws.q, batch * w.k);
+        } else {
+            quantize_s8_g256<<<(batch * kg + 7) / 8, 256, 0, stream>>>(x, b, stats, batch, kg);
+        }
+        if (!capturing) {
+            gws.q_cache_src = dst->src[0];
+            gws.q_cache_data = x;
+            gws.q_cache_stream = stream;
+            gws.q_cache_batch = batch;
+            gws.q_cache_k = w.k;
+            gws.q_cache_mode = q_mode;
+        }
+    }
+    if (capturing || y == x) {
+        gws.reset_q_cache();
     }
 
     if (batch == 1) {

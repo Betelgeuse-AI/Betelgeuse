@@ -14,6 +14,7 @@ struct ggml_cuda_custom_dispatch {
     callback compute;
     void * data;
     bool graph_safe = false;
+    bool graph_safe_batch = false; // also replayable with ne[1] > 1
 
     static ggml_cuda_custom_dispatch get(const ggml_tensor * tensor) {
         if (tensor->op != GGML_OP_CUSTOM || !tensor->extra) {

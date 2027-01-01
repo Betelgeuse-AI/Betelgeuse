@@ -129,40 +129,60 @@ zip_verify_k(const u32 * __restrict__ packed, const activation * __restrict__ x,
         float2 mo2 = get_meta(r + 16), mo3 = get_meta(r + 24);
 
         float partial[2][NT][4] = {};
+        float sum_dsy[NT][2] = {};
         u32 qp[4][4] = {};
 
         // Ordered verification delays the even subblocks to recover GEMV order 0,1,...,7.
         uint4 even[4];
         auto block_q = [&](int s) { return make_uint4(qp[s][0], qp[s][1], qp[s][2], qp[s][3]); };
         auto flush_sb = [&](uint4 q, int sb) {
+            const int * codes = reinterpret_cast<const int *>(x) + (g * 8 + sb) * batch * 8;
+            const half2 * ds = reinterpret_cast<const half2 *>(x) + kg * 64 * batch + (g * 8 + sb) * batch;
+            int b0[NT], b1[NT];
+            float2 ds0[NT], ds1[NT];
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                const int off = 4 * min(col0 + j * 8 + r, batch - 1) + c;
+                b0[j] = codes[off];
+                b1[j] = codes[off + 4 * batch];
+                ds0[j] = __half22float2(ds[min(col0 + j * 8 + 2 * c, batch - 1)]);
+                ds1[j] = __half22float2(ds[min(col0 + j * 8 + 2 * c + 1, batch - 1)]);
+            }
             s_q[warp][lane] = q;
             __syncwarp();
             u32 v0, u0, v1, u1;
             ldmatrix_x4(v0, u0, v1, u1, &s_q[warp][lane]);
+            const u32 a00 = v0 & mask, a01 = u0 & mask, a02 = (v0 >> 4) & mask, a03 = (u0 >> 4) & mask;
+            const u32 a10 = v1 & mask, a11 = u1 & mask, a12 = (v1 >> 4) & mask, a13 = (u1 >> 4) & mask;
 #pragma unroll
             for (int j = 0; j < NT; ++j) {
-                const int * codes = reinterpret_cast<const int *>(x) + (g * 8 + sb) * batch * 8;
-                const int off = 4 * min(col0 + j * 8 + r, batch - 1) + c;
-                int b0 = codes[off];
-                int b1 = codes[off + 4 * batch];
-                const half2 * ds = reinterpret_cast<const half2 *>(x) + kg * 64 * batch + (g * 8 + sb) * batch;
                 int d0[4] = {}, d1[4] = {};
-                mma_s8(d0, v0 & mask, u0 & mask, (v0 >> 4) & mask, (u0 >> 4) & mask, b0, b1);
-                mma_s8(d1, v1 & mask, u1 & mask, (v1 >> 4) & mask, (u1 >> 4) & mask, b0, b1);
-                float2 ds0 = __half22float2(ds[min(col0 + j * 8 + 2 * c, batch - 1)]);
-                float2 ds1 = __half22float2(ds[min(col0 + j * 8 + 2 * c + 1, batch - 1)]);
-                auto term = [](float2 ds, int dot, float offset) {
-                    if constexpr (ORDERED) return __fmaf_rn(offset, ds.y, __fmul_rn(ds.x, float(dot)));
-                    return ds.x * dot + offset * ds.y;
-                };
-                partial[0][j][0] += term(ds0, d0[0], mo0.y);
-                partial[0][j][1] += term(ds1, d0[1], mo0.y);
-                partial[0][j][2] += term(ds0, d0[2], mo1.y);
-                partial[0][j][3] += term(ds1, d0[3], mo1.y);
-                partial[1][j][0] += term(ds0, d1[0], mo2.y);
-                partial[1][j][1] += term(ds1, d1[1], mo2.y);
-                partial[1][j][2] += term(ds0, d1[2], mo3.y);
-                partial[1][j][3] += term(ds1, d1[3], mo3.y);
+                mma_s8(d0, a00, a01, a02, a03, b0[j], b1[j]);
+                mma_s8(d1, a10, a11, a12, a13, b0[j], b1[j]);
+                if constexpr (ORDERED) {
+                    auto term = [](float2 dsv, int dot, float offset) {
+                        return __fmaf_rn(offset, dsv.y, __fmul_rn(dsv.x, float(dot)));
+                    };
+                    partial[0][j][0] += term(ds0[j], d0[0], mo0.y);
+                    partial[0][j][1] += term(ds1[j], d0[1], mo0.y);
+                    partial[0][j][2] += term(ds0[j], d0[2], mo1.y);
+                    partial[0][j][3] += term(ds1[j], d0[3], mo1.y);
+                    partial[1][j][0] += term(ds0[j], d1[0], mo2.y);
+                    partial[1][j][1] += term(ds1[j], d1[1], mo2.y);
+                    partial[1][j][2] += term(ds0[j], d1[2], mo3.y);
+                    partial[1][j][3] += term(ds1[j], d1[3], mo3.y);
+                } else {
+                    sum_dsy[j][0] += ds0[j].y;
+                    sum_dsy[j][1] += ds1[j].y;
+                    partial[0][j][0] = fmaf(ds0[j].x, float(d0[0]), partial[0][j][0]);
+                    partial[0][j][1] = fmaf(ds1[j].x, float(d0[1]), partial[0][j][1]);
+                    partial[0][j][2] = fmaf(ds0[j].x, float(d0[2]), partial[0][j][2]);
+                    partial[0][j][3] = fmaf(ds1[j].x, float(d0[3]), partial[0][j][3]);
+                    partial[1][j][0] = fmaf(ds0[j].x, float(d1[0]), partial[1][j][0]);
+                    partial[1][j][1] = fmaf(ds1[j].x, float(d1[1]), partial[1][j][1]);
+                    partial[1][j][2] = fmaf(ds0[j].x, float(d1[2]), partial[1][j][2]);
+                    partial[1][j][3] = fmaf(ds1[j].x, float(d1[3]), partial[1][j][3]);
+                }
             }
             __syncwarp();
         };
@@ -216,14 +236,25 @@ zip_verify_k(const u32 * __restrict__ packed, const activation * __restrict__ x,
         }
 #pragma unroll
         for (int j = 0; j < NT; ++j) {
-            sum[0][j][0] += __fmul_rn(partial[0][j][0], mo0.x);
-            sum[0][j][1] += __fmul_rn(partial[0][j][1], mo0.x);
-            sum[0][j][2] += __fmul_rn(partial[0][j][2], mo1.x);
-            sum[0][j][3] += __fmul_rn(partial[0][j][3], mo1.x);
-            sum[1][j][0] += __fmul_rn(partial[1][j][0], mo2.x);
-            sum[1][j][1] += __fmul_rn(partial[1][j][1], mo2.x);
-            sum[1][j][2] += __fmul_rn(partial[1][j][2], mo3.x);
-            sum[1][j][3] += __fmul_rn(partial[1][j][3], mo3.x);
+            if constexpr (ORDERED) {
+                sum[0][j][0] += __fmul_rn(partial[0][j][0], mo0.x);
+                sum[0][j][1] += __fmul_rn(partial[0][j][1], mo0.x);
+                sum[0][j][2] += __fmul_rn(partial[0][j][2], mo1.x);
+                sum[0][j][3] += __fmul_rn(partial[0][j][3], mo1.x);
+                sum[1][j][0] += __fmul_rn(partial[1][j][0], mo2.x);
+                sum[1][j][1] += __fmul_rn(partial[1][j][1], mo2.x);
+                sum[1][j][2] += __fmul_rn(partial[1][j][2], mo3.x);
+                sum[1][j][3] += __fmul_rn(partial[1][j][3], mo3.x);
+            } else {
+                sum[0][j][0] = fmaf(mo0.x, fmaf(mo0.y, sum_dsy[j][0], partial[0][j][0]), sum[0][j][0]);
+                sum[0][j][1] = fmaf(mo0.x, fmaf(mo0.y, sum_dsy[j][1], partial[0][j][1]), sum[0][j][1]);
+                sum[0][j][2] = fmaf(mo1.x, fmaf(mo1.y, sum_dsy[j][0], partial[0][j][2]), sum[0][j][2]);
+                sum[0][j][3] = fmaf(mo1.x, fmaf(mo1.y, sum_dsy[j][1], partial[0][j][3]), sum[0][j][3]);
+                sum[1][j][0] = fmaf(mo2.x, fmaf(mo2.y, sum_dsy[j][0], partial[1][j][0]), sum[1][j][0]);
+                sum[1][j][1] = fmaf(mo2.x, fmaf(mo2.y, sum_dsy[j][1], partial[1][j][1]), sum[1][j][1]);
+                sum[1][j][2] = fmaf(mo3.x, fmaf(mo3.y, sum_dsy[j][0], partial[1][j][2]), sum[1][j][2]);
+                sum[1][j][3] = fmaf(mo3.x, fmaf(mo3.y, sum_dsy[j][1], partial[1][j][3]), sum[1][j][3]);
+            }
         }
         __syncwarp();
     }
@@ -274,33 +305,36 @@ static void init_zip_verify() {
     done = true;
     CU(cudaFuncSetAttribute(zip_verify_k<8,  4, 1, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
     CU(cudaFuncSetAttribute(zip_verify_k<16, 4, 1, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    CU(cudaFuncSetAttribute(zip_verify_k<8,  4, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    CU(cudaFuncSetAttribute(zip_verify_k<16, 4, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    CU(cudaFuncSetAttribute(zip_verify_k<8,  2, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    CU(cudaFuncSetAttribute(zip_verify_k<16, 2, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    CU(cudaFuncSetAttribute(zip_verify_k<8,  4, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    CU(cudaFuncSetAttribute(zip_verify_k<16, 4, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    CU(cudaFuncSetAttribute(zip_verify_k<8,  4, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    CU(cudaFuncSetAttribute(zip_verify_k<16, 4, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    CU(cudaFuncSetAttribute(zip_verify_k<8,  2, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-    CU(cudaFuncSetAttribute(zip_verify_k<16, 2, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    CU(cudaFuncSetAttribute(zip_verify_k<8,  1, 13>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    CU(cudaFuncSetAttribute(zip_verify_k<16, 1, 13>, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    CU(cudaFuncSetAttribute(zip_verify_k<8,  4, 3>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    CU(cudaFuncSetAttribute(zip_verify_k<16, 4, 3>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    CU(cudaFuncSetAttribute(zip_verify_k<8,  4, 1>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    CU(cudaFuncSetAttribute(zip_verify_k<16, 4, 1>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    CU(cudaFuncSetAttribute(zip_verify_k<16, 2, 1>,  cudaFuncAttributePreferredSharedMemoryCarveout, 100));
 }
 
-// Scratch parts only needs 16 * 4 * 6656 * 4 B = 1.63 MiB (vs G03's 28.64 MiB!).
+// Dispatch by projection geometry to fill SMs on small matrices and avoid split-K traffic on large ones.
 static void zip_verify(const u32 * packed, const activation * q, float * parts, float * y,
                        int rows, int k, int batch, int stride, cudaStream_t stream, bool ordered = false) {
     init_zip_verify();
     const bool use8 = batch <= 8;
+    const int kg = k / 256;
     if (ordered) {
         if (use8) launch_zv<8, 4, 1, true>(packed, q, nullptr, y, rows, k, batch, stride, stream);
         else launch_zv<16, 4, 1, true>(packed, q, nullptr, y, rows, k, batch, stride, stream);
-    } else if (rows <= 19968 && parts) {
-        if (use8) launch_zv<8, 4, 4>(packed, q, parts, y, rows, k, batch, stride, stream);
-        else if (rows >= 19968) launch_zv<16, 4, 1>(packed, q, nullptr, y, rows, k, batch, stride, stream);
-        else launch_zv<16, 4, 4>(packed, q, parts, y, rows, k, batch, stride, stream);
+    } else if (parts && rows <= 512 && kg >= 13) {
+        if (use8) launch_zv<8, 1, 13>(packed, q, parts, y, rows, k, batch, stride, stream);
+        else launch_zv<16, 1, 13>(packed, q, parts, y, rows, k, batch, stride, stream);
+    } else if (parts && rows <= 6656 && k <= 6656 && kg >= 3) {
+        if (use8) launch_zv<8, 4, 3>(packed, q, parts, y, rows, k, batch, stride, stream);
+        else launch_zv<16, 4, 3>(packed, q, parts, y, rows, k, batch, stride, stream);
+    } else if (use8) {
+        launch_zv<8, 4, 1>(packed, q, nullptr, y, rows, k, batch, stride, stream);
+    } else if (rows >= 19968 && rows < 65536) {
+        launch_zv<16, 4, 1>(packed, q, nullptr, y, rows, k, batch, stride, stream);
     } else {
-        if (use8) launch_zv<8, 4, 1>(packed, q, nullptr, y, rows, k, batch, stride, stream);
-        else launch_zv<16, 4, 1>(packed, q, nullptr, y, rows, k, batch, stride, stream);
+        launch_zv<16, 2, 1>(packed, q, nullptr, y, rows, k, batch, stride, stream);
     }
 }
 
