@@ -54,3 +54,13 @@ cmake --build rb --target strata --parallel 5
 Build status: isolated SM86 build attempted. A compatible target `--pack` was not found. The existing native command uses a trunk GGUF, pack, expert profile and separate PLE GGUF. Strata's CUDA DFlash2 kernels in `engine/src/kernels/cuda/dflash2.cu` use tiled Q8_0/Q4_0 blocks with int8 activations, not the local GGUF's MXFP4 matrices. Shared taps 19/23/27/31/35 (GGUF block inputs +1), rank 256 and top-16 are compatible; changing E2M1 values with E8M0 scales to affine integer blocks with FP16 scales cannot be presumed lossless. No replacement weights were used for Strata.
 
 The [Universal model](https://huggingface.co/KyokoTanaami/Universal-Qwen4-35B-A3B-DFlash2) uses strict shortlist training and Q4_0 fake quantization, not a ready MXFP4 GGUF. Verified the 790326352-byte Stage 1 safetensors against its published checksum and mapped all 81 tensors into a temporary 244084416-byte Q4_0 GGUF with Q8_0 fc, F32 norms/base and shared vocabulary. No target conversion. The Relic patch changes AVX2 IQ3_S unpack, graph-aware width scheduling, cache headroom, PLE and prompt delivery. Those source differences do not establish which engine is faster on this mixed-quant target. No external source imported.
+
+## Forced original MXFP4 admission
+
+Stock probe, inside the guarded exclusive runner (model directory `d=$HOME/Models/UD-IQ3_S`):
+
+```bash
+~/Strata/engine/build-q4/strata --native "$d"/*00001-of* --native-dense-gguf "$d"/*00001-of* --ple-gguf "$d"/*00002-of* --draft dflash2 --draft-fallback none --draft-model "$d"/*DFlash2* --spec 6 --draft-tap block-input --max-context 4096 --prefill 4096 --tokens 123,456,782
+```
+
+Stock measured a 15.7 GB/s PCIe probe, then rejected the default pack before reaching draft admission: `pack/full has no native_experts.txt`. The isolated Relic build reached 166/175 before the first time limit. Independently compiled the exact file-open and header check from patched `engine/src/core/dflash2.cpp:420-424` using ccache and passed the original local GGUF. Result: `is not a DF2P v1 pack`. Actual first 12 bytes: `47 47 55 46 03 00 00 00 51 00 00 00` (GGUF v3, 81 tensors). This is a loader-only result, not Relic inference. No header spoofing, alternate draft or MTP fallback.
