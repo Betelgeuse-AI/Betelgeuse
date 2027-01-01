@@ -3449,7 +3449,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     const uint32_t n_outputs_all = balloc->get_n_outputs();
 
     // reserve output buffer
-    if (output_reserve(n_outputs_all) < n_outputs_all) {
+    if (output_reserve(n_outputs_all, n_tokens) < n_outputs_all) {
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %u outputs\n", __func__, n_outputs_all);
         return -2;
     };
@@ -3934,11 +3934,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify, llama_
                     }
 
                     // Ensure output logits buffer has room
-                    const int32_t n_out = (int32_t) out_idxs.size();
+                    const uint32_t n_out = (uint32_t) out_idxs.size();
                     if (n_out > 0) {
-                        output_reserve(n_out);
+                        if (output_reserve(n_out, n_tokens_all) < n_out) {
+                            LLAMA_LOG_ERROR("%s: could not reserve space for batch with %u outputs\n", __func__, n_out);
+                            return -2;
+                        }
                         std::fill(output_ids.begin(), output_ids.end(), -1);
-                        for (int32_t oi = 0; oi < n_out; ++oi) {
+                        for (uint32_t oi = 0; oi < n_out; ++oi) {
                             output_ids[out_idxs[oi]] = oi;
                         }
                         n_outputs = n_out;
@@ -4221,7 +4224,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify, llama_
     }
 
     // reserve output buffer
-    if (output_reserve(n_outputs_all) < n_outputs_all) {
+    if (output_reserve(n_outputs_all, n_tokens_all) < n_outputs_all) {
         LLAMA_LOG_ERROR("%s: could not reserve space for batch with %d outputs\n", __func__, n_outputs_all);
         return -2;
     };
@@ -4547,7 +4550,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp, bool verify, llama_
 // output
 //
 
-uint32_t llama_context::output_reserve(int32_t n_outputs) {
+uint32_t llama_context::output_reserve(int32_t n_outputs, size_t n_batch_rows) {
     const auto & hparams = model.hparams;
     const auto & vocab   = model.vocab;
 
@@ -4595,9 +4598,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
         backend_token_count = (1 + n_vocab) * n_outputs_max;    // sampled + candidates
     }
 
-    if (output_ids.empty()) {
-        // init, never resized afterwards
-        output_ids.resize(n_batch);
+    // Prefill can raise the batch limit after context initialization.
+    const size_t n_rows = std::max<size_t>(n_batch, n_batch_rows);
+    if (output_ids.size() < n_rows) {
+        output_ids.resize(n_rows, -1);
     }
 
     const size_t prev_size = buf_output ? ggml_backend_buffer_get_size(buf_output.get()) : 0;
