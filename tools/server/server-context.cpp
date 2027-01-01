@@ -859,6 +859,60 @@ struct server_batch {
     }
 };
 
+#ifdef BEL_GLIMMER
+// Runs one generation in steps: it works only inside step(), and pause() hands control back to the caller.
+// The blocking generation loop of each slot keeps its own stack, but no two of them ever run at the same time.
+class direct_turn {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool running = false;
+    bool finished = false;
+    std::thread thread;
+
+    void wait(bool value) {
+        std::unique_lock<std::mutex> lock(mutex);
+        cv.wait(lock, [&]() { return running == value; });
+    }
+
+    void hand_over(bool value) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            running = value;
+        }
+        cv.notify_all();
+    }
+
+public:
+    explicit direct_turn(std::function<void(const std::function<void()> &)> work) {
+        thread = std::thread([this, work = std::move(work)]() {
+            wait(true);
+            struct done_guard {
+                direct_turn & self;
+                ~done_guard() {
+                    self.finished = true;
+                    self.hand_over(false);
+                }
+            } done{*this};
+            work([this]() {
+                hand_over(false);
+                wait(true);
+            });
+        });
+    }
+
+    // The work must be finished: the owner steps it to its end first.
+    ~direct_turn() { thread.join(); }
+
+    // returns false when the work is done
+    bool step() {
+        if (finished) return false;
+        hand_over(true);
+        wait(false);
+        return !finished;
+    }
+};
+#endif
+
 struct server_slot {
     int id;
 
@@ -1777,6 +1831,10 @@ public:
     std::deque<json> glimmer_recent_requests;
 #endif
     bool direct_backend = false;
+#ifdef BEL_GLIMMER
+    std::vector<std::unique_ptr<direct_turn>> direct_turns; // by slot id, only with several slots
+    bool direct_abort = false;
+#endif
     int32_t direct_ctx_train = 0;
     int32_t direct_n_embd = 0;
 
@@ -2154,6 +2212,7 @@ public:
                 {"last_drafter", t.last_drafter},
                 {"last_token_phase", t.last_token_phase},
                 {"capacity", t.capacity},
+                {"slots", t.slots},
                 {"pos", t.pos},
                 {"context_remaining", remaining},
                 {"basin_bits", t.basin_bits},
@@ -2276,6 +2335,12 @@ private:
     void destroy() {
 #ifdef BEL_GLIMMER
         glimmer_ready.store(false, std::memory_order_release);
+        direct_abort = true;
+        for (auto & turn : direct_turns) {
+            while (turn && turn->step()) {}
+        }
+        direct_turns.clear();
+        direct_abort = false;
         if (glimmer) {
             // the projector context refers to the engine's model
             for (auto & slot : slots) slot.mbatch.reset();
@@ -2360,19 +2425,30 @@ private:
 
     void start_direct(common_params & params) {
         slots.clear();
-        slots.emplace_back();
-        auto & slot = slots.back();
-        slot.id = 0;
-        slot.n_ctx = n_ctx;
-        slot.vocab = vocab;
-        slot.mctx = mctx;
-        slot.callback_on_release = [this](int id_slot) { queue_tasks.pop_deferred_task(id_slot); };
-        slot.callback_on_reset = [this](const server_slot & released) {
-            if (released.stats.n_gen > 0) {
-                metrics_on_prediction(released);
-            }
-        };
-        slot.reset();
+        slots.reserve(params_base.n_parallel);
+        for (int i = 0; i < params_base.n_parallel; ++i) {
+            slots.emplace_back();
+            auto & slot = slots.back();
+            slot.id = i;
+            slot.n_ctx = n_ctx;
+            slot.vocab = vocab;
+            slot.mctx = mctx;
+            slot.callback_on_release = [this](int id_slot) { queue_tasks.pop_deferred_task(id_slot); };
+            slot.callback_on_reset = [this](const server_slot & released) {
+                if (released.stats.n_gen > 0) {
+                    metrics_on_prediction(released);
+                }
+            };
+            slot.reset();
+        }
+#ifdef BEL_GLIMMER
+        direct_turns.clear();
+        if (slots.size() > 1) {
+            direct_turns.resize(slots.size());
+            // update_slots_direct() wakes the deferred tasks. A second wake-up here would swap their order.
+            for (auto & slot : slots) slot.callback_on_release = [](int) {};
+        }
+#endif
 
         queue_tasks.on_new_task([this](server_task && task, bool is_yielding) {
             return process_single_task(std::move(task), is_yielding);
@@ -2436,7 +2512,7 @@ public:
         if (params.embedding || params.sleep_idle_seconds > 0 ||
             !params.lora_adapters.empty() || params.speculative.has_dft() ||
             std::any_of(params.speculative.types.begin(), params.speculative.types.end(), [](auto t) { return t != COMMON_SPECULATIVE_TYPE_NONE; })) {
-            SRV_ERR("%s", "Glimmer uses its own draft and supports single-sequence generation only\n");
+            SRV_ERR("%s", "Glimmer uses its own draft and does not support embeddings, LoRA or --sleep-idle-seconds\n");
             return false;
         }
         const bool has_mmproj = !params.mmproj.path.empty();
@@ -2445,13 +2521,14 @@ public:
             return false;
         }
         try {
-            if (params_base.n_parallel != 1) SRV_WRN("%s", "Glimmer uses one slot; setting --parallel 1\n");
-            params_base.n_parallel = 1;
+            params_base.n_parallel = std::max(1, params.n_parallel);
             params_base.sampling.temp = 0;
             params_base.ctx_shift = false;
+            params_base.cache_idle_slots = false; // every slot keeps its own checkpoint
             n_ctx = params_base.n_ctx = params.n_ctx ? params.n_ctx : 4096;
             glimmer_config cfg;
             cfg.mode = params.glimmer_mode;
+            cfg.slots = params_base.n_parallel; // -c is the context of each slot
             cfg.draft_path = params.glimmer_draft;
             cfg.solo_path = params.glimmer_solo;
             cfg.basin_bits = params.glimmer_basin;
@@ -2462,6 +2539,7 @@ public:
                 int resolved_mmproj = params.mmproj_use_gpu ? 1 : 0;
                 if (mmode == "gpu") resolved_mmproj = 1;
                 else if (mmode == "cpu") resolved_mmproj = 0;
+                else if (mmode == "auto" && cfg.slots > 1) resolved_mmproj = 0; // the eviction of dynamic mode serves one conversation
                 else if (mmode == "dynamic" || mmode == "auto") resolved_mmproj = 2;
                 cfg.mmproj_mode = resolved_mmproj;
                 mmproj_resolved_mode = resolved_mmproj;
@@ -3645,8 +3723,7 @@ public:
 #ifdef BEL_GLIMMER
             if (glimmer) {
                 slot.smpl.reset();
-                if (sampling.temp > 0 || sampling.penalty_repeat != 1.0f || sampling.penalty_freq != 0.0f ||
-                    sampling.penalty_present != 0.0f || !sampling.grammar.empty() || sampling.reasoning_budget_tokens >= 0) {
+                if (glimmer_needs_host_sampler(sampling)) {
                     try {
                         slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
                         if (!slot.smpl) throw std::runtime_error("failed to initialize sampler");
@@ -4853,7 +4930,7 @@ public:
         if (direct_backend && task.type != SERVER_TASK_TYPE_COMPLETION && task.type != SERVER_TASK_TYPE_INFILL &&
             task.type != SERVER_TASK_TYPE_CANCEL && task.type != SERVER_TASK_TYPE_CONTROL &&
             task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_BETELGEUSE_TELEMETRY &&
-            task.type != SERVER_TASK_TYPE_SLOT_GET &&
+            task.type != SERVER_TASK_TYPE_SLOT_GET && task.type != SERVER_TASK_TYPE_NEXT_RESPONSE &&
             !(glimmer && (task.type == SERVER_TASK_TYPE_SLOT_SAVE || task.type == SERVER_TASK_TYPE_SLOT_RESTORE))) {
             send_error(task, "direct checkpoint mode supports text generation only", ERROR_TYPE_NOT_SUPPORTED);
             return true;
@@ -4894,7 +4971,29 @@ public:
 
                     const int id_task = task.id;
 
-                    const auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+                    auto plan = slot_sched.select(get_slot_infos(), task, get_task_lora(task), prompt_cache.get());
+
+#ifdef BEL_GLIMMER
+                    if (glimmer && slots.size() > 1 && task.id_slot == -1 && task.params.cache_prompt) {
+                        // the engine knows what each conversation can continue from
+                        try {
+                            int best = 0;
+                            const bool greedy = !glimmer_needs_host_sampler(task.params.sampling);
+                            const auto prompt = task.tokens.get_tokens_with_media();
+                            const auto media = glimmer_media_list(task.tokens, prompt);
+                            for (const auto & s : slots) {
+                                if (s.is_processing()) continue;
+                                const int n = glimmer->match(s.id, prompt, media, greedy);
+                                if (n > best) {
+                                    best = n;
+                                    plan.id_slot = s.id;
+                                }
+                            }
+                        } catch (const std::exception &) {
+                            // the prompt is not valid yet: the launch below reports it
+                        }
+                    }
+#endif
 
                     server_slot * slot = plan.id_slot == -1 ? nullptr : get_slot_by_id(plan.id_slot);
 
@@ -4950,6 +5049,10 @@ public:
                     // release slot linked with the task id
                     for (auto & slot : slots) {
                         if (slot.task && slot.task->id == task.id_target) {
+#ifdef BEL_GLIMMER
+                            // a started generation sees the cancel at its next step and releases the slot itself
+                            if (size_t(slot.id) < direct_turns.size() && direct_turns[slot.id]) break;
+#endif
                             slot.release();
                             break;
                         }
@@ -4979,8 +5082,8 @@ public:
                             break;
                         }
                         // act on the live slot mid generation, never defer
-                        common_sampler_reasoning_budget_force(slot->smpl.get());
-                        res->success = true;
+                        res->success = common_sampler_reasoning_budget_force(slot->smpl.get());
+                        if (!res->success) res->message = "no active reasoning block to end";
                     } else if (slot->rt) {
                         // a cancel acts now, everything else runs after what is already queued
                         if (task.params.control_action == SERVER_CONTROL_ACTION_RESPONSE_CANCEL) {
@@ -5110,7 +5213,7 @@ public:
                         const int64_t t0 = ggml_time_us();
                         int n_saved = 0;
                         bool ok = false;
-                        try { ok = glimmer->session_save(task.slot_action.filepath, n_saved); }
+                        try { ok = glimmer->session_save(slot->id, task.slot_action.filepath, n_saved); }
                         catch (const std::exception & e) { fprintf(stderr, "glimmer session save failed: %s\n", e.what()); }
                         if (!ok) {
                             send_error(task, "Unable to save Glimmer session", ERROR_TYPE_SERVER);
@@ -5199,9 +5302,10 @@ public:
                         const int64_t t0 = ggml_time_us();
                         std::vector<llama_token> toks;
                         bool ok = false;
-                        try { ok = glimmer->session_restore(task.slot_action.filepath, toks); }
+                        try { ok = glimmer->session_restore(slot->id, task.slot_action.filepath, toks); }
                         catch (const std::exception & e) { fprintf(stderr, "glimmer session restore failed: %s\n", e.what()); }
                         if (!ok) {
+                            if (!glimmer->has_prefix(slot->id)) slot->prompt_clear();
                             send_error(task, "Unable to restore Glimmer session", ERROR_TYPE_INVALID_REQUEST);
                             break;
                         }
@@ -5634,334 +5738,415 @@ public:
     }
 
 #if defined(LLAMA_BUILD_INKLING2_ENGINE) || defined(BEL_GLIMMER)
-    void update_slots_direct() {
-        iterate(slots, [&](server_slot & slot) {
-            if (slot.state != SLOT_STATE_STARTED || !slot.task) {
-                return;
-            }
-
-            const llama_tokens prompt = slot.task->tokens.get_tokens_with_media();
-            int max_new = slot.n_predict_max >= 0 ? slot.n_predict_max : slot.n_ctx - (int) prompt.size();
-            max_new = std::max(0, std::min(max_new, slot.n_ctx - (int) prompt.size()));
-            if (slot.task->params.stream) {
-                send_partial_response(slot, {}, false, true);
-            }
-
-            inkling2_worker_result result;
-            std::string error;
-            bool invalid_token = false;
-            auto on_token = [&](llama_token token) {
-                if (token < 0 || token >= llama_vocab_n_tokens(vocab)) {
-                    invalid_token = true;
-                    return false;
-                }
-                completion_token_output output;
-                output.tok = token;
-                const bool accept_special = params_base.special ||
-                    slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
-                output.text_to_send = common_token_to_piece(vocab, token, accept_special);
-                output.prob = 1.0f;
-                ++slot.stats.n_gen;
-                const int64_t t_now = ggml_time_us();
-                if (slot.stats.n_gen == 1) {
-                    slot.stats.set_prompt_last(t_now);
-                }
-                slot.stats.update_gen_last();
-                return process_token(output, slot);
-            };
-            bool ok = false;
 #ifdef BEL_GLIMMER
-            if (glimmer) {
-                const auto cancelled = [&]() { return !queue_results.is_waiting(slot.task->id); };
-                std::function<llama_token(int)> sample;
-                if (slot.smpl) {
-                    sample = [&](int row) {
-                        const auto token = common_sampler_sample(slot.smpl.get(), ctx_tgt, row);
-                        common_sampler_accept(slot.smpl.get(), token, true);
-                        return token;
-                    };
+    static bool glimmer_needs_host_sampler(const common_params_sampling & sampling) {
+        return sampling.temp > 0 || sampling.penalty_repeat != 1.0f || sampling.penalty_freq != 0.0f ||
+            sampling.penalty_present != 0.0f || !sampling.grammar.empty() || sampling.reasoning_budget_tokens >= 0 ||
+            sampling.reasoning_control;
+    }
+
+    // the images of a prompt, without their encoder
+    static std::vector<glimmer_media> glimmer_media_list(const server_tokens & tokens, const llama_tokens & prompt) {
+        std::vector<glimmer_media> media;
+        for (size_t i = 0; i < prompt.size();) {
+            if (prompt[i] != LLAMA_TOKEN_NULL) {
+                ++i;
+                continue;
+            }
+            const auto * chunk = tokens.find_chunk(i).get();
+            const char * id = mtmd_input_chunk_get_id(chunk);
+            glimmer_media m;
+            m.pos = int(i);
+            m.count = int(mtmd_input_chunk_get_n_tokens(chunk));
+            m.id = id ? id : "";
+            i += m.count;
+            media.push_back(std::move(m));
+        }
+        return media;
+    }
+#endif
+
+    // pause is called between the steps of a Glimmer generation, see direct_turn
+    void run_direct(server_slot & slot, const std::function<void()> & pause) {
+        const llama_tokens prompt = slot.task->tokens.get_tokens_with_media();
+        int max_new = slot.n_predict_max >= 0 ? slot.n_predict_max : slot.n_ctx - (int) prompt.size();
+        max_new = std::max(0, std::min(max_new, slot.n_ctx - (int) prompt.size()));
+        if (slot.task->params.stream) {
+            send_partial_response(slot, {}, false, true);
+        }
+
+        inkling2_worker_result result;
+        std::string error;
+        bool invalid_token = false;
+        auto on_token = [&](llama_token token) {
+            if (token < 0 || token >= llama_vocab_n_tokens(vocab)) {
+                invalid_token = true;
+                return false;
+            }
+            completion_token_output output;
+            output.tok = token;
+            const bool accept_special = params_base.special ||
+                slot.task->params.sampling.preserved_tokens.find(token) != slot.task->params.sampling.preserved_tokens.end();
+            output.text_to_send = common_token_to_piece(vocab, token, accept_special);
+            output.prob = 1.0f;
+            ++slot.stats.n_gen;
+            const int64_t t_now = ggml_time_us();
+            if (slot.stats.n_gen == 1) {
+                slot.stats.set_prompt_last(t_now);
+            }
+            slot.stats.update_gen_last();
+            return process_token(output, slot);
+        };
+        bool ok = false;
+#ifdef BEL_GLIMMER
+        if (glimmer) {
+            const auto cancelled = [&]() { return direct_abort || !queue_results.is_waiting(slot.task->id); };
+            std::function<llama_token(int)> sample;
+            if (slot.smpl) {
+                sample = [&](int row) {
+                    const auto token = common_sampler_sample(slot.smpl.get(), ctx_tgt, row);
+                    common_sampler_accept(slot.smpl.get(), token, true);
+                    return token;
+                };
+            }
+            std::vector<glimmer_media> media;
+            for (size_t i = 0; i < prompt.size();) {
+                if (prompt[i] != LLAMA_TOKEN_NULL) {
+                    ++i;
+                    continue;
                 }
-                std::vector<glimmer_media> media;
-                for (size_t i = 0; i < prompt.size();) {
-                    if (prompt[i] != LLAMA_TOKEN_NULL) {
-                        ++i;
-                        continue;
+                const auto * chunk = slot.task->tokens.find_chunk(i).get();
+                const char * id = mtmd_input_chunk_get_id(chunk);
+                glimmer_media m;
+                m.pos = int(i);
+                m.count = int(mtmd_input_chunk_get_n_tokens(chunk));
+                m.id = id ? id : "";
+                const int image_ordinal = int(media.size());
+                m.encode = [&, chunk, i, image_ordinal]() -> const float * {
+                    const int image_total = int(media.size());
+                    const int n_embd_inp = int(llama_model_n_embd_inp(model_tgt));
+                    const size_t cn = mtmd_input_chunk_get_n_tokens(chunk);
+                    const char * cid = mtmd_input_chunk_get_id(chunk);
+                    const std::string key = mmproj_cache_prefix + "|" + (cid ? cid : "") + "|" + std::to_string(cn);
+                    auto cache_put = [&](const float * rows) {
+                        if (!rows || !mmproj_dynamic) return;
+                        auto & dst = mmproj_embd_cache[key];
+                        dst.assign(rows, rows + cn * size_t(n_embd_inp));
+                    };
+                    auto cit = mmproj_embd_cache.find(key);
+                    if (cit != mmproj_embd_cache.end()) {
+                        glimmer->mmproj_cache_hit();
+                        return cit->second.data();
                     }
-                    const auto * chunk = slot.task->tokens.find_chunk(i).get();
-                    const char * id = mtmd_input_chunk_get_id(chunk);
-                    glimmer_media m;
-                    m.pos = int(i);
-                    m.count = int(mtmd_input_chunk_get_n_tokens(chunk));
-                    m.id = id ? id : "";
-                    const int image_ordinal = int(media.size());
-                    m.encode = [&, chunk, i, image_ordinal]() -> const float * {
-                        const int image_total = int(media.size());
-                        const int n_embd_inp = int(llama_model_n_embd_inp(model_tgt));
-                        const size_t cn = mtmd_input_chunk_get_n_tokens(chunk);
-                        const char * cid = mtmd_input_chunk_get_id(chunk);
-                        const std::string key = mmproj_cache_prefix + "|" + (cid ? cid : "") + "|" + std::to_string(cn);
-                        auto cache_put = [&](const float * rows) {
-                            if (!rows || !mmproj_dynamic) return;
-                            auto & dst = mmproj_embd_cache[key];
-                            dst.assign(rows, rows + cn * size_t(n_embd_inp));
-                        };
-                        auto cit = mmproj_embd_cache.find(key);
-                        if (cit != mmproj_embd_cache.end()) {
-                            glimmer->mmproj_cache_hit();
-                            return cit->second.data();
+                    if (mmproj_dynamic && !mmproj_gpu_ctx) ensure_dynamic_gpu_projector();
+                    bool gpu_ok = false;
+                    if (mmproj_dynamic && mmproj_gpu_ctx) {
+                        double free_mib = glimmer->vram_free_mib();
+                        gpu_ok = free_mib >= 1024.0;
+                        if (!gpu_ok) {
+                            release_dynamic_gpu_projector();
+                            fprintf(stderr, "glimmer mmproj: low free %.0f MiB after GPU load, using CPU\n", free_mib);
                         }
-                        if (mmproj_dynamic && !mmproj_gpu_ctx) ensure_dynamic_gpu_projector();
-                        bool gpu_ok = false;
-                        if (mmproj_dynamic && mmproj_gpu_ctx) {
-                            double free_mib = glimmer->vram_free_mib();
-                            gpu_ok = free_mib >= 1024.0;
-                            if (!gpu_ok) {
-                                release_dynamic_gpu_projector();
-                                fprintf(stderr, "glimmer mmproj: low free %.0f MiB after GPU load, using CPU\n", free_mib);
-                            }
+                    }
+                    if (mmproj_dynamic && mmproj_gpu_ctx && gpu_ok) {
+                        // Evict/encode/restore all happen inside this call: draft and
+                        // target residency are restored before text prefill resumes.
+                        // Encode the whole remaining batch, copy every embedding to the
+                        // host cache, then release the projector and restore residency
+                        // before text prefill resumes.
+                        glimmer->mmproj_phase_begin(GLIMMER_MMPROJ_ENCODING, 2, image_ordinal + 1, image_total, int(cn));
+                        mmproj_gpu_batch.reset(mtmd_batch_init(mmproj_gpu_ctx));
+                        std::vector<const mtmd_input_chunk *> batch_chunks{chunk};
+                        const float * grows = nullptr;
+                        bool batch_ok = mtmd_batch_add_chunk(mmproj_gpu_batch.get(), chunk) == 0;
+                        size_t idx_cur = i;
+                        while (batch_ok) {
+                            auto [next_chunk, next_idx] = slot.task->tokens.find_next_media_chunk(idx_cur);
+                            if (next_chunk == nullptr) break;
+                            if (mtmd_batch_add_chunk(mmproj_gpu_batch.get(), next_chunk->get()) != 0) break; // batch full: keep what fits
+                            batch_chunks.push_back(next_chunk->get());
+                            idx_cur = next_idx;
                         }
-                        if (mmproj_dynamic && mmproj_gpu_ctx && gpu_ok) {
-                            // Evict/encode/restore all happen inside this call: draft and
-                            // target residency are restored before text prefill resumes.
-                            // Encode the whole remaining batch, copy every embedding to the
-                            // host cache, then release the projector and restore residency
-                            // before text prefill resumes.
-                            glimmer->mmproj_phase_begin(GLIMMER_MMPROJ_ENCODING, 2, image_ordinal + 1, image_total, int(cn));
-                            mmproj_gpu_batch.reset(mtmd_batch_init(mmproj_gpu_ctx));
-                            std::vector<const mtmd_input_chunk *> batch_chunks{chunk};
-                            const float * grows = nullptr;
-                            bool batch_ok = mtmd_batch_add_chunk(mmproj_gpu_batch.get(), chunk) == 0;
-                            size_t idx_cur = i;
-                            while (batch_ok) {
-                                auto [next_chunk, next_idx] = slot.task->tokens.find_next_media_chunk(idx_cur);
-                                if (next_chunk == nullptr) break;
-                                if (mtmd_batch_add_chunk(mmproj_gpu_batch.get(), next_chunk->get()) != 0) break; // batch full: keep what fits
-                                batch_chunks.push_back(next_chunk->get());
-                                idx_cur = next_idx;
-                            }
-                            if (batch_ok) {
-                                size_t batch_tokens = 0;
-                                for (const auto * bc : batch_chunks) batch_tokens += mtmd_input_chunk_get_n_tokens(bc);
-                                auto encode_group = [&](const std::vector<const mtmd_input_chunk *> & grp) -> bool {
-                                    size_t grp_tokens = 0;
-                                    for (const auto * bc : grp) grp_tokens += mtmd_input_chunk_get_n_tokens(bc);
-                                    const double req_free = grp_tokens <= 256 ? 700.0 :
-                                                            grp_tokens <= 512 ? 900.0 :
-                                                            grp_tokens <= 1024 ? 1150.0 :
-                                                            grp_tokens <= 2048 ? 1700.0 :
-                                                            grp_tokens <= 4096 ? 2400.0 : 3200.0;
-                                    const double free_now = glimmer->vram_free_mib();
-                                    if (free_now < req_free) {
-                                        fprintf(stderr, "glimmer mmproj: encode admission denied tokens=%zu free=%.0f MiB required=%.0f MiB, using CPU\n",
-                                                grp_tokens, free_now, req_free);
-                                        return false;
-                                    }
-                                    mmproj_gpu_batch.reset(mtmd_batch_init(mmproj_gpu_ctx));
-                                    for (const auto * bc : grp) {
-                                        if (mtmd_batch_add_chunk(mmproj_gpu_batch.get(), bc) != 0) return false;
-                                    }
-                                    if (mtmd_batch_encode(mmproj_gpu_batch.get()) != 0) return false;
-                                    for (const auto * bc : grp) {
-                                        const float * br = mtmd_batch_get_output_embd(mmproj_gpu_batch.get(), bc);
-                                        if (!br) continue;
-                                        const char * bid = mtmd_input_chunk_get_id(bc);
-                                        const size_t bn = mtmd_input_chunk_get_n_tokens(bc);
-                                        const std::string bk = mmproj_cache_prefix + "|" + (bid ? bid : "") + "|" + std::to_string(bn);
-                                        auto & dst = mmproj_embd_cache[bk];
-                                        dst.assign(br, br + bn * size_t(n_embd_inp));
-                                    }
-                                    return true;
-                                };
-                                bool encoded = true;
-                                if (getenv("BEL_DIAG_NO_CPU_FALLBACK") == nullptr && glimmer->vram_free_mib() < 1100.0) {
-                                    release_dynamic_gpu_projector();
-                                    for (size_t j = 0; j < batch_chunks.size(); ++j) {
-                                        const auto * bc = batch_chunks[j];
-                                        const auto & m = media[image_ordinal + j];
-                                        if (encode_mtmd_chunk(slot, slot.mbatch, m.pos) != 0) continue;
-                                        const float * rows = mtmd_batch_get_output_embd(slot.mbatch.get(), bc);
-                                        if (!rows) continue;
-                                        const char * bid = mtmd_input_chunk_get_id(bc);
-                                        const size_t bn = mtmd_input_chunk_get_n_tokens(bc);
-                                        const std::string bk = mmproj_cache_prefix + "|" + (bid ? bid : "") + "|" + std::to_string(bn);
-                                        auto & dst = mmproj_embd_cache[bk];
-                                        dst.assign(rows, rows + bn * size_t(n_embd_inp));
-                                        if (j == 0) grows = dst.data();
-                                    }
-                                    return grows;
+                        if (batch_ok) {
+                            size_t batch_tokens = 0;
+                            for (const auto * bc : batch_chunks) batch_tokens += mtmd_input_chunk_get_n_tokens(bc);
+                            auto encode_group = [&](const std::vector<const mtmd_input_chunk *> & grp) -> bool {
+                                size_t grp_tokens = 0;
+                                for (const auto * bc : grp) grp_tokens += mtmd_input_chunk_get_n_tokens(bc);
+                                const double req_free = grp_tokens <= 256 ? 700.0 :
+                                                        grp_tokens <= 512 ? 900.0 :
+                                                        grp_tokens <= 1024 ? 1150.0 :
+                                                        grp_tokens <= 2048 ? 1700.0 :
+                                                        grp_tokens <= 4096 ? 2400.0 : 3200.0;
+                                const double free_now = glimmer->vram_free_mib();
+                                if (free_now < req_free) {
+                                    fprintf(stderr, "glimmer mmproj: encode admission denied tokens=%zu free=%.0f MiB required=%.0f MiB, using CPU\n",
+                                            grp_tokens, free_now, req_free);
+                                    return false;
                                 }
-                                if (batch_tokens > 768) {
-                                    release_dynamic_gpu_projector();
-                                    encoded = ensure_dynamic_gpu_projector(mmproj_gpu_needed_mib + 200);
-                                    if (encoded) {
-                                        mmproj_gpu_batch.reset(mtmd_batch_init(mmproj_gpu_ctx));
-                                        batch_chunks.clear();
-                                        batch_chunks.push_back(chunk);
-                                        batch_ok = mtmd_batch_add_chunk(mmproj_gpu_batch.get(), chunk) == 0;
-                                        idx_cur = i;
-                                        while (batch_ok) {
-                                            auto [next_chunk, next_idx] = slot.task->tokens.find_next_media_chunk(idx_cur);
-                                            if (next_chunk == nullptr) break;
-                                            if (mtmd_batch_add_chunk(mmproj_gpu_batch.get(), next_chunk->get()) != 0) break;
-                                            batch_chunks.push_back(next_chunk->get());
-                                            idx_cur = next_idx;
-                                        }
-                                    }
+                                mmproj_gpu_batch.reset(mtmd_batch_init(mmproj_gpu_ctx));
+                                for (const auto * bc : grp) {
+                                    if (mtmd_batch_add_chunk(mmproj_gpu_batch.get(), bc) != 0) return false;
                                 }
-                                if (encoded) {
-                                    std::vector<const mtmd_input_chunk *> grp;
-                                    size_t grp_tokens = 0;
-                                    auto flush = [&]() {
-                                        if (grp.empty()) return;
-                                        if (!encode_group(grp)) encoded = false;
-                                        grp.clear();
-                                        grp_tokens = 0;
-                                    };
-                                    for (const auto * bc : batch_chunks) {
-                                        const size_t tn = mtmd_input_chunk_get_n_tokens(bc);
-                                        if (!grp.empty() && grp_tokens + tn > 256) flush();
-                                        grp.push_back(bc);
-                                        grp_tokens += tn;
-                                    }
-                                    flush();
-                                    if (encoded) {
-                                        const char * bid = mtmd_input_chunk_get_id(chunk);
-                                        const size_t bn = mtmd_input_chunk_get_n_tokens(chunk);
-                                        const std::string bk = mmproj_cache_prefix + "|" + (bid ? bid : "") + "|" + std::to_string(bn);
-                                        auto it = mmproj_embd_cache.find(bk);
-                                        if (it != mmproj_embd_cache.end()) grows = it->second.data();
-                                    }
+                                if (mtmd_batch_encode(mmproj_gpu_batch.get()) != 0) return false;
+                                for (const auto * bc : grp) {
+                                    const float * br = mtmd_batch_get_output_embd(mmproj_gpu_batch.get(), bc);
+                                    if (!br) continue;
+                                    const char * bid = mtmd_input_chunk_get_id(bc);
+                                    const size_t bn = mtmd_input_chunk_get_n_tokens(bc);
+                                    const std::string bk = mmproj_cache_prefix + "|" + (bid ? bid : "") + "|" + std::to_string(bn);
+                                    auto & dst = mmproj_embd_cache[bk];
+                                    dst.assign(br, br + bn * size_t(n_embd_inp));
                                 }
-                            }
-                            glimmer->mmproj_phase_end();
-                            if (grows) {
-                                if (const char * dump = getenv("BEL_DEBUG_EMBD_DUMP")) {
-                                    FILE * df = fopen(dump, "wb");
-                                    if (df) { fwrite(grows, sizeof(float), cn * size_t(n_embd_inp), df); fclose(df); }
-                                }
+                                return true;
+                            };
+                            bool encoded = true;
+                            if (getenv("BEL_DIAG_NO_CPU_FALLBACK") == nullptr && glimmer->vram_free_mib() < 1100.0) {
                                 release_dynamic_gpu_projector();
+                                for (size_t j = 0; j < batch_chunks.size(); ++j) {
+                                    const auto * bc = batch_chunks[j];
+                                    const auto & m = media[image_ordinal + j];
+                                    if (encode_mtmd_chunk(slot, slot.mbatch, m.pos) != 0) continue;
+                                    const float * rows = mtmd_batch_get_output_embd(slot.mbatch.get(), bc);
+                                    if (!rows) continue;
+                                    const char * bid = mtmd_input_chunk_get_id(bc);
+                                    const size_t bn = mtmd_input_chunk_get_n_tokens(bc);
+                                    const std::string bk = mmproj_cache_prefix + "|" + (bid ? bid : "") + "|" + std::to_string(bn);
+                                    auto & dst = mmproj_embd_cache[bk];
+                                    dst.assign(rows, rows + bn * size_t(n_embd_inp));
+                                    if (j == 0) grows = dst.data();
+                                }
                                 return grows;
                             }
-                            fprintf(stderr, "glimmer mmproj: dynamic GPU encode failed, restoring and using CPU projector\n");
-                            release_dynamic_gpu_projector();
-                        }
-                        // CPU projector fallback (also the plain path for non-dynamic modes)
-                        glimmer->mmproj_phase_begin(GLIMMER_MMPROJ_ENCODING, mmproj_resolved_mode == 1 ? 2 : 1, image_ordinal + 1, image_total, int(cn));
-                        const float * rows = slot.mbatch ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk) : nullptr;
-                        if (!rows && encode_mtmd_chunk(slot, slot.mbatch, i) == 0) {
-                            rows = mtmd_batch_get_output_embd(slot.mbatch.get(), chunk);
-                        }
-                        glimmer->mmproj_phase_end();
-                        if (rows) {
-                            cache_put(rows);
-                            if (const char * dump = getenv("BEL_DEBUG_EMBD_DUMP")) {
-                                FILE * df = fopen(dump, "wb");
-                                if (df) { fwrite(rows, sizeof(float), cn * size_t(n_embd_inp), df); fclose(df); }
+                            if (batch_tokens > 768) {
+                                release_dynamic_gpu_projector();
+                                encoded = ensure_dynamic_gpu_projector(mmproj_gpu_needed_mib + 200);
+                                if (encoded) {
+                                    mmproj_gpu_batch.reset(mtmd_batch_init(mmproj_gpu_ctx));
+                                    batch_chunks.clear();
+                                    batch_chunks.push_back(chunk);
+                                    batch_ok = mtmd_batch_add_chunk(mmproj_gpu_batch.get(), chunk) == 0;
+                                    idx_cur = i;
+                                    while (batch_ok) {
+                                        auto [next_chunk, next_idx] = slot.task->tokens.find_next_media_chunk(idx_cur);
+                                        if (next_chunk == nullptr) break;
+                                        if (mtmd_batch_add_chunk(mmproj_gpu_batch.get(), next_chunk->get()) != 0) break;
+                                        batch_chunks.push_back(next_chunk->get());
+                                        idx_cur = next_idx;
+                                    }
+                                }
+                            }
+                            if (encoded) {
+                                std::vector<const mtmd_input_chunk *> grp;
+                                size_t grp_tokens = 0;
+                                auto flush = [&]() {
+                                    if (grp.empty()) return;
+                                    if (!encode_group(grp)) encoded = false;
+                                    grp.clear();
+                                    grp_tokens = 0;
+                                };
+                                for (const auto * bc : batch_chunks) {
+                                    const size_t tn = mtmd_input_chunk_get_n_tokens(bc);
+                                    if (!grp.empty() && grp_tokens + tn > 256) flush();
+                                    grp.push_back(bc);
+                                    grp_tokens += tn;
+                                }
+                                flush();
+                                if (encoded) {
+                                    const char * bid = mtmd_input_chunk_get_id(chunk);
+                                    const size_t bn = mtmd_input_chunk_get_n_tokens(chunk);
+                                    const std::string bk = mmproj_cache_prefix + "|" + (bid ? bid : "") + "|" + std::to_string(bn);
+                                    auto it = mmproj_embd_cache.find(bk);
+                                    if (it != mmproj_embd_cache.end()) grows = it->second.data();
+                                }
                             }
                         }
-                        return rows;
-                    };
-                    i += m.count;
-                    media.push_back(std::move(m));
-                }
-                glimmer_stats stats;
-                try {
-                    stats = glimmer->generate(prompt, media, max_new, slot.task->params.cache_prompt, on_token, cancelled, sample);
-                } catch (const std::exception & e) {
-                    release_dynamic_gpu_projector();
-                    slot.mbatch.reset();
-                    send_error(slot, std::string("Glimmer: ") + e.what());
-                    slot.release();
-                    return;
-                }
+                        glimmer->mmproj_phase_end();
+                        if (grows) {
+                            if (const char * dump = getenv("BEL_DEBUG_EMBD_DUMP")) {
+                                FILE * df = fopen(dump, "wb");
+                                if (df) { fwrite(grows, sizeof(float), cn * size_t(n_embd_inp), df); fclose(df); }
+                            }
+                            release_dynamic_gpu_projector();
+                            return grows;
+                        }
+                        fprintf(stderr, "glimmer mmproj: dynamic GPU encode failed, restoring and using CPU projector\n");
+                        release_dynamic_gpu_projector();
+                    }
+                    // CPU projector fallback (also the plain path for non-dynamic modes)
+                    glimmer->mmproj_phase_begin(GLIMMER_MMPROJ_ENCODING, mmproj_resolved_mode == 1 ? 2 : 1, image_ordinal + 1, image_total, int(cn));
+                    const float * rows = slot.mbatch ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk) : nullptr;
+                    if (!rows && encode_mtmd_chunk(slot, slot.mbatch, i) == 0) {
+                        rows = mtmd_batch_get_output_embd(slot.mbatch.get(), chunk);
+                    }
+                    glimmer->mmproj_phase_end();
+                    if (rows) {
+                        cache_put(rows);
+                        if (const char * dump = getenv("BEL_DEBUG_EMBD_DUMP")) {
+                            FILE * df = fopen(dump, "wb");
+                            if (df) { fwrite(rows, sizeof(float), cn * size_t(n_embd_inp), df); fclose(df); }
+                        }
+                    }
+                    return rows;
+                };
+                i += m.count;
+                media.push_back(std::move(m));
+            }
+            glimmer_stats stats;
+            try {
+                stats = glimmer->generate(prompt, media, max_new, slot.task->params.cache_prompt, on_token, cancelled, sample, slot.id, pause);
+            } catch (const std::exception & e) {
                 release_dynamic_gpu_projector();
                 slot.mbatch.reset();
-                if (cancelled()) {
-                    slot.release();
-                    return;
-                }
-                result.prompt_tokens_processed = prompt.size() - stats.cached;
-                result.prompt_tokens_cached = stats.cached;
-                result.prompt_ms = stats.prompt_ms;
-                result.decode_ms = stats.decode_ms;
-                result.draft_tokens = stats.proposed;
-                result.draft_accepted = stats.accepted;
-                result.draft_verifications = stats.proposed ? stats.rounds : 0;
-                ok = true;
-            }
-#endif
-#ifdef LLAMA_BUILD_INKLING2_ENGINE
-            if (direct_worker) {
-                ok = direct_worker->generate(prompt, max_new, slot.task->params.cache_prompt, slot.task->params.sampling,
-                    slot.task->direct_images ? slot.task->direct_images->paths : std::vector<std::string>{}, on_token, result, error);
-            }
-#endif
-
-            slot.task->direct_images.reset();   // the engine has read the pictures; do not keep them with task_prev
-            if (!ok || invalid_token) {
-                send_error(slot, invalid_token ? "direct checkpoint engine returned an out-of-range token" :
-                    (error.empty() ? "direct checkpoint generation failed" : error));
+                send_error(slot, std::string("Glimmer: ") + e.what());
                 slot.release();
+                if (!glimmer->has_prefix(slot.id)) slot.prompt_clear();
                 return;
             }
-
-            slot.stats.n_prompt_processed = result.prompt_tokens_processed;
-            slot.stats.n_prompt_cached = result.prompt_tokens_cached;
-            slot.stats.n_draft_tokens += result.draft_tokens;
-            slot.stats.n_draft_accepted += result.draft_accepted;
-            slot.stats.n_draft_verif_steps += result.draft_verifications;
-            slot.stats.t_transition_ms = result.transition_ms;
-            slot.stats.t_ttft_ms = result.ttft_ms;
-            slot.stats.t_prompt_last = std::max<int64_t>(slot.stats.t_start + 1,
-                slot.stats.t_start + (int64_t) (result.prompt_ms * 1000.0));
-            slot.stats.t_gen_last = std::max<int64_t>(slot.stats.t_prompt_last + 1,
-                slot.stats.t_prompt_last + (int64_t) (result.decode_ms * 1000.0));
-            metrics.add_prompt(result.prompt_tokens_processed, (uint64_t) (result.prompt_ms * 1000.0));
-            const bool native_ngram_mod = std::find(params_base.speculative.types.begin(), params_base.speculative.types.end(),
-                COMMON_SPECULATIVE_TYPE_NGRAM_MOD) != params_base.speculative.types.end();
-            if (native_ngram_mod) {
-                std::lock_guard<std::mutex> lock(direct_ngram_metrics_mutex);
-                direct_ngram_plain_ms += result.ngram_plain_ms;
-                direct_ngram_plain_tokens += result.ngram_plain_tokens;
-                direct_ngram_spec_ms += result.ngram_spec_ms;
-                direct_ngram_spec_tokens += result.ngram_spec_tokens;
+            release_dynamic_gpu_projector();
+            slot.mbatch.reset();
+            if (cancelled()) {
+                slot.release();
+                if (!glimmer->has_prefix(slot.id)) slot.prompt_clear();
+                return;
             }
-
-            if (slot.stop == STOP_TYPE_NONE) {
-                slot.stop = STOP_TYPE_LIMIT;
-                slot.has_next_token = false;
-            }
-#ifdef BEL_GLIMMER
-            if (glimmer && ok && !invalid_token) {
-                const char * stop_str = slot.stop == STOP_TYPE_EOS   ? "eos"   :
-                                        slot.stop == STOP_TYPE_WORD  ? "word"  :
-                                        slot.stop == STOP_TYPE_LIMIT ? "limit" : "none";
-                const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::system_clock::now().time_since_epoch()).count();
-                const int64_t gen_n = slot.stats.n_gen;
-                const double pp_tps = result.prompt_ms > 0.0 ? 1000.0 * result.prompt_tokens_processed / result.prompt_ms : 0.0;
-                const double tg_tps = result.decode_ms > 0.0 ? 1000.0 * gen_n / result.decode_ms : 0.0;
-                std::lock_guard<std::mutex> lock(glimmer_recent_mutex);
-                glimmer_recent_requests.push_back({
-                    {"finished_at_ms", now_ms},
-                    {"task_id", slot.task->id},
-                    {"stop", stop_str},
-                    {"prompt_tokens", result.prompt_tokens_processed + result.prompt_tokens_cached},
-                    {"cached_tokens", result.prompt_tokens_cached},
-                    {"generated_tokens", gen_n},
-                    {"prompt_ms", result.prompt_ms},
-                    {"generation_ms", result.decode_ms},
-                    {"prompt_tokens_per_second", pp_tps},
-                    {"generation_tokens_per_second", tg_tps},
-                    {"draft_tokens", result.draft_tokens},
-                    {"draft_accepted", result.draft_accepted},
-                });
-                while (glimmer_recent_requests.size() > 32) glimmer_recent_requests.pop_front();
-            }
+            result.prompt_tokens_processed = prompt.size() - stats.cached;
+            result.prompt_tokens_cached = stats.cached;
+            result.prompt_ms = stats.prompt_ms;
+            result.decode_ms = stats.decode_ms;
+            result.draft_tokens = stats.proposed;
+            result.draft_accepted = stats.accepted;
+            result.draft_verifications = stats.proposed ? stats.rounds : 0;
+            ok = true;
+        }
 #endif
-            slot.print_timings();
-            send_final_response(slot);
+#ifdef LLAMA_BUILD_INKLING2_ENGINE
+        if (direct_worker) {
+            ok = direct_worker->generate(prompt, max_new, slot.task->params.cache_prompt, slot.task->params.sampling,
+                slot.task->direct_images ? slot.task->direct_images->paths : std::vector<std::string>{}, on_token, result, error);
+        }
+#endif
+
+        slot.task->direct_images.reset();   // the engine has read the pictures; do not keep them with task_prev
+        if (!ok || invalid_token) {
+            send_error(slot, invalid_token ? "direct checkpoint engine returned an out-of-range token" :
+                (error.empty() ? "direct checkpoint generation failed" : error));
             slot.release();
+#ifdef BEL_GLIMMER
+            if (glimmer && !glimmer->has_prefix(slot.id)) slot.prompt_clear();
+#endif
+            return;
+        }
+
+        slot.stats.n_prompt_processed = result.prompt_tokens_processed;
+        slot.stats.n_prompt_cached = result.prompt_tokens_cached;
+        slot.stats.n_draft_tokens += result.draft_tokens;
+        slot.stats.n_draft_accepted += result.draft_accepted;
+        slot.stats.n_draft_verif_steps += result.draft_verifications;
+        slot.stats.t_transition_ms = result.transition_ms;
+        slot.stats.t_ttft_ms = result.ttft_ms;
+        slot.stats.t_prompt_last = std::max<int64_t>(slot.stats.t_start + 1,
+            slot.stats.t_start + (int64_t) (result.prompt_ms * 1000.0));
+        slot.stats.t_gen_last = std::max<int64_t>(slot.stats.t_prompt_last + 1,
+            slot.stats.t_prompt_last + (int64_t) (result.decode_ms * 1000.0));
+        metrics.add_prompt(result.prompt_tokens_processed, (uint64_t) (result.prompt_ms * 1000.0));
+        const bool native_ngram_mod = std::find(params_base.speculative.types.begin(), params_base.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_NGRAM_MOD) != params_base.speculative.types.end();
+        if (native_ngram_mod) {
+            std::lock_guard<std::mutex> lock(direct_ngram_metrics_mutex);
+            direct_ngram_plain_ms += result.ngram_plain_ms;
+            direct_ngram_plain_tokens += result.ngram_plain_tokens;
+            direct_ngram_spec_ms += result.ngram_spec_ms;
+            direct_ngram_spec_tokens += result.ngram_spec_tokens;
+        }
+
+        if (slot.stop == STOP_TYPE_NONE) {
+            slot.stop = STOP_TYPE_LIMIT;
+            slot.has_next_token = false;
+        }
+#ifdef BEL_GLIMMER
+        if (glimmer && ok && !invalid_token) {
+            const char * stop_str = slot.stop == STOP_TYPE_EOS   ? "eos"   :
+                                    slot.stop == STOP_TYPE_WORD  ? "word"  :
+                                    slot.stop == STOP_TYPE_LIMIT ? "limit" : "none";
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            const int64_t gen_n = slot.stats.n_gen;
+            const double pp_tps = result.prompt_ms > 0.0 ? 1000.0 * result.prompt_tokens_processed / result.prompt_ms : 0.0;
+            const double tg_tps = result.decode_ms > 0.0 ? 1000.0 * gen_n / result.decode_ms : 0.0;
+            std::lock_guard<std::mutex> lock(glimmer_recent_mutex);
+            glimmer_recent_requests.push_back({
+                {"finished_at_ms", now_ms},
+                {"task_id", slot.task->id},
+                {"stop", stop_str},
+                {"prompt_tokens", result.prompt_tokens_processed + result.prompt_tokens_cached},
+                {"cached_tokens", result.prompt_tokens_cached},
+                {"generated_tokens", gen_n},
+                {"prompt_ms", result.prompt_ms},
+                {"generation_ms", result.decode_ms},
+                {"prompt_tokens_per_second", pp_tps},
+                {"generation_tokens_per_second", tg_tps},
+                {"draft_tokens", result.draft_tokens},
+                {"draft_accepted", result.draft_accepted},
+            });
+            while (glimmer_recent_requests.size() > 32) glimmer_recent_requests.pop_front();
+        }
+#endif
+        slot.print_timings();
+        send_final_response(slot);
+        slot.release();
+#ifdef BEL_GLIMMER
+        if (glimmer && !glimmer->has_prefix(slot.id)) slot.prompt_clear();
+#endif
+    }
+
+    void update_slots_direct() {
+        const auto ready = [](const server_slot & slot) { return slot.state == SLOT_STATE_STARTED && slot.task; };
+#ifdef BEL_GLIMMER
+        if (!direct_turns.empty()) {
+            // Every busy slot gets one prefill chunk or decode round, then new tasks are read.
+            bool busy = false;
+            for (auto & slot : slots) {
+                auto & turn = direct_turns[slot.id];
+                if (!turn) {
+                    if (!ready(slot)) continue;
+                    const auto fail = [this, &slot](const std::exception & e) {
+                        SLT_ERR(slot, "got exception: %s\n", e.what());
+                        if (slot.is_processing()) {
+                            send_error(slot, std::string("got exception: ") + e.what(), ERROR_TYPE_SERVER);
+                            slot.release();
+                        }
+                    };
+                    try {
+                        turn = std::make_unique<direct_turn>([this, &slot, fail](const std::function<void()> & pause) {
+                            try {
+                                run_direct(slot, pause);
+                            } catch (const std::exception & e) {
+                                fail(e);
+                            }
+                        });
+                    } catch (const std::exception & e) { // no thread
+                        fail(e);
+                        continue;
+                    }
+                }
+                if (turn->step()) busy = true;
+                else turn.reset();
+            }
+            // A deferred task that needs no slot or is rejected would use up the only wake-up of a release.
+            for (const auto & slot : slots) {
+                if (!slot.is_processing()) queue_tasks.pop_deferred_task(slot.id);
+            }
+            if (busy) {
+                server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
+                task.id = queue_tasks.get_new_id();
+                queue_tasks.post(std::move(task));
+            }
+            return;
+        }
+#endif
+        iterate(slots, [&](server_slot & slot) {
+            if (ready(slot)) run_direct(slot, {});
         });
     }
 #endif

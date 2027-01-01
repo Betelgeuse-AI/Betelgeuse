@@ -16,7 +16,7 @@ struct g04_assistant {
     double confidence[16] = {};
     static constexpr int hidden = 6656, inputs = hidden * 5, top = 16;
 
-    void init(const char * path, llama_context * tgt, int layers, ggml_type kv_type = GGML_TYPE_COUNT) {
+    void init(const char * path, llama_context * tgt, int layers, ggml_type kv_type = GGML_TYPE_COUNT, int n_seq = 1) {
         auto mp = llama_model_default_params();
         mp.n_gpu_layers = layers;
         model = llama_model_load_from_file(path, mp);
@@ -28,7 +28,9 @@ struct g04_assistant {
         target = tgt;
         auto cp = llama_context_default_params();
         cp.ctx_other = target;
-        cp.n_ctx = 2304;
+        cp.n_ctx = 2304 * n_seq;
+        cp.n_seq_max = n_seq;
+        cp.kv_unified = false;
         cp.swa_full = false;
         cp.n_batch = cp.n_ubatch = 64;
         cp.n_threads = cp.n_threads_batch = 6;
@@ -61,9 +63,9 @@ struct g04_assistant {
                layers, device, llama_n_ctx(ctx), ggml_type_name(cp.type_k));
     }
 
-    void inject(int pos, int count, int skip = 0) {
+    void inject(int pos, int count, int skip = 0, int seq = 0) {
         for (int start = skip; start < count; start += 64) {
-            if (pos + start > 2048) GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, 0, pos + start - 2048));
+            if (pos + start > 2048) GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), seq, 0, pos + start - 2048));
             int rows = std::min(64, count - start);
             llama_batch_ext_clear(batch);
             if (!device) {
@@ -76,8 +78,8 @@ struct g04_assistant {
                 }
             }
             for (int i = 0; i < rows; ++i) {
-                int idx = device ? llama_batch_ext_add_embd_row(batch, 0, start + i) :
-                    llama_batch_ext_add_embd(batch, 0, {features.data() + i * inputs, 1, inputs});
+                int idx = device ? llama_batch_ext_add_embd_row(batch, seq, start + i) :
+                    llama_batch_ext_add_embd(batch, seq, {features.data() + i * inputs, 1, inputs});
                 int p = pos + start + i;
                 GGML_ASSERT(idx == i && llama_batch_ext_set_pos(batch, idx, &p));
                 GGML_ASSERT(llama_batch_ext_set_output_logits(batch, idx, false));
@@ -87,11 +89,11 @@ struct g04_assistant {
         llama_synchronize(ctx);
     }
 
-    void propose(int pos, int width, std::vector<llama_token> & ids) {
+    void propose(int pos, int width, std::vector<llama_token> & ids, int seq = 0) {
         llama_batch_ext_clear(batch);
         for (int i = 0; i <= width; ++i) {
             int p = pos + i;
-            GGML_ASSERT(llama_batch_ext_add_token(batch, 0, i ? 201818 : ids.front()) == i);
+            GGML_ASSERT(llama_batch_ext_add_token(batch, seq, i ? 201818 : ids.front()) == i);
             GGML_ASSERT(llama_batch_ext_set_pos(batch, i, &p));
             GGML_ASSERT(llama_batch_ext_set_output_logits(batch, i, false));
         }
@@ -109,8 +111,8 @@ struct g04_assistant {
             confidence[i] = 1. / sum;
             ids.push_back(llama_token(row[prev]));
         }
-        GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), 0, pos, -1));
-        GGML_ASSERT(llama_memory_seq_pos_max(llama_get_memory(ctx), 0) == pos - 1);
+        GGML_ASSERT(llama_memory_seq_rm(llama_get_memory(ctx), seq, pos, -1));
+        GGML_ASSERT(llama_memory_seq_pos_max(llama_get_memory(ctx), seq) == pos - 1);
     }
 
     void release() {

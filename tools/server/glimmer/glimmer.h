@@ -15,6 +15,7 @@ struct glimmer_config {
     bool trace = false;
     int mmproj_mode = 0; // 0 = cpu projector, 1 = permanently resident GPU, 2 = dynamic GPU (evict/restore)
     double projector_mib = 0; // host memory to keep for a CPU image projector
+    int slots = 1; // conversations that share the weights, each with its own context of the full capacity
     double vram_reserve_mib = 0; // device memory to keep for a GPU image projector
 };
 
@@ -66,6 +67,7 @@ struct glimmer_telemetry {
     std::string last_drafter = "base"; // dflash | solo | ngram | base
     std::string last_token_phase = "transition";
     int capacity = 0;
+    int slots = 1;
     int pos = 0;
     int basin_bits = 0;
     int basin_hot_len = 0;
@@ -160,10 +162,14 @@ struct glimmer_engine {
     llama_model * model() const;
     llama_context * context() const;
     glimmer_telemetry telemetry() const;
+    // Tokens of the prompt that the slot already holds, 0 if it must start over.
+    int match(int slot, const std::vector<llama_token> & prompt, const std::vector<glimmer_media> & media, bool greedy = true) const;
+    bool has_prefix(int slot) const;
     // media is ordered by position and does not overlap
+    // pause is called after each prefill chunk and decode round: another slot may generate inside it; nothing else may run at the same time.
     glimmer_stats generate(const std::vector<llama_token> & prompt, const std::vector<glimmer_media> & media, int limit, bool cache,
                            const std::function<bool(llama_token)> & emit, const std::function<bool()> & cancelled,
-                           const std::function<llama_token(int)> & sample);
+                           const std::function<llama_token(int)> & sample, int slot = 0, const std::function<void()> & pause = {});
     // Dynamic projector support: free enough VRAM for a temporary GPU projector by
     // evicting draft (and, for IQ3, resident target) weight tensors to mmap-backed
     // host memory. Returns true when at least needed_mib is free afterwards.
@@ -171,8 +177,8 @@ struct glimmer_engine {
     void restore_projector_gpu();
     // SSD session persistence: post-prefill checkpoint (tokens + target KV state +
     // draft state + BasinKV snapshot). Returns false when no checkpoint exists yet.
-    bool session_save(const std::string & path, int & n_tokens);
-    bool session_restore(const std::string & path, std::vector<llama_token> & out_tokens);
+    bool session_save(int slot, const std::string & path, int & n_tokens);
+    bool session_restore(int slot, const std::string & path, std::vector<llama_token> & out_tokens);
     double vram_free_mib();
     bool projector_eviction_active() const;
     void mmproj_phase_begin(int phase, int backend, int image_index, int image_total, int tokens);
