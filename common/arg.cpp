@@ -835,7 +835,7 @@ static void apply_host_moe_defaults(common_params & p, const std::set<std::strin
     if (p.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     if (!p.kv_host_mib) p.kv_host_mib = 3072;
     if (!p.kv_hot_mib) p.kv_hot_mib = 64;
-    if (!p.prefill_min_tokens) p.prefill_min_tokens = 4096;
+    if (!p.prefill_min_tokens) p.prefill_min_tokens = 1024;
     if (!p.prefill_ubatch) p.prefill_ubatch = 4096;
     if (p.cuda_graph_min_free_mib < 0) p.cuda_graph_min_free_mib = 96;
     const bool draft = !p.speculative.draft.mparams.path.empty();

@@ -69,6 +69,27 @@ betelgeuse serve qwen4-35b-a3b
 betelgeuse -dev -m <model.gguf> ...  # raw bel-server passthrough
 ```
 
+### UD-IQ3_S daily profile (Q12, Linux RTX 3060 12 GiB)
+
+This is a single-user host-backed profile. The server detects the IQ3_S Qwen4 split and sibling Engram. It selects NVFP4 history, a Q4_0 pooled index, 25 host expert layers and complete streaming. The new placement defaults require explicit `--kv-placement host`; existing manual expert overrides and other models retain their paths. Use a current SM86 build, not an older release. Run from the repository root, with an idle GPU and the benchmark lock directories already created.
+
+```fish
+set -l dir "$HOME/Models/UD-IQ3_S"
+systemd-run --user --scope -p MemoryMax=14G -p MemorySwapMax=0 \
+    flock -n "$HOME/bench/n41-gpu.lock" flock -n /tmp/betelgeuse-gpu.lock \
+    build-nemo/bin/bel-server \
+    -m "$dir/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf" \
+    -c 524288 --kv-placement host \
+    --mmproj "$dir/mmproj-F16.gguf" --mmproj-on-demand \
+    --host 127.0.0.1 --port 8080
+```
+
+512K is capacity, not a qualified 512K session. The populated test reached 256K; retrieval failed starting at 64K. Keep critical work within the tested 32K retrieval range. No 1M recommendation. Remove both projector options for text-only use. `--prefill-min-tokens 1024` and `--prefill-ubatch 4096` are the profile defaults. `--kv-host-mib`, `--kv-hot-mib`, `--moe-cache-mib` remain explicit budget controls. No SSD expert pager.
+
+Use Pi's OpenAI completions provider with base URL `http://127.0.0.1:8080/v1` and the ID returned by `/v1/models`. Send the same unmodified history with `cache_prompt: true`. Chat accepts `stream: true` and `chat_template_kwargs: {"enable_thinking":true}` or `false`. For text-only slot 0, POST `{"id_slot":0,"name":"pi-session","save_experts":false}` to `/continuum/save`, then POST `{"id_slot":0,"name":"pi-session"}` to `/continuum/restore` before resending the history after restart. These operations are explicit. Treat persisted tokens as private. Image embeddings are cached in process, not serialized. Do not use forced direct-to-host migration or batched verification for correctness-sensitive work.
+
+Ordinary generation won the exact comparison. For an optional exact greedy draft test, append `--spec-type draft-dflash2 -md "$dir/Qwen4-35B-A3B-DFlash2-MXFP4.gguf" -ngld 99 --spec-verify sequential --spec-draft-n-ubatch 64 --spec-draft-n-min 1 --spec-draft-n-max 7 --spec-draft-adaptive`. Set `speculative.n_max` to 0 on a request to bypass drafting. Sequential non-greedy requests use ordinary sampling. See [Q12 measurements](../research/qwen4/Q12.md).
+
 ## Inkling 2 Mini (native safetensors)
 
 | Component | Source |

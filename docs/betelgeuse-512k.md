@@ -1,5 +1,7 @@
 # Betelgeuse Qwen4 512K release profile
 
+For UD-IQ3_S use the [Q12 production command](models.md#ud-iq3_s-daily-profile-q12-linux-rtx-3060-12-gib) and [populated qualification](../research/qwen4/Q12.md). The IQ4_XS and GSQ profiles below are historical.
+
 Final populated-context target: **524,288 tokens** (reduced from 1,048,576).
 This profile is **not yet qualified at 512K populated context**. Qualification
 up to 256K context allocation and 16K populated serving was measured on the
